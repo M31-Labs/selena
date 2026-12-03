@@ -380,6 +380,9 @@ func emitPostFragment(m ir.Module) string {
 	b.WriteString("in vec2 v_uv;\n\n")
 	b.WriteString("uniform sampler2D _sceneColor;\n")
 	b.WriteString("uniform sampler2D _sceneDepth;\n")
+	for _, t := range m.Textures {
+		fmt.Fprintf(&b, "uniform %s %s;\n", samplerType(t, false), t.Name)
+	}
 	for _, u := range m.Uniforms {
 		fmt.Fprintf(&b, "uniform %s %s;\n", typeName(u.Type), u.Name)
 	}

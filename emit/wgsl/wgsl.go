@@ -527,6 +527,7 @@ const _quadPos = array<vec2<f32>, 6>(
 //	@group(0) @binding(2)  sceneDepth texture_depth_2d  (engine)
 //	@group(0) @binding(3)  sceneDepth sampler           (engine)
 //	@group(0) @binding(4)  UserUniforms (if any)
+//	@group(0) @binding(5+2i/6+2i) author texture i and its sampler
 //
 // The vertex stage is a fullscreen triangle (no attributes).
 // The fragment stage body is the author surface, with uv plumbed in.
@@ -550,6 +551,10 @@ func emitPost(m ir.Module) (string, error) {
 			fmt.Fprintf(&b, "  %s : array<%s, %d>,\n", au.Name, typeName(au.ElemType), au.Count)
 		}
 		b.WriteString("};\n@group(0) @binding(4) var<uniform> u : UserUniforms;\n")
+	}
+	for i, t := range m.Textures {
+		fmt.Fprintf(&b, "@group(0) @binding(%d) var %s : texture_2d<f32>;\n", 5+2*i, t.Name)
+		fmt.Fprintf(&b, "@group(0) @binding(%d) var %sSampler : sampler;\n", 6+2*i, t.Name)
 	}
 
 	// Fullscreen triangle vertex stage (no attributes needed).

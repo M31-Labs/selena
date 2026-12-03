@@ -373,15 +373,14 @@ func lowerPost(m hir.Material) (ir.Module, bindings.Layout, error) {
 		)
 	}
 
-	// Only scalar/vector/color params and fixed-size array params; no textures, no
-	// Sun, in post materials. (User textures are not currently supported; engine
-	// provides sceneColor/sceneDepth.) Array params let a fullscreen pass loop over
-	// a uniform array (mesh/feedback already support them).
+	// Author textures supplement the engine's sceneColor/sceneDepth inputs.
+	// Array params let a fullscreen pass loop over a uniform array.
 	paramKind := map[string]hir.Type{}
 	paramArrays := map[string]arrayInfo{}
 	var uniformsList []bindings.NamedType
 	var defaults []bindings.DefaultValue
 	uniformOf := map[string]string{}
+	var textures []string
 
 	for _, p := range m.Params {
 		if err := validateAuthorName("param", p.Name, p.Span); err != nil {
@@ -410,10 +409,14 @@ func lowerPost(m hir.Material) (ir.Module, bindings.Layout, error) {
 		}
 		switch p.Type {
 		case hir.Texture2D:
-			return ir.Module{}, bindings.Layout{}, diagnostic(
-				CodeUnsupportedType, p.Span,
-				"param %q: texture2d params are not supported in post materials (use sceneColor(uv) instead)", p.Name,
-			)
+			if reason, ok := postTextureNames[p.Name]; ok {
+				return ir.Module{}, bindings.Layout{}, diagnostic(CodeReservedName, p.Span, "param %q is reserved for %s", p.Name, reason)
+			}
+			if p.Default != nil {
+				return ir.Module{}, bindings.Layout{}, diagnostic(CodeInvalidDefault, hir.ExprSpan(p.Default), "param %q: defaults for texture2d are not supported", p.Name)
+			}
+			paramKind[p.Name] = p.Type
+			textures = append(textures, p.Name)
 		case hir.TextureCube:
 			return ir.Module{}, bindings.Layout{}, diagnostic(
 				CodeUnsupportedType, p.Span,
@@ -485,7 +488,7 @@ func lowerPost(m hir.Material) (ir.Module, bindings.Layout, error) {
 	rs.tp = tp
 
 	uniforms := uniformPlan{uniforms: uniformsList, defaults: defaults, uniformOf: uniformOf}
-	reserved, err := interfaceNames(uniforms.uniforms, nil, nil, varyings)
+	reserved, err := interfaceNames(uniforms.uniforms, textures, nil, varyings)
 	if err != nil {
 		return ir.Module{}, bindings.Layout{}, err
 	}
@@ -500,6 +503,7 @@ func lowerPost(m hir.Material) (ir.Module, bindings.Layout, error) {
 		Kind:          ir.KindPost,
 		Uniforms:      toBindings(uniformsList),
 		ArrayUniforms: toArrayBindings(uniformsList),
+		Textures:      planIRTextures(uniformPlan{textures: textures}),
 		Varyings:      varyings,
 		Fragment:      ir.Stage{Body: fragBody, Output: fragOut},
 	}
@@ -517,6 +521,16 @@ func lowerPost(m hir.Material) (ir.Module, bindings.Layout, error) {
 	// field is unnecessary because the host can test UniformBlock.Size > 0.
 	wgslBinding := bindings.WGSLBinding{Group: 0, Binding: 4}
 	metalBinding := bindings.MetalBinding{Buffer: 1}
+	// Reserve WGSL 0-3 for engine textures and 4 for the user block, GL
+	// units 0-1 for engine textures, and Metal indices 0/2 for engine textures.
+	layoutTextures := bindings.ComputeTextures(textures)
+	for i := range layoutTextures {
+		layoutTextures[i].WGSL.TextureBinding += 4
+		layoutTextures[i].WGSL.SamplerBinding += 4
+		layoutTextures[i].GL.Unit += 2
+		layoutTextures[i].Metal.Texture += 3
+		layoutTextures[i].Metal.Sampler += 3
+	}
 
 	layout := bindings.Layout{
 		SchemaVersion:   bindings.DescriptorSchemaVersion,
@@ -526,10 +540,29 @@ func lowerPost(m hir.Material) (ir.Module, bindings.Layout, error) {
 		EntryPoints:     bindings.EntryPoints{Vertex: "vertexMain", Fragment: "fragmentMain"},
 		UniformBlock:    ub,
 		Attributes:      []bindings.Attribute{},
-		Textures:        []bindings.Texture{},
+		Textures:        layoutTextures,
 		WGSL:            wgslBinding,
 		Metal:           metalBinding,
 		Context:         contextNames,
 	}
 	return mod, layout, nil
+}
+
+// Post textures are globals (WGSL/GL) or fragment arguments (Metal), so they
+// cannot use names from the fullscreen scaffold or the engine scene inputs.
+var postTextureNames = map[string]string{
+	"UserUniforms":    "the post uniform struct",
+	"PostOutput":      "the WGSL post vertex output",
+	"PostInput":       "the WGSL post fragment input",
+	"PostOut":         "the Metal post stage input",
+	"v_uv":            "the post UV varying",
+	"_postPositions":  "the post fullscreen triangle",
+	"_postUVs":        "the post fullscreen triangle",
+	"_sceneColorTex":  "the engine scene-color texture",
+	"_sceneColorSamp": "the engine scene-color sampler",
+	"_sceneDepthTex":  "the engine scene-depth texture",
+	"_sceneDepthSamp": "the engine scene-depth sampler",
+	"_sceneColor":     "the engine scene-color texture",
+	"_sceneDepth":     "the engine scene-depth texture",
+	"_sceneSize":      "the engine scene-size uniform",
 }

@@ -329,8 +329,23 @@ Both need the host to cooperate, and the compiled descriptor says so in
 - Derivative builtins (`fwidth`, `dpdx`, `dpdy`) add `OES_standard_derivatives`
   to `requires.glExtensions`. See [compatibility.md](compatibility.md).
 
-Post materials cannot declare `texture2d` params; the engine provides the scene
-textures. They can declare scalar, vector and `array<T, N>` params.
+Post materials can declare `texture2d` params alongside scalar, vector and
+`array<T, N>` params. Use `sample(texture, uv)` for an additional image such as
+bloom or a mask; `sceneColor(uv)` still reads the engine's backdrop. Texture
+formats, `load()` and `size()` follow the same rules as mesh materials.
+
+Author textures appear in `layout.textures` in declaration order. Their bindings
+leave the engine's scene inputs and user uniforms in their existing slots:
+
+| Resource | WGSL group 0 | WebGL texture unit | Metal index |
+|----------|--------------|--------------------|-------------|
+| Scene color | texture 0, sampler 1 | 0 | texture/sampler 0 |
+| Scene depth | texture 2, sampler 3 | 1 | texture/sampler 2 |
+| User uniforms | binding 4 | named uniforms | buffer 1 |
+| Author texture `i` | texture `5+2i`, sampler `6+2i` | `2+i` | texture/sampler `3+i` |
+
+These texture slots stay fixed even when the material has no user uniforms.
+The host binds each additional image and sampler using the descriptor.
 
 ## Screen Materials
 

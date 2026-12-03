@@ -66,8 +66,8 @@ const (
 	builtinSampleCubeLevel builtinKind = "sample_cube_level"
 	// builtinSceneSampleLevel: sceneColorLevel(uv, lod) samples the engine
 	// backdrop at an explicit mip level. It is the backdrop counterpart of
-	// sampleLevel(): post materials cannot declare texture2d params, so
-	// sampleLevel() can never name sceneColor. One pre-filtered tap replaces an
+	// sampleLevel(), which names an author texture2d param rather than
+	// sceneColor. One pre-filtered tap replaces an
 	// N-tap blur kernel — the cost driver for frosted-glass passes.
 	builtinSceneSampleLevel builtinKind = "scene_sample_level"
 	// builtinSceneSize: sceneSize() returns the vec2 pixel size of the engine

@@ -387,6 +387,7 @@ vertex PointsOut vertexMain(
 // emitPost emits a Metal post-process pass surface.
 // Engine textures: sceneColor at [[texture(0)]], sceneDepth at [[texture(2)]].
 // User uniforms at [[buffer(1)]].
+// Author textures and samplers start at index 3.
 func emitPost(m ir.Module) (string, error) {
 	var b strings.Builder
 	b.WriteString("#include <metal_stdlib>\nusing namespace metal;\n\n")
@@ -455,6 +456,9 @@ vertex PostOut vertexMain(uint vid [[vertex_id]]) {
 	}
 
 	fragSig := "fragment float4 fragmentMain(PostOut in [[stage_in]], texture2d<float> _sceneColorTex [[texture(0)]], sampler _sceneColorSamp [[sampler(0)]], depth2d<float> _sceneDepthTex [[texture(2)]], sampler _sceneDepthSamp [[sampler(2)]]"
+	for i, t := range m.Textures {
+		fragSig += fmt.Sprintf(", %s %s [[texture(%d)]], sampler %sSampler [[sampler(%d)]]", metalTextureType(t), t.Name, 3+i, t.Name, 3+i)
+	}
 	if len(m.Uniforms) > 0 || len(m.ArrayUniforms) > 0 {
 		fragSig += ", constant UserUniforms& u [[buffer(1)]]"
 	}

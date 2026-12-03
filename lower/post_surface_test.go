@@ -217,10 +217,9 @@ func TestDerivativesDeclareGLExtension(t *testing.T) {
 }
 
 // TestSampleLevelOnBackdropNamesTheRightBuiltin covers the other spelling an
-// author reaches for. sampleLevel() only accepts a texture2d param and post
-// materials cannot declare one, so `sampleLevel(sceneColor, uv, lod)` is a dead
-// end; the message has to point at sceneColorLevel rather than at a param type
-// the kind forbids.
+// author reaches for. sampleLevel() accepts an author texture2d param, not the
+// engine builtin, so `sampleLevel(sceneColor, uv, lod)` must point the author
+// at sceneColorLevel.
 func TestSampleLevelOnBackdropNamesTheRightBuiltin(t *testing.T) {
 	m := postMaterial(nil, nil, hir.Call{Func: "sampleLevel", Args: []hir.Expr{
 		hir.Ref{Name: "sceneColor"},

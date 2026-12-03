@@ -390,22 +390,6 @@ func TestPointsRejectsTexture2DParam(t *testing.T) {
 	}
 }
 
-func TestPostRejectsTexture2DParam(t *testing.T) {
-	src := []byte(`material Bad kind post {
-    param lut : texture2d
-    surface(p) -> color {
-        return sceneColor(p.uv)
-    }
-}`)
-	_, err := Compile(src, CompileOptions{Targets: []Target{}})
-	if err == nil {
-		t.Fatal("expected error for texture2d param in post material")
-	}
-	if !strings.Contains(err.Error(), "texture2d params are not supported in post") {
-		t.Errorf("error %q missing post texture2d message", err.Error())
-	}
-}
-
 func TestMeshMaterialRejectsSceneSamplers(t *testing.T) {
 	// A plain mesh material must not be able to call sceneColor.
 	src := []byte(`material Bad {
