@@ -48,3 +48,7 @@ jobs:
         env:
           SELENA_REQUIRE_VALIDATORS: "1"
         run: go test ./...
+
+      - name: Test GoSX adapter module
+        working-directory: adapter/gosx
+        run: go test ./...

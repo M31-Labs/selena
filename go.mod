@@ -4,11 +4,5 @@ go 1.26
 
 require (
 	github.com/odvcencio/gotreesitter v0.59.0
-	m31labs.dev/gosx v0.25.2
 	m31labs.dev/prism v0.1.3
-)
-
-require (
-	github.com/gorilla/websocket v1.5.3 // indirect
-	github.com/odvcencio/turboquant v0.1.3 // indirect
 )
