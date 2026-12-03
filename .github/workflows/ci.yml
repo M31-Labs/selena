@@ -11,7 +11,7 @@ env:
 jobs:
   test:
     name: Go tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # ubuntu-latest moved to 26.04, which has no glslang-tools package
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,7 +32,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/naga
-          key: naga-cli-${{ runner.os }}-${{ env.NAGA_VERSION }}
+          key: naga-cli-${{ runner.os }}-ubuntu-24.04-${{ env.NAGA_VERSION }}  # binaries link against the image glibc
 
       - name: Install naga
         if: steps.naga-cache.outputs.cache-hit != 'true'

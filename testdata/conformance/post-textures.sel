@@ -1,0 +1,16 @@
+material PostComposite kind post {
+    param glow : texture2d format rgba16float
+    param mask : texture2d
+    param gains : texture2d format r32float
+    param intensity : float = 0.5
+
+    surface(post) -> color {
+        let hdr = sceneColor(post.uv)
+        let bloom = sample(glow, post.uv).rgb
+        let weight = sample(mask, post.uv).r * intensity
+        let dims = size(gains)
+        let ix = int(min(floor(post.uv.x * dims.x), dims.x - 1.0))
+        let gain = load(gains, ix, 0i).r
+        return vec4f(hdr.rgb + bloom * weight * gain, hdr.a)
+    }
+}
