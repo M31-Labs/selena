@@ -1,4 +1,4 @@
-package materiallib
+package gosx
 
 import (
 	"os"
@@ -6,12 +6,12 @@ import (
 	"testing"
 
 	"m31labs.dev/selena"
-	"m31labs.dev/selena/adapter/gosx"
+	"m31labs.dev/selena/materiallib"
 	"m31labs.dev/selena/parse"
 )
 
 func TestLibraryFeedsGoSXAdapter(t *testing.T) {
-	source, err := os.ReadFile("../examples/material-library/brdf.sel")
+	source, err := os.ReadFile("../../examples/material-library/brdf.sel")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -19,15 +19,15 @@ func TestLibraryFeedsGoSXAdapter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	functions, err := Functions(BRDF)
+	functions, err := materiallib.Functions(materiallib.BRDF)
 	if err != nil {
 		t.Fatal(err)
 	}
-	material, layout, err := gosx.Material(program.Materials[0], functions)
+	material, layout, err := Material(program.Materials[0], functions)
 	if err != nil {
 		t.Fatal(err)
 	}
-	compiled, err := Compile(source, selena.CompileOptions{}, BRDF)
+	compiled, err := materiallib.Compile(source, selena.CompileOptions{}, materiallib.BRDF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,13 +42,13 @@ func TestLibraryFeedsGoSXAdapter(t *testing.T) {
 }
 
 func BenchmarkLibraryCompile(b *testing.B) {
-	source, err := os.ReadFile("../examples/material-library/brdf.sel")
+	source, err := os.ReadFile("../../examples/material-library/brdf.sel")
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := Compile(source, selena.CompileOptions{}, BRDF); err != nil {
+		if _, err := materiallib.Compile(source, selena.CompileOptions{}, materiallib.BRDF); err != nil {
 			b.Fatal(err)
 		}
 	}
