@@ -9,6 +9,13 @@ import (
 )
 
 func writeMeshFragment(b *strings.Builder, m ir.Module, fs internal.Resolver) {
+	if len(m.FragmentOutputs) > 0 {
+		internal.WriteFragmentResult(b, m, fs, "wgsl")
+		b.WriteString("@fragment\nfn fragmentMain(in : VertexOutput) -> SelenaFragment {\n")
+		internal.EmitStmtList(b, m.Fragment.Body, fs, "  ", true)
+		fmt.Fprintf(b, "  return %s;\n}\n", ir.Print(m.Fragment.Output, fs))
+		return
+	}
 	if !m.SpecularMRT {
 		b.WriteString("@fragment\nfn fragmentMain(in : VertexOutput) -> @location(0) vec4<f32> {\n")
 		internal.EmitStmtList(b, m.Fragment.Body, fs, "  ", true)

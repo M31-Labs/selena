@@ -244,6 +244,9 @@ func TestConformanceGLSLCompilesWithGlslang(t *testing.T) {
 				shadertest.Shader(t, "glslangValidator", essl100(vert), ".vert", nil)
 			})
 			t.Run("frag", func(t *testing.T) {
+				if len(mod.FragmentOutputs) > 0 {
+					t.Skip("glslang does not implement GL_EXT_draw_buffers / GL_EXT_frag_depth; named-output WGSL and GLES goldens have offline validation")
+				}
 				shadertest.Shader(t, "glslangValidator", essl100(frag), ".frag", nil)
 			})
 		})

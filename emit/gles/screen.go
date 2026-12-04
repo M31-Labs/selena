@@ -46,6 +46,10 @@ func emitScreenFragment(m ir.Module) string {
 	res := internal.NewBare(prismDialect)
 	res.TypedUintLiterals = ir.NeedsTypedUintLiterals(m)
 	res.ReturnFn = glesReturnFn
+	if len(m.FragmentOutputs) > 0 {
+		internal.WriteGLFragment(&b, m, res, true)
+		return b.String()
+	}
 	b.WriteString("out vec4 fragColor;\n\nvoid main() {\n")
 	internal.EmitStmtList(&b, m.Fragment.Body, res, "  ", false)
 	fmt.Fprintf(&b, "  fragColor = %s;\n}\n", ir.Print(m.Fragment.Output, res))

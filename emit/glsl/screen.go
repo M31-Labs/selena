@@ -34,6 +34,7 @@ func emitScreenVertex(m ir.Module) string {
 // triangle sits at window depth 0 under the default depth range.
 func emitScreenFragment(m ir.Module) string {
 	var b strings.Builder
+	internal.WriteGLFragmentOutputExtensions(&b, m)
 	writeFragmentExtensions(&b, m)
 	b.WriteString("#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\nprecision highp int;\n#else\nprecision mediump float;\nprecision mediump int;\n#endif\n")
 	for _, u := range m.Uniforms {
@@ -50,6 +51,10 @@ func emitScreenFragment(m ir.Module) string {
 	res := internal.NewBare(prismDialect)
 	res.Fragment = true
 	res.ReturnFn = glReturnFn
+	if len(m.FragmentOutputs) > 0 {
+		internal.WriteGLFragment(&b, m, res, false)
+		return b.String()
+	}
 	b.WriteString("\nvoid main() {\n")
 	internal.EmitStmtList(&b, m.Fragment.Body, res, "  ", false)
 	fmt.Fprintf(&b, "  gl_FragColor = %s;\n}\n", ir.Print(m.Fragment.Output, res))

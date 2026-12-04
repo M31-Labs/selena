@@ -1,0 +1,5 @@
+material Bad kind screen {
+    output a : vec4 location 0
+    output b : vec2 location 0
+    surface(s) -> Fragment { return Fragment(vec4f(1.0, 0.0, 0.0, 1.0)) }
+}

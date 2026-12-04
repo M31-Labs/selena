@@ -65,7 +65,7 @@ func SelenaGrammar() *grammargen.Grammar {
 	// design). It MUST stay last in this Choice and be Define-d at the very END
 	// of the function, after every other rule, to preserve the LALR symbol-ID
 	// order of everything above.
-	g.Define("member", grammargen.Choice(sym("param"), sym("surface"), sym("feedback"), sym("statefield"), sym("param_array"), sym("vertex"), sym("varying_decl"), sym("context_block"), sym("specular"), sym("param_format"), sym("render_block"), sym("instance_decl")))
+	g.Define("member", grammargen.Choice(sym("param"), sym("surface"), sym("feedback"), sym("statefield"), sym("param_array"), sym("vertex"), sym("varying_decl"), sym("context_block"), sym("specular"), sym("param_format"), sym("render_block"), sym("instance_decl"), sym("output_decl"), sym("depth_decl")))
 
 	g.Define("param", seq(
 		s("param"),
@@ -608,6 +608,17 @@ func SelenaGrammar() *grammargen.Grammar {
 		s("instance"),
 		field("name", sym("identifier")),
 		s(":"),
+		field("type", sym("identifier")),
+	))
+
+	// Append rules to preserve existing grammar symbol IDs.
+	g.Define("output_decl", seq(
+		s("output"), field("name", sym("identifier")), s(":"),
+		field("type", sym("identifier")),
+		grammargen.Optional(seq(s("location"), field("location", sym("number")))),
+	))
+	g.Define("depth_decl", seq(
+		s("depth"), field("name", sym("identifier")), s(":"),
 		field("type", sym("identifier")),
 	))
 

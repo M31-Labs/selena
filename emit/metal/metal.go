@@ -143,7 +143,12 @@ func emitMesh(m ir.Module) (string, error) {
 		writeSpecularFragment(&b, m, fs)
 		return b.String(), nil
 	}
-	fragSig := "fragment float4 fragmentMain(VertexOut in [[stage_in]], constant Uniforms& u [[buffer(0)]]"
+	fragType := "float4"
+	if len(m.FragmentOutputs) > 0 {
+		internal.WriteFragmentResult(&b, m, fs, "metal")
+		fragType = "SelenaFragment"
+	}
+	fragSig := "fragment " + fragType + " fragmentMain(VertexOut in [[stage_in]], constant Uniforms& u [[buffer(0)]]"
 	for i, t := range m.Textures {
 		fragSig += fmt.Sprintf(", %s %s [[texture(%d)]], sampler %sSampler [[sampler(%d)]]", metalTextureType(t), t.Name, i, t.Name, i)
 	}
@@ -241,7 +246,12 @@ func emitMeshAuthored(m ir.Module) (string, error) {
 		writeSpecularFragment(&b, m, fs)
 		return b.String(), nil
 	}
-	fragSig := "fragment float4 fragmentMain(VertexOut in [[stage_in]], constant Uniforms& u [[buffer(0)]]"
+	fragType := "float4"
+	if len(m.FragmentOutputs) > 0 {
+		internal.WriteFragmentResult(&b, m, fs, "metal")
+		fragType = "SelenaFragment"
+	}
+	fragSig := "fragment " + fragType + " fragmentMain(VertexOut in [[stage_in]], constant Uniforms& u [[buffer(0)]]"
 	for i, t := range m.Textures {
 		fragSig += fmt.Sprintf(", %s %s [[texture(%d)]], sampler %sSampler [[sampler(%d)]]", metalTextureType(t), t.Name, i, t.Name, i)
 	}

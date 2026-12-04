@@ -433,13 +433,20 @@ func buildInterfacePlan(stages ...hir.Func) (interfacePlan, error) {
 	return plan, nil
 }
 
-func lowerFragment(surface hir.Func, reserved map[string]string, rs *resolver, tp *typer) ([]ir.Stmt, ir.Expr, error) {
+func lowerFragment(surface hir.Func, reserved map[string]string, rs *resolver, tp *typer, outputs ...[]ir.FragmentOutput) ([]ir.Stmt, ir.Expr, error) {
 	lc := &lowerCtx{reserved: reserved, rs: rs, tp: tp, localKind: "surface local", allowReturn: true}
+	if len(outputs) > 0 {
+		lc.fragmentOutputs = outputs[0]
+	}
 	fragBody, err := lc.lowerStmts(surface.Body)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	if len(lc.fragmentOutputs) > 0 {
+		re, err := lc.lowerFragmentResult(surface.Result)
+		return fragBody, re, err
+	}
 	rt, err := tp.typeOf(surface.Result)
 	if err != nil {
 		return nil, nil, fmt.Errorf("surface result: %w", err)
@@ -460,10 +467,11 @@ func lowerFragment(surface hir.Func, reserved map[string]string, rs *resolver, t
 
 // lowerCtx carries the lowering state through recursive statement lowering.
 type lowerCtx struct {
-	reserved   map[string]string
-	rs         *resolver
-	tp         *typer
-	seenLocals map[string]bool // top-level flat scope
+	fragmentOutputs []ir.FragmentOutput
+	reserved        map[string]string
+	rs              *resolver
+	tp              *typer
+	seenLocals      map[string]bool // top-level flat scope
 	// localKind names the kind of binding in diagnostics ("surface local" for
 	// fragment/surface bodies, "vertex local" for authored vertex() bodies).
 	localKind string
@@ -727,6 +735,10 @@ func (lc *lowerCtx) lowerStmt(s hir.Stmt) (ir.Stmt, error) {
 				CodeUnsupportedFeat, x.Span,
 				"early return is not supported in vertex() bodies (a varying assigned after it would be undefined)",
 			)
+		}
+		if len(lc.fragmentOutputs) > 0 {
+			re, err := lc.lowerFragmentResult(x.Value)
+			return ir.Stmt{CF: ir.ReturnCF{Value: re}}, err
 		}
 		rt, err := lc.tp.typeOf(x.Value)
 		if err != nil {

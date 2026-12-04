@@ -90,17 +90,18 @@ var SurfaceGeoFields = []SurfaceField{
 // per-vertex attributes, vertex->fragment varyings, sampled textures) plus the
 // two stages.
 type Module struct {
-	Name          string
-	Kind          Kind           // KindMesh / KindPoints / KindPost; zero == KindMesh
-	Uniforms      []Binding      // shared constants (mvp, color, light, ...)
-	ArrayUniforms []ArrayBinding // fixed-size uniform arrays (B3.2)
-	Attributes    []Binding      // per-vertex inputs (position, normal, uv, ...)
-	Varyings      []Binding      // interpolated vertex -> fragment values
-	Textures      []Texture      // sampled textures (fragment stage)
-	Vertex        Stage
-	Fragment      Stage
-	Specular      *Stage // optional linear RGB companion, packed as vec4 internally
-	SpecularMRT   bool   // select the additive color0/specular1 emission variant
+	FragmentOutputs []FragmentOutput // empty preserves legacy single-color emission
+	Name            string
+	Kind            Kind           // KindMesh / KindPoints / KindPost; zero == KindMesh
+	Uniforms        []Binding      // shared constants (mvp, color, light, ...)
+	ArrayUniforms   []ArrayBinding // fixed-size uniform arrays (B3.2)
+	Attributes      []Binding      // per-vertex inputs (position, normal, uv, ...)
+	Varyings        []Binding      // interpolated vertex -> fragment values
+	Textures        []Texture      // sampled textures (fragment stage)
+	Vertex          Stage
+	Fragment        Stage
+	Specular        *Stage // optional linear RGB companion, packed as vec4 internally
+	SpecularMRT     bool   // select the additive color0/specular1 emission variant
 	// StateField is the name of the vec4-per-cell statefield. For KindFeedback the
 	// feedback body is carried in Fragment and state(dx, dy) reads lower to
 	// StateSample. For mesh/general modules a statefield enables stateAt(uv) reads
@@ -131,6 +132,15 @@ type Module struct {
 	// SurfaceOutputs names, for a KindSurface module, the fragment local that
 	// holds each SurfaceFields entry, in the same order. Empty otherwise.
 	SurfaceOutputs []string
+}
+
+// FragmentOutput declares a typed fragment result field. Depth selects the
+// fragment-depth builtin instead of a color attachment at Location.
+type FragmentOutput struct {
+	Name     string
+	Type     Type
+	Location int
+	Depth    bool
 }
 
 // Texture is a sampled texture used by the fragment stage. Backends bind it

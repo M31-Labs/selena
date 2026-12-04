@@ -1,0 +1,4 @@
+material Bad kind feedback {
+    depth z : float
+    feedback(c) -> vec4 { return vec4f(0.0, 0.0, 0.0, 1.0) }
+}

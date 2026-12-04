@@ -9,6 +9,10 @@ import (
 )
 
 func writeMeshFragment(b *strings.Builder, m ir.Module, fs internal.Resolver) {
+	if len(m.FragmentOutputs) > 0 {
+		internal.WriteGLFragment(b, m, fs, false)
+		return
+	}
 	if !m.SpecularMRT {
 		fs.ReturnFn = glReturnFn
 		b.WriteString("\nvoid main() {\n")

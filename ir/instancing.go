@@ -47,10 +47,15 @@ func GLSLInstancingUnsupported(m Module) []string {
 }
 
 // NeedsTypedUintLiterals reports whether m uses a feature that makes a bare
-// uint literal wrong on GLSL ES 3.00: bit operators, instance attributes or
-// instanceIndex. Materials that use none of them keep the older literal
+// uint literal wrong on GLSL ES 3.00: uint fragment outputs, bit operators,
+// instance attributes or instanceIndex. Other materials keep the older literal
 // spelling so their emitted source does not change.
 func NeedsTypedUintLiterals(m Module) bool {
+	for _, o := range m.FragmentOutputs {
+		if o.Type == Uint {
+			return true
+		}
+	}
 	return len(m.InstanceAttributes) > 0 || m.UsesInstanceIndex || UsesBitOperators(m)
 }
 

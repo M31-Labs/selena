@@ -247,7 +247,7 @@ func lowerScreen(m hir.Material) (ir.Module, bindings.Layout, error) {
 	for name, reason := range screenGeneratedNames {
 		reserved[name] = reason
 	}
-	fragBody, fragOut, err := lowerFragment(m.Surface, reserved, rs, tp)
+	fragBody, fragOut, err := lowerFragment(m.Surface, reserved, rs, tp, fragmentFields(m))
 	if err != nil {
 		return fail(err)
 	}

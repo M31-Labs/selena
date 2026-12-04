@@ -1,0 +1,4 @@
+material Bad kind surface {
+    depth z : float
+    surface(g) -> Surface { return Fragment(0.5) }
+}
