@@ -1,0 +1,1 @@
+emit glsl: material "IDs": integer fragment outputs require WGSL, GLES (WebGL 2), or Metal; GLSL ES 1.00 (WebGL 1) cannot write integer attachments

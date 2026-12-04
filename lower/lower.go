@@ -46,6 +46,9 @@ func LowerWith(m hir.Material, funcs []hir.FuncDecl) (ir.Module, bindings.Layout
 // host binding layout. Dispatches to the appropriate lowerer based on material
 // kind, then stamps the host requirements the emitted shaders imply.
 func Lower(m hir.Material) (ir.Module, bindings.Layout, error) {
+	if err := checkFragmentOutputs(m); err != nil {
+		return ir.Module{}, bindings.Layout{}, err
+	}
 	if err := checkTextureParams(m); err != nil {
 		return ir.Module{}, bindings.Layout{}, err
 	}
@@ -56,6 +59,7 @@ func Lower(m hir.Material) (ir.Module, bindings.Layout, error) {
 	if err := stampTextureData(m, &mod, &layout); err != nil {
 		return ir.Module{}, bindings.Layout{}, err
 	}
+	stampFragmentOutputs(m, &mod, &layout)
 	layout.Requires = hostRequirements(mod)
 	stampEngineVersion(&layout)
 	return mod, layout, nil
@@ -94,6 +98,14 @@ func lowerByKind(m hir.Material) (ir.Module, bindings.Layout, error) {
 // failing at compile time. See bindings.Requirements.
 func hostRequirements(mod ir.Module) bindings.Requirements {
 	var req bindings.Requirements
+	if len(mod.FragmentOutputs) > 0 && ir.GLSLFragmentOutputsUnsupported(mod) == "" {
+		if mod.FragmentColorCount() > 0 {
+			req.GLExtensions = append(req.GLExtensions, "WEBGL_draw_buffers")
+		}
+		if mod.WritesFragmentDepth() {
+			req.GLExtensions = append(req.GLExtensions, "EXT_frag_depth")
+		}
+	}
 	if ir.UsesDerivatives(mod) {
 		req.GLExtensions = append(req.GLExtensions, "OES_standard_derivatives")
 	}
@@ -166,7 +178,7 @@ func lowerMesh(m hir.Material) (ir.Module, bindings.Layout, error) {
 	tp := &typer{paramKind: paramKind, geo: m.Surface.Geo, locals: map[string]ir.Type{}, mutableLocals: map[string]bool{}, paramArrays: uniforms.paramArrays}
 	rs.tp = tp
 
-	fragBody, fragOut, err := lowerFragment(m.Surface, reserved, rs, tp)
+	fragBody, fragOut, err := lowerFragment(m.Surface, reserved, rs, tp, fragmentFields(m))
 	if err != nil {
 		return ir.Module{}, bindings.Layout{}, err
 	}

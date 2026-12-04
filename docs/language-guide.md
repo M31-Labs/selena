@@ -422,6 +422,92 @@ to that rectangle; `screen.uv` and `screenSize()` then describe the rectangle,
 not the window. See [compatibility.md](compatibility.md#screen-materials) for the
 bindings and the draw call.
 
+## Named Fragment Outputs and Depth
+
+Mesh and screen materials can write several render targets and per-pixel depth
+from one fragment invocation. Declare each color attachment with
+`output name : type`, optionally followed by `location N`. Declare a depth
+builtin with `depth name : float`. The surface declares `-> Fragment` and returns
+`Fragment(...)` with one value for **every declaration, in declaration order**:
+
+```selena
+material GBuffer kind screen {
+    param atlas : texture2d
+    output albedo : vec4
+    output auxiliary : vec4
+    output materialData : vec2
+    depth pixelDepth : float
+    render { blend opaque depth write }
+
+    surface(screen) -> Fragment {
+        let pixel = sample(atlas, screen.uv)
+        if (pixel.a == 0.0) { discard }
+        return Fragment(pixel, vec4f(pixel.a, 0.0, 0.5, 0.5), screen.uv, pixel.a)
+    }
+}
+```
+
+An omitted location is the color declaration's zero-based ordinal, excluding
+depth declarations. Explicit locations do not renumber later declarations:
+`output a : vec4 location 1` followed by `output b : vec4` is a duplicate location
+error. Locations must be distinct integers in 0..3. Values remain in declaration
+order even when locations are reordered. Names must be unique across color and
+depth outputs. Color types are `float`, `int`, `uint`, `vec2`, `vec3`, `vec4`, and
+`color` (reported as `vec3` in the descriptor). The value type must match exactly;
+there is no implicit alpha insertion for these declarations.
+
+The portable limit is **four color outputs**, excluding the optional depth
+builtin. [OpenGL ES 3.0](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf)
+guarantees at least four `MAX_DRAW_BUFFERS` and `MAX_COLOR_ATTACHMENTS`, and
+[WebGPU supported limits](https://www.w3.org/TR/webgpu/#limits) guarantee four
+in compatibility mode (eight in core mode). Hosts must also respect attachment
+format support and WebGPU's `maxColorAttachmentBytesPerSample`; output value
+types do not select attachment storage formats.
+
+`Fragment(...)` is a surface return constructor, rather than a general-purpose
+record value. Every return, including an early return inside an `if` or `for`,
+must provide every output. A discard writes none of them. Depth must be `float`
+and may be declared once; a depth-only pass is allowed. Depth values use the
+window-space 0..1 convention on all targets; Selena does not clamp them. The
+host must bind a depth attachment and enable depth writes to store them. A
+screen material can request that state with `render { depth write }`; mesh
+pipeline state remains the host's responsibility. Points, post, feedback, and
+surface-hook materials reject these declarations. Named outputs cannot be
+combined with a specular companion or the `SpecularMRT` compile option.
+
+The optional descriptor fields are additive to `selena.descriptor.v1`:
+
+```json
+{
+  "fragmentOutputs": [
+    {"name": "albedo", "location": 0, "type": "vec4"},
+    {"name": "auxiliary", "location": 1, "type": "vec4"},
+    {"name": "materialData", "location": 2, "type": "vec2"}
+  ],
+  "writesDepth": true
+}
+```
+
+`bindings.Layout.FragmentOutputs` lists color attachments in declaration order;
+each entry has `Name`, `Location`, and `Type`. `Layout.WritesDepth` records the
+depth builtin. Both fields are omitted from legacy single-color descriptors.
+The compiled `result.Result.Layout` exposes the same descriptor. New shader
+emission uses WGSL `@location` and `@builtin(frag_depth)` fields, GLES 3.00
+`layout(location = N) out` variables and `gl_FragDepth`, and Metal `[[color(N)]]`
+and `[[depth(any)]]` fields. Existing materials without declarations keep their
+shader source byte for byte.
+
+Selena's `glsl` target is GLSL ES 1.00 / WebGL 1; it does not have a separate
+desktop GLSL target. Named color outputs there require `WEBGL_draw_buffers`,
+and depth requires `EXT_frag_depth`. Enable the extensions in `requires.glExtensions`
+before compiling the shader. Color values are packed into `vec4 gl_FragData[N]`;
+components beyond the attachment format are ignored. WebGL 1 has no integer
+color attachments, so materials with `int` or `uint` outputs omit `glsl` from
+the default target set. An explicit `glsl` request reports that limitation.
+WGSL, GLES 3.00 (`gles`, also used for WebGL 2), and Metal support all listed
+types. Attachment allocation, matching formats, draw-buffer selection, blending,
+and depth state belong to the host.
+
 ## Instancing
 
 A mesh material that authors `vertex()` can draw many copies of one mesh in a

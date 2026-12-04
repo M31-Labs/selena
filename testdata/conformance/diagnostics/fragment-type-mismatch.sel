@@ -1,0 +1,4 @@
+material Bad kind screen {
+    output a : vec2
+    surface(s) -> Fragment { return Fragment(1.0) }
+}

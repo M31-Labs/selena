@@ -251,6 +251,8 @@ func expectedFromContext(w *walker, n *gts.Node) string {
 			return "`->`, a return type, and a vertex body"
 		case "varying_decl":
 			return "`:` after the varying name, then a type"
+		case "output_decl", "depth_decl":
+			return "`:` after the fragment output name, then a type and optional `location N`"
 		case "instance_decl":
 			return "`:` after the instance attribute name, then a type"
 		case "feedback":
@@ -485,6 +487,21 @@ func (w *walker) material(n *gts.Node) (hir.Material, error) {
 				Type: hir.Type(w.Text(w.Field(inner, "type"))),
 				Span: w.span(inner),
 			})
+		case "output_decl", "depth_decl":
+			o := hir.FragmentOutput{
+				Name:  w.Text(w.Field(inner, "name")),
+				Type:  hir.Type(w.Text(w.Field(inner, "type"))),
+				Depth: w.Type(inner) == "depth_decl",
+				Span:  w.span(inner),
+			}
+			if loc := w.Field(inner, "location"); loc != nil {
+				n, err := strconv.Atoi(w.Text(loc))
+				if err != nil || n < 0 {
+					return m, &Error{Message: "fragment output location must be a non-negative integer", Span: w.span(loc)}
+				}
+				o.Location = &n
+			}
+			m.FragmentOutputs = append(m.FragmentOutputs, o)
 		case "instance_decl":
 			m.Instances = append(m.Instances, hir.InstanceAttr{
 				Name: w.Text(w.Field(inner, "name")),
@@ -767,7 +784,7 @@ func (w *walker) contextFieldArray(n *gts.Node) (hir.ContextField, error) {
 }
 
 func (w *walker) fn(n *gts.Node) (hir.Func, error) {
-	f := hir.Func{Geo: w.Text(w.Field(n, "geo")), Span: w.span(n)}
+	f := hir.Func{Geo: w.Text(w.Field(n, "geo")), Span: w.span(n), Returns: hir.Type(w.Text(w.Field(n, "returns")))}
 	body := w.Field(n, "body")
 	stmts, result, _, err := w.blockBody(body)
 	if err != nil {

@@ -44,7 +44,12 @@ vertex ScreenOut vertexMain(uint vid [[vertex_id]]) {
 
 	fs := qualified(m, true)
 	fs.TypedUintLiterals = ir.NeedsTypedUintLiterals(m)
-	fragSig := "fragment float4 fragmentMain(ScreenOut in [[stage_in]]"
+	fragType := "float4"
+	if len(m.FragmentOutputs) > 0 {
+		internal.WriteFragmentResult(&b, m, fs, "metal")
+		fragType = "SelenaFragment"
+	}
+	fragSig := "fragment " + fragType + " fragmentMain(ScreenOut in [[stage_in]]"
 	if hasUniforms {
 		fragSig += ", constant Uniforms& u [[buffer(0)]]"
 	}

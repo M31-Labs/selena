@@ -1,0 +1,5 @@
+material Bad {
+    output a : vec4
+    surface(g) -> Fragment { return Fragment(vec4f(1.0, 0.0, 0.0, 1.0)) }
+    specular(g) -> color { return rgb(0.0, 0.0, 0.0) }
+}

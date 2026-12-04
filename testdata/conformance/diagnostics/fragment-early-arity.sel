@@ -1,0 +1,8 @@
+material Bad kind screen {
+    output a : vec4
+    output b : vec2
+    surface(s) -> Fragment {
+        if (s.uv.x < 0.5) { return Fragment(vec4f(0.0, 0.0, 0.0, 1.0)) }
+        return Fragment(vec4f(1.0, 0.0, 0.0, 1.0), s.uv)
+    }
+}

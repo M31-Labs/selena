@@ -35,6 +35,9 @@ func resolveExtends(m hir.Material, all []hir.Material) (hir.Material, error) {
 	// declares context { sunDir : vec3 } fails with "unknown name" as soon as a
 	// child calls super.surface(geo).
 	out.Context = mergeContext(parent.Context, m.Context)
+	if len(out.FragmentOutputs) == 0 {
+		out.FragmentOutputs = parent.FragmentOutputs
+	}
 	// An omitted companion inherits; an authored companion explicitly overrides.
 	if out.Specular == nil {
 		out.Specular = parent.Specular

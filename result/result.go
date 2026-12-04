@@ -71,6 +71,8 @@ type Artifact struct {
 
 // Result contains the useful artifacts from a Selena compile: parsed HIR,
 // selected material, lowered IR, host binding layout, and emitted shader source.
+// Layout.FragmentOutputs describes authored color attachments; Layout.WritesDepth
+// records whether the fragment stage also returns a depth builtin.
 type Result struct {
 	Program   hir.Program
 	Material  hir.Material

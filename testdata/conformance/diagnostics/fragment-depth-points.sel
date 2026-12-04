@@ -1,0 +1,4 @@
+material Bad kind points {
+    depth z : float
+    surface(g) -> Fragment { return Fragment(0.5) }
+}

@@ -132,14 +132,17 @@ type InstanceAttr struct {
 
 // Material is one authored material.
 type Material struct {
-	Name     string
-	Kind     Kind   // defaults to KindMesh when unset
-	Extends  string // parent material name, or "" — resolved during lowering
-	Span     Span
-	Params   []Param
-	Specular *Func // optional linear RGB companion; surface alone controls coverage
-	Surface  Func  // surface(geo) -> color; for KindFeedback this holds feedback(cell) -> vec4
-	Vertex   *Func // optional geometry hook; nil = use the default transform
+	// FragmentOutputs declares color attachments and an optional depth builtin.
+	// Fragment(...) supplies their values in declaration order.
+	FragmentOutputs []FragmentOutput
+	Name            string
+	Kind            Kind   // defaults to KindMesh when unset
+	Extends         string // parent material name, or "" — resolved during lowering
+	Span            Span
+	Params          []Param
+	Specular        *Func // optional linear RGB companion; surface alone controls coverage
+	Surface         Func  // surface(geo) -> color; for KindFeedback this holds feedback(cell) -> vec4
+	Vertex          *Func // optional geometry hook; nil = use the default transform
 	// States lists the declared statefields. KindFeedback uses these for the
 	// state(dx, dy) gather; mesh/general materials may declare one statefield to
 	// read via stateAt(uv) in the vertex/fragment stages (B4).
@@ -205,10 +208,21 @@ type ContextField struct {
 // Body is now []Stmt, supporting the full imperative statement set.
 // FuncDecl.Body remains []Let (pure inlined functions are expression-only).
 type Func struct {
-	Geo    string // geometry record binding name (e.g. "geo")
-	Span   Span
-	Body   []Stmt
-	Result Expr // surface: the color expression; vertex(): the clip-space position (vec4)
+	Returns Type   // authored return annotation; Fragment selects named outputs
+	Geo     string // geometry record binding name (e.g. "geo")
+	Span    Span
+	Body    []Stmt
+	Result  Expr // surface: the color expression; vertex(): the clip-space position (vec4)
+}
+
+// FragmentOutput is `output name : type [location N]` or `depth name : float`.
+// A nil Location assigns the color declaration's zero-based ordinal.
+type FragmentOutput struct {
+	Name     string
+	Type     Type
+	Location *int
+	Depth    bool
+	Span     Span
 }
 
 // Stmt is a high-level surface statement. Implementations: Let, VarDecl,

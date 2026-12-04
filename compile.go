@@ -92,6 +92,9 @@ func CompileProgram(p hir.Program, opts CompileOptions) (Result, error) {
 		return Result{}, compileError(err)
 	}
 	meshMRT := opts.SpecularMRT && (mod.Kind == "" || mod.Kind == ir.KindMesh)
+	if opts.SpecularMRT && len(mod.FragmentOutputs) > 0 {
+		return Result{}, compileError(fmt.Errorf("named fragment outputs cannot be combined with SpecularMRT"))
+	}
 	if meshMRT {
 		layout.EntryPoints.FragmentSpecular = "fragmentMainSpecular"
 		layout.SpecularOutput = &bindings.SpecularOutput{Semantic: "specular", Location: 1, Type: "vec4", ColorSpace: "linear", Authored: mod.Specular != nil, GLExtensions: []string{"WEBGL_draw_buffers"}}
@@ -105,6 +108,9 @@ func CompileProgram(p hir.Program, opts CompileOptions) (Result, error) {
 		// A material that needs gl_InstanceID, integer vertex attributes or bit
 		// operators has no GLSL ES 1.00 form. Leave that target out of the
 		// default set; asking for it by name still reports why it cannot be built.
+		targets = withoutTarget(AllTargets(), TargetGLSL)
+	}
+	if targets == nil && ir.GLSLFragmentOutputsUnsupported(mod) != "" {
 		targets = withoutTarget(AllTargets(), TargetGLSL)
 	}
 	artifacts, err := emitArtifacts(mod, targets)

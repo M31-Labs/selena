@@ -71,6 +71,13 @@ struct ScreenInput {
 `)
 
 	fs := internal.NewQualified(prismDialect, m, true)
+	if len(m.FragmentOutputs) > 0 {
+		internal.WriteFragmentResult(&b, m, fs, "wgsl")
+		b.WriteString("@fragment fn fragmentMain(in : ScreenInput) -> SelenaFragment {\n")
+		internal.EmitStmtList(&b, m.Fragment.Body, fs, "  ", true)
+		fmt.Fprintf(&b, "  return %s;\n}\n", ir.Print(m.Fragment.Output, fs))
+		return b.String(), nil
+	}
 	b.WriteString("@fragment fn fragmentMain(in : ScreenInput) -> @location(0) vec4<f32> {\n")
 	internal.EmitStmtList(&b, m.Fragment.Body, fs, "  ", true)
 	fmt.Fprintf(&b, "  return %s;\n}\n", ir.Print(m.Fragment.Output, fs))

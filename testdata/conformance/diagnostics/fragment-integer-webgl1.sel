@@ -1,0 +1,4 @@
+material IDs kind screen {
+    output objectID : uint
+    surface(s) -> Fragment { return Fragment(7u) }
+}

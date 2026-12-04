@@ -1,0 +1,16 @@
+material GBuffer kind screen {
+    param atlas : texture2d
+    output albedo : vec4
+    output auxiliary : vec4
+    output materialData : vec2
+    depth pixelDepth : float
+    render { blend opaque depth write }
+    surface(screen) -> Fragment {
+        let pixel = sample(atlas, screen.uv)
+        if (pixel.a == 0.0) { discard }
+        if (pixel.a < 0.5) {
+            return Fragment(pixel, pixel, screen.uv, pixel.a)
+        }
+        return Fragment(pixel, vec4f(pixel.a, 0.0, 0.5, 0.5), screen.uv, pixel.a)
+    }
+}

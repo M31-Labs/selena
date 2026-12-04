@@ -1,0 +1,8 @@
+material TwoTargets kind screen {
+    output albedo : vec4
+    output normal : vec2
+    surface(screen) -> Fragment {
+        let uv = screen.uv
+        return Fragment(vec4f(uv, 0.25, 1.0), uv)
+    }
+}

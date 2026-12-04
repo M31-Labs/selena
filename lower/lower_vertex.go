@@ -215,7 +215,7 @@ func lowerMeshWithVertex(m hir.Material) (ir.Module, bindings.Layout, error) {
 		vertexOnlyNames: vertexOnly,
 	}
 	frs.tp = ftp
-	fragBody, fragOut, err := lowerFragment(m.Surface, reserved, frs, ftp)
+	fragBody, fragOut, err := lowerFragment(m.Surface, reserved, frs, ftp, fragmentFields(m))
 	if err != nil {
 		return ir.Module{}, bindings.Layout{}, err
 	}

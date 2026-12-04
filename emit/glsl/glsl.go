@@ -20,6 +20,9 @@ var prismDialect = dialect.GLSL{}
 // emitter — see their doc comments) into this function's normal error return.
 func Emit(m ir.Module) (vertex, fragment string, err error) {
 	return internal.RecoverSplit(func() (string, string, error) {
+		if why := ir.GLSLFragmentOutputsUnsupported(m); why != "" {
+			return "", "", fmt.Errorf("material %q: %s", m.Name, why)
+		}
 		if why := ir.GLSLInstancingUnsupported(m); len(why) > 0 {
 			return "", "", fmt.Errorf("material %q cannot target GLSL ES 1.00 (WebGL 1): %s", m.Name, strings.Join(why, "; "))
 		}
@@ -97,6 +100,7 @@ func emitVertexAuthored(m ir.Module) string {
 // (sampling stateTex) when the material declares a statefield.
 func emitFragmentAuthored(m ir.Module) string {
 	var b strings.Builder
+	internal.WriteGLFragmentOutputExtensions(&b, m)
 	if m.SpecularMRT {
 		b.WriteString("#extension GL_EXT_draw_buffers : require\n")
 	}
@@ -216,6 +220,7 @@ func emitVertex(m ir.Module) string {
 
 func emitFragment(m ir.Module) string {
 	var b strings.Builder
+	internal.WriteGLFragmentOutputExtensions(&b, m)
 	if m.SpecularMRT {
 		b.WriteString("#extension GL_EXT_draw_buffers : require\n")
 	}

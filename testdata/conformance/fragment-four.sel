@@ -1,0 +1,13 @@
+material FourTargets kind mesh {
+    output coverage : float location 3
+    output motion : vec2 location 0
+    output radiance : color location 2
+    output metadata : vec4 location 1
+    surface(geo) -> Fragment {
+        let coords = geo.uv
+        if (coords.x < 0.1) {
+            return Fragment(0.0, coords, rgb(0.0, 0.0, 0.0), vec4f(0.0, 0.0, 0.0, 0.0))
+        }
+        return Fragment(1.0, coords, rgb(coords.x, coords.y, 0.5), vec4f(0.2, 0.3, 0.4, 0.5))
+    }
+}

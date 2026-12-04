@@ -1,0 +1,45 @@
+{
+  "fragmentOutputs": [
+    {
+      "name": "albedo",
+      "location": 0,
+      "type": "vec4"
+    },
+    {
+      "name": "normal",
+      "location": 1,
+      "type": "vec2"
+    }
+  ],
+  "schemaVersion": "selena.descriptor.v1",
+  "languageVersion": "selena.lang.v1",
+  "material": "TwoTargets",
+  "kind": "screen",
+  "entryPoints": {
+    "vertex": "vertexMain",
+    "fragment": "fragmentMain"
+  },
+  "uniformBlock": {
+    "size": 0,
+    "fields": []
+  },
+  "attributes": [],
+  "textures": [],
+  "wgsl": {
+    "group": 0,
+    "binding": 0
+  },
+  "metal": {
+    "buffer": 0
+  },
+  "requires": {
+    "glExtensions": [
+      "WEBGL_draw_buffers"
+    ]
+  },
+  "pipeline": {
+    "blend": "alpha",
+    "depthTest": false,
+    "depthWrite": false
+  }
+}

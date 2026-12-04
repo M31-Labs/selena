@@ -1,0 +1,19 @@
+material SpriteDepth kind mesh {
+    instance offset : vec2
+    varying spriteUV : vec2
+    output albedo : vec4
+    depth pixelDepth : float
+    vertex(geo) -> vec4 {
+        spriteUV = geo.uv
+        return mvp * vec4f(geo.position + vec3f(offset, 0.0), 1.0)
+    }
+    surface(geo) -> Fragment {
+        let coords = geo.spriteUV
+        for (var i = 0i; i < 2i; i = i + 1i) {
+            if (coords.x < float(i) * 0.25) {
+                return Fragment(vec4f(coords, 0.5, 1.0), 0.25)
+            }
+        }
+        return Fragment(vec4f(coords, 0.5, 1.0), 0.75)
+    }
+}

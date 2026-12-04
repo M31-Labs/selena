@@ -93,17 +93,19 @@ type SpecularOutput struct {
 }
 
 type Layout struct {
-	SpecularOutput  *SpecularOutput `json:"specularOutput,omitempty"`
-	SchemaVersion   string          `json:"schemaVersion"`
-	LanguageVersion string          `json:"languageVersion"`
-	Material        string          `json:"material"`
-	Kind            SurfaceKind     `json:"kind"`
-	EntryPoints     EntryPoints     `json:"entryPoints"`
-	UniformBlock    UniformBlock    `json:"uniformBlock"`
-	Attributes      []Attribute     `json:"attributes"`
-	Textures        []Texture       `json:"textures"`
-	WGSL            WGSLBinding     `json:"wgsl"`
-	Metal           MetalBinding    `json:"metal"`
+	FragmentOutputs []FragmentOutput `json:"fragmentOutputs,omitempty"`
+	WritesDepth     bool             `json:"writesDepth,omitempty"`
+	SpecularOutput  *SpecularOutput  `json:"specularOutput,omitempty"`
+	SchemaVersion   string           `json:"schemaVersion"`
+	LanguageVersion string           `json:"languageVersion"`
+	Material        string           `json:"material"`
+	Kind            SurfaceKind      `json:"kind"`
+	EntryPoints     EntryPoints      `json:"entryPoints"`
+	UniformBlock    UniformBlock     `json:"uniformBlock"`
+	Attributes      []Attribute      `json:"attributes"`
+	Textures        []Texture        `json:"textures"`
+	WGSL            WGSLBinding      `json:"wgsl"`
+	Metal           MetalBinding     `json:"metal"`
 	// States carries the feedback-kind statefield bindings (empty otherwise).
 	// Each entry tells the host to allocate a ping-pong pair: two storage
 	// buffers (WebGPU) or two float FBOs sampled through one sampler2D (WebGL).
@@ -142,6 +144,14 @@ type Layout struct {
 	// array stride a host sets for the instance-rate vertex buffer. Zero when
 	// the material declares no instance attributes.
 	InstanceStride int `json:"instanceStride,omitempty"`
+}
+
+// FragmentOutput identifies an authored color attachment. Depth is recorded
+// separately by Layout.WritesDepth. Omitted on legacy single-output materials.
+type FragmentOutput struct {
+	Name     string `json:"name"`
+	Location int    `json:"location"`
+	Type     string `json:"type"`
 }
 
 // Requirements is the host-side contract a compiled material needs beyond
