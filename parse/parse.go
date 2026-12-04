@@ -40,19 +40,12 @@ func language() (*gts.Language, error) {
 
 // Material parses src and returns the first material it declares.
 func Material(src []byte) (hir.Material, error) {
-	l, err := language()
+	tree, w, err := parseSource(src)
 	if err != nil {
-		return hir.Material{}, fmt.Errorf("generate selena language: %w", err)
+		return hir.Material{}, err
 	}
-	tree, err := gts.NewParser(l).Parse(src)
-	if err != nil {
-		return hir.Material{}, fmt.Errorf("parse: %w", err)
-	}
+	defer tree.Release()
 	root := tree.RootNode()
-	w := &walker{Walker: walk.NewWalker(l, src)}
-	if root.HasError() {
-		return hir.Material{}, syntaxError(w, root)
-	}
 	for i := 0; i < root.NamedChildCount(); i++ {
 		if c := root.NamedChild(i); w.Type(c) == "material" {
 			return w.material(c)
@@ -63,19 +56,12 @@ func Material(src []byte) (hir.Material, error) {
 
 // Program parses src into all of its functions and materials.
 func Program(src []byte) (hir.Program, error) {
-	l, err := language()
+	tree, w, err := parseSource(src)
 	if err != nil {
-		return hir.Program{}, fmt.Errorf("generate selena language: %w", err)
+		return hir.Program{}, err
 	}
-	tree, err := gts.NewParser(l).Parse(src)
-	if err != nil {
-		return hir.Program{}, fmt.Errorf("parse: %w", err)
-	}
+	defer tree.Release()
 	root := tree.RootNode()
-	w := &walker{Walker: walk.NewWalker(l, src)}
-	if root.HasError() {
-		return hir.Program{}, syntaxError(w, root)
-	}
 	var p hir.Program
 	for i := 0; i < root.NamedChildCount(); i++ {
 		c := root.NamedChild(i)
@@ -95,6 +81,31 @@ func Program(src []byte) (hir.Program, error) {
 		}
 	}
 	return p, nil
+}
+
+func parseSource(src []byte) (*gts.Tree, *walker, error) {
+	l, err := language()
+	if err != nil {
+		return nil, nil, fmt.Errorf("load selena language: %w", err)
+	}
+	tree, err := gts.NewParser(l).Parse(src)
+	if err != nil || tree == nil {
+		if tree != nil {
+			tree.Release()
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse: %w", err)
+		}
+		return nil, nil, &Error{Message: "parser returned no syntax tree"}
+	}
+	w := &walker{Walker: walk.NewWalker(l, src)}
+	root := tree.RootNode()
+	if root == nil || tree.ParseStoppedEarly() || root.HasErrorOrMissing() {
+		err := syntaxError(w, root)
+		tree.Release()
+		return nil, nil, err
+	}
+	return tree, w, nil
 }
 
 type walker struct {
@@ -136,14 +147,46 @@ func firstError(n *gts.Node) *gts.Node {
 }
 
 func syntaxError(w *walker, root *gts.Node) *Error {
-	if err := bracketArraySyntaxError(w.Src); err != nil {
+	source := maskSyntaxComments(w, root)
+	if err := bracketArraySyntaxError(source); err != nil {
 		return err
 	}
 	n := firstError(root)
-	if expected, span, ok := expectedFromSource(w.Src); ok {
+	if expected, span, ok := expectedFromSource(source); ok {
 		return &Error{Message: "syntax error in .sel source; expected " + expected, Span: span}
 	}
 	return &Error{Message: syntaxMessage(w, n), Span: w.span(n)}
+}
+
+// The diagnostic hints inspect raw text. Mask recognized comments without
+// moving offsets so a disabled declaration cannot supply a misleading hint.
+func maskSyntaxComments(w *walker, root *gts.Node) []byte {
+	var masked []byte
+	var visit func(*gts.Node)
+	visit = func(node *gts.Node) {
+		if node == nil {
+			return
+		}
+		if w.Type(node) == "comment" {
+			if masked == nil {
+				masked = append([]byte(nil), w.Src...)
+			}
+			for at := node.StartByte(); at < node.EndByte(); at++ {
+				if masked[at] != '\n' && masked[at] != '\r' {
+					masked[at] = ' '
+				}
+			}
+			return
+		}
+		for _, child := range node.Children() {
+			visit(child)
+		}
+	}
+	visit(root)
+	if masked != nil {
+		return masked
+	}
+	return w.Src
 }
 
 // bracketArrayParamLine matches a param declaration written with the C-style
