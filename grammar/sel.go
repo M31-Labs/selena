@@ -248,7 +248,7 @@ func SelenaGrammar() *grammargen.Grammar {
 	g.Define("paren_expression", seq(s("("), sym("expression"), s(")")))
 
 	g.Define("identifier", grammargen.Token(grammargen.Pat(`[A-Za-z_][A-Za-z0-9_]*`)))
-	g.Define("number", grammargen.Token(grammargen.Pat(`[0-9]+(\.[0-9]+)?`)))
+	g.Define("number", grammargen.Token(grammargen.Pat(`([0-9]+(\.[0-9]+)?|\.[0-9]+)([eE][+\-]?[0-9]+)?`)))
 
 	// Integer literal tokens — defined AFTER number so they do not disturb the
 	// existing symbol-ID order. The suffixes 'i' / 'u' make these longer than a
@@ -469,7 +469,9 @@ func SelenaGrammar() *grammargen.Grammar {
 		seq(sym("conditional_expression"), s(";")),
 	))
 
-	// comment: a `//` line comment, declared as a visible named Token rule and
+	// Comments are visible Token rules, including after division and inside
+	// expression continuations. Both spellings participate in source tiling.
+	// The `//` line comment is declared as a visible named Token rule and
 	// wired into extras below. Declaring it as a first-class Token (rather than a
 	// bare `Pat("//[^\n]*")` extra) is what makes `//` skip correctly EVERYWHERE.
 	// As a plain pattern extra, the lexer in expression-continuation states
@@ -486,7 +488,10 @@ func SelenaGrammar() *grammargen.Grammar {
 	// every .sel source containing a comment failed with SEL0001 while
 	// comment-free sources still parsed. Visible comment nodes tile the source
 	// and satisfy the invariant. See parse/comment_tiling_test.go.
-	g.Define("comment", grammargen.Token(grammargen.Pat(`//[^\n]*`)))
+	g.Define("comment", grammargen.Token(grammargen.Choice(
+		grammargen.Pat(`//[^\n]*`),
+		grammargen.Pat(`/\*[^*]*\*+([^/*][^*]*\*+)*/`),
+	)))
 
 	// context_field: one scalar/vector/matrix field inside a `context { ... }`
 	// block — `name : type [= default]`. Structurally identical to `param`
