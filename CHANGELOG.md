@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.7.0
+
 - Add named fragment outputs and fragment depth for mesh and screen materials.
   Declare up to four typed color attachments, optionally choose their locations,
   and return all values with `Fragment(...)`. Descriptors expose `fragmentOutputs`
