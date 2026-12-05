@@ -34,7 +34,7 @@ func SelenaGrammar() *grammargen.Grammar {
 		field("returns", sym("identifier")),
 		field("body", sym("block")),
 	))
-	g.Define("fn_params", seq(sym("fn_param"), grammargen.Repeat(seq(s(","), sym("fn_param")))))
+	g.Define("fn_params", seq(grammargen.CommaSep1(sym("fn_param")), grammargen.Optional(s(","))))
 	g.Define("fn_param", seq(
 		field("name", sym("identifier")),
 		s(":"),
@@ -241,8 +241,8 @@ func SelenaGrammar() *grammargen.Grammar {
 	)))
 
 	g.Define("arguments", seq(
-		sym("expression"),
-		grammargen.Repeat(seq(s(","), sym("expression"))),
+		grammargen.CommaSep1(sym("expression")),
+		grammargen.Optional(s(",")),
 	))
 
 	g.Define("paren_expression", seq(s("("), sym("expression"), s(")")))
