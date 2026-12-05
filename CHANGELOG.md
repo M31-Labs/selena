@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Fix WGSL uniform arrays of `float`, `int`, `uint` and `vec2`. The emitter
+  wrote `array<f32, N>` and `array<vec2<f32>, N>` in the uniform block, which
+  has a 4 or 8 byte stride. The descriptor reports 16 bytes, so a host that
+  packed at the descriptor stride made the shader read the wrong elements, and
+  naga rejects the struct ("array stride 4 is not a multiple of the required
+  alignment 16"). Elements are now `array<vec4<T>, N>` and reads use `.x` or
+  `.xy`, as the Metal target already did. The descriptor does not change.
+  Hosts that packed at the descriptor stride need no change. A host that worked
+  around the bug by declaring `array<vec4, N>` params is unaffected. A host that
+  read the WGSL text to find a narrow array's stride must now expect 16.
+
 ## v0.7.0
 
 - Add named fragment outputs and fragment depth for mesh and screen materials.

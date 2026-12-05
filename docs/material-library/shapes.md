@@ -64,8 +64,7 @@ let coverage = mlSDFMask(mlSDPolygonFinish(nearest, parity))
 ```
 
 Declare `vertices` as `param vertices : array<vec4, 4>` and use `.xy` for the
-coordinates. The padding keeps the existing 16-byte std140 array stride valid
-in WGSL; small-element uniform arrays are not currently padded by that emitter.
+coordinates. The 16-byte std140 array stride matches the descriptor on WGSL and Metal.
 Pack these vertices through the existing descriptor. Limit edge counts on phone shaders; procedural graphics
 save textures, but each evaluated edge still costs arithmetic.
 
