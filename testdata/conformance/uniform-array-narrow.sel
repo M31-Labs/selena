@@ -1,0 +1,14 @@
+material UniformArrayNarrow {
+    param tint : vec4
+    param weights : array<float, 4>
+    param offsets : array<vec2, 3>
+
+    surface(geo) -> color {
+        var acc = tint
+        for (var i = 0i; i < 3i; i = i + 1i) {
+            let o = offsets[i]
+            acc = acc + vec4f(o.x, o.y, weights[i], 0.0)
+        }
+        return acc.rgb
+    }
+}

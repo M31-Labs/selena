@@ -176,6 +176,9 @@ Rules:
 - Array params take no default value.
 - Every element is packed at the std140 array stride of 16 bytes, whatever `T`
   is. The descriptor field carries `count` and `stride` so the host can pack it.
+  WGSL and Metal store a `float`, `int`, `uint` or `vec2` element in a 4-wide
+  vector, because WGSL does not allow a smaller stride in a uniform block. The
+  GLSL targets keep the natural type, because a host sets those uniforms by name.
 - Mesh, post, screen and feedback materials support array params. Points
   materials do not yet.
 

@@ -45,12 +45,12 @@ func emitSurface(m ir.Module) (string, error) {
 			fmt.Fprintf(&b, "  %s : %s,\n", u.Name, typeName(u.Type))
 		}
 		for _, au := range m.ArrayUniforms {
-			fmt.Fprintf(&b, "  %s : array<%s, %d>,\n", au.Name, typeName(au.ElemType), au.Count)
+			fmt.Fprintf(&b, "  %s : %s,\n", au.Name, arrayFieldType(au))
 		}
 		fmt.Fprintf(&b, "};\n@group(%d) @binding(%d) var<uniform> selenaParams : SelenaSurfaceParams;\n",
 			SurfaceParamsGroup, SurfaceParamsBinding)
 	}
-	fs := internal.SurfaceResolver(internal.NewQualified(prismDialect, m, true), m, "selenaParams.")
+	fs := internal.SurfaceResolver(qualified(m, true), m, "selenaParams.")
 	b.WriteString("fn selenaSurface(selenaGeo : SelenaSurfaceGeo) -> SelenaSurface {\n")
 	internal.EmitStmtList(&b, m.Fragment.Body, fs, "  ", true)
 	fmt.Fprintf(&b, "  return SelenaSurface(%s);\n}\n", strings.Join(m.SurfaceOutputs, ", "))
