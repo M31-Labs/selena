@@ -53,3 +53,12 @@ material Scale {
 		t.Fatal("unterminated block comment was accepted")
 	}
 }
+
+func TestTrailingCommaInFunctionParametersAndArguments(t *testing.T) {
+	source := "fn shade(r: float, g: float, b: float,\n) -> color { return rgb(r, g, b,\n) }\n" +
+		"material Paint { surface(geo) -> color { return shade(1.0, 0.5, 0.25,\n) } }\n"
+	program, err := Program([]byte(source))
+	if err != nil || len(program.Materials) != 1 {
+		t.Fatalf("trailing commas: %+v, %v", program, err)
+	}
+}

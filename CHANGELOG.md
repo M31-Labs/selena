@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.7.1
+
+- Accept trailing commas in function parameter lists and calls.
+
 ## v0.7.0
 
 - Add named fragment outputs and fragment depth for mesh and screen materials.
