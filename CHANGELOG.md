@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Add the `cinema` material-library module: AgX tone mapping, sRGB encoding and
+  dithering, bloom prefilter, vignette and screen-edge grading, anti-aliased
+  woven and brushed patterns, a studio environment function and a cloth sheen term.
+- Add the `wgslcheck` package, a token-level lint for WGSL source that reports
+  reserved words used as identifiers, duplicate declarations and bindings, WebGPU
+  resource limits and stage-invalid constructs. It is not a full validator.
+
 ## v0.7.1
 
 - Accept trailing commas in function parameter lists and calls.

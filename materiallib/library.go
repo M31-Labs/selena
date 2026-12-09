@@ -44,6 +44,12 @@ const Lighting Module = "lighting"
 // (docs/material-library/surface.md).
 const Surface Module = "surface"
 
+// Cinema provides post-processing and look-development helpers: AgX tone
+// mapping, dithering, bloom threshold and halation, Vogel-disk taps,
+// Beer-Lambert absorption, anti-aliased woven and brushed patterns, a studio
+// environment function, split-tone and edge grading, and a cloth sheen term.
+const Cinema Module = "cinema"
+
 //go:embed modules/*.sel
 var sources embed.FS
 var cache sync.Map

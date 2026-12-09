@@ -254,6 +254,12 @@ func call(name string, a []val) (val, error) {
 		}), nil
 	case "exp":
 		return mapv(a[0], math.Exp), nil
+	case "exp2":
+		return mapv(a[0], math.Exp2), nil
+	case "log":
+		return mapv(a[0], math.Log), nil
+	case "log2":
+		return mapv(a[0], math.Log2), nil
 	case "sqrt":
 		return mapv(a[0], math.Sqrt), nil
 	case "dot":
