@@ -127,8 +127,8 @@ fn mlWarmHalation(bloom: vec3, strength: float) -> vec3 {
 fn mlVignette(uv: vec2, strength: float, softness: float) -> float {
     let p = uv * 2.0 - vec2f(1.0, 1.0)
     let d = length(p)
-    let edge = max(softness, 0.05)
-    let falloff = smoothstep(1.35, 1.35 - edge, d)
+    let width = max(softness, 0.05)
+    let falloff = 1.0 - smoothstep(1.35 - width, 1.35, d)
     return mix(1.0 - clamp(strength, 0.0, 1.0), 1.0, falloff)
 }
 
@@ -253,6 +253,11 @@ fn mlStudioIBL(dir: vec3, keyDir: vec3, rimDir: vec3) -> vec3 {
 
 // --- Grading and cloth sheen ---
 
+// The three grading helpers (mlSplitTone, mlPeripheryGrade, mlEdgeTint) use
+// fixed thresholds: mlSplitTone 0.05/0.42 (shadows) and 0.54/0.94 (highlights)
+// in luminance; mlPeripheryGrade 0.26/1.15 and mlEdgeTint 0.54/1.24 in screen
+// distance. A material that needs other thresholds should write its own mix.
+
 // mlSplitTone multiplies color by 1 + shadowTint * s + highlightTint * h, where
 // s is 1 in dark areas (luminance below 0.05) and fades to 0 at luminance 0.42,
 // and h is 0 below luminance 0.54 and rises to 1 at 0.94. Midtones are
@@ -270,8 +275,9 @@ fn mlSplitTone(color: vec3, shadowTint: vec3, highlightTint: vec3) -> vec3 {
 // centre in a space where the screen edge midpoints are at r = 1, the color is
 // mixed toward luminance * tint by a weight that grows from 0.15 at the centre
 // to 0.71 at r = 1.15 and beyond (the ring term rises from r = 0.26), then
-// scaled by 0.90 * amount. The centre keeps at least 86% of the input at
-// amount 1; the outer area keeps about 36%. amount 0 returns color unchanged.
+// scaled by 0.90 * amount, so the response is linear in amount. The centre
+// keeps at least 86% of the input at amount 1; the outer area keeps about 36%.
+// amount 0 returns color unchanged.
 fn mlPeripheryGrade(color: vec3, uv: vec2, amount: float, tint: vec3) -> vec3 {
     let bt = clamp(amount, 0.0, 1.0)
     let luma = mlLuminance(max(color, vec3f(0.0, 0.0, 0.0)))
@@ -279,8 +285,7 @@ fn mlPeripheryGrade(color: vec3, uv: vec2, amount: float, tint: vec3) -> vec3 {
     let radial = clamp(length(centered), 0.0, 1.4)
     let ring = smoothstep(0.26, 1.15, radial)
     let tinted = vec3f(luma, luma, luma) * tint
-    let desat = mix(color, tinted, bt * (0.15 + 0.56 * ring))
-    return mix(color, desat, bt * 0.90)
+    return mix(color, tinted, bt * 0.90 * (0.15 + 0.56 * ring))
 }
 
 // mlEdgeTint blends tint over the outer edge of the screen. uv is in [0, 1]^2.

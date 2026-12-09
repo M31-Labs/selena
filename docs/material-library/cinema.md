@@ -53,6 +53,11 @@ screen edge is at distance 1.
 | `mlEdgeTint` | `(color: vec3, uv: vec2, strength: float, tint: vec3) -> vec3` | Blends `tint` over the screen edge, at most 0.36 of the way |
 | `mlClothSheen` | `(baseColor: vec3, sheenColor: vec3, nDotV: float, occlusion: float) -> vec3` | Albedo and grazing sheen, both scaled by ambient occlusion |
 
+The grading helpers use fixed thresholds: `mlSplitTone` 0.05 to 0.42
+(shadows) and 0.54 to 0.94 (highlights) in luminance, `mlPeripheryGrade` 0.26 to
+1.15 and `mlEdgeTint` 0.54 to 1.24 in screen distance. A material that needs
+other thresholds should write its own `mix`.
+
 `mlAgXInset`, `mlAgXOutset`, `mlAgXContrast` and `mlAgXCore` are the internal
 steps of the AgX functions. The AgX constants come from the "Minimal AgX
 implementation" by Benjamin Wrensch (MIT license); AgX itself is by Troy
@@ -106,5 +111,5 @@ material Cloth {
 - The pattern helpers need screen-space derivatives and are fragment-only.
 - `mlPeripheryGrade` is not zero at the centre: at `amount` 1 it still mixes
   13.5% (0.15 × 0.90) toward `luminance * tint` there. The weight rises to 64%
-  (0.71 × 0.90) at distance 1.15 and beyond.
+  (0.71 × 0.90) at distance 1.15 and beyond. The weight is linear in `amount`.
 - `mlStudioIBL` is a fixed analytic environment, not a sampled cube map.

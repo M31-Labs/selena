@@ -7,12 +7,20 @@
 //     identifiers (for example `active`, `filter`, `target`, `ref`, `self`)
 //   - Duplicate top-level declarations and duplicate @group/@binding pairs
 //   - WebGPU baseline resource limits: storage buffers (<= 8), uniform buffers
-//     (<= 12), sampled textures (<= 16), samplers (<= 16), compute workgroup
-//     shared memory (<= 16384 B), and @workgroup_size invocations (<= 256)
+//     (<= 12), sampled textures (<= 16), storage textures (<= 4), samplers
+//     (<= 16), compute workgroup shared memory (<= 16384 B), and
+//     @workgroup_size invocations (<= 256)
 //   - Stage-invalid constructs (missing @workgroup_size on @compute, implicit
 //     derivatives or textureSample in @compute or @vertex, workgroupBarrier in
 //     @vertex or @fragment) and warnings for implicit-LOD sampling and
 //     derivatives under non-uniform control flow
+//
+// Resource limits and @group/@binding uniqueness apply per entry point. When a
+// module has more than one entry point, each module-scope resource is
+// attributed to the entry points that use it, directly or through the
+// functions they call, matching identifiers by name. A local variable that
+// shadows a module-scope name counts as a use, so the count can be too high but
+// not too low. A module with zero or one entry point is checked as a whole.
 package wgslcheck
 
 import (
@@ -49,6 +57,7 @@ type Limits struct {
 	MaxUniformBuffersPerStage         int
 	MaxSampledTexturesPerStage        int
 	MaxSamplersPerStage               int
+	MaxStorageTexturesPerStage        int
 	MaxComputeWorkgroupStorageBytes   int
 	MaxComputeInvocationsPerWorkgroup int
 	MaxComputeWorkgroupSizeX          int
@@ -64,6 +73,7 @@ func DefaultLimits() Limits {
 		MaxUniformBuffersPerStage:         12,
 		MaxSampledTexturesPerStage:        16,
 		MaxSamplersPerStage:               16,
+		MaxStorageTexturesPerStage:        4,
 		MaxComputeWorkgroupStorageBytes:   16384,
 		MaxComputeInvocationsPerWorkgroup: 256,
 		MaxComputeWorkgroupSizeX:          256,
@@ -82,6 +92,9 @@ func (l Limits) resolved() Limits {
 	}
 	if l.MaxSampledTexturesPerStage <= 0 {
 		l.MaxSampledTexturesPerStage = def.MaxSampledTexturesPerStage
+	}
+	if l.MaxStorageTexturesPerStage <= 0 {
+		l.MaxStorageTexturesPerStage = def.MaxStorageTexturesPerStage
 	}
 	if l.MaxSamplersPerStage <= 0 {
 		l.MaxSamplersPerStage = def.MaxSamplersPerStage
@@ -110,6 +123,7 @@ type Stats struct {
 	UniformBuffers       int      `json:"uniformBuffers"`
 	SampledTextures      int      `json:"sampledTextures"`
 	Samplers             int      `json:"samplers"`
+	StorageTextures      int      `json:"storageTextures"`
 	WorkgroupMemoryBytes int      `json:"workgroupMemoryBytes"`
 	EntryPoints          []string `json:"entryPoints,omitempty"`
 }
@@ -179,9 +193,9 @@ func ValidateWithLimits(source string, limits Limits) Result {
 	lim := limits.resolved()
 	c := &checker{
 		limits:      lim,
-		bindings:    map[bindingCoord]token{},
 		topDecls:    map[string]token{},
 		constValues: map[string]int{},
+		funcs:       map[string]*funcInfo{},
 	}
 	toks, lexDiags := tokenize(source)
 	c.res.Diagnostics = append(c.res.Diagnostics, lexDiags...)
@@ -369,9 +383,57 @@ type checker struct {
 	toks        []token
 	limits      Limits
 	res         Result
-	bindings    map[bindingCoord]token
 	topDecls    map[string]token
 	constValues map[string]int
+	// resources lists every module-scope var in source order.
+	resources []resource
+	// funcs maps a function name to the identifiers its body mentions.
+	funcs map[string]*funcInfo
+	// entries lists the entry points in source order.
+	entries []entryPoint
+}
+
+type resKind int
+
+const (
+	resStorage resKind = iota
+	resUniform
+	resWorkgroup
+	resTexture
+	resStorageTexture
+	resSampler
+	resOther
+)
+
+type resource struct {
+	name     string
+	kind     resKind
+	bytes    int
+	hasCoord bool
+	coord    bindingCoord
+	tok      token // @group/@binding attribute, for diagnostics
+}
+
+type funcInfo struct {
+	idents map[string]bool
+}
+
+type entryPoint struct {
+	name string
+	tok  token
+}
+
+// closeAngle returns how many open '<' a punctuation token closes. The
+// tokenizer merges '>>' and '>=' into one token, so a nested type such as
+// array<vec4<f32>> ends in one '>>' token.
+func closeAngle(text string) int {
+	switch text {
+	case ">", ">=":
+		return 1
+	case ">>":
+		return 2
+	}
+	return 0
 }
 
 func (c *checker) addErr(code string, tok token, format string, args ...any) {
@@ -588,8 +650,8 @@ func (c *checker) parseStruct(i int) int {
 			if c.toks[i].kind == tokPunct {
 				if tx == "<" {
 					angleDepth++
-				} else if tx == ">" && angleDepth > 0 {
-					angleDepth--
+				} else if k := closeAngle(tx); k > 0 && angleDepth > 0 {
+					angleDepth = max(angleDepth-k, 0)
 				} else if tx == "," && angleDepth == 0 {
 					i++
 					break
@@ -651,15 +713,16 @@ func (c *checker) parseModuleVar(attrs []parsedAttr, i int) int {
 		for i < n && depth > 0 {
 			if c.toks[i].kind == tokPunct && c.toks[i].text == "<" {
 				depth++
-			} else if c.toks[i].kind == tokPunct && c.toks[i].text == ">" {
-				depth--
+			} else if c.toks[i].kind == tokPunct && closeAngle(c.toks[i].text) > 0 {
+				depth -= closeAngle(c.toks[i].text)
 			}
 			i++
 		}
 	}
 
+	var nameTok token
 	if i < n && c.toks[i].kind == tokIdent {
-		nameTok := c.toks[i]
+		nameTok = c.toks[i]
 		c.checkDeclName("var", nameTok)
 		c.recordTopDecl("var", nameTok)
 		i++
@@ -696,35 +759,43 @@ func (c *checker) parseModuleVar(attrs []parsedAttr, i int) int {
 			}
 		}
 	}
+	res := resource{tok: bindTok}
 	if hasGroup && hasBinding {
-		coord := bindingCoord{group: groupVal, binding: bindingVal}
-		if prev, dup := c.bindings[coord]; dup {
-			c.addErr("WGSL1003", bindTok, "duplicate resource binding @group(%d) @binding(%d) (previously bound at %d:%d)",
-				groupVal, bindingVal, prev.line, prev.col)
-		} else {
-			c.bindings[coord] = bindTok
-		}
+		res.hasCoord = true
+		res.coord = bindingCoord{group: groupVal, binding: bindingVal}
 	}
-
-	// Account for WebGPU resource budgets.
+	if nameTok.text != "" {
+		res.name = nameTok.text
+	}
+	res.kind = resOther
 	switch addrSpace {
 	case "storage":
+		res.kind = resStorage
 		c.res.Stats.StorageBuffers++
 	case "uniform":
+		res.kind = resUniform
 		c.res.Stats.UniformBuffers++
 	case "workgroup":
-		c.res.Stats.WorkgroupMemoryBytes += c.typeByteSize(typeToks)
+		res.kind = resWorkgroup
+		res.bytes = c.typeByteSize(typeToks)
+		c.res.Stats.WorkgroupMemoryBytes += res.bytes
 	case "":
 		if len(typeToks) > 0 && typeToks[0].kind == tokIdent {
 			tname := typeToks[0].text
 			switch {
+			case strings.HasPrefix(tname, "texture_storage_"):
+				res.kind = resStorageTexture
+				c.res.Stats.StorageTextures++
 			case strings.HasPrefix(tname, "texture_"):
+				res.kind = resTexture
 				c.res.Stats.SampledTextures++
 			case tname == "sampler" || tname == "sampler_comparison":
+				res.kind = resSampler
 				c.res.Stats.Samplers++
 			}
 		}
 	}
+	c.resources = append(c.resources, res)
 	_ = varTok
 	return end
 }
@@ -758,6 +829,7 @@ func (c *checker) parseFunction(attrs []parsedAttr, i int) int {
 	}
 	if stage != "" && fnName != "" {
 		c.res.Stats.EntryPoints = append(c.res.Stats.EntryPoints, fnName)
+		c.entries = append(c.entries, entryPoint{name: fnName, tok: fnTok})
 	}
 	if stage == "compute" && !hasWGSize {
 		c.addErr("WGSL3001", fnTok, "@compute entry point %q is missing @workgroup_size(...)", fnName)
@@ -791,10 +863,8 @@ func (c *checker) parseFunction(attrs []parsedAttr, i int) int {
 					switch tx {
 					case "<":
 						angleDepth++
-					case ">":
-						if angleDepth > 0 {
-							angleDepth--
-						}
+					case ">", ">>", ">=":
+						angleDepth = max(angleDepth-closeAngle(tx), 0)
 					case "(":
 						parenDepth++
 					case ")":
@@ -826,7 +896,18 @@ func (c *checker) parseFunction(attrs []parsedAttr, i int) int {
 		return n
 	}
 
-	return c.scanFunctionBody(stage, fnName, i)
+	start := i
+	end := c.scanFunctionBody(stage, fnName, i)
+	if fnName != "" {
+		info := &funcInfo{idents: map[string]bool{}}
+		for _, t := range c.toks[start:min(end, n)] {
+			if t.kind == tokIdent {
+				info.idents[t.text] = true
+			}
+		}
+		c.funcs[fnName] = info
+	}
+	return end
 }
 
 func (c *checker) checkWorkgroupSize(a parsedAttr) {
@@ -950,27 +1031,125 @@ func (c *checker) scanFunctionBody(stage, fnName string, i int) int {
 	return i
 }
 
+// usage is the resource count of one scope: the whole module, or the
+// resources one entry point reaches.
+type usage struct {
+	storage, uniform, sampled, storageTex, samplers, workgroup int
+}
+
+func (u *usage) add(r resource) {
+	switch r.kind {
+	case resStorage:
+		u.storage++
+	case resUniform:
+		u.uniform++
+	case resTexture:
+		u.sampled++
+	case resStorageTexture:
+		u.storageTex++
+	case resSampler:
+		u.samplers++
+	case resWorkgroup:
+		u.workgroup += r.bytes
+	}
+}
+
+// reachable returns the module-scope resources an entry point uses, directly
+// or through the functions it calls. It matches identifiers by name, so a
+// local that shadows a module-scope name counts as a use (an over-count).
+func (c *checker) reachable(entry string) []resource {
+	seen := map[string]bool{}
+	used := map[string]bool{}
+	var walk func(name string)
+	walk = func(name string) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		info := c.funcs[name]
+		if info == nil {
+			return
+		}
+		for id := range info.idents {
+			used[id] = true
+			walk(id)
+		}
+	}
+	walk(entry)
+	var out []resource
+	for _, r := range c.resources {
+		if r.name != "" && used[r.name] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func (c *checker) checkBudgets() {
-	anchor := token{line: 1, col: 1}
-	if c.res.Stats.StorageBuffers > c.limits.MaxStorageBuffersPerStage {
-		c.addErr("WGSL2001", anchor, "module declares %d storage buffers, exceeding WebGPU baseline limit of %d per stage",
-			c.res.Stats.StorageBuffers, c.limits.MaxStorageBuffersPerStage)
+	if len(c.entries) <= 1 {
+		// Zero or one entry point: every resource counts, as in a module
+		// whose only entry point uses all of it.
+		var u usage
+		for _, r := range c.resources {
+			u.add(r)
+		}
+		c.checkUsage(u, token{line: 1, col: 1}, "module declares")
+		c.checkDuplicateBindings(c.resources, "")
+		return
 	}
-	if c.res.Stats.UniformBuffers > c.limits.MaxUniformBuffersPerStage {
-		c.addErr("WGSL2002", anchor, "module declares %d uniform buffers, exceeding WebGPU baseline limit of %d per stage",
-			c.res.Stats.UniformBuffers, c.limits.MaxUniformBuffersPerStage)
+	for _, e := range c.entries {
+		res := c.reachable(e.name)
+		var u usage
+		for _, r := range res {
+			u.add(r)
+		}
+		who := fmt.Sprintf("entry point %q", e.name)
+		c.checkUsage(u, e.tok, who+" uses")
+		c.checkDuplicateBindings(res, who)
 	}
-	if c.res.Stats.SampledTextures > c.limits.MaxSampledTexturesPerStage {
-		c.addErr("WGSL2003", anchor, "module declares %d sampled textures, exceeding WebGPU baseline limit of %d per stage",
-			c.res.Stats.SampledTextures, c.limits.MaxSampledTexturesPerStage)
+}
+
+func (c *checker) checkUsage(u usage, anchor token, subject string) {
+	l := c.limits
+	if u.storage > l.MaxStorageBuffersPerStage {
+		c.addErr("WGSL2001", anchor, "%s %d storage buffers, exceeding WebGPU baseline limit of %d per stage", subject, u.storage, l.MaxStorageBuffersPerStage)
 	}
-	if c.res.Stats.Samplers > c.limits.MaxSamplersPerStage {
-		c.addErr("WGSL2004", anchor, "module declares %d samplers, exceeding WebGPU baseline limit of %d per stage",
-			c.res.Stats.Samplers, c.limits.MaxSamplersPerStage)
+	if u.uniform > l.MaxUniformBuffersPerStage {
+		c.addErr("WGSL2002", anchor, "%s %d uniform buffers, exceeding WebGPU baseline limit of %d per stage", subject, u.uniform, l.MaxUniformBuffersPerStage)
 	}
-	if c.res.Stats.WorkgroupMemoryBytes > c.limits.MaxComputeWorkgroupStorageBytes {
-		c.addErr("WGSL2005", anchor, "module allocates %d bytes of var<workgroup> shared memory, exceeding WebGPU baseline limit of %d bytes",
-			c.res.Stats.WorkgroupMemoryBytes, c.limits.MaxComputeWorkgroupStorageBytes)
+	if u.sampled > l.MaxSampledTexturesPerStage {
+		c.addErr("WGSL2003", anchor, "%s %d sampled textures, exceeding WebGPU baseline limit of %d per stage", subject, u.sampled, l.MaxSampledTexturesPerStage)
+	}
+	if u.samplers > l.MaxSamplersPerStage {
+		c.addErr("WGSL2004", anchor, "%s %d samplers, exceeding WebGPU baseline limit of %d per stage", subject, u.samplers, l.MaxSamplersPerStage)
+	}
+	if u.workgroup > l.MaxComputeWorkgroupStorageBytes {
+		c.addErr("WGSL2005", anchor, "%s %d bytes of var<workgroup> shared memory, exceeding WebGPU baseline limit of %d bytes", subject, u.workgroup, l.MaxComputeWorkgroupStorageBytes)
+	}
+	if u.storageTex > l.MaxStorageTexturesPerStage {
+		c.addErr("WGSL2006", anchor, "%s %d storage textures, exceeding WebGPU baseline limit of %d per stage", subject, u.storageTex, l.MaxStorageTexturesPerStage)
+	}
+}
+
+// checkDuplicateBindings reports two resources in res that share a
+// @group/@binding pair. who names the entry point, or is empty for a
+// module-wide check.
+func (c *checker) checkDuplicateBindings(res []resource, who string) {
+	first := map[bindingCoord]token{}
+	for _, r := range res {
+		if !r.hasCoord {
+			continue
+		}
+		if prev, dup := first[r.coord]; dup {
+			scope := ""
+			if who != "" {
+				scope = " in " + who
+			}
+			c.addErr("WGSL1003", r.tok, "duplicate resource binding @group(%d) @binding(%d)%s (previously bound at %d:%d)",
+				r.coord.group, r.coord.binding, scope, prev.line, prev.col)
+		} else {
+			first[r.coord] = r.tok
+		}
 	}
 }
 

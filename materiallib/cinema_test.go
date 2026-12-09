@@ -75,8 +75,20 @@ func TestCinemaToneMapping(t *testing.T) {
 		}
 	}
 
-	// The punchy curve is monotonic in brightness and has more chroma than the
-	// base curve on a saturated input.
+	// Both curves are non-decreasing over 32 increasing grey inputs.
+	for _, fn := range []string{"mlToneMapAgX", "mlToneMapAgXPunchy"} {
+		prev := -1.0
+		for i := 0; i < 32; i++ {
+			x := 0.001 * math.Pow(1.4, float64(i))
+			got := cinemaProbe(t, params, "", fn+"(c)", env(x))
+			if got[0] < prev-1e-6 {
+				t.Errorf("%s decreases at input %g: %v after %v", fn, x, got[0], prev)
+			}
+			prev = got[0]
+		}
+	}
+
+	// The punchy curve has more chroma than the base curve on a saturated input.
 	sat := map[string]val{"c": {0.5, 0.1, 0.05}}
 	base := cinemaProbe(t, params, "", "mlToneMapAgX(c)", sat)
 	punch := cinemaProbe(t, params, "", "mlToneMapAgXPunchy(c)", sat)
@@ -203,12 +215,12 @@ func TestCinemaGrading(t *testing.T) {
 	}
 
 	// Split tone: a mid-luminance pixel is unchanged and a dark pixel moves with shadowTint.
-	mid := cinemaProbe(t, "", "", "mlSplitTone(vec3f(0.48, 0.48, 0.48), vec3f(-0.06, 0.01, 0.08), vec3f(0.07, 0.02, -0.05))", nil)
+	mid := cinemaProbe(t, "", "", "mlSplitTone(vec3f(0.48, 0.48, 0.48), vec3f(-0.10, 0.05, 0.20), vec3f(0.15, -0.05, 0.10))", nil)
 	closeTo(t, "mlSplitTone(mid)", mid, []float64{0.48, 0.48, 0.48}, 1e-5)
-	dark := cinemaProbe(t, "", "", "mlSplitTone(vec3f(0.01, 0.01, 0.01), vec3f(-0.06, 0.01, 0.08), vec3f(0.07, 0.02, -0.05))", nil)
-	closeTo(t, "mlSplitTone(dark)", dark, []float64{0.01 * 0.94, 0.01 * 1.01, 0.01 * 1.08}, 1e-5)
-	bright := cinemaProbe(t, "", "", "mlSplitTone(vec3f(1.0, 1.0, 1.0), vec3f(-0.06, 0.01, 0.08), vec3f(0.07, 0.02, -0.05))", nil)
-	closeTo(t, "mlSplitTone(bright)", bright, []float64{1.07, 1.02, 0.95}, 1e-5)
+	dark := cinemaProbe(t, "", "", "mlSplitTone(vec3f(0.01, 0.01, 0.01), vec3f(-0.10, 0.05, 0.20), vec3f(0.15, -0.05, 0.10))", nil)
+	closeTo(t, "mlSplitTone(dark)", dark, []float64{0.01 * 0.90, 0.01 * 1.05, 0.01 * 1.20}, 1e-5)
+	bright := cinemaProbe(t, "", "", "mlSplitTone(vec3f(1.0, 1.0, 1.0), vec3f(-0.10, 0.05, 0.20), vec3f(0.15, -0.05, 0.10))", nil)
+	closeTo(t, "mlSplitTone(bright)", bright, []float64{1.15, 0.95, 1.10}, 1e-5)
 
 	// mlPeripheryGrade: amount 0 is the identity. At amount 1 the centre moves
 	// little (at most 0.135 of the way toward luminance * tint) and the corner
@@ -227,6 +239,16 @@ func TestCinemaGrading(t *testing.T) {
 	}
 	closeTo(t, "mlPeripheryGrade(centre)", atCentre, wantCentre, 1e-4)
 	closeTo(t, "mlPeripheryGrade(corner)", atCorner, wantCorner, 1e-4)
+	// The response is linear in amount: at 0.5 the weights halve.
+	half := func(uv val) val { return cinemaProbe(t, params, "", "mlPeripheryGrade(col, uv, 0.5, tint)", env(uv)) }
+	halfCentre := make([]float64, 3)
+	halfCorner := make([]float64, 3)
+	for i := range col {
+		halfCentre[i] = col[i] + (target[i]-col[i])*0.0675
+		halfCorner[i] = col[i] + (target[i]-col[i])*0.3195
+	}
+	closeTo(t, "mlPeripheryGrade(centre, amount 0.5)", half(centre), halfCentre, 1e-4)
+	closeTo(t, "mlPeripheryGrade(corner, amount 0.5)", half(corner), halfCorner, 1e-4)
 	if dist(atCorner, col) <= 3*dist(atCentre, col) {
 		t.Errorf("corner moved %v, centre moved %v: the periphery should move much more", dist(atCorner, col), dist(atCentre, col))
 	}
