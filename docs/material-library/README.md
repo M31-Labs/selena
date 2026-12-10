@@ -1,6 +1,6 @@
 # Material library
 
-`materiallib` adds 167 opt-in Selena functions in ten modules. A full
+`materiallib` adds 173 opt-in Selena functions in ten modules. A full
 material still compiles to WGSL, GLSL, Metal and GLES plus the existing
 `selena.descriptor.v1` host layout; a surface-kind material compiles to WGSL
 and GLES hooks.
