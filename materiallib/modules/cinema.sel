@@ -172,6 +172,50 @@ fn mlFilteredWave(phase: float, width: float) -> float {
     return sin(phase) * exp(-0.5 * width * width)
 }
 
+// mlFilteredPulse returns the share of one pixel that a line covers, in
+// [0, 1]. The line is centred at x = 0 and reaches halfWidth either side;
+// width is the screen-space change of x per pixel. It is the box filter of
+// the line over the pixel: 1 inside a wide line, an edge one pixel across,
+// and 2 * halfWidth / width for a line thinner than a pixel, so a thin line
+// dims with distance and does not break into dashes.
+fn mlFilteredPulse(x: float, halfWidth: float, width: float) -> float {
+    let h = max(halfWidth, 0.0)
+    let w = max(width, 0.000001)
+    let from = max(x - 0.5 * w, -h)
+    let to = min(x + 0.5 * w, h)
+    return clamp((to - from) / w, 0.0, 1.0)
+}
+
+// mlFilteredLines returns the share of one pixel covered by a row of lines,
+// in [0, 1]: one line centred on every whole number of x, each reaching
+// halfWidth (at most 0.5) either side. width is the screen-space change of x
+// per pixel. It is the box filter of the row over the pixel, so far away it
+// settles at the row's mean cover, 2 * halfWidth, with no moire.
+fn mlFilteredLines(x: float, halfWidth: float, width: float) -> float {
+    let h = clamp(halfWidth, 0.0, 0.5)
+    let w = max(width, 0.000001)
+    let c = x - floor(x + 0.5)
+    let a = c - 0.5 * w
+    let b = c + 0.5 * w
+    let coverA = 2.0 * h * floor(a + 0.5) + clamp(a - floor(a + 0.5), -h, h)
+    let coverB = 2.0 * h * floor(b + 0.5) + clamp(b - floor(b + 0.5), -h, h)
+    return clamp((coverB - coverA) / w, 0.0, 1.0)
+}
+
+// mlLineAA is mlFilteredPulse with the pixel width taken from screen-space
+// derivatives (fwidth), so call it from a fragment surface only. x must be
+// continuous across the surface: pass a coordinate, not fract of one.
+fn mlLineAA(x: float, halfWidth: float) -> float {
+    return mlFilteredPulse(x, halfWidth, fwidth(x))
+}
+
+// mlLinesAA is mlFilteredLines with the pixel width taken from screen-space
+// derivatives (fwidth), so call it from a fragment surface only. Scale x so
+// that the lines are one unit apart, and pass it without fract.
+fn mlLinesAA(x: float, halfWidth: float) -> float {
+    return mlFilteredLines(x, halfWidth, fwidth(x))
+}
+
 // mlWeaveAA returns a plain-weave thread height in [0, 1], repeated freq
 // times per UV unit. It uses screen-space derivatives (fwidth), so call it from
 // a fragment surface only.

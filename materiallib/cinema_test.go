@@ -284,6 +284,48 @@ func TestCinemaGrading(t *testing.T) {
 
 func col2val(c []float64) val { return val(c) }
 
+func TestCinemaFilteredLines(t *testing.T) {
+	const params = "    param x : float\n    param h : float\n    param w : float"
+	pulse := func(x, h, w float64) float64 {
+		return cinemaProbe(t, params, "", "vec3f(mlFilteredPulse(x, h, w), 0.0, 0.0)", map[string]val{"x": {x}, "h": {h}, "w": {w}}).at(0)
+	}
+	lines := func(x, h, w float64) float64 {
+		return cinemaProbe(t, params, "", "vec3f(mlFilteredLines(x, h, w), 0.0, 0.0)", map[string]val{"x": {x}, "h": {h}, "w": {w}}).at(0)
+	}
+	near := func(name string, got, want, tol float64) {
+		t.Helper()
+		if math.Abs(got-want) > tol {
+			t.Errorf("%s = %v, want %v (tolerance %g)", name, got, want, tol)
+		}
+	}
+
+	// One line: full inside, half on its edge, empty outside.
+	near("pulse inside a wide line", pulse(0, 0.1, 0.01), 1, 1e-4)
+	near("pulse on the line's edge", pulse(0.1, 0.1, 0.02), 0.5, 1e-3)
+	near("pulse outside the line", pulse(1, 0.1, 0.1), 0, 1e-4)
+	// A line thinner than the pixel covers its share of the pixel, wherever
+	// in the pixel it falls: this is what stops dashes.
+	near("pulse of a thin line at the pixel's middle", pulse(0, 0.01, 0.1), 0.2, 1e-3)
+	near("pulse of a thin line off the pixel's middle", pulse(0.03, 0.01, 0.1), 0.2, 1e-3)
+
+	// A row of lines: one on every whole number, the same in every period.
+	near("lines on a line", lines(3, 0.05, 0.01), 1, 1e-3)
+	near("lines between two lines", lines(3.5, 0.05, 0.01), 0, 1e-3)
+	near("lines on a line's edge", lines(2.95, 0.05, 0.02), 0.5, 2e-3)
+	near("lines one period on", lines(7.3, 0.05, 0.2)-lines(0.3, 0.05, 0.2), 0, 2e-3)
+	// With many lines in one pixel the cover is the row's mean, 2 * halfWidth,
+	// at any position: a point sample would return 0 or 1 here.
+	for _, x := range []float64{0, 0.13, 0.5, 2.71} {
+		near(fmt.Sprintf("lines far away at x=%v", x), lines(x, 0.05, 40), 0.1, 3e-3)
+	}
+	// The cover averaged across one pixel-wide step equals the mean cover.
+	sum := 0.0
+	for i := 0; i < 50; i++ {
+		sum += lines(float64(i)/50, 0.05, 0.3)
+	}
+	near("mean of lines over one period", sum/50, 0.1, 2e-3)
+}
+
 func TestCinemaPatternsCompile(t *testing.T) {
 	// The anti-aliased patterns use screen-space derivatives, which the CPU
 	// evaluator does not model. Check that each compiles with its documented
@@ -296,7 +338,8 @@ func TestCinemaPatternsCompile(t *testing.T) {
         let b = mlTwillAA(uv, 30.0)
         let c = mlHerringboneAA(uv, 20.0)
         let d = mlBrushedGrainAA(uv, 64.0, 8.0)
-        return vec3f(a, b, c) * d
+        let e = mlLineAA(uv.x - 0.5, 0.01) + mlLinesAA(uv.y * 8.0, 0.05)
+        return vec3f(a, b, c) * d + vec3f(e, e, e)
     }
 }`
 	if _, err := Compile([]byte(src), selena.CompileOptions{Targets: []selena.Target{}}, Cinema); err != nil {
