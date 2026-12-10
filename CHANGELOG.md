@@ -5,10 +5,12 @@
 - Add the `cinema` material-library module: AgX tone mapping, sRGB encoding and
   dithering, bloom prefilter, vignette and screen-edge grading, anti-aliased
   woven and brushed patterns, a studio environment function and a cloth sheen term.
-- Add box-filtered lines to the `cinema` module: `mlFilteredPulse` and
-  `mlFilteredLines`, with `mlLineAA` and `mlLinesAA` taking the pixel width from
-  screen-space derivatives. A grout line, an inlay or a row of ribs drawn with
-  them dims with distance and does not break into dashes or moire.
+- Add box-filtered lines to the `cinema` module: `mlFilteredPulse`,
+  `mlFilteredLines` and `mlFilteredGrooves` (the signed side of a groove, for
+  a bevel normal), with `mlLineAA`, `mlLinesAA` and `mlGroovesAA` taking the
+  pixel width from screen-space derivatives. A grout line, an inlay, a bevel or
+  a row of ribs drawn with them dims with distance and does not break into
+  dashes or moire.
 - Add the `wgslcheck` package, a token-level lint for WGSL source that reports
   reserved words used as identifiers, duplicate declarations and bindings, WebGPU
   resource limits and stage-invalid constructs. It is not a full validator.

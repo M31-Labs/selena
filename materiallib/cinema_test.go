@@ -318,6 +318,19 @@ func TestCinemaFilteredLines(t *testing.T) {
 	for _, x := range []float64{0, 0.13, 0.5, 2.71} {
 		near(fmt.Sprintf("lines far away at x=%v", x), lines(x, 0.05, 40), 0.1, 3e-3)
 	}
+	// A groove's two walls: +1 past the middle, -1 before it, 0 in the middle
+	// and between grooves, and 0 everywhere once a pixel holds whole grooves.
+	grooves := func(x, w float64) float64 {
+		return cinemaProbe(t, params, "", "vec3f(mlFilteredGrooves(x, 0.01, 0.03, w) * 0.5 + 0.5, 0.0, 0.0)", map[string]val{"x": {x}, "h": {0}, "w": {w}}).at(0)*2 - 1
+	}
+	near("grooves on the far wall", grooves(5.02, 0.001), 1, 2e-3)
+	near("grooves on the near wall", grooves(4.98, 0.001), -1, 2e-3)
+	near("grooves in the middle", grooves(5, 0.001), 0, 2e-3)
+	near("grooves between two grooves", grooves(5.4, 0.001), 0, 2e-3)
+	for _, x := range []float64{0.02, 0.37, 0.98, 3.3} {
+		near(fmt.Sprintf("grooves far away at x=%v", x), grooves(x, 40), 0, 3e-3)
+	}
+
 	// The cover averaged across one pixel-wide step equals the mean cover.
 	sum := 0.0
 	for i := 0; i < 50; i++ {
@@ -338,7 +351,7 @@ func TestCinemaPatternsCompile(t *testing.T) {
         let b = mlTwillAA(uv, 30.0)
         let c = mlHerringboneAA(uv, 20.0)
         let d = mlBrushedGrainAA(uv, 64.0, 8.0)
-        let e = mlLineAA(uv.x - 0.5, 0.01) + mlLinesAA(uv.y * 8.0, 0.05)
+        let e = mlLineAA(uv.x - 0.5, 0.01) + mlLinesAA(uv.y * 8.0, 0.05) + mlGroovesAA(uv.x * 8.0, 0.01, 0.03)
         return vec3f(a, b, c) * d + vec3f(e, e, e)
     }
 }`

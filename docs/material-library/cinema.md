@@ -48,8 +48,10 @@ screen edge is at distance 1.
 | `mlFilteredWave` | `(phase: float, width: float) -> float` | `sin(phase)` faded out as `width` (phase change per pixel) grows |
 | `mlFilteredPulse` | `(x: float, halfWidth: float, width: float) -> float` | Share of a pixel `width` wide covered by one line centred at `x = 0` |
 | `mlFilteredLines` | `(x: float, halfWidth: float, width: float) -> float` | Share of a pixel covered by lines on every whole number of `x`; settles at `2 * halfWidth` far away |
+| `mlFilteredGrooves` | `(x: float, inner: float, outer: float, width: float) -> float` | Signed side of grooves on every whole number of `x`: +1 and -1 on the two walls, 0 once a pixel holds a whole groove |
 | `mlLineAA` | `(x: float, halfWidth: float) -> float` | `mlFilteredPulse` with the pixel width from `fwidth(x)` |
 | `mlLinesAA` | `(x: float, halfWidth: float) -> float` | `mlFilteredLines` with the pixel width from `fwidth(x)` |
+| `mlGroovesAA` | `(x: float, inner: float, outer: float) -> float` | `mlFilteredGrooves` with the pixel width from `fwidth(x)` |
 | `mlVelvetNap` | `(uv: vec2, scale: float) -> vec2` | Smooth slope offset in about [-1, 1] per axis for a pile-like normal tilt |
 | `mlStudioIBL` | `(dir: vec3, keyDir: vec3, rimDir: vec3) -> vec3` | Radiance of a fixed studio environment along `dir` |
 | `mlSplitTone` | `(color: vec3, shadowTint: vec3, highlightTint: vec3) -> vec3` | Multiplies dark areas by `1 + shadowTint` and bright areas by `1 + highlightTint` |

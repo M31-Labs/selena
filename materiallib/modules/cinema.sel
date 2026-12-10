@@ -202,6 +202,21 @@ fn mlFilteredLines(x: float, halfWidth: float, width: float) -> float {
     return clamp((coverB - coverA) / w, 0.0, 1.0)
 }
 
+// mlFilteredGrooves returns the box-filtered side of a row of grooves, in
+// [-1, 1]: one groove on every whole number of x, with a wall from inner to
+// outer (both at most 0.5) either side of its middle. It is +1 on the wall
+// past the middle, -1 on the wall before it and 0 elsewhere, averaged over a
+// pixel width wide. Scale it into a normal's tilt across the groove. A groove
+// thinner than a pixel averages to 0, so its two walls do not flicker as
+// bright and dark dashes.
+fn mlFilteredGrooves(x: float, inner: float, outer: float, width: float) -> float {
+    let a = clamp(inner, 0.0, 0.5)
+    let b = clamp(outer, a, 0.5)
+    let mid = 0.5 * (a + b)
+    let half = 0.5 * (b - a)
+    return mlFilteredLines(x - mid, half, width) - mlFilteredLines(x + mid, half, width)
+}
+
 // mlLineAA is mlFilteredPulse with the pixel width taken from screen-space
 // derivatives (fwidth), so call it from a fragment surface only. x must be
 // continuous across the surface: pass a coordinate, not fract of one.
@@ -214,6 +229,12 @@ fn mlLineAA(x: float, halfWidth: float) -> float {
 // that the lines are one unit apart, and pass it without fract.
 fn mlLinesAA(x: float, halfWidth: float) -> float {
     return mlFilteredLines(x, halfWidth, fwidth(x))
+}
+
+// mlGroovesAA is mlFilteredGrooves with the pixel width taken from
+// screen-space derivatives (fwidth), so call it from a fragment surface only.
+fn mlGroovesAA(x: float, inner: float, outer: float) -> float {
+    return mlFilteredGrooves(x, inner, outer, fwidth(x))
 }
 
 // mlWeaveAA returns a plain-weave thread height in [0, 1], repeated freq
