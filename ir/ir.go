@@ -52,8 +52,8 @@ type SurfaceField struct {
 	Type Type
 }
 
-// SurfaceFields is the Surface record a KindSurface hook returns, in ABI
-// order (bindings.SurfaceABI). Colors are linear RGB; normal is a unit
+// SurfaceFields is the baseline Surface record a KindSurface hook returns, in
+// ABI order (bindings.SurfaceABI). Colors are linear RGB; normal is a unit
 // world-space vector; the scalars are 0..1.
 var SurfaceFields = []SurfaceField{
 	{"baseColor", Vec3},
@@ -67,6 +67,36 @@ var SurfaceFields = []SurfaceField{
 	{"clearcoatRoughness", Float},
 	{"sheen", Float},
 	{"transmission", Float},
+}
+
+// SurfaceV2ExtraFields are the Wave B physical PBR lobe fields appended after
+// SurfaceFields in ABI order when a surface material uses selena.surface.v2.
+var SurfaceV2ExtraFields = []SurfaceField{
+	{"sheenColor", Vec3},
+	{"sheenRoughness", Float},
+	{"iridescence", Float},
+	{"iridescenceIOR", Float},
+	{"iridescenceThickness", Float},
+	{"anisotropy", Float},
+	{"anisotropyRotation", Float},
+	{"dispersion", Float},
+}
+
+// SurfaceV2Fields returns the complete 19-field Surface record in ABI order.
+func SurfaceV2Fields() []SurfaceField {
+	out := make([]SurfaceField, 0, len(SurfaceFields)+len(SurfaceV2ExtraFields))
+	out = append(out, SurfaceFields...)
+	out = append(out, SurfaceV2ExtraFields...)
+	return out
+}
+
+// ActiveSurfaceFields returns the Surface record fields emitted for m: the 11
+// baseline fields for v1 (SurfaceABIVersion < 2) or all 19 fields for v2.
+func (m Module) ActiveSurfaceFields() []SurfaceField {
+	if m.SurfaceABIVersion >= 2 {
+		return SurfaceV2Fields()
+	}
+	return SurfaceFields
 }
 
 // SurfaceTextureName is the identifier a KindSurface hook uses for its i-th
@@ -130,8 +160,10 @@ type Module struct {
 	// Metal [[instance_id]]. GLSL ES 1.00 has none and rejects it.
 	UsesInstanceIndex bool
 	// SurfaceOutputs names, for a KindSurface module, the fragment local that
-	// holds each SurfaceFields entry, in the same order. Empty otherwise.
+	// holds each ActiveSurfaceFields() entry, in the same order. Empty otherwise.
 	SurfaceOutputs []string
+	// SurfaceABIVersion is 0/1 for selena.surface.v1 and 2 for selena.surface.v2.
+	SurfaceABIVersion int
 }
 
 // FragmentOutput declares a typed fragment result field. Depth selects the

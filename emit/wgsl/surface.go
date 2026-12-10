@@ -18,9 +18,19 @@ const (
 // SurfaceRecords declares the SelenaSurfaceGeo and SelenaSurface records of
 // the surface hook ABI (bindings.SurfaceABI).
 func SurfaceRecords() string {
+	return surfaceRecordsFor(ir.SurfaceFields)
+}
+
+// SurfaceV2Records declares SelenaSurfaceGeo and the 19-field SelenaSurface
+// record of selena.surface.v2.
+func SurfaceV2Records() string {
+	return surfaceRecordsFor(ir.SurfaceV2Fields())
+}
+
+func surfaceRecordsFor(fields []ir.SurfaceField) string {
 	var b strings.Builder
 	writeRecord(&b, "SelenaSurfaceGeo", ir.SurfaceGeoFields)
-	writeRecord(&b, "SelenaSurface", ir.SurfaceFields)
+	writeRecord(&b, "SelenaSurface", fields)
 	return b.String()
 }
 
@@ -38,7 +48,7 @@ func writeRecord(b *strings.Builder, name string, fields []ir.SurfaceField) {
 // them to its own bindings.
 func emitSurface(m ir.Module) (string, error) {
 	var b strings.Builder
-	b.WriteString(SurfaceRecords())
+	b.WriteString(surfaceRecordsFor(m.ActiveSurfaceFields()))
 	if len(m.Uniforms) > 0 || len(m.ArrayUniforms) > 0 {
 		b.WriteString("struct SelenaSurfaceParams {\n")
 		for _, u := range m.Uniforms {
