@@ -119,6 +119,7 @@ material Cloth {
   13.5% (0.15 × 0.90) toward `luminance * tint` there. The weight rises to 64%
   (0.71 × 0.90) at distance 1.15 and beyond. The weight is linear in `amount`.
 - `mlStudioIBL` is a fixed analytic environment, not a sampled cube map.
+
 ## Cloth example
 
 `examples/material-library/cinema-cloth.sel` builds a silk surface with `mlTwillAA`.
@@ -135,6 +136,8 @@ It applies exposure and a slight warm balance in linear space.
 It then applies subtle `mlSplitTone` and `mlVignette` and `mlPeripheryGrade`.
 It returns the graded RGB with the sampled alpha.
 It adds no tone map so the host remains the single display transform.
+`mlEdgeTint` is the separate edge-blend helper in the table above; this
+post example uses `mlPeripheryGrade`, not `mlEdgeTint`.
 
 ## Run
 
@@ -143,5 +146,3 @@ go run ./cmd/selena check -modules cinema examples/material-library/cinema-grade
 go run ./cmd/selena shaders -modules cinema --validate examples/material-library/cinema-cloth.sel
 go run ./cmd/selena shaders -modules cinema --validate examples/material-library/cinema-grade.sel
 ```
-
-Mac native verification is separate from these checks.

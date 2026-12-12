@@ -47,7 +47,11 @@ const Surface Module = "surface"
 // Cinema provides filmic look-development helpers: Blender 4.x AgX tone
 // mapping, IGN 1-LSB dithering, soft bloom threshold and warm halation,
 // Vogel-disk shadow taps, Beer-Lambert optical absorption, anti-aliased
-// couture fabrics and brushed alloy grain, and parabolic studio softbox IBL.
+// couture fabrics and brushed alloy grain, parabolic studio softbox IBL,
+// the v0.7.2 grading helpers (mlSplitTone, mlPeripheryGrade and
+// mlEdgeTint), and filtered line/cloth helpers (mlFilteredWave,
+// mlFilteredPulse, mlFilteredLines, mlFilteredGrooves, mlLineAA,
+// mlLinesAA, mlGroovesAA, mlVelvetNap and mlClothSheen).
 const Cinema Module = "cinema"
 
 // Textile provides anti-aliased bound hems, topstitching and cloth nap over

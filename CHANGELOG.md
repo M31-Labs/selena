@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## v0.8.0
+
+- Add `srgb8(r, g, b)` and `srgb8(r, g, b, a)` for compile-time conversion of
+  whole-number 0-255 sRGB swatches to linear values.
+- Add one-argument splats for `vec2`/`vec2f`, `vec3`/`vec3f` and
+  `vec4`/`vec4f`, including vector defaults such as `vec2(1.0)` and
+  `vec3f(0.25)`.
+- Add `saturate(x)` as shorthand for `clamp(x, 0.0, 1.0)` on a `float` or
+  `vec2`/`vec3`/`vec4`.
+- Keep the v1 surface layout when a shader reads v2 fields without writing a new lobe.
+- Extend editor support for surface materials, color swatches and Cinema helpers.
+- Add `-modules` linking for `emit`, `check`, `inspect`, `graph`, `shaders`
+  and `compile`, and validation via `check-wgsl`, `shaders --validate`,
+  `compile --validate-shaders` and `artifact -check`.
+- Add the opt-in `textile` material-library module (`-modules textile`) with
+  `mlBoundHemAA`, `mlTopstitchAA` and `mlClothNapAA`.
+- Add a silk surface and a post-processing example using the Cinema module.
+- Correct storage-texture errors in `wgslcheck`.
 - Fix WGSL uniform arrays of `float`, `int`, `uint` and `vec2`. The emitter
   wrote `array<f32, N>` and `array<vec2<f32>, N>` in the uniform block, which
   has a 4 or 8 byte stride. The descriptor reports 16 bytes, so a host that
