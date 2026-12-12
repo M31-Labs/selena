@@ -30,6 +30,10 @@ func GeometryFields(kind hir.Kind, vertexStage bool) map[string]ir.Type {
 	switch {
 	case vertexStage:
 		src = meshVertexGeometry
+	case kind == hir.KindSurface && vertexStage:
+		src = nil
+	case kind == hir.KindSurface:
+		src = surfaceGeometry
 	case kind == hir.KindPoints:
 		src = pointGeometry
 	case kind == hir.KindPost:
@@ -46,6 +50,24 @@ func GeometryFields(kind hir.Kind, vertexStage bool) map[string]ir.Type {
 		out[name] = spec.typ
 	}
 	return out
+}
+
+// SurfaceBuiltins returns the surface fragment builtins (pbr, with*,
+// mixSurface) with their arities, as a fresh map. Tooling (the language
+// server) uses the arities as the single source of truth for signatures so
+// docs cannot drift from the lowerer.
+func SurfaceBuiltins() map[string]int {
+	out := make(map[string]int, len(surfaceBuiltins))
+	for name, arity := range surfaceBuiltins {
+		out[name] = arity
+	}
+	return out
+}
+
+// IsSurfaceBuiltin reports whether name is a surface fragment builtin.
+func IsSurfaceBuiltin(name string) bool {
+	_, ok := surfaceBuiltins[name]
+	return ok
 }
 
 // RecordFields returns the fields of a stdlib record param type such as Sun,

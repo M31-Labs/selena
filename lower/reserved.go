@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"m31labs.dev/selena/hir"
+	"m31labs.dev/selena/ir"
 )
 
 func validateAuthorName(kind, name string, span hir.Span) error {
@@ -16,6 +17,9 @@ func validateAuthorName(kind, name string, span hir.Span) error {
 func reservedBackendName(name string) (string, bool) {
 	if reason, ok := generatedNames[name]; ok {
 		return reason, true
+	}
+	if _, ok := surfaceOutputNames[name]; ok {
+		return "generated Surface output", true
 	}
 	if reason, ok := shaderReservedNames[name]; ok {
 		return reason, true
@@ -37,6 +41,20 @@ func reservedBackendName(name string) (string, bool) {
 	}
 	return "", false
 }
+
+// surfaceOutputNames is exactly the set of trailing fragment locals the
+// surface lowering emits (selenaOut_<field> for every field in
+// ir.SurfaceV2Fields(), i.e. the v1 fields plus the v2 extras). It is not a
+// prefix reservation: selenaOut_foo, selenaOut_sheenColor1 and bare field
+// names such as sheenColor stay legal author names. Only author names are
+// checked (validateAuthorName); generated internals never pass through it.
+var surfaceOutputNames = func() map[string]bool {
+	m := make(map[string]bool, len(ir.SurfaceV2Fields()))
+	for _, f := range ir.SurfaceV2Fields() {
+		m[surfaceOutputPrefix+f.Name] = true
+	}
+	return m
+}()
 
 var generatedNames = map[string]string{
 	"selenaMRTColor":       "generated MRT surface result",
@@ -100,10 +118,16 @@ var generatedNames = map[string]string{
 	"withEmissive":        "Selena Surface builtin",
 	"withClearcoat":       "Selena Surface builtin",
 	"withSheen":           "Selena Surface builtin",
+	"withSheenColor":      "Selena Surface builtin",
+	"withSheenRoughness":  "Selena Surface builtin",
+	"withIridescence":     "Selena Surface builtin",
+	"withAnisotropy":      "Selena Surface builtin",
+	"withDispersion":      "Selena Surface builtin",
 	"withTransmission":    "Selena Surface builtin",
 }
 
 var shaderReservedNames = map[string]string{
+	"active":      "WGSL reserved word",
 	"alias":       "WGSL keyword",
 	"array":       "WGSL keyword",
 	"attribute":   "GLSL keyword",
@@ -115,7 +139,10 @@ var shaderReservedNames = map[string]string{
 	"default":     "shader control-flow keyword",
 	"device":      "Metal address-space keyword",
 	"discard":     "shader control-flow keyword",
+	"do":          "WGSL reserved word",
 	"else":        "shader control-flow keyword",
+	"enum":        "WGSL reserved word",
+	"export":      "WGSL reserved word",
 	"f32":         "WGSL scalar type",
 	"false":       "shader literal",
 	"float":       "shader scalar type",
@@ -128,35 +155,55 @@ var shaderReservedNames = map[string]string{
 	"highp":       "GLSL precision keyword",
 	"i32":         "WGSL scalar type",
 	"if":          "shader control-flow keyword",
+	"import":      "WGSL reserved word",
+	"inline":      "WGSL reserved word",
 	"inout":       "shader parameter keyword",
 	"int":         "shader scalar type",
 	"kernel":      "Metal stage keyword",
 	"let":         "WGSL binding keyword",
 	"loop":        "WGSL control-flow keyword",
 	"lowp":        "GLSL precision keyword",
+	"macro":       "WGSL reserved word",
+	"match":       "WGSL reserved word",
 	"mat3":        "shader matrix type",
 	"mat3x3":      "WGSL matrix type",
 	"mat4":        "shader matrix type",
 	"mat4x4":      "WGSL matrix type",
 	"mediump":     "GLSL precision keyword",
 	"metal":       "Metal namespace",
+	"module":      "WGSL reserved word",
+	"mutable":     "WGSL reserved word",
 	"namespace":   "Metal keyword",
+	"null":        "WGSL reserved word",
 	"override":    "WGSL keyword",
+	"package":     "WGSL reserved word",
 	"precision":   "GLSL keyword",
+	"readonly":    "WGSL reserved word",
 	"return":      "shader control-flow keyword",
 	"sampler":     "shader sampler type",
 	"sampler2D":   "GLSL sampler type",
+	"self":        "WGSL reserved word",
+	"shared":      "WGSL reserved word",
+	"sizeof":      "WGSL reserved word",
+	"static":      "WGSL reserved word",
 	"struct":      "shader declaration keyword",
 	"switch":      "shader control-flow keyword",
+	"target":      "WGSL reserved word",
 	"texture":     "GLES builtin function",
 	"texture2D":   "GLSL builtin function",
 	"texture_2d":  "WGSL texture type",
 	"thread":      "Metal address-space keyword",
 	"threadgroup": "Metal address-space keyword",
+	"trait":       "WGSL reserved word",
 	"true":        "shader literal",
+	"try":         "WGSL reserved word",
 	"type":        "WGSL keyword",
+	"typedef":     "WGSL reserved word",
+	"typeof":      "WGSL reserved word",
 	"u32":         "WGSL scalar type",
 	"uniform":     "GLSL keyword",
+	"union":       "WGSL reserved word",
+	"unsafe":      "WGSL reserved word",
 	"using":       "Metal keyword",
 	"var":         "WGSL binding keyword",
 	"varying":     "GLSL keyword",
@@ -164,6 +211,11 @@ var shaderReservedNames = map[string]string{
 	"vec3":        "shader vector type",
 	"vec4":        "shader vector type",
 	"vertex":      "Metal/WGSL stage keyword",
+	"virtual":     "WGSL reserved word",
 	"void":        "shader return type",
+	"volatile":    "WGSL reserved word",
+	"wgsl":        "WGSL reserved word",
 	"while":       "shader control-flow keyword",
+	"writeonly":   "WGSL reserved word",
+	"yield":       "WGSL reserved word",
 }

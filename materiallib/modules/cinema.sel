@@ -1,0 +1,264 @@
+// Cinema look-development helpers: Blender 4.x AgX filmic tone mapping,
+// Interleaved Gradient Noise (IGN) 1-LSB dithering, soft-threshold HDR bloom
+// and Kodak-style warm halation, rotated Vogel-disk taps, Beer-Lambert optical
+// absorption, screen-space anti-aliased couture fabrics and brushed alloy grain,
+// and studio softbox image-based lighting.
+//
+// All color inputs and outputs are linear RGB unless explicitly noted
+// (mlLinearToSRGB converts linear RGB to display sRGB).
+
+// --- Color, AgX tone mapping and dithering ---
+
+// mlLuminance returns Rec.709 linear luminance.
+fn mlLuminance(c: vec3) -> float {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722))
+}
+
+fn mlAgXInset(c: vec3) -> vec3 {
+    let r = dot(vec3f(0.842479062253094, 0.0784335999999992, 0.0792237451477643), c)
+    let g = dot(vec3f(0.0423282422610123, 0.878468636469772, 0.0791661274605434), c)
+    let b = dot(vec3f(0.0423756549057051, 0.0784336, 0.879142973793104), c)
+    return vec3f(r, g, b)
+}
+
+fn mlAgXOutset(c: vec3) -> vec3 {
+    let r = dot(vec3f(1.19687900512017, -0.0980208811401368, -0.0990297440797205), c)
+    let g = dot(vec3f(-0.0528968517574562, 1.15190312990417, -0.0989611768448433), c)
+    let b = dot(vec3f(-0.0529716355144438, -0.0980434501171241, 1.15107367264116), c)
+    return vec3f(r, g, b)
+}
+
+fn mlAgXContrast(x: vec3) -> vec3 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - vec3f(0.00232, 0.00232, 0.00232)
+}
+
+fn mlAgXCore(color: vec3) -> vec3 {
+    let inset = max(mlAgXInset(max(color, vec3f(0.0))), vec3f(0.0000000001, 0.0000000001, 0.0000000001))
+    let encoded = saturate((log2(inset) + vec3f(12.47393, 12.47393, 12.47393)) / 16.5)
+    return saturate(mlAgXContrast(encoded))
+}
+
+// mlToneMapAgX applies Blender 4.x AgX default filmic tone mapping and returns
+// linear display-referred RGB in [0, 1]. Saturated highlights gracefully
+// desaturate toward white instead of skewing hue.
+fn mlToneMapAgX(color: vec3) -> vec3 {
+    let out = saturate(mlAgXOutset(mlAgXCore(color)))
+    return pow(out, vec3f(2.2, 2.2, 2.2))
+}
+
+// mlToneMapAgXPunchy applies Blender 4.x AgX with the Punchy cinema look
+// (power 1.35 contrast, 1.4x chroma boost in AgX space) and returns linear
+// display-referred RGB in [0, 1].
+fn mlToneMapAgXPunchy(color: vec3) -> vec3 {
+    let base = mlAgXCore(color)
+    let contrasted = pow(max(base, vec3f(0.0)), vec3f(1.35, 1.35, 1.35))
+    let luma = mlLuminance(contrasted)
+    let punchy = vec3f(luma, luma, luma) + (contrasted - vec3f(luma, luma, luma)) * 1.4
+    let out = saturate(mlAgXOutset(punchy))
+    return pow(out, vec3f(2.2, 2.2, 2.2))
+}
+
+// mlLinearToSRGB encodes linear display RGB in [0, 1] with the exact piecewise
+// IEC 61966-2-1 sRGB transfer curve.
+fn mlLinearToSRGBChannel(c: float) -> float {
+    let x = saturate(c)
+    return x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 0.4166666667) - 0.055
+}
+
+fn mlLinearToSRGB(c: vec3) -> vec3 {
+    return vec3f(mlLinearToSRGBChannel(c.x), mlLinearToSRGBChannel(c.y), mlLinearToSRGBChannel(c.z))
+}
+
+// mlIGN returns Jorge Jimenez's Interleaved Gradient Noise in [0, 1) for a
+// pixel coordinate, ideal for rotating shadow disks and breaking 8-bit banding.
+fn mlIGN(pixelCoord: vec2) -> float {
+    return fract(52.9829189 * fract(dot(pixelCoord, vec2f(0.06711056, 0.00583715))))
+}
+
+// mlDither8 adds 1-LSB triangular-like IGN dither to display sRGB in [0, 1]
+// to eliminate dark cyclorama and sky banding.
+fn mlDither8(color: vec3, pixelCoord: vec2) -> vec3 {
+    let n = (mlIGN(pixelCoord) - 0.5) / 255.0
+    return saturate(color + vec3f(n, n, n))
+}
+
+// --- Post-processing: bloom prefilter, warm halation and lens vignette ---
+
+// mlSoftThreshold extracts HDR highlights above threshold with a smooth
+// quadratic knee so bloom fades in without hard clipping steps.
+fn mlSoftThreshold(color: vec3, threshold: float, knee: float) -> vec3 {
+    let br = max(color.x, max(color.y, color.z))
+    let k = max(knee, 0.0001)
+    let rq = clamp(br - threshold + k, 0.0, 2.0 * k)
+    let soft = (rq * rq) / (4.0 * k)
+    let contrib = max(soft, br - threshold) / max(br, 0.0001)
+    return max(color, vec3f(0.0)) * max(contrib, 0.0)
+}
+
+// mlWarmHalation tints bright bloom energy with subtle Kodak Vision3 warm
+// red-orange film halation while preserving neutral highlight cores.
+fn mlWarmHalation(bloom: vec3, strength: float) -> vec3 {
+    let tint = vec3f(1.0, 0.36, 0.14)
+    let luma = mlLuminance(max(bloom, vec3f(0.0)))
+    return bloom + tint * (luma * saturate(strength))
+}
+
+// mlVignette returns a smooth radial lens transmission factor in (0, 1] for
+// screen uv in [0, 1]^2.
+fn mlVignette(uv: vec2, strength: float, softness: float) -> float {
+    let p = uv * 2.0 - vec2f(1.0, 1.0)
+    let d = length(p)
+    let edge = max(softness, 0.05)
+    let falloff = smoothstep(1.35, 1.35 - edge, d)
+    return mix(1.0 - saturate(strength), 1.0, falloff)
+}
+
+// --- Shadows and physical optics ---
+
+// mlVogelDisk returns sample index (0..count-1) on a golden-angle spiral unit
+// disk rotated by angleOffset radians, for low-discrepancy soft shadow PCF.
+fn mlVogelDisk(index: float, count: float, angleOffset: float) -> vec2 {
+    let r = sqrt((index + 0.5) / max(count, 1.0))
+    let theta = index * 2.399963229728653 + angleOffset
+    return vec2f(cos(theta), sin(theta)) * r
+}
+
+// mlBeerLambert returns physical exponential transmittance exp(-absorption * d)
+// for optical gels, glass, gemstones and deep water.
+fn mlBeerLambert(absorption: vec3, distance: float) -> vec3 {
+    let d = max(distance, 0.0)
+    return exp(-max(absorption, vec3f(0.0)) * d)
+}
+
+// mlFresnelDielectric returns Schlick reflectance for a dielectric of index
+// ior (1.0 air, 1.33 water, 1.50 glass/resin) at cosine angle cosTheta.
+fn mlFresnelDielectric(cosTheta: float, ior: float) -> float {
+    let n = max(ior, 1.0)
+    let r0 = (n - 1.0) / (n + 1.0)
+    let f0 = r0 * r0
+    let c = 1.0 - saturate(cosTheta)
+    let c2 = c * c
+    return f0 + (1.0 - f0) * (c2 * c2 * c)
+}
+
+// --- Screen-space anti-aliased couture fabrics and brushed alloy ---
+
+fn mlFilteredWave(phase: float, width: float) -> float {
+    return sin(phase) * exp(-0.5 * width * width)
+}
+
+// mlWeaveAA returns a moire-free plain-weave thread height in [0, 1] tiled
+// freq times per UV unit. Uses screen-space derivatives (surface() only).
+fn mlWeaveAA(uv: vec2, freq: float) -> float {
+    let p = uv * max(freq, 0.0) * 6.28318530718
+    let fw = fwidth(p)
+    let warp = mlFilteredWave(p.x, fw.x)
+    let weft = mlFilteredWave(p.y, fw.y)
+    let overUnder = mlFilteredWave(p.x * 0.5 + p.y * 0.5, length(fw) * 0.5)
+    return saturate(0.5 + 0.28 * (warp + weft) * 0.5 + 0.22 * overUnder)
+}
+
+// mlTwillAA returns a moire-free diagonal silk twill ridge height in [0, 1].
+fn mlTwillAA(uv: vec2, freq: float) -> float {
+    let f = max(freq, 0.0) * 6.28318530718
+    let diag = (uv.x * 2.0 + uv.y) * f
+    let crossThread = uv.y * f * 1.5
+    let ridge = mlFilteredWave(diag, fwidth(diag))
+    let micro = mlFilteredWave(crossThread, fwidth(crossThread))
+    return saturate(0.5 + 0.38 * ridge + 0.12 * micro)
+}
+
+// mlHerringboneAA returns a moire-free Savile Row chevron wool pattern in [0, 1].
+fn mlHerringboneAA(uv: vec2, freq: float) -> float {
+    let f = max(freq, 0.0)
+    let col = floor(uv.x * f)
+    let dir = mod(col, 2.0) < 1.0 ? 1.0 : -1.0
+    let p = (uv.x * f * 2.0 * dir + uv.y * f * 4.0) * 6.28318530718
+    let rib = mlFilteredWave(p, min(fwidth(p), 4.0))
+    return saturate(0.5 + 0.42 * rib)
+}
+
+// mlBrushedGrainAA returns directional brushed-metal micro-groove modulation
+// in [0, 1] stretched along U by stretch (> 1 yields long fine streaks).
+fn mlBrushedGrainAA(uv: vec2, freq: float, stretch: float) -> float {
+    let f = max(freq, 0.0) * 6.28318530718
+    let s = max(stretch, 1.0)
+    let a = uv.y * f + sin(uv.x * f / s) * 0.85
+    let b = uv.y * f * 2.37 + cos(uv.x * f * 0.5 / s + 1.7) * 0.55
+    let w1 = mlFilteredWave(a, fwidth(a))
+    let w2 = mlFilteredWave(b, fwidth(b))
+    return saturate(0.5 + 0.30 * w1 + 0.18 * w2)
+}
+
+// mlVelvetNap returns a smooth 2D tangent-space pile slope perturbation for
+// plush brushed velvet without repeating checkerboard artifacts.
+fn mlVelvetNap(uv: vec2, scale: float) -> vec2 {
+    let p = uv * max(scale, 0.0)
+    let nx = sin(p.x * 2.7 + cos(p.y * 2.1)) * 0.6 + cos(p.x * 5.9 - p.y * 4.3) * 0.4
+    let ny = cos(p.y * 2.9 + sin(p.x * 2.3)) * 0.6 + sin(p.y * 5.3 + p.x * 4.7) * 0.4
+    return vec2f(nx, ny)
+}
+
+// --- Studio look-dev image-based lighting ---
+
+// mlStudioIBL evaluates a clean parabolic studio softbox + cyclorama bounce
+// environment along unit direction dir, keyed by unit light directions keyDir
+// and rimDir. Useful in custom mesh shaders and reflective studio showcases.
+fn mlStudioIBL(dir: vec3, keyDir: vec3, rimDir: vec3) -> vec3 {
+    let d = normalize(dir)
+    let k = normalize(keyDir)
+    let r = normalize(rimDir)
+    let up = saturate(d.y * 0.5 + 0.5)
+    let floorColor = vec3f(0.032, 0.036, 0.046)
+    let horizonColor = vec3f(0.09, 0.105, 0.135)
+    let domeColor = vec3f(0.18, 0.21, 0.26)
+    let base = d.y >= 0.0 ? mix(horizonColor, domeColor, pow(saturate(d.y), 0.65)) : mix(horizonColor * 0.65, floorColor, pow(saturate(-d.y), 0.5))
+    let softbox = smoothstep(0.72, 0.96, dot(d, k)) * vec3f(2.4, 2.24, 2.02)
+    let overhead = smoothstep(0.78, 0.97, d.y) * vec3f(0.95, 0.98, 1.06)
+    let rimStrip = smoothstep(0.76, 0.96, dot(d, r)) * vec3f(0.72, 0.92, 1.35)
+    return base + softbox + overhead + rimStrip * (0.45 + 0.55 * up)
+}
+
+// --- Post-grade optical lenses and cloth sheen ---
+
+// mlSplitTone applies a luminance-weighted shadow/highlight tint without double
+// tone mapping, keeping midtones neutral when shadowTint and highlightTint are offsets.
+fn mlSplitTone(color: vec3, shadowTint: vec3, highlightTint: vec3) -> vec3 {
+    let luma = mlLuminance(max(color, vec3f(0.0)))
+    let shadow = 1.0 - smoothstep(0.05, 0.42, luma)
+    let hot = smoothstep(0.54, 0.94, luma)
+    let grade = vec3f(1.0) + shadowTint * shadow + highlightTint * hot
+    return max(color, vec3f(0.0)) * grade
+}
+
+// mlFocusRingGrade shifts and desaturates the periphery during optical focus while
+// keeping the central sightline crisp for target legibility.
+fn mlFocusRingGrade(color: vec3, uv: vec2, amount: float, peripheryTint: vec3) -> vec3 {
+    let bt = saturate(amount)
+    let luma = mlLuminance(max(color, vec3f(0.0)))
+    let centered = (uv - vec2f(0.5, 0.5)) * 2.0
+    let radial = clamp(length(centered), 0.0, 1.4)
+    let ring = smoothstep(0.26, 1.15, radial)
+    let tint = vec3f(luma, luma, luma) * peripheryTint
+    let desat = mix(color, tint, bt * (0.15 + 0.56 * ring))
+    return mix(color, desat, bt * 0.90)
+}
+
+// mlDamageRim blends a peripheral optical alert rim over the outer screen corners
+// while keeping the center >= 78% unobstructed.
+fn mlDamageRim(color: vec3, uv: vec2, strength: float, rimColor: vec3) -> vec3 {
+    let centered = (uv - vec2f(0.5, 0.5)) * 2.0
+    let radial = clamp(length(centered), 0.0, 1.4)
+    let mask = saturate(strength) * smoothstep(0.54, 1.24, radial) * 0.36
+    return mix(color, rimColor, mask)
+}
+
+// mlClothSheen modulates fabric albedo and grazing velvet sheen by Elio creaseAO.
+fn mlClothSheen(baseColor: vec3, sheenColor: vec3, nDotV: float, creaseAO: float) -> vec3 {
+    let rim = 1.0 - saturate(nDotV)
+    let grazing = rim * rim * rim
+    let ao = clamp(creaseAO, 0.2, 1.0)
+    return max(baseColor, vec3f(0.0)) * ao + sheenColor * (grazing * ao)
+}

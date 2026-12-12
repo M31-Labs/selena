@@ -31,11 +31,20 @@ const (
 	SurfaceKindSurface SurfaceKind = "surface"
 )
 
-// SurfaceABI versions the surface hook contract: the SelenaSurfaceGeo and
-// SelenaSurface records, the selenaSurface entry function, and the texture
-// and uniform naming below. A change to a record field, its type or its order
-// bumps it.
+// SurfaceABI versions the baseline surface hook contract (11 PBR fields): the
+// SelenaSurfaceGeo and SelenaSurface records, the selenaSurface entry function,
+// and the texture and uniform naming below.
 const SurfaceABI = "selena.surface.v1"
+
+// SurfaceABIv2 versions the extended surface hook contract (19 PBR fields),
+// adding the Wave B physical lobes (sheenColor, sheenRoughness, iridescence,
+// iridescenceIOR, iridescenceThickness, anisotropy, anisotropyRotation,
+// dispersion). Selena selects v1 automatically when a material uses only the
+// baseline fields and promotes to v2 when any Wave B lobe is authored.
+const SurfaceABIv2 = "selena.surface.v2"
+
+// SurfaceV2Version is the SurfaceHook.Version value stamped for SurfaceABIv2.
+const SurfaceV2Version = 2
 
 // SurfaceMaxTextures is the number of 2D textures a surface hook may sample.
 // Hosts bind them in their standard material texture slots.
@@ -47,8 +56,13 @@ const SurfaceMaxTextures = 6
 // its textures, which the host binds.
 type SurfaceHook struct {
 	ABI string `json:"abi"`
+	// Version is omitted for v1 and set to 2 for selena.surface.v2.
+	Version int `json:"version,omitempty"`
 	// Function is the hook entry name, "selenaSurface".
 	Function string `json:"function"`
+	// Outputs lists the active Wave B lobe fields for selena.surface.v2 hooks.
+	// Omitted for v1 hooks so v1 descriptors remain byte-identical.
+	Outputs []string `json:"outputs,omitempty"`
 	// TextureNames is the identifier the hook uses for each texture, in
 	// Layout.Textures order: selenaSurfaceTex0, selenaSurfaceTex1, ... WGSL
 	// samples texture i with the sampler named TextureNames[i] + "Sampler".

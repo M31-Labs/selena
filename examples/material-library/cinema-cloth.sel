@@ -1,0 +1,45 @@
+// Compile with -modules cinema (materiallib.Cinema). Deep emerald silk twill,
+// gold highlight thread on ridge crests, grazing sheen lit by studio bounce.
+// Colors are authored as designer sRGB swatches with srgb8() and converted
+// to linear RGB at compile time; see docs/language-guide.md ("Linear rgb()
+// versus designer swatches with srgb8()"). The 8-bit channels below are the
+// sRGB encodings of the material's original linear swatches. Call
+// mlTwillAA directly in surface() under uniform control flow: it uses
+// fwidth, so do not call it in a divergent branch/loop.
+material CinemaCloth {
+    // Designer palette (sRGB 8-bit picker values, converted by srgb8):
+    // deep emerald warp, burgundy weft, warm gold thread, cool cyan sheen.
+    param warpColor : color = srgb8(29, 112, 85)
+    param weftColor : color = srgb8(105, 35, 60)
+    param threadColor : color = srgb8(207, 157, 80)
+    param sheenColor : color = srgb8(80, 149, 153)
+    param freq : float = 90.0
+    param sheenStrength : float = 0.55
+    surface(geo) -> color {
+        let clothUV = geo.uv * vec2f(1.6, 1.0)
+        let twill = mlTwillAA(clothUV, freq)
+        let twillX = mlTwillAA(clothUV + vec2f(0.004, 0.0), freq)
+        let twillY = mlTwillAA(clothUV + vec2f(0.0, 0.004), freq)
+        // Emerald warp over burgundy weft shadow.
+        let silk = mix(weftColor, warpColor, twill)
+        // Warm gold thread only on twill ridge crests.
+        let threadMask = smoothstep(0.68, 0.96, twill)
+        let albedo = mix(silk, threadColor, threadMask * 0.7)
+        // Synthesized preview normal tilted by the twill height gradient.
+        let tilt = vec2f((twillX - twill) * 6.0, (twillY - twill) * 6.0)
+        let n = normalize(vec3f(tilt.x, tilt.y, 1.0))
+        let v = vec3f(0.0, 0.0, 1.0)
+        let l = normalize(vec3f(-0.45, 0.65, 0.75))
+        let nl = max(dot(n, l), 0.0)
+        let nv = max(dot(n, v), 0.0)
+        // Studio softbox environment reflected about the perturbed normal.
+        let r = n * (2.0 * nv) - v
+        let env = mlStudioIBL(r, l, normalize(vec3f(0.7, 0.25, -0.6)))
+        let diffuse = albedo * (nl * 1.15 + 0.22) / 3.14159265359
+        let bounce = albedo * env * 0.55
+        // Grazing sheen in a cool cyan complementary to the emerald/gold.
+        let sheenCol = sheenColor * sheenStrength * (0.5 + nl)
+        let lit = mlClothSheen(diffuse + bounce, sheenCol, nv, 0.55 + 0.45 * twill)
+        return lit
+    }
+}

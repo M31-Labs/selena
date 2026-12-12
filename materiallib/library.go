@@ -44,6 +44,16 @@ const Lighting Module = "lighting"
 // (docs/material-library/surface.md).
 const Surface Module = "surface"
 
+// Cinema provides filmic look-development helpers: Blender 4.x AgX tone
+// mapping, IGN 1-LSB dithering, soft bloom threshold and warm halation,
+// Vogel-disk shadow taps, Beer-Lambert optical absorption, anti-aliased
+// couture fabrics and brushed alloy grain, and parabolic studio softbox IBL.
+const Cinema Module = "cinema"
+
+// Textile provides anti-aliased bound hems, topstitching and cloth nap over
+// UV space (all lengths in UV units; see modules/textile.sel).
+const Textile Module = "textile"
+
 //go:embed modules/*.sel
 var sources embed.FS
 var cache sync.Map

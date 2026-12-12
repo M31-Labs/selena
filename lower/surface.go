@@ -46,35 +46,75 @@ var surfaceGeometry = func() map[string]geometrySpec {
 
 // surfaceBuiltins are the calls that produce a Surface value.
 var surfaceBuiltins = map[string]int{
-	"pbr":              3, // pbr(baseColor, roughness, metallic)
-	"mixSurface":       3, // mixSurface(a, b, t)
-	"withBaseColor":    2,
-	"withAlpha":        2,
-	"withNormal":       2,
-	"withRoughness":    2,
-	"withMetallic":     2,
-	"withOcclusion":    2,
-	"withEmissive":     2,
-	"withClearcoat":    3, // withClearcoat(s, amount, roughness)
-	"withSheen":        2,
-	"withTransmission": 2,
+	"pbr":                3, // pbr(baseColor, roughness, metallic)
+	"mixSurface":         3, // mixSurface(a, b, t)
+	"withBaseColor":      2,
+	"withAlpha":          2,
+	"withNormal":         2,
+	"withRoughness":      2,
+	"withMetallic":       2,
+	"withOcclusion":      2,
+	"withEmissive":       2,
+	"withClearcoat":      3, // withClearcoat(s, amount, roughness)
+	"withSheen":          2,
+	"withSheenColor":     2, // withSheenColor(s, color)            [v2]
+	"withSheenRoughness": 2, // withSheenRoughness(s, roughness)    [v2]
+	"withIridescence":    4, // withIridescence(s, amount, ior, nm) [v2]
+	"withAnisotropy":     3, // withAnisotropy(s, strength, rot)    [v2]
+	"withDispersion":     2, // withDispersion(s, amount)           [v2]
+	"withTransmission":   2,
 }
 
 // surfaceWithField maps a single-value with* builtin to the field it sets.
 var surfaceWithField = map[string]string{
-	"withBaseColor":    "baseColor",
-	"withAlpha":        "alpha",
-	"withNormal":       "normal",
-	"withRoughness":    "roughness",
-	"withMetallic":     "metallic",
-	"withOcclusion":    "occlusion",
-	"withEmissive":     "emissive",
-	"withSheen":        "sheen",
-	"withTransmission": "transmission",
+	"withBaseColor":      "baseColor",
+	"withAlpha":          "alpha",
+	"withNormal":         "normal",
+	"withRoughness":      "roughness",
+	"withMetallic":       "metallic",
+	"withOcclusion":      "occlusion",
+	"withEmissive":       "emissive",
+	"withSheen":          "sheen",
+	"withSheenColor":     "sheenColor",
+	"withSheenRoughness": "sheenRoughness",
+	"withDispersion":     "dispersion",
+	"withTransmission":   "transmission",
 }
 
-func surfaceFieldIndex(name string) (int, bool) {
-	for i, f := range ir.SurfaceFields {
+// surfaceV2Builtins lists the calls that promote a surface hook from
+// selena.surface.v1 (11 fields) to selena.surface.v2 (19 fields).
+var surfaceV2Builtins = map[string]bool{
+	"withSheenColor":     true,
+	"withSheenRoughness": true,
+	"withIridescence":    true,
+	"withAnisotropy":     true,
+	"withDispersion":     true,
+}
+
+// surfaceV2LobeOrder defines the canonical ordering of Wave B lobe names in
+// bindings.SurfaceHook.Outputs for selena.surface.v2.
+var surfaceV2LobeOrder = []string{
+	"clearcoatRoughness",
+	"sheenColor",
+	"sheenRoughness",
+	"iridescence",
+	"iridescenceIOR",
+	"iridescenceThickness",
+	"anisotropy",
+	"anisotropyRotation",
+	"dispersion",
+}
+
+var surfaceV2FieldSet = func() map[string]bool {
+	m := make(map[string]bool, len(ir.SurfaceV2ExtraFields))
+	for _, f := range ir.SurfaceV2ExtraFields {
+		m[f.Name] = true
+	}
+	return m
+}()
+
+func surfaceFieldIndexIn(fields []ir.SurfaceField, name string) (int, bool) {
+	for i, f := range fields {
 		if f.Name == name {
 			return i, true
 		}
@@ -82,9 +122,9 @@ func surfaceFieldIndex(name string) (int, bool) {
 	return 0, false
 }
 
-func surfaceFieldNames() string {
+func surfaceFieldNamesIn(fields []ir.SurfaceField) string {
 	s := ""
-	for i, f := range ir.SurfaceFields {
+	for i, f := range fields {
 		if i > 0 {
 			s += ", "
 		}
@@ -93,41 +133,155 @@ func surfaceFieldNames() string {
 	return s
 }
 
+func surfaceUsesV2(s hir.Func) bool {
+	found := false
+	var walkExpr func(hir.Expr)
+	var walkStmts func([]hir.Stmt)
+	walkExpr = func(e hir.Expr) {
+		if found || e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case hir.Call:
+			if surfaceV2Builtins[x.Func] {
+				found = true
+				return
+			}
+			for _, a := range x.Args {
+				walkExpr(a)
+			}
+		case hir.Member:
+			if surfaceV2FieldSet[x.Field] {
+				found = true
+				return
+			}
+			walkExpr(x.E)
+		case hir.Binary:
+			walkExpr(x.L)
+			walkExpr(x.R)
+		case hir.Unary:
+			walkExpr(x.E)
+		case hir.Conditional:
+			walkExpr(x.Cond)
+			walkExpr(x.Then)
+			walkExpr(x.Alt)
+		case hir.IndexExpr:
+			walkExpr(x.Arr)
+			walkExpr(x.Index)
+		}
+	}
+	walkStmts = func(ss []hir.Stmt) {
+		for _, st := range ss {
+			if found {
+				return
+			}
+			switch x := st.(type) {
+			case hir.Let:
+				walkExpr(x.Value)
+			case hir.VarDecl:
+				walkExpr(x.Value)
+			case hir.Assign:
+				walkExpr(x.Value)
+			case hir.IndexAssign:
+				walkExpr(x.Index)
+				walkExpr(x.Value)
+			case hir.If:
+				walkExpr(x.Cond)
+				walkStmts(x.Then)
+				walkStmts(x.Else)
+			case hir.For:
+				walkExpr(x.InitValue)
+				walkExpr(x.Cond)
+				walkExpr(x.PostValue)
+				walkStmts(x.Body)
+			case hir.Return:
+				walkExpr(x.Value)
+			}
+		}
+	}
+	walkStmts(s.Body)
+	walkExpr(s.Result)
+	return found
+}
+
 type surfaceLocal struct {
-	fields  []string // local name per ir.SurfaceFields entry
+	fields  []string // local name per active SurfaceFields entry
 	mutable bool
 }
 
 type surfaceDesugar struct {
-	geo     string
-	names   map[string]bool
-	scopes  []map[string]*surfaceLocal
-	pending []hir.Stmt
-	serial  int
+	geo           string
+	names         map[string]bool
+	scopes        []map[string]*surfaceLocal
+	pending       []hir.Stmt
+	serial        int
+	surfaceFields []ir.SurfaceField
+	v2            bool
+	v2Lobes       map[string]bool
 }
 
 // desugarSurface rewrites the surface body so no Surface-typed value remains
-// and returns the body plus one expression per ir.SurfaceFields entry.
-func desugarSurface(m hir.Material) ([]hir.Stmt, []hir.Expr, error) {
-	d := &surfaceDesugar{geo: m.Surface.Geo, names: materialNames(m), scopes: []map[string]*surfaceLocal{{}}}
+// and returns the body, one expression per active Surface field, whether the
+// material promoted to Surface ABI v2, and the canonical active v2 lobe list.
+func desugarSurface(m hir.Material) ([]hir.Stmt, []hir.Expr, bool, []string, error) {
+	v2 := surfaceUsesV2(m.Surface)
+	activeFields := ir.SurfaceFields
+	if v2 {
+		activeFields = ir.SurfaceV2Fields()
+	}
+	d := &surfaceDesugar{
+		geo:           m.Surface.Geo,
+		names:         materialNames(m),
+		scopes:        []map[string]*surfaceLocal{{}},
+		surfaceFields: activeFields,
+		v2:            v2,
+		v2Lobes:       map[string]bool{},
+	}
 	body, err := d.stmts(m.Surface.Body)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, nil, err
 	}
 	if m.Surface.Result == nil {
-		return nil, nil, diagnostic(CodeUnsupportedFeat, m.Surface.Span, "surface must return a Surface")
+		return nil, nil, false, nil, diagnostic(CodeUnsupportedFeat, m.Surface.Span, "surface must return a Surface")
 	}
 	if !d.isSurface(m.Surface.Result) {
-		return nil, nil, diagnostic(CodeTypeMismatch, hir.ExprSpan(m.Surface.Result),
+		return nil, nil, false, nil, diagnostic(CodeTypeMismatch, hir.ExprSpan(m.Surface.Result),
 			"surface(geo) -> Surface must return a Surface value, for example pbr(baseColor, roughness, metallic)")
 	}
 	outs, err := d.fields(m.Surface.Result)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, nil, err
 	}
 	body = append(body, d.pending...)
 	d.pending = nil
-	return body, outs, nil
+	var lobes []string
+	if v2 {
+		for _, name := range surfaceV2LobeOrder {
+			if d.v2Lobes[name] {
+				lobes = append(lobes, name)
+			}
+		}
+		// A v2 field READ (e.g. s.sheenColor used to compute baseColor)
+		// promotes the in-desugaring record so the read resolves, but it
+		// authors no lobe. When no v2 lobe was actually written, demote
+		// to v1: emit only the v1 prefix and report isV2=false. Both GoSX
+		// renderers treat absent outputs on V2 as ALL, and [] is omitted
+		// via omitempty, so returning v2 here would mark EVERY lobe
+		// active and overwrite host defaults with the desugaring
+		// defaults. clearcoatRoughness is a v1 field, so it does not
+		// count as an authored v2 lobe.
+		authoredV2 := false
+		for _, name := range lobes {
+			if surfaceV2FieldSet[name] {
+				authoredV2 = true
+				break
+			}
+		}
+		if !authoredV2 {
+			return body, outs[:len(ir.SurfaceFields)], false, nil, nil
+		}
+	}
+	return body, outs, v2, lobes, nil
 }
 
 func (d *surfaceDesugar) lookup(name string) *surfaceLocal {
@@ -190,20 +344,28 @@ func (d *surfaceDesugar) defaults(baseColor, roughness, metallic hir.Expr, span 
 	zero3 := hir.Call{Func: "vec3f", Args: []hir.Expr{hir.Lit{Value: 0}, hir.Lit{Value: 0}, hir.Lit{Value: 0}}, Span: span}
 	normal := hir.Call{Func: "normalize", Args: []hir.Expr{hir.Member{E: hir.Ref{Name: d.geo, Span: span}, Field: "worldNormal", Span: span}}, Span: span}
 	values := map[string]hir.Expr{
-		"baseColor":          baseColor,
-		"alpha":              hir.Lit{Value: 1, Span: span},
-		"normal":             normal,
-		"roughness":          roughness,
-		"metallic":           metallic,
-		"occlusion":          hir.Lit{Value: 1, Span: span},
-		"emissive":           zero3,
-		"clearcoat":          hir.Lit{Value: 0, Span: span},
-		"clearcoatRoughness": hir.Lit{Value: 0.03, Span: span},
-		"sheen":              hir.Lit{Value: 0, Span: span},
-		"transmission":       hir.Lit{Value: 0, Span: span},
+		"baseColor":            baseColor,
+		"alpha":                hir.Lit{Value: 1, Span: span},
+		"normal":               normal,
+		"roughness":            roughness,
+		"metallic":             metallic,
+		"occlusion":            hir.Lit{Value: 1, Span: span},
+		"emissive":             zero3,
+		"clearcoat":            hir.Lit{Value: 0, Span: span},
+		"clearcoatRoughness":   hir.Lit{Value: 0.03, Span: span},
+		"sheen":                hir.Lit{Value: 0, Span: span},
+		"transmission":         hir.Lit{Value: 0, Span: span},
+		"sheenColor":           zero3,
+		"sheenRoughness":       hir.Lit{Value: 0.5, Span: span},
+		"iridescence":          hir.Lit{Value: 0, Span: span},
+		"iridescenceIOR":       hir.Lit{Value: 1.3, Span: span},
+		"iridescenceThickness": hir.Lit{Value: 400, Span: span},
+		"anisotropy":           hir.Lit{Value: 0, Span: span},
+		"anisotropyRotation":   hir.Lit{Value: 0, Span: span},
+		"dispersion":           hir.Lit{Value: 0, Span: span},
 	}
-	out := make([]hir.Expr, len(ir.SurfaceFields))
-	for i, f := range ir.SurfaceFields {
+	out := make([]hir.Expr, len(d.surfaceFields))
+	for i, f := range d.surfaceFields {
 		out[i] = values[f.Name]
 	}
 	return out
@@ -284,7 +446,7 @@ func (d *surfaceDesugar) fields(e hir.Expr) ([]hir.Expr, error) {
 			}
 			t = d.bind(t, x.Span)
 			out := make([]hir.Expr, len(a))
-			for i, f := range ir.SurfaceFields {
+			for i, f := range d.surfaceFields {
 				mixed := hir.Expr(hir.Call{Func: "mix", Args: []hir.Expr{a[i], b[i], t}, Span: x.Span})
 				if f.Name == "normal" {
 					mixed = hir.Call{Func: "normalize", Args: []hir.Expr{mixed}, Span: x.Span}
@@ -311,15 +473,38 @@ func (d *surfaceDesugar) fields(e hir.Expr) ([]hir.Expr, error) {
 				}
 				values[i] = v
 			}
-			if x.Func == "withClearcoat" {
-				ci, _ := surfaceFieldIndex("clearcoat")
-				ri, _ := surfaceFieldIndex("clearcoatRoughness")
+			switch x.Func {
+			case "withClearcoat":
+				ci, _ := surfaceFieldIndexIn(d.surfaceFields, "clearcoat")
+				ri, _ := surfaceFieldIndexIn(d.surfaceFields, "clearcoatRoughness")
 				out[ci], out[ri] = values[0], values[1]
+				d.v2Lobes["clearcoatRoughness"] = true
+				return out, nil
+			case "withIridescence":
+				si, _ := surfaceFieldIndexIn(d.surfaceFields, "iridescence")
+				ii, _ := surfaceFieldIndexIn(d.surfaceFields, "iridescenceIOR")
+				ti, _ := surfaceFieldIndexIn(d.surfaceFields, "iridescenceThickness")
+				out[si], out[ii], out[ti] = values[0], values[1], values[2]
+				d.v2Lobes["iridescence"] = true
+				d.v2Lobes["iridescenceIOR"] = true
+				d.v2Lobes["iridescenceThickness"] = true
+				return out, nil
+			case "withAnisotropy":
+				ai, _ := surfaceFieldIndexIn(d.surfaceFields, "anisotropy")
+				ri, _ := surfaceFieldIndexIn(d.surfaceFields, "anisotropyRotation")
+				out[ai], out[ri] = values[0], values[1]
+				d.v2Lobes["anisotropy"] = true
+				d.v2Lobes["anisotropyRotation"] = true
+				return out, nil
+			default:
+				fieldName := surfaceWithField[x.Func]
+				idx, _ := surfaceFieldIndexIn(d.surfaceFields, fieldName)
+				out[idx] = values[0]
+				if surfaceV2FieldSet[fieldName] {
+					d.v2Lobes[fieldName] = true
+				}
 				return out, nil
 			}
-			idx, _ := surfaceFieldIndex(surfaceWithField[x.Func])
-			out[idx] = values[0]
-			return out, nil
 		}
 	}
 	return nil, diagnostic(CodeTypeMismatch, hir.ExprSpan(e), "expected a Surface value")
@@ -349,9 +534,9 @@ func (d *surfaceDesugar) expr(e hir.Expr) (hir.Expr, error) {
 		return x, nil
 	case hir.Member:
 		if d.isSurface(x.E) {
-			idx, ok := surfaceFieldIndex(x.Field)
+			idx, ok := surfaceFieldIndexIn(d.surfaceFields, x.Field)
 			if !ok {
-				return nil, diagnostic(CodeInvalidMember, x.Span, "Surface has no field %q (fields: %s)", x.Field, surfaceFieldNames())
+				return nil, diagnostic(CodeInvalidMember, x.Span, "Surface has no field %q (fields: %s)", x.Field, surfaceFieldNamesIn(d.surfaceFields))
 			}
 			fs, err := d.fields(x.E)
 			if err != nil {
@@ -461,7 +646,7 @@ func (d *surfaceDesugar) declare(name string, value hir.Expr, mutable bool, span
 	}
 	l := &surfaceLocal{fields: make([]string, len(fs)), mutable: mutable}
 	out := make([]hir.Stmt, len(fs))
-	for i, f := range ir.SurfaceFields {
+	for i, f := range d.surfaceFields {
 		l.fields[i] = d.fresh(name + "_" + f.Name)
 		if mutable {
 			out[i] = hir.VarDecl{Name: l.fields[i], Value: fs[i], Span: span}
@@ -679,9 +864,15 @@ func lowerSurface(m hir.Material) (ir.Module, bindings.Layout, error) {
 			"surface material %q samples %d textures; the host binds at most %d", m.Name, len(plan.textures), bindings.SurfaceMaxTextures)
 	}
 
-	body, outs, err := desugarSurface(m)
+	body, outs, isV2, v2Lobes, err := desugarSurface(m)
 	if err != nil {
 		return ir.Module{}, bindings.Layout{}, err
+	}
+	activeFields := ir.SurfaceFields
+	abiVersion := 0
+	if isV2 {
+		activeFields = ir.SurfaceV2Fields()
+		abiVersion = bindings.SurfaceV2Version
 	}
 
 	varyings := make([]ir.Binding, len(ir.SurfaceGeoFields))
@@ -702,8 +893,8 @@ func lowerSurface(m hir.Material) (ir.Module, bindings.Layout, error) {
 	if err != nil {
 		return ir.Module{}, bindings.Layout{}, err
 	}
-	outNames := make([]string, len(ir.SurfaceFields))
-	for i, f := range ir.SurfaceFields {
+	outNames := make([]string, len(activeFields))
+	for i, f := range activeFields {
 		t, err := tp.typeOf(outs[i])
 		if err != nil {
 			return ir.Module{}, bindings.Layout{}, fmt.Errorf("Surface.%s: %w", f.Name, err)
@@ -720,14 +911,15 @@ func lowerSurface(m hir.Material) (ir.Module, bindings.Layout, error) {
 	}
 
 	mod := ir.Module{
-		Name:           m.Name,
-		Kind:           ir.KindSurface,
-		Uniforms:       toBindings(plan.uniforms),
-		ArrayUniforms:  toArrayBindings(plan.uniforms),
-		Varyings:       varyings,
-		Textures:       planIRTextures(plan),
-		Fragment:       ir.Stage{Body: irBody, Output: ir.Lit{Value: 0}},
-		SurfaceOutputs: outNames,
+		Name:              m.Name,
+		Kind:              ir.KindSurface,
+		Uniforms:          toBindings(plan.uniforms),
+		ArrayUniforms:     toArrayBindings(plan.uniforms),
+		Varyings:          varyings,
+		Textures:          planIRTextures(plan),
+		Fragment:          ir.Stage{Body: irBody, Output: ir.Lit{Value: 0}},
+		SurfaceOutputs:    outNames,
+		SurfaceABIVersion: abiVersion,
 	}
 	ub := bindings.ComputeUniformBlock(plan.uniforms)
 	stampContextClass(ub.Fields, plan.contextNames)
@@ -741,6 +933,17 @@ func lowerSurface(m hir.Material) (ir.Module, bindings.Layout, error) {
 	if textures == nil {
 		textures = []bindings.Texture{}
 	}
+	hook := &bindings.SurfaceHook{
+		ABI:             bindings.SurfaceABI,
+		Function:        "selenaSurface",
+		TextureNames:    names,
+		GLUniformPrefix: surfaceGLUniformPrefix,
+	}
+	if isV2 {
+		hook.ABI = bindings.SurfaceABIv2
+		hook.Version = bindings.SurfaceV2Version
+		hook.Outputs = v2Lobes
+	}
 	layout := bindings.Layout{
 		SchemaVersion:   bindings.DescriptorSchemaVersion,
 		LanguageVersion: bindings.LanguageVersion,
@@ -752,12 +955,7 @@ func lowerSurface(m hir.Material) (ir.Module, bindings.Layout, error) {
 		Textures:        textures,
 		WGSL:            bindings.WGSLBinding{Group: 2, Binding: 0},
 		Context:         plan.contextNames,
-		Surface: &bindings.SurfaceHook{
-			ABI:             bindings.SurfaceABI,
-			Function:        "selenaSurface",
-			TextureNames:    names,
-			GLUniformPrefix: surfaceGLUniformPrefix,
-		},
+		Surface:         hook,
 	}
 	return mod, layout, nil
 }

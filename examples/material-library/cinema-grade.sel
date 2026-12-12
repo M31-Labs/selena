@@ -1,0 +1,14 @@
+// Compile with -modules cinema. This post material grades linear HDR scene
+// color before any tone mapping. It keeps alpha and adds no tone map.
+// The host owns the single display transform after this material runs.
+material CinemaGrade kind post {
+    param exposure : float = 1.0
+    surface(geo) -> color {
+        let raw = sceneColor(geo.uv)
+        let shaded = raw.rgb * exposure * vec3f(1.02, 1.0, 0.99)
+        let toned = mlSplitTone(shaded, vec3f(0.015, 0.025, 0.045), vec3f(0.045, 0.02, -0.015))
+        let vignetted = toned * mlVignette(geo.uv, 0.12, 0.75)
+        let graded = mlFocusRingGrade(vignetted, geo.uv, 0.08, vec3f(0.95, 1.0, 1.04))
+        return rgb(graded.x, graded.y, graded.z, raw.a)
+    }
+}

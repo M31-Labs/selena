@@ -69,8 +69,36 @@ func constExpr(e hir.Expr) (ir.Type, []float32, error) {
 				return ir.Vec4, values, nil
 			}
 			return ir.Vec3, values, nil
-		case "vec2", "vec3", "vec4", "mat3", "mat4":
-			want := map[string]int{"vec2": 2, "vec3": 3, "vec4": 4, "mat3": 9, "mat4": 16}[x.Func]
+		case "srgb8":
+			var buf [4]float32
+			typ, err := srgb8Call(x, &buf)
+			if err != nil {
+				return "", nil, err
+			}
+			values := make([]float32, len(x.Args))
+			copy(values, buf[:len(x.Args)])
+			return typ, values, nil
+		case "vec2", "vec3", "vec4", "vec2f", "vec3f", "vec4f", "mat3", "mat4":
+			want := map[string]int{"vec2": 2, "vec3": 3, "vec4": 4, "vec2f": 2, "vec3f": 3, "vec4f": 4, "mat3": 9, "mat4": 16}[x.Func]
+			isVec := x.Func != "mat3" && x.Func != "mat4"
+			if isVec && len(x.Args) == 1 {
+				scalar, err := constFloatArgs(x.Args)
+				if err != nil {
+					return "", nil, err
+				}
+				values := make([]float32, want)
+				for i := range values {
+					values[i] = scalar[0]
+				}
+				switch x.Func {
+				case "vec2", "vec2f":
+					return ir.Vec2, values, nil
+				case "vec3", "vec3f":
+					return ir.Vec3, values, nil
+				default:
+					return ir.Vec4, values, nil
+				}
+			}
 			if len(x.Args) != want {
 				return "", nil, fmt.Errorf("%s default expects %d arguments, got %d", x.Func, want, len(x.Args))
 			}
@@ -79,11 +107,11 @@ func constExpr(e hir.Expr) (ir.Type, []float32, error) {
 				return "", nil, err
 			}
 			switch x.Func {
-			case "vec2":
+			case "vec2", "vec2f":
 				return ir.Vec2, values, nil
-			case "vec3":
+			case "vec3", "vec3f":
 				return ir.Vec3, values, nil
-			case "vec4":
+			case "vec4", "vec4f":
 				return ir.Vec4, values, nil
 			case "mat3":
 				return ir.Mat3, values, nil

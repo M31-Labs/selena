@@ -2,6 +2,7 @@
 //
 //	selena emit <target> <file.sel> [material]  # target: wgsl | glsl | metal | gles
 //	selena check <file.sel> [material]          # parse + lower (front-end check)
+//	selena check-wgsl <file.wgsl...>            # pure-Go static WGSL + WebGPU budget check
 //	selena inspect <file.sel> [material]        # print interface + descriptor
 //	selena graph [--format json|dot] <file.sel> [material]
 //	selena shaders [--target wgsl|glsl|metal|gles] [--out dir] [--validate] <file.sel> [material]
@@ -26,6 +27,7 @@ import (
 	"m31labs.dev/selena/hir"
 	"m31labs.dev/selena/ir"
 	"m31labs.dev/selena/lsp"
+	"m31labs.dev/selena/materiallib"
 	"m31labs.dev/selena/parse"
 )
 
@@ -34,7 +36,9 @@ const usage = `selena - shader authoring for the GoSX ecosystem
 usage:
   selena emit <target> <file.sel> [material]  emit a shader (target: wgsl|glsl|metal|gles)
   (emit, inspect and artifact accept --first-instance-location N: where the first instance attribute sits)
+  (emit, check, inspect, graph, shaders and compile accept -modules cinema,lighting to link materiallib helpers)
   selena check <file.sel> [material]          parse + lower a material
+  selena check-wgsl <file.wgsl...>            validate WGSL syntax, reserved words & WebGPU budgets
   selena inspect <file.sel> [material]        print material interface + descriptor
   selena graph [--format json|dot] <file.sel> [material]
   selena shaders [--target wgsl|glsl|metal|gles] [--out dir] [--validate] <file.sel> [material]
@@ -81,6 +85,15 @@ func run(args []string) error {
 	// parses it with its own flags; every other subcommand rejects it rather
 	// than silently ignoring a value that would change nothing.
 	firstInstance := 0
+	var modules []materiallib.Module
+	switch args[0] {
+	case "emit", "check", "inspect", "graph", "shaders", "compile":
+		var err error
+		args, modules, err = takeModules(args)
+		if err != nil {
+			return err
+		}
+	}
 	switch args[0] {
 	case "emit", "inspect":
 		var err error
@@ -90,6 +103,9 @@ func run(args []string) error {
 		}
 	case "artifact":
 	default:
+		if hasModulesFlag(args[1:]) {
+			return fmt.Errorf("selena %s does not support -modules (only emit, check, inspect, graph, shaders, compile and artifact do)", args[0])
+		}
 		if hasFirstInstanceLocation(args[1:]) {
 			return fmt.Errorf("selena %s does not support --first-instance-location (only emit, inspect and artifact do)", args[0])
 		}
@@ -107,7 +123,7 @@ func run(args []string) error {
 		if len(args) == 4 {
 			material = args[3]
 		}
-		return emit(target, args[2], material, firstInstance)
+		return emit(target, args[2], material, firstInstance, modules)
 	case "check":
 		if len(args) < 2 || len(args) > 3 {
 			return fmt.Errorf("usage: selena check <file.sel> [material]")
@@ -116,7 +132,9 @@ func run(args []string) error {
 		if len(args) == 3 {
 			material = args[2]
 		}
-		return check(args[1], material)
+		return check(args[1], material, modules)
+	case "check-wgsl":
+		return checkWGSL(args[1:])
 	case "inspect":
 		if len(args) < 2 || len(args) > 3 {
 			return fmt.Errorf("usage: selena inspect <file.sel> [material]")
@@ -125,13 +143,13 @@ func run(args []string) error {
 		if len(args) == 3 {
 			material = args[2]
 		}
-		return inspect(args[1], material, firstInstance)
+		return inspect(args[1], material, firstInstance, modules)
 	case "graph":
-		return graph(args[1:])
+		return graph(args[1:], modules)
 	case "shaders":
-		return shaders(args[1:])
+		return shaders(args[1:], modules)
 	case "compile":
-		return compileBundle(args[1:])
+		return compileBundle(args[1:], modules)
 	case "artifact":
 		return artifactCommand(args[1:], os.Stdout)
 	case "doctor":
@@ -188,8 +206,12 @@ func resolveProgram(nameOrFile string) (resolvedProgram, error) {
 	}
 }
 
-func emit(target selena.Target, file, material string, firstInstance int) error {
+func emit(target selena.Target, file, material string, firstInstance int, modules []materiallib.Module) error {
 	prog, err := resolveProgram(file)
+	if err != nil {
+		return err
+	}
+	prog, err = linkModules(prog, modules)
 	if err != nil {
 		return err
 	}
@@ -218,8 +240,12 @@ func printArtifact(a selena.Artifact) {
 	fmt.Printf("// --- vertex ---\n%s\n// --- fragment ---\n%s", a.Vertex, a.Fragment)
 }
 
-func check(file, material string) error {
+func check(file, material string, modules []materiallib.Module) error {
 	prog, err := resolveProgram(file)
+	if err != nil {
+		return err
+	}
+	prog, err = linkModules(prog, modules)
 	if err != nil {
 		return err
 	}
@@ -235,8 +261,12 @@ func check(file, material string) error {
 	return nil
 }
 
-func inspect(file, material string, firstInstance int) error {
+func inspect(file, material string, firstInstance int, modules []materiallib.Module) error {
 	prog, err := resolveProgram(file)
+	if err != nil {
+		return err
+	}
+	prog, err = linkModules(prog, modules)
 	if err != nil {
 		return err
 	}

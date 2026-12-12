@@ -29,6 +29,8 @@ growth. Standard user functions keep their existing substitution behavior.
 | [Lighting](lighting.md) | Every scene light, cascaded directional shadows and fog from the engine's scene lighting block |
 | [Game](game.md) | Foliage wind sway and translucency, toon shading and outlines, dissolve, hologram, force field, ice, water and subsurface skin |
 | [Surface](surface.md) | PBR texture sets, triplanar projection, height and slope layer masks and detail normals for surface-kind materials |
+| [Textile](textile.md) | Anti-aliased bound hems, dashed topstitch and fine fibre nap in panel UV units (`-modules textile`) |
+| [Cinema](cinema.md) | AgX tone mapping, IGN dither, bloom/halation, AA couture fabrics, studio IBL and linear post grade (`-modules cinema`) |
 
 ## Integration boundary
 

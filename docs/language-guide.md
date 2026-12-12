@@ -160,6 +160,55 @@ param basis : mat3 = mat3(1, 0, 0, 0, 1, 0, 0, 0, 1)
 
 `Sun` and `texture2d` defaults are intentionally rejected for now.
 
+### Linear `rgb()` versus designer swatches with `srgb8()`
+
+`rgb(r, g, b)` takes values that are already linear (and `rgb(r, g, b, a)`
+builds a `vec4` with alpha, as post materials return). It does not decode
+sRGB: `rgb(0.5, 0.25, 0.1)` means linear 0.5, 0.25, 0.1, however the numbers
+were chosen.
+
+When a designer or a color picker hands you an sRGB swatch, write
+`srgb8(r, g, b)` instead and let Selena convert at compile time. Channels are
+whole literals from 0 to 255 — the usual 8-bit values — in either the
+three-channel form (a `color`) or the four-channel form (a `vec4`):
+
+```selena
+param warpColor : color = srgb8(29, 112, 85)      // deep emerald, as picked
+param accent : vec4 = srgb8(207, 157, 80, 255)    // warm gold, opaque
+```
+
+`srgb8` is compile-time only. Every channel must be a whole-number literal
+in 0-255; a variable, parameter, sample, or any computed expression is
+rejected rather than interpreted, so dynamic data can never be silently
+treated as a swatch. Use `rgb()` or `vec3f()`/`vec4f()` for color computed
+in the shader. The conversion is the standard sRGB curve applied per
+channel. The optional fourth channel is *straight linear alpha divided by
+255* (`128` becomes about 0.502): alpha is not sRGB-encoded, so it is not
+decoded. Because the result is a constant, `srgb8(...)` works both as a
+param default, as above, and inline in a `surface()` expression.
+
+A common mistake is writing picker values as floats, or expecting
+`srgb8(0.78, 0.42, 0.98)` to mean what `rgb(0.78, 0.42, 0.98)` means. It
+does not: use whole 0-255 channels with `srgb8`, or keep `rgb()` and supply
+already-linear values. The compiler diagnoses the wrong arity, a
+non-literal or fractional channel, and a channel outside 0-255.
+
+### Vector splats in uniform defaults
+
+A one-argument vector constructor splats its single value into every
+component. Both spellings work, in expressions and as uniform (`param`)
+defaults:
+
+```selena
+param uvScale : vec2 = vec2(1.0)        // vec2f(1.0) is the same splat
+param tint : vec3 = vec3f(0.25)         // vec3(0.25) likewise
+param fill : vec4 = vec4(1.0)           // vec4f(1.0) likewise
+```
+
+Write the components out in full (`vec2(1.0, 2.0)`, `vec3f(r, g, b)`,
+`vec4f(r, g, b, a)`) whenever they differ, and use a splat only when every
+component really shares the one value.
+
 ## Fixed-Size Array Params
 
 A param can be a fixed-size array of a scalar or vector type. Write the type as
@@ -278,6 +327,42 @@ There is no implicit conversion between them. Convert explicitly with
 value, so `for (var i = 0i; i < 8i; i = i + 1i)` gives an `int` counter and
 `for (var i = 0; i < 8; i = i + 1)` gives a `float` one. Use the `i` form
 whenever the counter indexes an array.
+
+In expressions, each vector constructor also takes a single `float` and
+splats it across every component: `vec2f(value)`, `vec3f(value)` and
+`vec4f(value)`. The float is evaluated once. `vec2`, `vec3` and `vec4` are
+aliases for `vec2f`, `vec3f` and `vec4f` in expressions too, with the same
+signatures, splats and component rules: `vec2(value)`, `vec3(value)` and
+`vec4(value)` splat just like their `f` forms. The existing forms are
+unchanged — `vec2f(x, y)`, `vec3f(x, y, z)` or `vec3f(uv, z)`, and `vec4f`
+arguments totalling four components — and a wrong component count is an
+error, e.g. `vec2f(1.0, 2.0, 3.0)` or `vec3f(1.0, 2.0)` (equivalently with
+`vec2`/`vec3`).
+
+```selena
+material GrayDiffuse {
+    param baseColor : color = rgb(0.78, 0.42, 0.98)
+    param light : Sun
+
+    surface(geo) -> color {
+        let n = normalize(geo.worldNormal)
+        let shade = light.ambient + max(dot(n, light.dir), 0)
+        return baseColor * vec3f(shade)
+    }
+}
+```
+
+`saturate(x)` is shorthand for `clamp(x, 0.0, 1.0)`: it takes a `float` or a
+`vec2`/`vec3`/`vec4`, clamps each component to `0.0`..`1.0`, and evaluates
+`x` once. Use it for values that belong in that range, such as a
+normalised blend factor — not on HDR radiance before tonemapping or
+exposure, where values above `1.0` are meaningful and saturating would
+clip them early:
+
+```selena
+let t = saturate(dot(n, light.dir))   // float, 0.0..1.0
+let c = saturate(vec4f(1.2, 0.5, -0.1, 1.0)) // vec4, per component
+```
 
 ## Surface Materials
 

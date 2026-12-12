@@ -26,6 +26,9 @@ var geoDocs = map[string]string{
 	"alpha":       "Point alpha, already multiplied by material opacity.",
 	"pointSize":   "Billboard size in pixels.",
 	"fogFactor":   "Exponential fog factor 0..1 for this point.",
+	"tangent":     "World-space tangent (surface materials only).",
+	"bitangent":   "World-space bitangent (surface materials only).",
+	"viewDir":     "View direction from the surface toward the camera, world space (surface materials only).",
 }
 
 // renderDocs explains the render block keys and the words each takes.
@@ -92,7 +95,7 @@ func (a *analysis) resolveWord(word string, start, end int) (symbol, bool) {
 		return a.member(m, inMaterial, recv, word, start)
 	}
 	if nextNonSpace(a.src, end) == '(' {
-		if sym, ok := a.callee(word); ok {
+		if sym, ok := a.calleeFor(word, m, start); ok {
 			return sym, true
 		}
 	}
@@ -122,7 +125,7 @@ func (a *analysis) resolveWord(word string, start, end int) (symbol, bool) {
 	if other, ok := a.materialNamed(word); ok {
 		return a.declared(word, materialHover(other), nameSpan(a.src, other.Span, other.Name)), true
 	}
-	if sym, ok := a.callee(word); ok {
+	if sym, ok := a.calleeFor(word, m, start); ok {
 		return sym, true
 	}
 	if doc, ok := typeDocs[word]; ok {
@@ -236,7 +239,7 @@ func (a *analysis) member(m hir.Material, inMaterial bool, recv, field string, o
 		return none, false
 	}
 	if body, vertex := stageAt(m, offset); body != nil && recv == body.Geo {
-		if t, ok := geometryFields(m, vertex)[field]; ok {
+		if t, ok := a.surfaceGeometryFields(m, vertex)[field]; ok {
 			none.Hover = "```selena\n(geometry) " + recv + "." + field + " : " + string(t) + "\n```\n" + geoDocs[field]
 			return none, true
 		}
@@ -261,9 +264,69 @@ func (a *analysis) member(m hir.Material, inMaterial bool, recv, field string, o
 	return none, false
 }
 
+// authoringSurface reports whether material m is authored as a surface
+// material: explicitly `kind surface`, a surface() annotation returning
+// Surface, or a lowered KindSurface module. The parse sets kindOf(m) from
+// `kind ...` and m.Surface.Returns from the -> annotation (parse fn()), so
+// this is a constant-time typed check with no source scan; comments and
+// locals mentioning surface builtins cannot flip it. Half-typed bodies
+// still reach it via the repaired program analyze() already uses.
+func (a *analysis) authoringSurface(m hir.Material) bool {
+	if kindOf(m) == hir.KindSurface || m.Surface.Returns == hir.SurfaceT {
+		return true
+	}
+	if res, ok := a.results[m.Name]; ok && res.Module.Kind == ir.KindSurface {
+		return true
+	}
+	return false
+}
+
+func shadowedByFunc(a *analysis, name string) bool {
+	for _, fn := range a.program.Funcs {
+		if fn.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// surfaceGeometryFields returns lower.GeometryFields for the material at
+// offset, using the exact surface geo record when authoring Surface.
+func (a *analysis) surfaceGeometryFields(m hir.Material, vertex bool) map[string]ir.Type {
+	if !vertex && a.authoringSurface(m) {
+		return lower.GeometryFields(hir.KindSurface, false)
+	}
+	return geometryFields(m, vertex)
+}
+
 // callee resolves a function name: the file's functions, then builtins, then
 // material library helpers.
 func (a *analysis) callee(word string) (symbol, bool) {
+	return a.calleeFor(word, hir.Material{}, -1)
+}
+
+// calleeFor is callee with material context: surface builtins (pbr, with*,
+// mixSurface) resolve only while authoring a surface fragment, and are
+// suppressed elsewhere so ordinary color materials do not offer them.
+func (a *analysis) calleeFor(word string, m hir.Material, offset int) (symbol, bool) {
+	if isSurfaceBuiltin(word) {
+		shadowed := false
+		for _, fn := range a.program.Funcs {
+			if fn.Name == word {
+				shadowed = true
+			}
+		}
+		if !shadowed {
+			if offset < 0 || !a.authoringSurface(m) {
+				return symbol{}, false
+			}
+			if _, vertex := stageAt(m, offset); vertex {
+				return symbol{}, false
+			}
+			doc := surfaceDocs[word]
+			return symbol{Name: word, DeclStart: -1, DeclEnd: -1, Hover: "```selena\n" + doc.Signature + "\n```\n" + doc.Doc + "\n\nSurface builtin."}, true
+		}
+	}
 	for _, fn := range a.program.Funcs {
 		if fn.Name == word {
 			text := "```selena\n" + funcSignature(fn) + "\n```"
@@ -278,14 +341,60 @@ func (a *analysis) callee(word string) (symbol, bool) {
 	}
 	if lib, ok := libraryIndex()[word]; ok {
 		lib := lib
-		text := "```selena\n" + funcSignature(lib.Decl) + "\n```"
-		if lib.Doc != "" {
-			text += "\n" + lib.Doc
-		}
-		text += "\n\nMaterial library module `" + string(lib.Module) + "`, linked when the file calls it."
-		return symbol{Name: word, DeclStart: -1, DeclEnd: -1, Hover: text, Lib: &lib}, true
+		return symbol{Name: word, DeclStart: -1, DeclEnd: -1, Hover: libHover(lib), Lib: &lib}, true
 	}
 	return symbol{}, false
+}
+
+// libCheckExample is the module-specific authoring check for a library helper.
+func libCheckExample(lib libFunc) string {
+	return "`selena check --modules " + string(lib.Module) + " <file.sel>`"
+}
+
+// libDocText returns the helper's leading comment plus, when available, the
+// first comment block inside its body (e.g. mlWeaveAA's notes), deduplicated.
+func libDocText(lib libFunc) string {
+	parts := []string{}
+	seen := map[string]bool{}
+	add := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			parts = append(parts, s)
+		}
+	}
+	add(lib.Doc)
+	if !lib.Decl.Span.IsZero() && lib.Decl.Span.End.Offset <= len(lib.Source) && lib.Decl.Span.Start.Offset < lib.Decl.Span.End.Offset {
+		body := string(lib.Source[lib.Decl.Span.Start.Offset:lib.Decl.Span.End.Offset])
+		var block []string
+		for _, line := range strings.Split(body, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "//") {
+				block = append(block, strings.TrimSpace(strings.TrimPrefix(line, "//")))
+			} else if len(block) > 0 {
+				break
+			}
+		}
+		add(strings.Join(block, "\n"))
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func libHover(lib libFunc) string {
+	text := "```selena\n" + funcSignature(lib.Decl) + "\n```"
+	if doc := libDocText(lib); doc != "" {
+		text += "\n" + doc
+	}
+	text += "\n\nMaterial library module `" + string(lib.Module) + "`, linked when the file calls it. Check authoring with " + libCheckExample(lib) + "."
+	return text
+}
+
+func libCompletionDoc(lib libFunc) string {
+	text := libDocText(lib)
+	if text != "" {
+		text += "\n\n"
+	}
+	text += "Material library module `" + string(lib.Module) + "`. Check authoring with " + libCheckExample(lib) + "."
+	return text
 }
 
 func (a *analysis) declared(name, hover string, span hir.Span) symbol {
@@ -472,7 +581,7 @@ func (a *analysis) memberCompletions(m hir.Material, inMaterial bool, dot, offse
 		return
 	}
 	if body, vertex := stageAt(m, offset); body != nil && recv == body.Geo {
-		fields := geometryFields(m, vertex)
+		fields := a.surfaceGeometryFields(m, vertex)
 		for _, name := range sortedKeys(fields) {
 			add(CompletionItem{Label: name, Kind: CompletionProperty, Detail: string(fields[name]), Documentation: ptr(markdown(geoDocs[name]))})
 		}
@@ -539,15 +648,31 @@ func (a *analysis) scopeCompletions(m hir.Material, inMaterial bool, offset int,
 		doc := builtinDocs[name]
 		add(CompletionItem{Label: name, Kind: CompletionFunction, Detail: doc.Signature, Documentation: ptr(markdown(doc.Doc))})
 	}
-	index := libraryIndex()
-	for _, name := range sortedKeys(index) {
-		lib := index[name]
-		text := lib.Doc
-		if text != "" {
-			text += "\n\n"
+	if inMaterial {
+		if _, vertex := stageAt(m, offset); !vertex && a.authoringSurface(m) {
+			for _, name := range sortedKeys(surfaceDocs) {
+				if shadowedByFunc(a, name) {
+					continue
+				}
+				doc := surfaceDocs[name]
+				add(CompletionItem{Label: name, Kind: CompletionFunction, Detail: doc.Signature, Documentation: ptr(markdown(doc.Doc))})
+			}
 		}
-		text += "Material library module `" + string(lib.Module) + "`."
-		add(CompletionItem{Label: name, Kind: CompletionFunction, Detail: funcSignature(lib.Decl), Documentation: ptr(markdown(text))})
+	}
+	index := libraryIndex()
+	shadowed := map[string]bool{}
+	for _, fn := range a.program.Funcs {
+		shadowed[fn.Name] = true
+	}
+	for name := range builtinDocs {
+		shadowed[name] = true
+	}
+	for _, name := range sortedKeys(index) {
+		if shadowed[name] {
+			continue // user's own (or builtin) definition wins, as in callee()
+		}
+		lib := index[name]
+		add(CompletionItem{Label: name, Kind: CompletionFunction, Detail: funcSignature(lib.Decl), Documentation: ptr(markdown(libCompletionDoc(lib)))})
 	}
 }
 
