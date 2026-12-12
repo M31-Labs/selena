@@ -66,7 +66,7 @@ func emitFeedback(m ir.Module) (string, error) {
 			fmt.Fprintf(&b, "  %s : %s,\n", u.Name, typeName(u.Type))
 		}
 		for _, au := range m.ArrayUniforms {
-			fmt.Fprintf(&b, "  %s : array<%s, %d>,\n", au.Name, typeName(au.ElemType), au.Count)
+			fmt.Fprintf(&b, "  %s : %s,\n", au.Name, arrayFieldType(au))
 		}
 		b.WriteString("};\n@group(0) @binding(3) var<uniform> u : UserUniforms;\n")
 	}
@@ -76,10 +76,11 @@ func emitFeedback(m ir.Module) (string, error) {
 		allUniforms[au.Name] = true
 	}
 	fs := internal.Resolver{
-		Dialect:   prismDialect,
-		Uniforms:  allUniforms,
-		Fragment:  true,
-		Qualified: true,
+		Dialect:    prismDialect,
+		Uniforms:   allUniforms,
+		WideArrays: wideArrayUniforms(m),
+		Fragment:   true,
+		Qualified:  true,
 		StateSampleFn: func(dx, dy int64) string {
 			return fmt.Sprintf(
 				"inState[clamp(i32(cellIndex) + (%d) + (%d) * i32(_grid.gridWidth), 0, i32(_grid.gridLen) - 1)]",
@@ -117,7 +118,7 @@ func emitMesh(m ir.Module) (string, error) {
 			fmt.Fprintf(&b, "  %s : %s,\n", u.Name, typeName(u.Type))
 		}
 		for _, au := range m.ArrayUniforms {
-			fmt.Fprintf(&b, "  %s : array<%s, %d>,\n", au.Name, typeName(au.ElemType), au.Count)
+			fmt.Fprintf(&b, "  %s : %s,\n", au.Name, arrayFieldType(au))
 		}
 		b.WriteString("};\n@group(0) @binding(0) var<uniform> u : Uniforms;\n\n")
 	}
@@ -155,7 +156,7 @@ func emitMesh(m ir.Module) (string, error) {
 	b.WriteString("};\n\n")
 
 	// Vertex stage.
-	vs := internal.NewQualified(prismDialect, m, false)
+	vs := qualified(m, false)
 	b.WriteString("@vertex\nfn vertexMain(in : VertexInput) -> VertexOutput {\n  var out : VertexOutput;\n")
 	for _, s := range m.Vertex.Body {
 		if vs.Varyings[s.Target] {
@@ -167,7 +168,7 @@ func emitMesh(m ir.Module) (string, error) {
 	fmt.Fprintf(&b, "  out.position = %s;\n  return out;\n}\n\n", ir.Print(m.Vertex.Output, vs))
 
 	// Fragment stage.
-	fs := internal.NewQualified(prismDialect, m, true)
+	fs := qualified(m, true)
 	writeMeshFragment(&b, m, fs)
 
 	return b.String(), nil
@@ -190,7 +191,7 @@ func emitMeshAuthored(m ir.Module) (string, error) {
 			fmt.Fprintf(&b, "  %s : %s,\n", u.Name, typeName(u.Type))
 		}
 		for _, au := range m.ArrayUniforms {
-			fmt.Fprintf(&b, "  %s : array<%s, %d>,\n", au.Name, typeName(au.ElemType), au.Count)
+			fmt.Fprintf(&b, "  %s : %s,\n", au.Name, arrayFieldType(au))
 		}
 		b.WriteString("};\n@group(0) @binding(0) var<uniform> u : Uniforms;\n\n")
 	}
@@ -246,7 +247,7 @@ func emitMeshAuthored(m ir.Module) (string, error) {
 	b.WriteString("};\n\n")
 
 	// Vertex stage.
-	vs := internal.NewQualified(prismDialect, m, false)
+	vs := qualified(m, false)
 	vs.StateSampleUVFn = wgslStateSampleUV
 	var vparams []string
 	if m.UsesVertexIndex {
@@ -263,7 +264,7 @@ func emitMeshAuthored(m ir.Module) (string, error) {
 	fmt.Fprintf(&b, "  out.position = %s;\n  return out;\n}\n\n", ir.Print(m.Vertex.Output, vs))
 
 	// Fragment stage.
-	fs := internal.NewQualified(prismDialect, m, true)
+	fs := qualified(m, true)
 	fs.StateSampleUVFn = wgslStateSampleUV
 	writeMeshFragment(&b, m, fs)
 
@@ -349,7 +350,7 @@ struct ParticleInstance {
 			fmt.Fprintf(&b, "  %s : %s,\n", u.Name, typeName(u.Type))
 		}
 		for _, au := range m.ArrayUniforms {
-			fmt.Fprintf(&b, "  %s : array<%s, %d>,\n", au.Name, typeName(au.ElemType), au.Count)
+			fmt.Fprintf(&b, "  %s : %s,\n", au.Name, arrayFieldType(au))
 		}
 		b.WriteString("};\n@group(1) @binding(0) var<uniform> u : UserUniforms;\n")
 	}
@@ -548,7 +549,7 @@ func emitPost(m ir.Module) (string, error) {
 			fmt.Fprintf(&b, "  %s : %s,\n", u.Name, typeName(u.Type))
 		}
 		for _, au := range m.ArrayUniforms {
-			fmt.Fprintf(&b, "  %s : array<%s, %d>,\n", au.Name, typeName(au.ElemType), au.Count)
+			fmt.Fprintf(&b, "  %s : %s,\n", au.Name, arrayFieldType(au))
 		}
 		b.WriteString("};\n@group(0) @binding(4) var<uniform> u : UserUniforms;\n")
 	}
@@ -596,11 +597,12 @@ const _postUVs = array<vec2<f32>, 3>(
 		uniformSet[au.Name] = true
 	}
 	fs := internal.Resolver{
-		Dialect:   prismDialect,
-		Uniforms:  uniformSet,
-		Varyings:  varyingSet,
-		Fragment:  true,
-		Qualified: true,
+		Dialect:    prismDialect,
+		Uniforms:   uniformSet,
+		WideArrays: wideArrayUniforms(m),
+		Varyings:   varyingSet,
+		Fragment:   true,
+		Qualified:  true,
 		SceneSampleFn: func(name, uv string) string {
 			switch name {
 			case "sceneColor":

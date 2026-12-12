@@ -15,8 +15,13 @@ import (
 	prismvalidate "m31labs.dev/prism/validate"
 
 	"m31labs.dev/selena"
+	"m31labs.dev/selena/bindings"
+	glesemit "m31labs.dev/selena/emit/gles"
+	wgslemit "m31labs.dev/selena/emit/wgsl"
 	"m31labs.dev/selena/ir"
+	"m31labs.dev/selena/materiallib"
 	"m31labs.dev/selena/mslcheck"
+	"m31labs.dev/selena/wgslcheck"
 )
 
 type graphReport struct {
@@ -75,7 +80,7 @@ type artifactInfo struct {
 	FragmentBytes int           `json:"fragment_bytes,omitempty"`
 }
 
-func graph(args []string) error {
+func graph(args []string, modules []materiallib.Module) error {
 	fs := flag.NewFlagSet("graph", flag.ContinueOnError)
 	format := fs.String("format", "json", "output format: json or dot")
 	if err := fs.Parse(args); err != nil {
@@ -85,7 +90,7 @@ func graph(args []string) error {
 	if err != nil {
 		return err
 	}
-	prog, res, err := compileResolved(file, material, nil)
+	prog, res, err := compileResolved(file, material, nil, modules)
 	if err != nil {
 		return err
 	}
@@ -203,14 +208,17 @@ type shaderEntry struct {
 }
 
 type shaderValidation struct {
-	Entries       []string `json:"entries,omitempty"`
-	EntryChecked  bool     `json:"entry_checked,omitempty"`
-	ToolSkipped   bool     `json:"tool_skipped,omitempty"`
-	ToolError     string   `json:"tool_error,omitempty"`
-	ToolOutputLen int      `json:"tool_output_len,omitempty"`
+	Entries        []string         `json:"entries,omitempty"`
+	EntryChecked   bool             `json:"entry_checked,omitempty"`
+	BuiltInChecked bool             `json:"builtin_checked,omitempty"`
+	BuiltInError   string           `json:"builtin_error,omitempty"`
+	Stats          *wgslcheck.Stats `json:"stats,omitempty"`
+	ToolSkipped    bool             `json:"tool_skipped,omitempty"`
+	ToolError      string           `json:"tool_error,omitempty"`
+	ToolOutputLen  int              `json:"tool_output_len,omitempty"`
 }
 
-func shaders(args []string) error {
+func shaders(args []string, modules []materiallib.Module) error {
 	fs := flag.NewFlagSet("shaders", flag.ContinueOnError)
 	targetFilter := fs.String("target", "", "target to extract; empty extracts all")
 	outDir := fs.String("out", "shaders", "directory for extracted shader sources")
@@ -226,7 +234,7 @@ func shaders(args []string) error {
 	if err != nil {
 		return err
 	}
-	prog, res, err := compileResolved(file, material, targets)
+	prog, res, err := compileResolved(file, material, targets, modules)
 	if err != nil {
 		return err
 	}
@@ -239,10 +247,13 @@ func shaders(args []string) error {
 		return err
 	}
 	fmt.Printf("wrote %d shader source(s) -> %s\n", manifest.SourceCount, *outDir)
+	if err := surfaceValidationError(res, manifest); err != nil {
+		return err
+	}
 	return nil
 }
 
-func compileBundle(args []string) error {
+func compileBundle(args []string, modules []materiallib.Module) error {
 	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
 	bundleDir := fs.String("bundle", "", "write inspection bundle sidecar directory")
 	validateSources := fs.Bool("validate-shaders", false, "record shader validation status in the bundle manifest")
@@ -256,7 +267,7 @@ func compileBundle(args []string) error {
 	if *bundleDir == "" {
 		return fmt.Errorf("usage: selena compile --bundle dir [--validate-shaders] <file.sel> [material]")
 	}
-	prog, res, err := compileResolved(file, material, nil)
+	prog, res, err := compileResolved(file, material, nil, modules)
 	if err != nil {
 		return err
 	}
@@ -300,7 +311,10 @@ func writeCompileBundle(dir string, prog resolvedProgram, res selena.Result, val
 		SourceCount:   shaderManifest.SourceCount,
 		Sources:       shaderManifest.Sources,
 	}
-	return writeJSONFile(filepath.Join(dir, "manifest.json"), manifest)
+	if err := writeJSONFile(filepath.Join(dir, "manifest.json"), manifest); err != nil {
+		return err
+	}
+	return surfaceValidationError(res, shaderManifest)
 }
 
 func writeShaderSources(res selena.Result, outDir, manifestPrefix string, validateSources bool) (shaderManifest, error) {
@@ -313,7 +327,7 @@ func writeShaderSources(res selena.Result, outDir, manifestPrefix string, valida
 		Material:        res.Material.Name,
 	}
 	for _, artifact := range res.Artifacts {
-		for _, source := range artifactStageSources(artifact) {
+		for _, source := range artifactStageSourcesFor(artifact, isSurfaceResult(res)) {
 			filename := shaderFilename(artifact.Target, source.Stage)
 			if err := os.WriteFile(filepath.Join(outDir, filename), []byte(source.Source), 0o644); err != nil {
 				return shaderManifest{}, err
@@ -329,7 +343,7 @@ func writeShaderSources(res selena.Result, outDir, manifestPrefix string, valida
 				SourceBytes: len(source.Source),
 			}
 			if validateSources {
-				entry.Validation = validateShaderSource(artifact.Target, source.Stage, source.Source)
+				entry.Validation = validateShaderSourceForResult(res, artifact.Target, source.Stage, source.Source)
 			}
 			manifest.Sources = append(manifest.Sources, entry)
 			manifest.SourceCount++
@@ -346,22 +360,90 @@ type stageSource struct {
 }
 
 func artifactStageSources(a selena.Artifact) []stageSource {
+	return artifactStageSourcesFor(a, false)
+}
+
+func isSurfaceResult(res selena.Result) bool {
+	return res.Layout.Kind == bindings.SurfaceKindSurface
+}
+
+func artifactStageSourcesFor(a selena.Artifact, surface bool) []stageSource {
 	if a.Source != "" {
 		return []stageSource{{Stage: "module", Source: a.Source}}
 	}
-	return []stageSource{
-		{Stage: "vertex", Source: a.Vertex},
-		{Stage: "fragment", Source: a.Fragment},
+	var out []stageSource
+	if !(surface && a.Vertex == "") {
+		out = append(out, stageSource{Stage: "vertex", Source: a.Vertex})
 	}
+	out = append(out, stageSource{Stage: "fragment", Source: a.Fragment})
+	return out
+}
+
+func surfaceHookEntry(res selena.Result) string {
+	if res.Layout.Surface != nil && res.Layout.Surface.Function != "" {
+		return res.Layout.Surface.Function
+	}
+	return "selenaSurface"
+}
+
+func surfaceTextureCount(res selena.Result) int {
+	if len(res.Layout.Textures) > 0 {
+		return len(res.Layout.Textures)
+	}
+	return len(res.Module.Textures)
+}
+
+// surfaceValidationError reports genuine surface-hook validation failures.
+// Missing external validators are recorded as skipped (ToolSkipped) and are
+// not failures. Non-surface results preserve prior behaviour: validation is
+// recorded in the manifest only.
+func surfaceValidationError(res selena.Result, manifest shaderManifest) error {
+	if !isSurfaceResult(res) {
+		return nil
+	}
+	for _, e := range manifest.Sources {
+		v := e.Validation
+		if v == nil {
+			continue
+		}
+		if !v.EntryChecked {
+			return fmt.Errorf("validate surface shader %s %s: missing entry %v", e.Target, e.Stage, v.Entries)
+		}
+		if v.BuiltInError != "" {
+			return fmt.Errorf("validate surface shader %s %s: %s", e.Target, e.Stage, v.BuiltInError)
+		}
+		if v.ToolError != "" && !v.ToolSkipped {
+			return fmt.Errorf("validate surface shader %s %s: %s", e.Target, e.Stage, v.ToolError)
+		}
+	}
+	return nil
 }
 
 func validateShaderSource(target selena.Target, stage, source string) *shaderValidation {
+	return validateShaderSourceForResult(selena.Result{}, target, stage, source)
+}
+
+func validateShaderSourceForResult(res selena.Result, target selena.Target, stage, source string) *shaderValidation {
+	if isSurfaceResult(res) {
+		return validateSurfaceShaderSource(res, target, source)
+	}
 	validation := &shaderValidation{Entries: expectedEntries(target, stage)}
 	validation.EntryChecked = entriesPresent(source, validation.Entries)
+	if target == selena.TargetWGSL {
+		wres := wgslcheck.Validate(source)
+		validation.BuiltInChecked = true
+		stats := wres.Stats
+		validation.Stats = &stats
+		if !wres.OK() {
+			validation.BuiltInError = wres.Err().Error()
+			validation.ToolError = validation.BuiltInError
+			return validation
+		}
+	}
 	if target == selena.TargetMetal {
-		res, err := mslcheck.Compile(source)
-		validation.ToolSkipped = res.Skipped
-		validation.ToolOutputLen = len(res.Output)
+		mres, err := mslcheck.Compile(source)
+		validation.ToolSkipped = mres.Skipped
+		validation.ToolOutputLen = len(mres.Output)
 		if err != nil {
 			validation.ToolError = err.Error()
 		}
@@ -372,13 +454,65 @@ func validateShaderSource(target selena.Target, stage, source string) *shaderVal
 		validation.ToolSkipped = true
 		return validation
 	}
-	res, err := prismvalidate.Run(tool, source, ext, nil)
-	validation.ToolSkipped = res.Skipped
-	validation.ToolOutputLen = len(res.Output)
+	vres, err := prismvalidate.Run(tool, source, ext, nil)
+	validation.ToolSkipped = vres.Skipped
+	validation.ToolOutputLen = len(vres.Output)
 	if err != nil {
 		validation.ToolError = err.Error()
 	}
 	return validation
+}
+
+// validateSurfaceShaderSource validates a raw surface hook through a harness
+// wrapping it in a complete fragment shader. The raw source written to disk
+// is untouched; only the in-memory harness copy is validated, declaring the
+// actual texture count. The recorded entry is the hook's actual function.
+func validateSurfaceShaderSource(res selena.Result, target selena.Target, source string) *shaderValidation {
+	entry := surfaceHookEntry(res)
+	validation := &shaderValidation{Entries: []string{entry}}
+	validation.EntryChecked = entriesPresent(source, validation.Entries)
+	textures := surfaceTextureCount(res)
+	switch target {
+	case selena.TargetWGSL:
+		harness := wgslemit.SurfaceHarness(source, textures)
+		wres := wgslcheck.Validate(harness)
+		validation.BuiltInChecked = true
+		stats := wres.Stats
+		validation.Stats = &stats
+		if !wres.OK() {
+			validation.BuiltInError = wres.Err().Error()
+			validation.ToolError = validation.BuiltInError
+			return validation
+		}
+		// Mirror validateShaderSourceForResult for WGSL: after the
+		// built-in check passes, run the external Naga validator.
+		// It validates the harness copy only; the raw surface source
+		// written to disk is untouched.
+		tool, ext, ok := validatorForShader(target, "module")
+		if !ok {
+			validation.ToolSkipped = true
+			return validation
+		}
+		vres, err := prismvalidate.Run(tool, harness, ext, nil)
+		validation.ToolSkipped = vres.Skipped
+		validation.ToolOutputLen = len(vres.Output)
+		if err != nil {
+			validation.ToolError = err.Error()
+		}
+		return validation
+	case selena.TargetGLES:
+		harness := glesemit.SurfaceHarness(source, textures)
+		vres, err := prismvalidate.Run("glslangValidator", harness, ".frag", nil)
+		validation.ToolSkipped = vres.Skipped
+		validation.ToolOutputLen = len(vres.Output)
+		if err != nil && !vres.Skipped {
+			validation.ToolError = err.Error()
+		}
+		return validation
+	default:
+		validation.ToolSkipped = true
+		return validation
+	}
 }
 
 func expectedEntries(target selena.Target, stage string) []string {
@@ -452,8 +586,12 @@ func parseInputMaterial(args []string, usage string) (string, string, error) {
 	return args[0], material, nil
 }
 
-func compileResolved(file, material string, targets []selena.Target) (resolvedProgram, selena.Result, error) {
+func compileResolved(file, material string, targets []selena.Target, modules []materiallib.Module) (resolvedProgram, selena.Result, error) {
 	prog, err := resolveProgram(file)
+	if err != nil {
+		return resolvedProgram{}, selena.Result{}, err
+	}
+	prog, err = linkModules(prog, modules)
 	if err != nil {
 		return resolvedProgram{}, selena.Result{}, err
 	}
@@ -475,6 +613,7 @@ func doctor(args []string) error {
 	fmt.Printf("go: %s %s/%s\n", goruntime.Version(), goruntime.GOOS, goruntime.GOARCH)
 	fmt.Println("targets: wgsl glsl metal gles")
 	fmt.Println("tools:")
+	fmt.Println("  wgslcheck: built-in (W3C WGSL static validator & WebGPU budget checker)")
 	for _, tool := range []string{"naga", "glslangValidator"} {
 		if path, err := exec.LookPath(tool); err == nil {
 			fmt.Printf("  %s: %s\n", tool, path)

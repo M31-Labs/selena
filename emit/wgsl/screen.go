@@ -28,7 +28,7 @@ func emitScreen(m ir.Module) (string, error) {
 			fmt.Fprintf(&b, "  %s : %s,\n", u.Name, typeName(u.Type))
 		}
 		for _, au := range m.ArrayUniforms {
-			fmt.Fprintf(&b, "  %s : array<%s, %d>,\n", au.Name, typeName(au.ElemType), au.Count)
+			fmt.Fprintf(&b, "  %s : %s,\n", au.Name, arrayFieldType(au))
 		}
 		b.WriteString("};\n@group(0) @binding(0) var<uniform> u : Uniforms;\n\n")
 	}
@@ -70,7 +70,7 @@ struct ScreenInput {
 
 `)
 
-	fs := internal.NewQualified(prismDialect, m, true)
+	fs := qualified(m, true)
 	if len(m.FragmentOutputs) > 0 {
 		internal.WriteFragmentResult(&b, m, fs, "wgsl")
 		b.WriteString("@fragment fn fragmentMain(in : ScreenInput) -> SelenaFragment {\n")

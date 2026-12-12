@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	m31labs.dev/gosx v0.61.0
-	m31labs.dev/selena v0.6.1-0.20261118153911-ea402fd4ab7d
+	m31labs.dev/selena v0.8.0
 )
 
 require (

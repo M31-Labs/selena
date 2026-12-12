@@ -110,10 +110,45 @@ func TestDoctorReportsTools(t *testing.T) {
 			t.Fatalf("doctor: %v", err)
 		}
 	})
-	for _, want := range []string{"selena: dev", "targets:", "tools:", "naga"} {
+	for _, want := range []string{"selena: dev", "targets:", "tools:", "wgslcheck: built-in", "naga"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("doctor output missing %q\n%s", want, output)
 		}
+	}
+}
+
+func TestCheckWGSLCommand(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.wgsl")
+	if err := os.WriteFile(good, []byte(`
+@group(0) @binding(0) var<storage, read_write> data : array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+  data[gid.x] = f32(gid.x);
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	output := captureStdout(t, func() {
+		if err := run([]string{"check-wgsl", good}); err != nil {
+			t.Fatalf("check-wgsl good failed: %v", err)
+		}
+	})
+	if !strings.Contains(output, "storage=1/8") {
+		t.Fatalf("check-wgsl output missing budget summary: %s", output)
+	}
+
+	bad := filepath.Join(dir, "bad.wgsl")
+	if err := os.WriteFile(bad, []byte(`
+@compute @workgroup_size(32)
+fn main() {
+  let active = 1u;
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"check-wgsl", bad}); err == nil {
+		t.Fatal("expected check-wgsl to fail on WGSL reserved word 'active'")
 	}
 }
 

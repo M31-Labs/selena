@@ -514,9 +514,26 @@ func (t *typer) callType(c hir.Call) (ir.Type, error) {
 			return ir.Vec4, nil
 		}
 		return ir.Vec3, nil
+	case builtinSRGB8:
+		typ, err := srgb8Call(c, nil)
+		if err != nil {
+			return "", err
+		}
+		return typ, nil
 	case builtinVec2:
+		// vec2f(x, y) / vec2(x, y), or single-float splat: diagnostics name the called spelling (c.Func).
+		if len(c.Args) == 1 {
+			at, err := t.typeOf(c.Args[0])
+			if err != nil {
+				return "", err
+			}
+			if at != ir.Float {
+				return "", diagnostic(CodeTypeMismatch, c.Span, "%s single argument must be float, got %s", c.Func, at)
+			}
+			return ir.Vec2, nil
+		}
 		if len(c.Args) != 2 {
-			return "", diagnostic(CodeInvalidCall, c.Span, "vec2f expects 2 arguments, got %d", len(c.Args))
+			return "", diagnostic(CodeInvalidCall, c.Span, "%s expects 1 or 2 arguments, got %d", c.Func, len(c.Args))
 		}
 		for i, a := range c.Args {
 			at, err := t.typeOf(a)
@@ -524,12 +541,12 @@ func (t *typer) callType(c hir.Call) (ir.Type, error) {
 				return "", err
 			}
 			if at != ir.Float {
-				return "", diagnostic(CodeTypeMismatch, c.Span, "vec2f argument %d must be float, got %s", i+1, at)
+				return "", diagnostic(CodeTypeMismatch, c.Span, "%s argument %d must be float, got %s", c.Func, i+1, at)
 			}
 		}
 		return ir.Vec2, nil
 	case builtinVec3:
-		// vec3f(x,y,z) or vec3f(vec2,z): args must contribute exactly 3 float components.
+		// vec3f/vec3(x,y,z) or (vec2,z) or single-float splat: args must contribute exactly 3 float components, except a sole float splats. Diagnostics name c.Func.
 		total := 0
 		for i, a := range c.Args {
 			at, err := t.typeOf(a)
@@ -538,16 +555,16 @@ func (t *typer) callType(c hir.Call) (ir.Type, error) {
 			}
 			n := floatComponents(at)
 			if n == 0 || n > 3 {
-				return "", diagnostic(CodeTypeMismatch, c.Span, "vec3f argument %d must be float, vec2, or vec3, got %s", i+1, at)
+				return "", diagnostic(CodeTypeMismatch, c.Span, "%s argument %d must be float, vec2, or vec3, got %s", c.Func, i+1, at)
 			}
 			total += n
 		}
-		if total != 3 {
-			return "", diagnostic(CodeInvalidCall, c.Span, "vec3f arguments must provide exactly 3 components, got %d", total)
+		if total != 3 && !(len(c.Args) == 1 && total == 1) {
+			return "", diagnostic(CodeInvalidCall, c.Span, "%s arguments must provide exactly 3 components, got %d", c.Func, total)
 		}
 		return ir.Vec3, nil
 	case builtinVec4:
-		// vec4f(x,y,z,w) / vec4f(vec3,w) / vec4f(vec2,z,w): args must contribute exactly 4 float components.
+		// vec4f/vec4(x,y,z,w) / (vec3,w) / (vec2,z,w) / single-float splat: args must contribute exactly 4 float components, except a sole float splats. Diagnostics name c.Func.
 		total := 0
 		for i, a := range c.Args {
 			at, err := t.typeOf(a)
@@ -556,12 +573,12 @@ func (t *typer) callType(c hir.Call) (ir.Type, error) {
 			}
 			n := floatComponents(at)
 			if n == 0 {
-				return "", diagnostic(CodeTypeMismatch, c.Span, "vec4f argument %d must be float, vec2, vec3, or vec4, got %s", i+1, at)
+				return "", diagnostic(CodeTypeMismatch, c.Span, "%s argument %d must be float, vec2, vec3, or vec4, got %s", c.Func, i+1, at)
 			}
 			total += n
 		}
-		if total != 4 {
-			return "", diagnostic(CodeInvalidCall, c.Span, "vec4f arguments must provide exactly 4 components, got %d", total)
+		if total != 4 && !(len(c.Args) == 1 && total == 1) {
+			return "", diagnostic(CodeInvalidCall, c.Span, "%s arguments must provide exactly 4 components, got %d", c.Func, total)
 		}
 		return ir.Vec4, nil
 	case builtinCastFloat, builtinCastInt, builtinCastUint:
@@ -588,6 +605,19 @@ func (t *typer) callType(c hir.Call) (ir.Type, error) {
 			return "", diagnostic(CodeInvalidCall, c.Span, "%s expects %d arguments, got %d", c.Func, spec.arity, len(c.Args))
 		}
 		return t.typeOf(c.Args[0])
+	case builtinSaturate:
+		if len(c.Args) != spec.arity {
+			return "", diagnostic(CodeInvalidCall, c.Span, "%s expects %d arguments, got %d", c.Func, spec.arity, len(c.Args))
+		}
+		at, err := t.typeOf(c.Args[0])
+		if err != nil {
+			return "", err
+		}
+		switch at {
+		case ir.Float, ir.Vec2, ir.Vec3, ir.Vec4:
+			return at, nil
+		}
+		return "", diagnostic(CodeTypeMismatch, c.Span, "saturate argument must be float or vec2/vec3/vec4, got %s", at)
 	case builtinSameOrScalar:
 		return t.sameOrScalarCall(c.Func, c.Args, spec.arity, c.Span)
 	case builtinCross:

@@ -8,7 +8,7 @@ import (
 
 func TestModulesListsEveryBundledModule(t *testing.T) {
 	got := Modules()
-	for _, want := range []Module{BRDF, Procedural, Shapes, Normals, Effects, Sky, Lighting} {
+	for _, want := range []Module{BRDF, Cinema, Procedural, Shapes, Normals, Effects, Sky, Lighting, Surface, Textile} {
 		if !slices.Contains(got, want) {
 			t.Errorf("Modules() lacks %q: %v", want, got)
 		}

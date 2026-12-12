@@ -106,6 +106,32 @@ func (r *resolver) expr(e hir.Expr) (ir.Expr, error) {
 		}
 		return ir.Swizzle{E: inner, Field: x.Field}, nil
 	case hir.Call:
+		if x.Func == "saturate" {
+			// Desugar before any arg handling: saturate(x) -> clamp(x, 0.0, 1.0).
+			// Author fns are inlined before lowering, so a remaining `saturate`
+			// is the registered builtin; the rewritten call re-enters r.expr, so
+			// clamp's same-or-scalar logic (incl. WGSL vec broadcast via
+			// ArgTypes) and span handling are reused, and x is evaluated once.
+			if len(x.Args) != 1 {
+				return nil, diagnostic(CodeInvalidCall, x.Span, "saturate expects 1 arguments, got %d", len(x.Args))
+			}
+			if r.tp != nil {
+				at, err := r.tp.typeOf(x.Args[0])
+				if err != nil {
+					return nil, err
+				}
+				switch at {
+				case ir.Float, ir.Vec2, ir.Vec3, ir.Vec4:
+				default:
+					return nil, diagnostic(CodeTypeMismatch, x.Span, "saturate argument must be float or vec2/vec3/vec4, got %s", at)
+				}
+			}
+			return r.expr(hir.Call{Func: "clamp", Span: x.Span, Args: []hir.Expr{
+				x.Args[0],
+				hir.Lit{Value: 0.0, Span: x.Span},
+				hir.Lit{Value: 1.0, Span: x.Span},
+			}})
+		}
 		if r.inVertexStage {
 			if ir.DerivativeBuiltins[x.Func] {
 				return nil, diagnostic(CodeInvalidCall, x.Span,
@@ -275,13 +301,26 @@ func (r *resolver) expr(e hir.Expr) (ir.Expr, error) {
 			}
 			return ir.SampleCubeLevel{Texture: texRef.Name, Dir: dir, LOD: lod}, nil
 		}
-		if _, known := stdlib.builtin(x.Func); !known {
+		spec, known := stdlib.builtin(x.Func)
+		if !known {
 			// Mirror the typer: an unregistered callee is an unknown name. The
 			// resolver is reached directly (without a typeOf pass) from a few
 			// lowering sites, so the guard lives on both paths. This is also
 			// defense in depth for direct/API resolver use, so an unresolved
 			// name never reaches emitted shader source verbatim.
 			return nil, unknownFunctionError(x.Func, x.Span)
+		}
+		if x.Func == "srgb8" {
+			var values [4]float32
+			typ, err := srgb8Call(x, &values)
+			if err != nil {
+				return nil, err
+			}
+			args := make([]ir.Expr, len(x.Args))
+			for i := range x.Args {
+				args[i] = ir.Lit{Value: float64(values[i])}
+			}
+			return ir.Construct{Type: typ, Args: args}, nil
 		}
 		args, err := r.args(x.Args)
 		if err != nil {
@@ -294,13 +333,15 @@ func (r *resolver) expr(e hir.Expr) (ir.Expr, error) {
 			}
 			return ir.Construct{Type: t, Args: args}, nil
 		}
-		if x.Func == "vec2f" {
+		// Vec constructors: vec2/vec2f, vec3/vec3f, vec4/vec4f are exact aliases
+		// sharing one builtin kind, so a single kind switch emits the same
+		// ir.Construct for either spelling (no rewrite pass or recursion).
+		switch spec.kind {
+		case builtinVec2:
 			return ir.Construct{Type: ir.Vec2, Args: args}, nil
-		}
-		if x.Func == "vec3f" {
+		case builtinVec3:
 			return ir.Construct{Type: ir.Vec3, Args: args}, nil
-		}
-		if x.Func == "vec4f" {
+		case builtinVec4:
 			return ir.Construct{Type: ir.Vec4, Args: args}, nil
 		}
 		// Scalar conversions lower to an ir.Construct of the target scalar type

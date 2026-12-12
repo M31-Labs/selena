@@ -1,0 +1,12 @@
+material ScreenUniformArrayNarrow kind screen {
+    param weights : array<float, 4>
+    param offsets : array<vec2, 3>
+
+    surface(screen) -> color {
+        var sum = 0.0
+        for (var i = 0i; i < 3i; i = i + 1i) {
+            sum = sum + weights[i] * offsets[i].x
+        }
+        return rgb(sum, offsets[2i].y, weights[3i])
+    }
+}

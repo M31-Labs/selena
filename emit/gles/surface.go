@@ -15,9 +15,19 @@ const SurfaceUniformPrefix = "selena_"
 // SurfaceRecords declares the SelenaSurfaceGeo and SelenaSurface records of
 // the surface hook ABI (bindings.SurfaceABI) in GLSL ES 3.00.
 func SurfaceRecords() string {
+	return surfaceRecordsFor(ir.SurfaceFields)
+}
+
+// SurfaceV2Records declares SelenaSurfaceGeo and the 19-field SelenaSurface
+// record of selena.surface.v2 in GLSL ES 3.00.
+func SurfaceV2Records() string {
+	return surfaceRecordsFor(ir.SurfaceV2Fields())
+}
+
+func surfaceRecordsFor(fields []ir.SurfaceField) string {
 	var b strings.Builder
 	writeRecord(&b, "SelenaSurfaceGeo", ir.SurfaceGeoFields)
-	writeRecord(&b, "SelenaSurface", ir.SurfaceFields)
+	writeRecord(&b, "SelenaSurface", fields)
 	return b.String()
 }
 
@@ -37,7 +47,7 @@ func writeRecord(b *strings.Builder, name string, fields []ir.SurfaceField) {
 // #defines them to its own samplers.
 func emitSurface(m ir.Module) string {
 	var b strings.Builder
-	b.WriteString(SurfaceRecords())
+	b.WriteString(surfaceRecordsFor(m.ActiveSurfaceFields()))
 	for _, u := range m.Uniforms {
 		fmt.Fprintf(&b, "uniform %s %s%s;\n", typeName(u.Type), SurfaceUniformPrefix, u.Name)
 	}

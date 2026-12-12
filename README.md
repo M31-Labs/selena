@@ -91,6 +91,11 @@ directional shadows and fog through the renderer's
 [scene lighting block](docs/engine-inputs.md#scene-lighting); see
 [lighting.md](docs/material-library/lighting.md) and `examples/scene-lit.sel`.
 
+The `cinema` module adds tone mapping, dithering, bloom, vignette and grading
+helpers for post materials, plus anti-aliased woven patterns and a studio
+environment for mesh materials; see
+[cinema.md](docs/material-library/cinema.md).
+
 Mesh materials can optionally expose a linear `specular(geo) -> color` companion.
 `CompileOptions{SpecularMRT: true}` adds typed color/specular MRT artifacts while
 keeping the ordinary artifacts intact; omitted companions write zero. See the
@@ -211,7 +216,7 @@ adapter layers so the language stays reusable.
 | `result/` | compile-result types (`Result`, `Artifact`, `Target`, …) in a leaf package that does not import the compiler |
 | `artifact/` | the build artifact file format, decoded without the compiler |
 | `artifact/builder/` | writes and checks artifact files (links the compiler) |
-| `materiallib/` | opt-in Selena helper modules, including `lighting` for scene lights, shadows and fog |
+| `materiallib/` | opt-in Selena helper modules, including `lighting` for scene lights, shadows and fog, and `cinema` for tone mapping and grading |
 | `cmd/selena/` | CLI: `selena emit`, `selena check`, `selena inspect`, `selena artifact`, `selena demo` |
 | `examples/`, `testdata/` | sample materials, conformance inputs, and golden outputs |
 

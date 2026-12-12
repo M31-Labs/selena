@@ -18,9 +18,19 @@ const (
 // SurfaceRecords declares the SelenaSurfaceGeo and SelenaSurface records of
 // the surface hook ABI (bindings.SurfaceABI).
 func SurfaceRecords() string {
+	return surfaceRecordsFor(ir.SurfaceFields)
+}
+
+// SurfaceV2Records declares SelenaSurfaceGeo and the 19-field SelenaSurface
+// record of selena.surface.v2.
+func SurfaceV2Records() string {
+	return surfaceRecordsFor(ir.SurfaceV2Fields())
+}
+
+func surfaceRecordsFor(fields []ir.SurfaceField) string {
 	var b strings.Builder
 	writeRecord(&b, "SelenaSurfaceGeo", ir.SurfaceGeoFields)
-	writeRecord(&b, "SelenaSurface", ir.SurfaceFields)
+	writeRecord(&b, "SelenaSurface", fields)
 	return b.String()
 }
 
@@ -38,19 +48,19 @@ func writeRecord(b *strings.Builder, name string, fields []ir.SurfaceField) {
 // them to its own bindings.
 func emitSurface(m ir.Module) (string, error) {
 	var b strings.Builder
-	b.WriteString(SurfaceRecords())
+	b.WriteString(surfaceRecordsFor(m.ActiveSurfaceFields()))
 	if len(m.Uniforms) > 0 || len(m.ArrayUniforms) > 0 {
 		b.WriteString("struct SelenaSurfaceParams {\n")
 		for _, u := range m.Uniforms {
 			fmt.Fprintf(&b, "  %s : %s,\n", u.Name, typeName(u.Type))
 		}
 		for _, au := range m.ArrayUniforms {
-			fmt.Fprintf(&b, "  %s : array<%s, %d>,\n", au.Name, typeName(au.ElemType), au.Count)
+			fmt.Fprintf(&b, "  %s : %s,\n", au.Name, arrayFieldType(au))
 		}
 		fmt.Fprintf(&b, "};\n@group(%d) @binding(%d) var<uniform> selenaParams : SelenaSurfaceParams;\n",
 			SurfaceParamsGroup, SurfaceParamsBinding)
 	}
-	fs := internal.SurfaceResolver(internal.NewQualified(prismDialect, m, true), m, "selenaParams.")
+	fs := internal.SurfaceResolver(qualified(m, true), m, "selenaParams.")
 	b.WriteString("fn selenaSurface(selenaGeo : SelenaSurfaceGeo) -> SelenaSurface {\n")
 	internal.EmitStmtList(&b, m.Fragment.Body, fs, "  ", true)
 	fmt.Fprintf(&b, "  return SelenaSurface(%s);\n}\n", strings.Join(m.SurfaceOutputs, ", "))

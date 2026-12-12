@@ -31,20 +31,31 @@ const (
 	// builtinLoad / builtinTextureSize: load(tex, ix, iy) -> vec4 and
 	// size(tex) -> vec2 on a texture2d param (data textures, spec G1). Typed in
 	// lower/texture_load.go.
-	builtinLoad         builtinKind = "load"
-	builtinTextureSize  builtinKind = "texture_size"
-	builtinRGB          builtinKind = "rgb"
-	builtinUnarySame    builtinKind = "unary_same"
+	builtinLoad        builtinKind = "load"
+	builtinTextureSize builtinKind = "texture_size"
+	builtinRGB         builtinKind = "rgb"
+	// builtinSRGB8: srgb8(r, g, b[, a]) with literal byte channels decoded
+	// to linear at compile time; variable arity (3 or 4), checked in
+	// srgb8Decode. Zero emitted conversions.
+	builtinSRGB8     builtinKind = "srgb8"
+	builtinUnarySame builtinKind = "unary_same"
+	// builtinSaturate: saturate(x) clamps a float or vec2/3/4 to [0,1].
+	// Distinct from builtinUnarySame: ints/bools/matrices are rejected.
+	// The resolver desugars it to clamp(x, 0.0, 1.0); no IR node of its own.
+	builtinSaturate     builtinKind = "saturate"
 	builtinSameOrScalar builtinKind = "same_or_scalar"
 	builtinCross        builtinKind = "cross"
 	builtinStep         builtinKind = "step"
-	// builtinVec2: vec2f(x, y) constructs a vec2 from two floats.
+	// builtinVec2: vec2f(x, y) constructs a vec2 from two floats, or
+	// vec2f(s) splats a single float.
 	builtinVec2 builtinKind = "vec2f"
-	// builtinVec3: vec3f(x, y, z) or vec3f(vec2, z) constructs a vec3.
-	// Args must contribute exactly 3 float components.
+	// builtinVec3: vec3f(x, y, z) or vec3f(vec2, z) constructs a vec3,
+	// or vec3f(s) splats a single float.
+	// Args must contribute exactly 3 float components, except a sole float splat.
 	builtinVec3 builtinKind = "vec3f"
 	// builtinVec4: vec4f(x, y, z, w) / vec4f(vec3, w) / vec4f(vec2, z, w)
-	// constructs a vec4. Args must contribute exactly 4 float components.
+	// constructs a vec4, or vec4f(s) splats a single float.
+	// Args must contribute exactly 4 float components, except a sole float splat.
 	builtinVec4 builtinKind = "vec4f"
 	// builtinSceneSample: post-pass engine samplers sceneColor(uv) and
 	// sceneDepth(uv). These sample engine-provided textures bound at fixed
@@ -208,14 +219,18 @@ var stdlib = stdlibRegistry{
 		"sampleCube":      {kind: builtinSampleCube, arity: 2},
 		"sampleCubeLevel": {kind: builtinSampleCubeLevel, arity: 3},
 		"rgb":             {kind: builtinRGB},
-		// vec2(x, y) constructs a vec2 from two floats.
-		"vec2f":     {kind: builtinVec2, arity: 2},
+		"srgb8":           {kind: builtinSRGB8}, // variable arity; checked by srgb8Decode
+		// vec2(x, y) constructs a vec2 from two floats, or vec2(s) splats one float.
+		// vec2 is an exact alias of vec2f (same builtin kind).
+		"vec2f":     {kind: builtinVec2, arity: 0}, // variable arity; checked by component count / splat in typer
+		"vec2":      {kind: builtinVec2, arity: 0},
 		"normalize": {kind: builtinUnarySame, arity: 1},
 		"abs":       {kind: builtinUnarySame, arity: 1},
 		"max":       {kind: builtinSameOrScalar, arity: 2},
 		"min":       {kind: builtinSameOrScalar, arity: 2},
 		"pow":       {kind: builtinSameOrScalar, arity: 2},
 		"clamp":     {kind: builtinSameOrScalar, arity: 3},
+		"saturate":  {kind: builtinSaturate, arity: 1},
 		"mix":       {kind: builtinSameOrScalar, arity: 3},
 		// Component-wise unary math: float->float, vecN->vecN.
 		"sin":   {kind: builtinUnarySame, arity: 1},
@@ -274,11 +289,14 @@ var stdlib = stdlibRegistry{
 		// WGSL: atan2(y,x); GLSL/GLES: atan(y,x); Metal: atan2(y,x).
 		"atan2": {kind: builtinSameOrScalar, arity: 2},
 
-		// vec3f / vec4f constructors. Args must sum to the right component count.
-		// vec3f: accepts (float,float,float) or (vec2,float).
-		// vec4f: accepts (float,float,float,float), (vec3,float), (vec2,float,float).
+		// vec3f / vec4f constructors. Args must sum to the right component count,
+		// except a single float argument splats (vec3f(s) / vec4f(s)).
+		// vec3f: accepts (float,float,float), (vec2,float), or (float) splat.
+		// vec4f: accepts (float,float,float,float), (vec3,float), (vec2,float,float), or (float) splat.
 		"vec3f": {kind: builtinVec3, arity: 0}, // variable arity; checked by component count
+		"vec3":  {kind: builtinVec3, arity: 0}, // exact alias of vec3f
 		"vec4f": {kind: builtinVec4, arity: 0},
+		"vec4":  {kind: builtinVec4, arity: 0}, // exact alias of vec4f
 
 		// Scalar type conversions (B4). float(x)/int(x)/uint(x) take one numeric
 		// scalar and convert it. Lower to ir.Construct of the target scalar type.

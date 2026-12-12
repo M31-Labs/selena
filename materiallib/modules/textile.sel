@@ -1,0 +1,80 @@
+// Standalone textile helpers. All lengths are in UV units ([0,1] across a
+// fabric panel) except counts, which are periods per edge. Derivatives are
+// fragment-only: call these from surface/fragment code, never vertex code.
+// Every fwidth below is evaluated unconditionally on entry, on the continuous
+// (pre-fract) coordinate, so no call sits in divergent/non-uniform control
+// flow and no fract discontinuity spikes the estimated footprint.
+
+// Signed distance to a rectangle centred on uv=(0.5,0.5); negative inside.
+fn mlTextileRoundedRectSDF(uv: vec2, halfExtent: float, radius: float) -> float {
+    let r = clamp(radius, 0.0, max(halfExtent, 0.0))
+    let q = abs(uv - vec2f(0.5, 0.5)) - vec2f(halfExtent - r, halfExtent - r)
+    return length(max(q, vec2f(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r
+}
+
+// mlBoundHemAA returns 1 inside the bound hem band (outer panel edge to an
+// inset of width UV units, corner radius = width UV units), feathered by
+// max(half a pixel footprint, 1e-4 UV), and 0 in the interior and outside.
+fn mlBoundHemAA(uv: vec2, width: float) -> float {
+    let fw = fwidth(uv.x) + fwidth(uv.y)
+    let feather = max(fw * 0.5, 0.0001)
+    let w = clamp(width, 0.0, 0.48)
+    let outer = mlTextileRoundedRectSDF(uv, 0.5, w)
+    let inner = mlTextileRoundedRectSDF(uv, 0.5 - w, w)
+    let outside = 1.0 - smoothstep(-feather, feather, outer)
+    let interior = 1.0 - smoothstep(-feather, feather, inner)
+    return saturate(outside - interior)
+}
+
+// One stitched edge segment: perp/along/feather in UV units, fwPhase is the
+// footprint (periods/pixel) of the un-fractured along*count coordinate.
+fn mlTextileStitch(perp: float, along: float, lo: float, hi: float, count: float, halfThread: float, feather: float, fwPhase: float) -> float {
+    let phasePre = along * count
+    let p = fract(phasePre)
+    let dashDist = min(p, 1.0 - p)
+    let phaseFeather = clamp(fwPhase * 0.5, 0.0001, 0.25)
+    let dash = 1.0 - smoothstep(0.30 - phaseFeather, 0.30 + phaseFeather, dashDist)
+    let atten = saturate(1.0 - smoothstep(0.25, 1.0, fwPhase))
+    let thread = mix(0.6, dash, atten)
+    let across = 1.0 - smoothstep(halfThread - feather, halfThread + feather, abs(perp))
+    let within = smoothstep(lo - feather, lo + feather, along) * (1.0 - smoothstep(hi - feather, hi + feather, along))
+    return saturate(across * within * thread)
+}
+
+// mlTopstitchAA returns a dashed topstitch mask along the rectangle inset
+// inset UV units from the nearest of the four UV edges. count is stitch
+// periods per edge; threadWidth is the full thread width in UV units. As the
+// footprint approaches one period per pixel the dashes fade to their mean
+// duty (0.6), so minified stitching converges instead of sparkling.
+fn mlTopstitchAA(uv: vec2, inset: float, count: float, threadWidth: float) -> float {
+    let fwX = fwidth(uv.x)
+    let fwY = fwidth(uv.y)
+    let fwPhaseX = fwidth(uv.x * count)
+    let fwPhaseY = fwidth(uv.y * count)
+    let feather = max(max(fwX, fwY), 0.0001)
+    let i = clamp(inset, 0.0, 0.48)
+    let n = max(count, 1.0)
+    let halfThread = max(threadWidth, 0.0) * 0.5
+    let lo = i
+    let hi = 1.0 - i
+    let left = mlTextileStitch(uv.x - i, uv.y, lo, hi, n, halfThread, feather, fwPhaseY)
+    let right = mlTextileStitch(uv.x - hi, uv.y, lo, hi, n, halfThread, feather, fwPhaseY)
+    let bottom = mlTextileStitch(uv.y - i, uv.x, lo, hi, n, halfThread, feather, fwPhaseX)
+    let top = mlTextileStitch(uv.y - hi, uv.x, lo, hi, n, halfThread, feather, fwPhaseX)
+    return saturate(max(max(left, right), max(bottom, top)))
+}
+
+// mlClothNapAA returns a fine fibre nap in [0,1] centred on 0.5. frequency is
+// nap cycles per UV unit (e.g. 64..512 for physical fibre on a panel). The
+// continuous sinusoid carries no hash/fract detail, and its amplitude fades
+// to the 0.5 mean as the footprint grows past ~1px per cycle.
+fn mlClothNapAA(uv: vec2, frequency: float) -> float {
+    let a = uv.x * frequency
+    let b = uv.y * frequency
+    let fw = fwidth(a) + fwidth(b)
+    let yaw = 6.28318530718
+    let s1 = sin(yaw * (a + b * 0.37))
+    let s2 = sin(yaw * (a * 0.73 - b + 0.31))
+    let atten = 1.0 / (1.0 + 8.0 * fw * fw)
+    return saturate(0.5 + (0.18 * s1 + 0.14 * s2) * atten)
+}
