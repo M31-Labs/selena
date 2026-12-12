@@ -13,6 +13,26 @@
   around the bug by declaring `array<vec4, N>` params is unaffected. A host that
   read the WGSL text to find a narrow array's stride must now expect 16.
 
+## v0.7.2
+
+- Publish the versioned Surface ABI v2 contract for material hooks.
+- Add the `cinema` material-library module: AgX tone mapping, sRGB encoding and
+  dithering, bloom prefilter, vignette and screen-edge grading, anti-aliased
+  woven and brushed patterns, a studio environment function and a cloth sheen term.
+- Add box-filtered lines to the `cinema` module: `mlFilteredPulse`,
+  `mlFilteredLines` and `mlFilteredGrooves` (the signed side of a groove, for
+  a bevel normal), with `mlLineAA`, `mlLinesAA` and `mlGroovesAA` taking the
+  pixel width from screen-space derivatives. A grout line, an inlay, a bevel or
+  a row of ribs drawn with them dims with distance and does not break into
+  dashes or moire.
+- Add the `wgslcheck` package, a token-level lint for WGSL source that reports
+  reserved words used as identifiers, duplicate declarations and bindings, WebGPU
+  resource limits and stage-invalid constructs. It is not a full validator.
+
+## v0.7.1
+
+- Accept trailing commas in function parameter lists and calls.
+
 ## v0.7.0
 
 - Add named fragment outputs and fragment depth for mesh and screen materials.

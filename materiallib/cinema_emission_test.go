@@ -148,7 +148,7 @@ func TestCinemaEmissionUnreachableHelpersGone(t *testing.T) {
 		"mlAgXOutset", "mlAgXContrast", "mlLinearToSRGB", "mlIGN",
 		"mlDither8", "mlSoftThreshold", "mlWarmHalation", "mlVignette",
 		"mlVogelDisk", "mlBeerLambert", "mlFresnelDielectric", "mlVelvetNap",
-		"mlStudioIBL", "mlSplitTone", "mlFocusRingGrade", "mlDamageRim",
+		"mlStudioIBL", "mlSplitTone", "mlPeripheryGrade", "mlEdgeTint",
 		"mlClothSheen", "mlLuminance",
 	}
 	for _, art := range res.Artifacts {

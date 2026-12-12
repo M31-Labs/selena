@@ -1,6 +1,7 @@
 package wgslcheck
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -192,3 +193,136 @@ func hasCode(diags []Diagnostic, code string) bool {
 	}
 	return false
 }
+
+// codes returns the sorted-by-appearance diagnostic codes of a result.
+func codes(r Result) []string {
+	var out []string
+	for _, d := range r.Diagnostics {
+		out = append(out, d.Code)
+	}
+	return out
+}
+
+func TestShiftTokenInTypesDoesNotHideLaterErrors(t *testing.T) {
+	structSrc := func(close string) string {
+		return `struct Particles { count: u32, data: array<vec4<f32>` + close + ` }
+@group(0) @binding(0) var<storage> active : Particles;
+@group(0) @binding(0) var<storage> other : Particles;
+@compute @workgroup_size(1)
+fn main() { let filter = 1.0; }
+`
+	}
+	paramSrc := func(close string) string {
+		return `fn f(p: ptr<function, array<vec2<f32>, 4>` + close + `, q: f32) -> f32 { let filter = 1.0; return q; }
+@fragment
+fn main() -> @location(0) vec4<f32> { let target = 2.0; return vec4<f32>(1.0); }
+`
+	}
+	for name, mk := range map[string]func(string) string{"struct field": structSrc, "parameter": paramSrc} {
+		spaced := Validate(mk(" >"))
+		merged := Validate(mk(">"))
+		if len(spaced.Errors()) == 0 {
+			t.Fatalf("%s: spaced form reported no errors", name)
+		}
+		if got, want := strings.Join(codes(merged), ","), strings.Join(codes(spaced), ","); got != want {
+			t.Errorf("%s: with '>>' got codes %q, with '> >' got %q", name, got, want)
+		}
+	}
+	// Shift operators in expressions keep working and compound `>>=` does not confuse the skippers.
+	ok := Validate(`fn f(a: u32) -> u32 { var x = a >> 2u; x >>= 1u; x = x << 1u; return x >= 1u ? x : 0u; }`)
+	if !ok.OK() {
+		t.Errorf("shift expressions rejected: %v", ok.Err())
+	}
+	// '>=' after a type: `let x: array<u32, 2>= ...` is not valid WGSL, but a
+	// parameter default-free type followed by '>>' with an inner '>=' must not run away.
+	if r := Validate(`struct S { a: array<array<u32, 2>>, b: f32 }
+fn g() { let filter = 1.0; }`); len(r.Errors()) != 1 {
+		t.Errorf("want exactly the 'filter' error, got %v", r.Diagnostics)
+	}
+}
+
+func TestPerEntryPointLimits(t *testing.T) {
+	storage := func(base, n int) string {
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			b.WriteString("@group(0) @binding(" + itoa(base+i) + ") var<storage, read_write> s" + itoa(base+i) + " : array<f32>;\n")
+		}
+		return b.String()
+	}
+	kernel := func(name string, base, n int) string {
+		var b strings.Builder
+		b.WriteString("@compute @workgroup_size(1)\nfn " + name + "() {\n")
+		for i := 0; i < n; i++ {
+			b.WriteString("  s" + itoa(base+i) + "[0] = 1.0;\n")
+		}
+		b.WriteString("}\n")
+		return b.String()
+	}
+	valid := map[string]string{
+		"two kernels, five storage buffers each": storage(0, 10) + kernel("a", 0, 5) + kernel("b", 5, 5),
+		"two kernels, 12 KiB workgroup each": `var<workgroup> wa : array<f32, 3072>;
+var<workgroup> wb : array<f32, 3072>;
+@compute @workgroup_size(1) fn a() { wa[0] = 1.0; }
+@compute @workgroup_size(1) fn b() { wb[0] = 1.0; }
+`,
+		"fragment and compute reuse a binding": `@group(0) @binding(0) var<uniform> u : vec4<f32>;
+@group(0) @binding(0) var<storage, read_write> s : array<f32>;
+@fragment fn f() -> @location(0) vec4<f32> { return u; }
+@compute @workgroup_size(1) fn c() { s[0] = 1.0; }
+`,
+		"sampled and storage textures": func() string {
+			var b strings.Builder
+			for i := 0; i < 13; i++ {
+				b.WriteString("@group(0) @binding(" + itoa(i) + ") var t" + itoa(i) + " : texture_2d<f32>;\n")
+			}
+			for i := 0; i < 4; i++ {
+				b.WriteString("@group(1) @binding(" + itoa(i) + ") var w" + itoa(i) + " : texture_storage_2d<rgba8unorm, write>;\n")
+			}
+			b.WriteString("@compute @workgroup_size(1) fn c() { textureStore(w0, vec2<i32>(0), vec4<f32>(1.0)); }\n")
+			return b.String()
+		}(),
+		"resources reached through a helper": storage(0, 10) + `fn h0() { s0[0] = 1.0; s1[0] = 1.0; s2[0] = 1.0; s3[0] = 1.0; s4[0] = 1.0; }
+fn h1() { s5[0] = 1.0; s6[0] = 1.0; s7[0] = 1.0; s8[0] = 1.0; s9[0] = 1.0; }
+@compute @workgroup_size(1) fn a() { h0(); }
+@compute @workgroup_size(1) fn b() { h1(); }
+`,
+	}
+	for name, src := range valid {
+		if r := Validate(src); !r.OK() {
+			t.Errorf("%s: want OK, got %v", name, r.Err())
+		}
+	}
+
+	// A single entry point keeps the module-wide errors.
+	var five strings.Builder
+	five.WriteString(storage(0, 9))
+	five.WriteString(kernel("a", 0, 9))
+	wantCode := func(name, src, code string) {
+		t.Helper()
+		for _, d := range Validate(src).Errors() {
+			if d.Code == code {
+				return
+			}
+		}
+		t.Errorf("%s: want %s, got %v", name, code, Validate(src).Diagnostics)
+	}
+	wantCode("nine storage buffers in one kernel", five.String(), "WGSL2001")
+	wantCode("one kernel over workgroup memory", `var<workgroup> w : array<f32, 5000>;
+@compute @workgroup_size(1) fn a() { w[0] = 1.0; }`, "WGSL2005")
+	wantCode("duplicate binding in one entry point", `@group(0) @binding(0) var<uniform> u : vec4<f32>;
+@group(0) @binding(0) var<storage, read_write> s : array<f32>;
+@compute @workgroup_size(1) fn c() { s[0] = u.x; }`, "WGSL1003")
+	wantCode("two kernels, one reaching 9 storage buffers", storage(0, 9)+kernel("a", 0, 9)+kernel("b", 0, 1), "WGSL2001")
+	var tex strings.Builder
+	for i := 0; i < 17; i++ {
+		tex.WriteString("@group(0) @binding(" + itoa(i) + ") var t" + itoa(i) + " : texture_2d<f32>;\n")
+	}
+	wantCode("17 sampled textures", tex.String()+"@fragment fn f() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }", "WGSL2003")
+	var st strings.Builder
+	for i := 0; i < 5; i++ {
+		st.WriteString("@group(0) @binding(" + itoa(i) + ") var w" + itoa(i) + " : texture_storage_2d<rgba8unorm, write>;\n")
+	}
+	wantCode("5 storage textures", st.String()+"@compute @workgroup_size(1) fn c() { }", "WGSL2006")
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
