@@ -322,7 +322,7 @@ fn h1() { s5[0] = 1.0; s6[0] = 1.0; s7[0] = 1.0; s8[0] = 1.0; s9[0] = 1.0; }
 	for i := 0; i < 5; i++ {
 		st.WriteString("@group(0) @binding(" + itoa(i) + ") var w" + itoa(i) + " : texture_storage_2d<rgba8unorm, write>;\n")
 	}
-	wantCode("5 storage textures", st.String()+"@compute @workgroup_size(1) fn c() { }", "WGSL2006")
+	wantCode("5 storage textures", st.String()+"@compute @workgroup_size(1) fn c() { }", "WGSL2007")
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }

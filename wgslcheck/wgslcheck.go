@@ -1127,7 +1127,7 @@ func (c *checker) checkUsage(u usage, anchor token, subject string) {
 		c.addErr("WGSL2005", anchor, "%s %d bytes of var<workgroup> shared memory, exceeding WebGPU baseline limit of %d bytes", subject, u.workgroup, l.MaxComputeWorkgroupStorageBytes)
 	}
 	if u.storageTex > l.MaxStorageTexturesPerStage {
-		c.addErr("WGSL2006", anchor, "%s %d storage textures, exceeding WebGPU baseline limit of %d per stage", subject, u.storageTex, l.MaxStorageTexturesPerStage)
+		c.addErr("WGSL2007", anchor, "%s %d storage textures, exceeding WebGPU baseline limit of %d per stage", subject, u.storageTex, l.MaxStorageTexturesPerStage)
 	}
 }
 
