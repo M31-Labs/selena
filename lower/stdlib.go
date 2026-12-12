@@ -43,6 +43,9 @@ const (
 	// Distinct from builtinUnarySame: ints/bools/matrices are rejected.
 	// The resolver desugars it to clamp(x, 0.0, 1.0); no IR node of its own.
 	builtinSaturate     builtinKind = "saturate"
+	builtinInverseSqrt  builtinKind = "inverse_sqrt"
+	builtinFaceForward  builtinKind = "face_forward"
+	builtinRefract      builtinKind = "refract"
 	builtinSameOrScalar builtinKind = "same_or_scalar"
 	builtinCross        builtinKind = "cross"
 	builtinStep         builtinKind = "step"
@@ -266,8 +269,9 @@ var stdlib = stdlibRegistry{
 		// --- Extended math / vector builtins ---
 
 		// refract(I, N, eta): result = I's type (vecN), eta is float.
-		// builtinSameOrScalar: base=I's type; N must match base; eta must be float.
-		"refract": {kind: builtinSameOrScalar, arity: 3},
+		"refract":     {kind: builtinRefract, arity: 3},
+		"faceForward": {kind: builtinFaceForward, arity: 3},
+		"inverseSqrt": {kind: builtinInverseSqrt, arity: 1},
 
 		// mod(x, y): component-wise modulo; y may be scalar.
 		// WGSL/Metal emit (x - y * floor(x / y)); GLSL/GLES use mod().

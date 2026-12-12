@@ -177,6 +177,23 @@ func (r Resolver) TypeName(t ir.Type) string { return r.Dialect.TypeName(TypeToG
 
 // Call renders a builtin/function call.
 func (r Resolver) Call(name string, args []string) string {
+	// Keep native math calls on each target so operand expressions run once.
+	switch r.Dialect.(type) {
+	case dialect.GLSL, dialect.GLES:
+		switch name {
+		case "faceForward":
+			name = "faceforward"
+		case "inverseSqrt":
+			name = "inversesqrt"
+		}
+	case dialect.Metal:
+		switch name {
+		case "faceForward":
+			name = "faceforward"
+		case "inverseSqrt":
+			name = "rsqrt"
+		}
+	}
 	// Metal fmod is a truncating remainder; Selena mod uses floor modulo,
 	// matching GLSL and WGSL even when the dividend is negative.
 	if _, metal := r.Dialect.(dialect.Metal); metal && name == "mod" && len(args) == 2 {

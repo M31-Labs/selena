@@ -301,6 +301,33 @@ material LightSum {
 See [Ripple Bands](../examples/ripple-bands.sel) for a procedural material
 that skips two rings without nesting its shading code.
 
+## Two-sided lighting and refraction
+
+When a camera moves through a water surface, the incoming ray can hit either
+side. Use `faceForward` to orient the shading normal against the incoming ray.
+Pass the geometric normal as the third argument when a normal map perturbs
+the shading normal.
+
+```selena
+let n = faceForward(shadingNormal, incident, geometricNormal)
+let bent = refract(incident, n, eta)
+```
+
+All three arguments to `faceForward` must have the same vector width.
+It returns the first argument when the dot product of the other two is
+negative and its negation otherwise. For `refract`, use normalized vectors
+of the same width and a scalar `float` ratio of the incident medium's
+refractive index to the transmitted medium's. A ray that undergoes total
+internal reflection gives a zero vector.
+
+`inverseSqrt(x)` computes the reciprocal square root of a positive float
+or each component of a positive vector. For a displacement that can be
+zero, use `delta * inverseSqrt(max(dot(delta, delta), 0.000001))` to keep
+the reciprocal finite.
+
+[Tidal Glass](../examples/tidal-glass.sel) combines these operations to
+distort a tiled floor under four overlapping ripples.
+
 ## Data Textures
 
 A `texture2d` param can hold data instead of an image: one spectrum row per

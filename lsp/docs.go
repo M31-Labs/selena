@@ -50,6 +50,8 @@ var builtinDocs = map[string]builtinDoc{
 	"normalize":       {"normalize(v: T) -> T", "Unit vector in the direction of v."},
 	"pow":             {"pow(x: T, y: T or float) -> T", "x raised to y; undefined for x < 0."},
 	"reflect":         {"reflect(i: T, n: T) -> T", "Reflects incident direction i about normal n."},
+	"faceForward":     {"faceForward(n: T, incident: T, reference: T) -> T", "Returns n when dot(reference, incident) is negative and -n otherwise. All three vectors must have the same width."},
+	"inverseSqrt":     {"inverseSqrt(x: T) -> T", "Reciprocal square root of a positive float or each component of a positive vector."},
 	"refract":         {"refract(i: T, n: T, eta: float) -> T", "Refracts incident direction i through normal n with index ratio eta."},
 	"rgb":             {"rgb(r: float, g: float, b: float) -> color", "Builds a linear color. rgb(r, g, b, a) builds a vec4 with alpha, as post materials return."},
 	"round":           unary("round", "Nearest integer value"),
