@@ -5,7 +5,7 @@ uniform vec3 baseColor;
 
 void main() {
   float a[3];
-  for (int i = 0; (i < 3); i = (i + 1)) {
+  for (int i = 0; (i < 3); i += 1) {
     a[i] = 1.0;
   }
   a[0] = baseColor.r;

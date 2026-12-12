@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add `else if`, `continue` and compound arithmetic and bitwise assignments.
+  Local array updates evaluate their subscript once.
+- Keep branch and loop locals inside their blocks. Reject loop updates
+  targeting a different variable and arithmetic that mixes integers with
+  floats without an explicit conversion.
+
 ## v0.8.0
 
 - Add `srgb8(r, g, b)` and `srgb8(r, g, b, a)` for compile-time conversion of

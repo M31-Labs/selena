@@ -292,8 +292,8 @@ type local struct {
 	Kind string // "let", "var", "for"
 }
 
-// locals lists the bindings declared in body, nested blocks included.
-func locals(body []hir.Stmt) []local {
+// locals lists declarations in the enclosing blocks at the cursor.
+func (a *analysis) locals(body []hir.Stmt, offset int) []local {
 	var out []local
 	var walk func([]hir.Stmt)
 	walk = func(stmts []hir.Stmt) {
@@ -306,11 +306,35 @@ func locals(body []hir.Stmt) []local {
 			case hir.VarArrayDecl:
 				out = append(out, local{x.Name, x.Span, "var"})
 			case hir.For:
+				if !contains(x.Span, offset) {
+					continue
+				}
 				out = append(out, local{x.InitName, x.Span, "for"})
 				walk(x.Body)
 			case hir.If:
-				walk(x.Then)
-				walk(x.Else)
+				if !contains(x.Span, offset) {
+					continue
+				}
+				// Ignore braces inside comments when selecting the active branch.
+				depth := 0
+				entered := false
+				for _, b := range stripComments(a.src[x.Span.Start.Offset:offset]) {
+					if b == '{' {
+						depth++
+						entered = true
+					}
+					if b == '}' {
+						depth--
+						if depth == 0 {
+							break
+						}
+					}
+				}
+				if depth > 0 {
+					walk(x.Then)
+				} else if entered {
+					walk(x.Else)
+				}
 			}
 		}
 	}
@@ -448,7 +472,7 @@ func unfinished(line string) bool {
 			break
 		}
 	}
-	return lone && line != "break" && line != "discard"
+	return lone && line != "break" && line != "continue" && line != "discard"
 }
 
 // blankLine replaces the line that starts at start with spaces. It reports

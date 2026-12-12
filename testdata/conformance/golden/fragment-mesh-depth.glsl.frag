@@ -16,7 +16,7 @@ SelenaFragment selenaFragmentResult(vec4 value0, float value1) {
 
 SelenaFragment selenaFragmentBody() {
   vec2 coords = spriteUV;
-  for (int i = 0; (i < 2); i = (i + 1)) {
+  for (int i = 0; (i < 2); i += 1) {
     if ((coords.x < (float(i) * 0.25))) {
       return selenaFragmentResult(vec4(coords, 0.5, 1.0), 0.25);
     }

@@ -301,6 +301,16 @@ type IndexAssign struct {
 	Span  Span
 }
 
+// IndexUpdate is a read-modify-write. Keep the subscript separate until
+// inlining can bind a computed index once, before evaluating Value.
+type IndexUpdate struct {
+	IndexAssign
+	Op string
+}
+
+// Continue skips to the innermost loop's update.
+type Continue struct{ Span Span }
+
 // Break exits the innermost enclosing for loop. Lowering rejects it outside a loop.
 type Break struct {
 	Span Span
@@ -332,6 +342,7 @@ func (For) isHIRStmt()          {}
 func (VarArrayDecl) isHIRStmt() {}
 func (IndexAssign) isHIRStmt()  {}
 func (Discard) isHIRStmt()      {}
+func (Continue) isHIRStmt()     {}
 func (Break) isHIRStmt()        {}
 func (Return) isHIRStmt()       {}
 func (IndexExpr) isExpr()       {}

@@ -88,6 +88,21 @@ func (in *inliner) stmts(ss []hir.Stmt, env map[string]hir.Expr) ([]hir.Stmt, er
 	return out, nil
 }
 
+// A nested loop owns its own continue statements.
+func continuesHere(body []hir.Stmt) bool {
+	for _, st := range body {
+		switch s := st.(type) {
+		case hir.Continue:
+			return true
+		case hir.If:
+			if continuesHere(s.Then) || continuesHere(s.Else) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // stmt applies substitutions + inlining to a single HIR statement.
 func (in *inliner) stmt(s hir.Stmt, env map[string]hir.Expr) (hir.Stmt, error) {
 	switch x := s.(type) {
@@ -150,6 +165,19 @@ func (in *inliner) stmt(s hir.Stmt, env map[string]hir.Expr) (hir.Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
+		// An inlined post expression may need several declarations, which
+		// cannot live in a for header. With continue, a tail update would
+		// be skipped. Run it on re-entry, before evaluating the condition.
+		if len(postBindings) > 0 && continuesHere(body) {
+			flag := in.freshName()
+			in.pending = append(in.pending, hir.VarDecl{Name: flag, Value: hir.Ref{Name: "false"}, Span: x.Span})
+			update := append(postBindings, hir.Assign{Name: x.PostName, Value: postVal, Span: x.Span})
+			first := hir.Assign{Name: flag, Value: hir.Ref{Name: "true"}, Span: x.Span}
+			onEntry := hir.If{Cond: hir.Ref{Name: flag}, Then: update, Else: []hir.Stmt{first}, Span: x.Span}
+			conditionBindings = append([]hir.Stmt{onEntry}, conditionBindings...)
+			postBindings = nil
+			postVal = hir.Ref{Name: x.PostName, Span: x.Span}
+		}
 		if len(conditionBindings) > 0 {
 			guard := hir.If{Cond: hir.Unary{Op: "!", E: cond}, Then: []hir.Stmt{hir.Break{}}, Span: x.Span}
 			body = append(append(conditionBindings, guard), body...)
@@ -173,8 +201,7 @@ func (in *inliner) stmt(s hir.Stmt, env map[string]hir.Expr) (hir.Stmt, error) {
 	case hir.Discard:
 		// No expressions to inline in a bare discard statement.
 		return x, nil
-	case hir.Break:
-		// Likewise: a bare break carries no expressions.
+	case hir.Break, hir.Continue:
 		return x, nil
 	case hir.Return:
 		v, err := in.expr(x.Value, env)
@@ -182,6 +209,28 @@ func (in *inliner) stmt(s hir.Stmt, env map[string]hir.Expr) (hir.Stmt, error) {
 			return nil, err
 		}
 		return hir.Return{Value: v, Span: x.Span}, nil
+	case hir.IndexUpdate:
+		idx, err := in.expr(x.Index, env)
+		if err != nil {
+			return nil, err
+		}
+		// Inheritance runs before function inlining, with no name allocator.
+		if in.parent != nil {
+			x.Index = idx
+			x.Value, err = in.expr(x.Value, env)
+			return x, err
+		}
+		switch idx.(type) {
+		case hir.Ref, hir.IntLit, hir.UintLit, hir.Lit:
+		default:
+			idx = in.bind(idx, "", hir.ExprSpan(x.Index))
+		}
+		rhs, err := in.expr(x.Value, env)
+		if err != nil {
+			return nil, err
+		}
+		read := hir.IndexExpr{Arr: hir.Ref{Name: x.Name, Span: x.Span}, Index: idx, Span: x.Span}
+		return hir.IndexAssign{Name: x.Name, Index: idx, Value: hir.Binary{L: read, Op: x.Op, R: rhs, Span: x.Span}, Span: x.Span}, nil
 	case hir.IndexAssign:
 		idx, err := in.expr(x.Index, env)
 		if err != nil {

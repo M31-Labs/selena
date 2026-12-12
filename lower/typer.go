@@ -746,10 +746,10 @@ func (t *typer) binaryType(b hir.Binary) (ir.Type, error) {
 		}
 	}
 	// float can mix with vector/matrix (scalar promotion).
-	if lt == ir.Float {
+	if lt == ir.Float && (isVector(rt) || rt == ir.Mat3 || rt == ir.Mat4) {
 		return rt, nil
 	}
-	if rt == ir.Float {
+	if rt == ir.Float && (isVector(lt) || lt == ir.Mat3 || lt == ir.Mat4) {
 		return lt, nil
 	}
 	// int and uint only mix with themselves (no implicit coercion).

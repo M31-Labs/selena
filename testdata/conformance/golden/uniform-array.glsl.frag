@@ -6,7 +6,7 @@ uniform vec4 items[8];
 
 void main() {
   vec4 acc = tint;
-  for (int i = 0; (i < 8); i = (i + 1)) {
+  for (int i = 0; (i < 8); i += 1) {
     vec4 item = items[i];
     acc = (acc + item);
   }

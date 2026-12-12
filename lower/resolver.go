@@ -47,7 +47,7 @@ type resolver struct {
 	// (bindings.Texture.VertexStage).
 	inVertexStage bool
 
-	// loopDepth counts enclosing for loops. `break` is only meaningful inside one;
+	// loopDepth counts enclosing for loops. break and continue require one;
 	// emitting it outside would produce backend code that does not compile.
 	loopDepth int
 	// tp is a reference to the companion typer used during lowering. When set,

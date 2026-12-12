@@ -158,8 +158,8 @@ func (a *analysis) materialName(m hir.Material, word string, offset int) (symbol
 		if doc, ok := vertexBuiltinDocs[word]; ok && vertex {
 			return symbol{Name: word, DeclStart: -1, DeclEnd: -1, Hover: "```selena\n(builtin) " + word + " : uint\n```\n" + doc}, true
 		}
-		for _, l := range locals(body.Body) {
-			if l.Name != word {
+		for _, l := range a.locals(body.Body, offset) {
+			if l.Name != word || l.Span.Start.Offset > offset {
 				continue
 			}
 			text := "(local) " + l.Kind + " " + word
@@ -613,7 +613,7 @@ func (a *analysis) scopeCompletions(m hir.Material, inMaterial bool, offset int,
 	if inMaterial {
 		if body, vertex := stageAt(m, offset); body != nil {
 			add(CompletionItem{Label: body.Geo, Kind: CompletionVariable, Detail: "geometry record"})
-			for _, l := range locals(body.Body) {
+			for _, l := range a.locals(body.Body, offset) {
 				if l.Span.Start.Offset >= offset {
 					continue
 				}

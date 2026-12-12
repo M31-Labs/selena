@@ -257,6 +257,50 @@ material Panels kind post {
 }
 ```
 
+## Updating values in a loop
+
+Use `continue` to skip one iteration and `break` to stop the innermost loop.
+The loop update still runs after `continue`. This example skips inactive
+lights and accumulates the rest.
+
+```selena
+material LightSum {
+    param lights : array<vec4, 8>
+
+    surface(geo) -> color {
+        var light = vec3f(0.0)
+        for (var i = 0i; i < 8i; i += 1i) {
+            let lamp = lights[i]
+            if (lamp.a <= 0.0) {
+                continue
+            } else if (lamp.a >= 1.0) {
+                light += lamp.rgb
+            } else {
+                light += lamp.rgb * lamp.a
+            }
+        }
+        return saturate(light)
+    }
+}
+```
+
+- Chain alternatives with `else if`. Each branch needs braces. Only the
+  first matching branch runs, and the final `else` is optional.
+- Use `+=`, `-=`, `*=` and `/=` on a mutable local, a local array element
+  or the loop counter. The right side stays grouped, so `x *= a + b`
+  means `x = x * (a + b)`. A computed array index is evaluated once.
+- Integer masks also support `&=`, `|=`, `^=`, `<<=` and `>>=`. Use a
+  `uint` shift count, for example `mask <<= 1u`. These operators require
+  WGSL, GLSL ES 3.00 or Metal.
+- Initialize the value before updating it. A `let` binding and uniform
+  parameters are read-only. The result must have the target's type.
+- Update the counter declared in the loop header. Use `i += 1i` for an
+  `int` counter and `i += 1u` for a `uint` counter. Variables declared
+  inside a loop or branch leave scope at the closing brace.
+
+See [Ripple Bands](../examples/ripple-bands.sel) for a procedural material
+that skips two rings without nesting its shading code.
+
 ## Data Textures
 
 A `texture2d` param can hold data instead of an image: one spectrum row per

@@ -1,0 +1,15 @@
+// Thin concentric rings with every third crest left dark.
+material RippleBands {
+    param ink : color = srgb8(9, 26, 51)
+    param foam : color = srgb8(103, 226, 243)
+    surface(geo) -> color {
+        let radius = length(geo.uv - vec2f(0.5))
+        var glow = 0.0
+        for (var ring = 1i; ring <= 8i; ring += 1i) {
+            if (ring == 3i || ring == 6i) { continue }
+            let gap = abs(radius - float(ring) * 0.06)
+            glow += 1.0 - smoothstep(0.002, 0.016, gap)
+        }
+        return mix(ink, foam, saturate(glow))
+    }
+}

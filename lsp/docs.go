@@ -106,7 +106,7 @@ var typeDocs = map[string]string{
 var keywordList = []string{
 	"material", "extends", "kind", "param", "context", "varying", "state",
 	"surface", "vertex", "specular", "feedback", "fn", "let", "var", "if",
-	"else", "for", "return", "break", "discard", "format", "super",
+	"else", "for", "return", "break", "continue", "discard", "format", "super",
 	"render", "instance",
 }
 

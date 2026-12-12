@@ -14,7 +14,7 @@ void main() {
   vec2 size = _sceneSize;
   float px = (1.0 / max(size.x, 1.0));
   float best = 1.0;
-  for (int i = 0; (i < 4); i = (i + 1)) {
+  for (int i = 0; (i < 4); i += 1) {
     vec4 r = rects[i];
     float dx = (abs((v_uv.x - r.x)) - r.z);
     float dy = (abs((v_uv.y - r.y)) - r.w);

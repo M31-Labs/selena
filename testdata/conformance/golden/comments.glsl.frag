@@ -15,7 +15,7 @@ void main() {
   } else {
     acc = (gain * 0.5);
   }
-  for (int i = 0; (i < 2); i = (i + 1)) {
+  for (int i = 0; (i < 2); i += 1) {
     acc = (acc + 0.1);
   }
   gl_FragColor = vec4(((baseColor * (acc * lit)) + (white * 0.0)), 1.0);

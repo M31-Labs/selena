@@ -5,7 +5,7 @@ uniform float limit;
 
 void main() {
   float hits = 0.0;
-  for (float i = 0.0; (i < 8.0); i = (i + 1.0)) {
+  for (float i = 0.0; (i < 8.0); i += 1.0) {
     if ((i > limit)) {
       gl_FragColor = vec4(vec3(1.0, 0.0, 0.0), 1.0); return;
     }

@@ -221,6 +221,9 @@ func (cf VarArrayCF) nestedStmts() [][]Stmt { return nil }
 func (cf DiscardCF) exprs() []Expr         { return nil }
 func (cf DiscardCF) nestedStmts() [][]Stmt { return nil }
 
+func (ContinueCF) exprs() []Expr         { return nil }
+func (ContinueCF) nestedStmts() [][]Stmt { return nil }
+
 // BreakCF carries no payload.
 func (cf BreakCF) exprs() []Expr         { return nil }
 func (cf BreakCF) nestedStmts() [][]Stmt { return nil }

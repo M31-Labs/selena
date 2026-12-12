@@ -105,6 +105,7 @@ func SelenaGrammar() *grammargen.Grammar {
 		sym("discard_stmt"),
 		sym("break_stmt"),
 		sym("_ternary_follow_anchor"),
+		sym("continue_stmt"),
 	))
 
 	g.Define("let_stmt", seq(
@@ -265,21 +266,26 @@ func SelenaGrammar() *grammargen.Grammar {
 		field("value", sym("expression")),
 	))
 
-	// assign_stmt: reassignment of a mutable local  `name = expr`
+	// Assignment operators are tokens, so comments can flank but never
+	// split them. Initializers and declarations still require plain "=".
+	assignmentOp := func() *grammargen.Rule {
+		return field("operator", grammargen.Choice(s("="), s("+="), s("-="),
+			s("*="), s("/="), s("&="), s("|="), s("^="), s("<<="), s(">>=")))
+	}
 	g.Define("assign_stmt", seq(
 		field("name", sym("identifier")),
-		s("="),
+		assignmentOp(),
 		field("value", sym("expression")),
 	))
 
-	// if_stmt: `if (cond) { stmts } [else { stmts }]`
+	// Braces keep an else unambiguous, including in an else-if chain.
 	g.Define("if_stmt", seq(
 		s("if"),
 		s("("),
 		field("cond", sym("expression")),
 		s(")"),
 		field("then", sym("block")),
-		grammargen.Optional(seq(s("else"), field("alt", sym("block")))),
+		grammargen.Optional(seq(s("else"), field("alt", grammargen.Choice(sym("block"), sym("if_stmt"))))),
 	))
 
 	// for_stmt: `for (var init_name = init_val; cond; update_name = update_val) { body }`
@@ -294,7 +300,7 @@ func SelenaGrammar() *grammargen.Grammar {
 		field("cond", sym("expression")),
 		s(";"),
 		field("update_name", sym("identifier")),
-		s("="),
+		assignmentOp(),
 		field("update_val", sym("expression")),
 		s(")"),
 		field("body", sym("block")),
@@ -343,7 +349,7 @@ func SelenaGrammar() *grammargen.Grammar {
 		s("["),
 		field("index", sym("expression")),
 		s("]"),
-		s("="),
+		assignmentOp(),
 		field("value", sym("expression")),
 	))
 
@@ -621,6 +627,8 @@ func SelenaGrammar() *grammargen.Grammar {
 		s("depth"), field("name", sym("identifier")), s(":"),
 		field("type", sym("identifier")),
 	))
+
+	g.Define("continue_stmt", s("continue"))
 
 	g.SetWord("identifier")
 	g.SetSupertypes("expression")

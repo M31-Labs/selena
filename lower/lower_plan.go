@@ -471,7 +471,7 @@ type lowerCtx struct {
 	reserved        map[string]string
 	rs              *resolver
 	tp              *typer
-	seenLocals      map[string]bool // top-level flat scope
+	seenLocals      map[string]bool // declarations visible at this statement
 	// localKind names the kind of binding in diagnostics ("surface local" for
 	// fragment/surface bodies, "vertex local" for authored vertex() bodies).
 	localKind string
@@ -520,6 +520,34 @@ func (lc *lowerCtx) lowerStmts(stmts []hir.Stmt) ([]ir.Stmt, error) {
 		out = append(out, irStmt)
 	}
 	return out, nil
+}
+
+// Nested blocks share outer bindings for reads and writes. Roll back
+// their declarations on exit without copying the enclosing symbol tables.
+// Declarations cannot shadow a visible local.
+func (lc *lowerCtx) lowerBlock(stmts []hir.Stmt) ([]ir.Stmt, error) {
+	out, err := lc.lowerStmts(stmts)
+	if err != nil {
+		return nil, err
+	}
+	for _, st := range stmts {
+		switch v := st.(type) {
+		case hir.Let:
+			lc.forget(v.Name)
+		case hir.VarDecl:
+			lc.forget(v.Name)
+		case hir.VarArrayDecl:
+			lc.forget(v.Name)
+		}
+	}
+	return out, nil
+}
+
+func (lc *lowerCtx) forget(name string) {
+	delete(lc.seenLocals, name)
+	delete(lc.tp.locals, name)
+	delete(lc.tp.mutableLocals, name)
+	delete(lc.tp.arrayLocals, name)
 }
 
 func (lc *lowerCtx) lowerStmt(s hir.Stmt) (ir.Stmt, error) {
@@ -638,13 +666,13 @@ func (lc *lowerCtx) lowerStmt(s hir.Stmt) (ir.Stmt, error) {
 		if err != nil {
 			return ir.Stmt{}, fmt.Errorf("if condition: %w", err)
 		}
-		then, err := lc.lowerStmts(x.Then)
+		then, err := lc.lowerBlock(x.Then)
 		if err != nil {
 			return ir.Stmt{}, err
 		}
 		var els []ir.Stmt
 		if len(x.Else) > 0 {
-			els, err = lc.lowerStmts(x.Else)
+			els, err = lc.lowerBlock(x.Else)
 			if err != nil {
 				return ir.Stmt{}, err
 			}
@@ -720,6 +748,11 @@ func (lc *lowerCtx) lowerStmt(s hir.Stmt) (ir.Stmt, error) {
 		}
 		return ir.Stmt{CF: ir.DiscardCF{}}, nil
 
+	case hir.Continue:
+		if lc.rs.loopDepth <= 0 {
+			return ir.Stmt{}, diagnostic(CodeUnsupportedFeat, x.Span, "continue is only valid inside a for loop")
+		}
+		return ir.Stmt{CF: ir.ContinueCF{}}, nil
 	case hir.Break:
 		if lc.rs.loopDepth <= 0 {
 			return ir.Stmt{}, diagnostic(
@@ -776,7 +809,17 @@ func (lc *lowerCtx) lowerStmt(s hir.Stmt) (ir.Stmt, error) {
 		if err != nil {
 			return ir.Stmt{}, fmt.Errorf("for init %q: %w", x.InitName, err)
 		}
-		// Register loop variable in scope.
+		// A loop variable is in scope for the test, update and body only.
+		if err := lc.checkNotVarying(x.InitName, x.Span); err != nil {
+			return ir.Stmt{}, err
+		}
+		if kind, ok := lc.reserved[x.InitName]; ok {
+			return ir.Stmt{}, diagnostic(CodeDuplicateLocal, x.Span, "loop variable %q conflicts with %s", x.InitName, kind)
+		}
+		if lc.seenLocals[x.InitName] {
+			return ir.Stmt{}, diagnostic(CodeDuplicateLocal, x.Span, "duplicate loop variable %q", x.InitName)
+		}
+		defer lc.forget(x.InitName)
 		lc.seenLocals[x.InitName] = true
 		lc.tp.locals[x.InitName] = initT
 		lc.tp.mutableLocals[x.InitName] = true
@@ -795,6 +838,9 @@ func (lc *lowerCtx) lowerStmt(s hir.Stmt) (ir.Stmt, error) {
 		}
 
 		// Post-update must be an assignment to the same variable.
+		if x.PostName != x.InitName {
+			return ir.Stmt{}, diagnostic(CodeUnsupportedFeat, x.Span, "for update must assign to loop variable %q, got %q", x.InitName, x.PostName)
+		}
 		postT, err := lc.tp.typeOf(x.PostValue)
 		if err != nil {
 			return ir.Stmt{}, fmt.Errorf("for post %q: %w", x.PostName, err)
@@ -808,7 +854,7 @@ func (lc *lowerCtx) lowerStmt(s hir.Stmt) (ir.Stmt, error) {
 		}
 
 		lc.rs.loopDepth++
-		body, err := lc.lowerStmts(x.Body)
+		body, err := lc.lowerBlock(x.Body)
 		lc.rs.loopDepth--
 		if err != nil {
 			return ir.Stmt{}, err

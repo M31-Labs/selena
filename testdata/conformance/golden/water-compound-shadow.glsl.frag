@@ -20,7 +20,7 @@ void main() {
   vec2 aspect = vec2(max((poolWidth / max(poolLength, 0.001)), 0.001), 1.0);
   float mask = 0.0;
   float core = 0.0;
-  for (int i = 0; (i < 32); i = (i + 1)) {
+  for (int i = 0; (i < 32); i += 1) {
     if (((objectEnabled > 0.0) && (float(i) < sphereCount))) {
       vec4 sphere = spheres[i];
       float sphereUVx = (((objectCenterX + sphere.x) * 0.5) + 0.5);
