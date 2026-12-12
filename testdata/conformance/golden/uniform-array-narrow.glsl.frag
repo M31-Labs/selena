@@ -7,7 +7,7 @@ uniform vec2 offsets[3];
 
 void main() {
   vec4 acc = tint;
-  for (int i = 0; (i < 3); i = (i + 1)) {
+  for (int i = 0; (i < 3); i += 1) {
     vec2 o = offsets[i];
     acc = (acc + vec4(o.x, o.y, weights[i], 0.0));
   }

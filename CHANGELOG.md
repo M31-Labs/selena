@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v0.9.0
+
+- Add native `faceForward` and `inverseSqrt` across WGSL, Metal and both
+  GLSL targets. Check the vector widths and scalar index ratio of `refract`.
+- Emit counting loops with WebGL 1 compatible increment and decrement operators.
+
+- Add `else if`, `continue` and compound arithmetic and bitwise assignments.
+  Local array updates evaluate their subscript once.
+- Keep branch and loop locals inside their blocks. Reject loop updates
+  targeting a different variable and arithmetic that mixes integers with
+  floats without an explicit conversion.
+
 ## v0.8.0
 
 - Add `srgb8(r, g, b)` and `srgb8(r, g, b, a)` for compile-time conversion of

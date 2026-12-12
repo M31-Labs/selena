@@ -24,7 +24,7 @@ void main() {
   vec3 selenaLib4 = mix(selenaLib0, selenaLib1, clamp(dot(selenaLib2, selenaLib3), 0.0, 1.0));
   vec3 body = selenaLib4;
   vec3 lit = (ambient * body);
-  for (int i = 0; (i < 8); i = (i + 1)) {
+  for (int i = 0; (i < 8); i += 1) {
     int selenaLib5 = i;
     vec3 selenaLib6 = n;
     vec3 selenaLib7 = vWorldPos;

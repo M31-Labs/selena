@@ -11,7 +11,7 @@ varying vec2 v_uv;
 
 void main() {
   float sum = 0.0;
-  for (int i = 0; (i < 3); i = (i + 1)) {
+  for (int i = 0; (i < 3); i += 1) {
     sum = (sum + (weights[i] * offsets[i].x));
   }
   gl_FragColor = vec4(vec3(sum, offsets[2].y, weights[3]), 1.0);

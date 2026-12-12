@@ -177,6 +177,23 @@ func (r Resolver) TypeName(t ir.Type) string { return r.Dialect.TypeName(TypeToG
 
 // Call renders a builtin/function call.
 func (r Resolver) Call(name string, args []string) string {
+	// Keep native math calls on each target so operand expressions run once.
+	switch r.Dialect.(type) {
+	case dialect.GLSL, dialect.GLES:
+		switch name {
+		case "faceForward":
+			name = "faceforward"
+		case "inverseSqrt":
+			name = "inversesqrt"
+		}
+	case dialect.Metal:
+		switch name {
+		case "faceForward":
+			name = "faceforward"
+		case "inverseSqrt":
+			name = "rsqrt"
+		}
+	}
 	// Metal fmod is a truncating remainder; Selena mod uses floor modulo,
 	// matching GLSL and WGSL even when the dividend is negative.
 	if _, metal := r.Dialect.(dialect.Metal); metal && name == "mod" && len(args) == 2 {
@@ -552,6 +569,8 @@ func emitStmt(b *strings.Builder, s *ir.Stmt, d Resolver, indent string, wgsl bo
 	case ir.IndexAssignCF:
 		// Array element write — identical syntax across all four backends.
 		fmt.Fprintf(b, "%s%s[%s] = %s;\n", indent, cf.Target, ir.Print(cf.Index, d), ir.Print(cf.Value, d))
+	case ir.ContinueCF:
+		fmt.Fprintf(b, "%scontinue;\n", indent)
 	case ir.BreakCF:
 		// Same spelling on WGSL, GLSL, GLES and Metal.
 		fmt.Fprintf(b, "%sbreak;\n", indent)
@@ -579,7 +598,17 @@ func emitStmt(b *strings.Builder, s *ir.Stmt, d Resolver, indent string, wgsl bo
 	case ir.ForCF:
 		initVal := ir.Print(cf.InitValue, d)
 		cond := ir.Print(cf.Cond, d)
-		postVal := ir.Print(cf.PostValue, d)
+		// WebGL 1 only accepts ++, --, += or -= for the loop update.
+		// Both author spellings reach this point as the same assignment IR.
+		postOp, postExpr := "=", cf.PostValue
+		if _, webgl1 := d.Dialect.(dialect.GLSL); webgl1 {
+			if bin, ok := cf.PostValue.(ir.Binary); ok && (bin.Op == "+" || bin.Op == "-") {
+				if ref, ok := bin.L.(ir.Ref); ok && ref.Name == cf.PostTarget {
+					postOp, postExpr = bin.Op+"=", bin.R
+				}
+			}
+		}
+		postVal := ir.Print(postExpr, d)
 		typStr := d.TypeName(cf.InitType)
 		var initDecl string
 		if wgsl {
@@ -587,8 +616,8 @@ func emitStmt(b *strings.Builder, s *ir.Stmt, d Resolver, indent string, wgsl bo
 		} else {
 			initDecl = typStr + " " + cf.InitTarget + " = " + initVal
 		}
-		fmt.Fprintf(b, "%sfor (%s; %s; %s = %s) {\n",
-			indent, initDecl, cond, cf.PostTarget, postVal)
+		fmt.Fprintf(b, "%sfor (%s; %s; %s %s %s) {\n",
+			indent, initDecl, cond, cf.PostTarget, postOp, postVal)
 		EmitStmtList(b, cf.Body, d, indent+"  ", wgsl)
 		fmt.Fprintf(b, "%s}\n", indent)
 	default:

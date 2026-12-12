@@ -14,7 +14,7 @@ void main() {
   float z = ((row * 2.0) - 1.0);
   float y = 0.0;
   int n = 3;
-  for (int i = 0; (i < n); i = (i + 1)) {
+  for (int i = 0; (i < n); i += 1) {
     float phase = (float(i) * 1.5707964);
     y = (y + (sin(((x * 6.2831855) + phase)) * amplitude));
   }

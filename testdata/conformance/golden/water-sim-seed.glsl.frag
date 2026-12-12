@@ -12,7 +12,7 @@ void main() {
   vec2 uv = vUV;
   float h = here.x;
   int count = int(dropCount);
-  for (int j = 0; (j < count); j = (j + 1)) {
+  for (int j = 0; (j < count); j += 1) {
     vec4 drop = drops[j];
     vec2 center = drop.xy;
     float r = max(dropRadius, 0.0001);

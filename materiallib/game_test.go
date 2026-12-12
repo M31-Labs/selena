@@ -29,7 +29,10 @@ func TestGameExamplesMatchGolden(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			validateArtifacts(t, res)
+			// Missing optional tools may skip validation, never the golden comparison.
+			if !t.Run("validators", func(t *testing.T) { validateArtifacts(t, res) }) {
+				return
+			}
 			for _, a := range res.Artifacts {
 				outputs := map[string]string{}
 				switch a.Target {

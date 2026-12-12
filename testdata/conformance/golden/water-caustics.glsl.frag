@@ -49,7 +49,7 @@ void main() {
   vec2 centerUV = vec2(((objectCenter.x * 0.5) + 0.5), ((objectCenter.z * 0.5) + 0.5));
   vec2 aspect = vec2(max((poolWidth / max(poolLength, 0.001)), 0.001), 1.0);
   float compMask = 0.0;
-  for (int i = 0; (i < 32); i = (i + 1)) {
+  for (int i = 0; (i < 32); i += 1) {
     if (((objectKind >= 2.5) && (float(i) < objectCount))) {
       vec4 sp = spheres[i];
       vec2 suv = (centerUV + vec2((sp.x * 0.5), (sp.z * 0.5)));
@@ -73,8 +73,8 @@ void main() {
   bool cubeActive = (((objectKind >= 1.5) && (objectKind < 2.5)) && (opticsEnable > 0.0));
   vec3 cubeHalf = objectHalfRadius.xyz;
   float cubeOcc = 0.0;
-  for (int cx = 0; (cx < 3); cx = (cx + 1)) {
-    for (int cy = 0; (cy < 3); cy = (cy + 1)) {
+  for (int cx = 0; (cx < 3); cx += 1) {
+    for (int cy = 0; (cy < 3); cy += 1) {
       float fx = (float(cx) - 1.0);
       float fy = (float(cy) - 1.0);
       vec3 so = ((newPos + ((sright * fx) * 0.025)) + ((sup * fy) * 0.025));

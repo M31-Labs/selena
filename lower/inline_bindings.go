@@ -5,16 +5,20 @@ import (
 	"m31labs.dev/selena/hir"
 )
 
-func (in *inliner) bind(value hir.Expr, expected hir.Type, span hir.Span) hir.Expr {
+func (in *inliner) freshName() string {
 	for {
 		name := fmt.Sprintf("selenaLib%d", in.serial)
 		in.serial++
 		if in.names[name] {
 			continue
 		}
-		in.pending = append(in.pending, hir.Let{Name: name, Value: value, Expected: expected, Span: span})
-		return hir.Ref{Name: name, Span: span}
+		return name
 	}
+}
+func (in *inliner) bind(value hir.Expr, expected hir.Type, span hir.Span) hir.Expr {
+	name := in.freshName()
+	in.pending = append(in.pending, hir.Let{Name: name, Value: value, Expected: expected, Span: span})
+	return hir.Ref{Name: name, Span: span}
 }
 
 func materialNames(m hir.Material) map[string]bool {

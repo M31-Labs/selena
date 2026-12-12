@@ -605,7 +605,7 @@ func (t *typer) callType(c hir.Call) (ir.Type, error) {
 			return "", diagnostic(CodeInvalidCall, c.Span, "%s expects %d arguments, got %d", c.Func, spec.arity, len(c.Args))
 		}
 		return t.typeOf(c.Args[0])
-	case builtinSaturate:
+	case builtinSaturate, builtinInverseSqrt:
 		if len(c.Args) != spec.arity {
 			return "", diagnostic(CodeInvalidCall, c.Span, "%s expects %d arguments, got %d", c.Func, spec.arity, len(c.Args))
 		}
@@ -617,7 +617,32 @@ func (t *typer) callType(c hir.Call) (ir.Type, error) {
 		case ir.Float, ir.Vec2, ir.Vec3, ir.Vec4:
 			return at, nil
 		}
-		return "", diagnostic(CodeTypeMismatch, c.Span, "saturate argument must be float or vec2/vec3/vec4, got %s", at)
+		return "", diagnostic(CodeTypeMismatch, c.Span, "%s argument must be float or vec2/vec3/vec4, got %s", c.Func, at)
+	case builtinFaceForward, builtinRefract:
+		if len(c.Args) != spec.arity {
+			return "", diagnostic(CodeInvalidCall, c.Span, "%s expects %d arguments, got %d", c.Func, spec.arity, len(c.Args))
+		}
+		base, err := t.typeOf(c.Args[0])
+		if err != nil {
+			return "", err
+		}
+		if !isVector(base) {
+			return "", diagnostic(CodeTypeMismatch, c.Span, "%s requires a vector, got %s", c.Func, base)
+		}
+		for i := 1; i < len(c.Args); i++ {
+			want := base
+			if spec.kind == builtinRefract && i == 2 {
+				want = ir.Float
+			}
+			got, err := t.typeOf(c.Args[i])
+			if err != nil {
+				return "", err
+			}
+			if got != want {
+				return "", diagnostic(CodeTypeMismatch, c.Span, "%s argument %d must be %s, got %s", c.Func, i+1, want, got)
+			}
+		}
+		return base, nil
 	case builtinSameOrScalar:
 		return t.sameOrScalarCall(c.Func, c.Args, spec.arity, c.Span)
 	case builtinCross:
@@ -746,10 +771,10 @@ func (t *typer) binaryType(b hir.Binary) (ir.Type, error) {
 		}
 	}
 	// float can mix with vector/matrix (scalar promotion).
-	if lt == ir.Float {
+	if lt == ir.Float && (isVector(rt) || rt == ir.Mat3 || rt == ir.Mat4) {
 		return rt, nil
 	}
-	if rt == ir.Float {
+	if rt == ir.Float && (isVector(lt) || lt == ir.Mat3 || lt == ir.Mat4) {
 		return lt, nil
 	}
 	// int and uint only mix with themselves (no implicit coercion).

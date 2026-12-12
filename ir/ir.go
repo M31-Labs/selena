@@ -316,6 +316,9 @@ type DiscardCF struct{}
 // `break;` on every backend (WGSL, GLSL, GLES, Metal all spell it the same).
 type BreakCF struct{}
 
+// ContinueCF advances the innermost loop to its update.
+type ContinueCF struct{}
+
 // ReturnCF exits the current fragment/compute entry immediately with Value as
 // the packed (vec4) result. Backends render it through Resolver.ReturnFn (see
 // emit/internal): WGSL/Metal mesh, points, and post entries default to
@@ -339,6 +342,7 @@ func (ForCF) isStmtCF()         {}
 func (VarArrayCF) isStmtCF()    {}
 func (IndexAssignCF) isStmtCF() {}
 func (DiscardCF) isStmtCF()     {}
+func (ContinueCF) isStmtCF()    {}
 func (BreakCF) isStmtCF()       {}
 func (ReturnCF) isStmtCF()      {}
 func (Index) isExpr()           {}

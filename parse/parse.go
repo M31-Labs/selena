@@ -275,8 +275,8 @@ func expectedFromContext(w *walker, n *gts.Node) string {
 			return "`=` and an expression"
 		case "var_stmt":
 			return "`=` and an expression"
-		case "assign_stmt":
-			return "`=` and an expression"
+		case "assign_stmt", "index_assign_stmt":
+			return "an assignment operator and an expression"
 		case "if_stmt":
 			return "`(`, a condition, `)`, and a `{ ... }` block"
 		case "for_stmt":
@@ -854,7 +854,8 @@ func (w *walker) blockBody(block *gts.Node) (stmts []hir.Stmt, result hir.Expr, 
 			if err != nil {
 				return nil, nil, hir.Span{}, err
 			}
-			stmts = append(stmts, hir.Assign{Name: w.Text(w.Field(s, "name")), Value: e, Span: w.span(s)})
+			name := w.Field(s, "name")
+			stmts = append(stmts, hir.Assign{Name: w.Text(name), Value: w.assignmentValue(s, name, e), Span: w.span(s)})
 		case "index_assign_stmt":
 			idx, err := w.expr(w.Field(s, "index"))
 			if err != nil {
@@ -864,12 +865,17 @@ func (w *walker) blockBody(block *gts.Node) (stmts []hir.Stmt, result hir.Expr, 
 			if err != nil {
 				return nil, nil, hir.Span{}, err
 			}
-			stmts = append(stmts, hir.IndexAssign{
+			write := hir.IndexAssign{
 				Name:  w.Text(w.Field(s, "name")),
 				Index: idx,
 				Value: val,
 				Span:  w.span(s),
-			})
+			}
+			if op := w.assignmentOp(s); op != "" {
+				stmts = append(stmts, hir.IndexUpdate{IndexAssign: write, Op: op})
+			} else {
+				stmts = append(stmts, write)
+			}
 		case "if_stmt":
 			stmt, err := w.ifStmt(s)
 			if err != nil {
@@ -891,6 +897,8 @@ func (w *walker) blockBody(block *gts.Node) (stmts []hir.Stmt, result hir.Expr, 
 			resultSpan = w.span(s)
 		case "discard_stmt":
 			stmts = append(stmts, hir.Discard{Span: w.span(s)})
+		case "continue_stmt":
+			stmts = append(stmts, hir.Continue{Span: w.span(s)})
 		case "break_stmt":
 			stmts = append(stmts, hir.Break{Span: w.span(s)})
 		}
@@ -924,12 +932,34 @@ func (w *walker) ifStmt(n *gts.Node) (hir.If, error) {
 	}
 	var els []hir.Stmt
 	if altBlock := w.Field(n, "alt"); altBlock != nil {
-		els, err = w.subBlock(altBlock)
+		// Keep a single branch representation through lowering and emission.
+		if w.Type(altBlock) == "if_stmt" {
+			var nested hir.If
+			nested, err = w.ifStmt(altBlock)
+			els = []hir.Stmt{nested}
+		} else {
+			els, err = w.subBlock(altBlock)
+		}
 		if err != nil {
 			return hir.If{}, err
 		}
 	}
 	return hir.If{Cond: cond, Then: then, Else: els, Span: w.span(n)}, nil
+}
+
+func (w *walker) assignmentOp(n *gts.Node) string {
+	return strings.TrimSuffix(w.Text(w.Field(n, "operator")), "=")
+}
+
+// Build the same HIR as an explicit read and assignment. Keep the entire
+// right-hand expression grouped, even when it has lower precedence.
+func (w *walker) assignmentValue(n, name *gts.Node, rhs hir.Expr) hir.Expr {
+	op := w.assignmentOp(n)
+	if op == "" {
+		return rhs
+	}
+	ref := hir.Ref{Name: w.Text(name), Span: w.span(name)}
+	return hir.Binary{L: ref, Op: op, R: rhs, Span: hir.Span{Start: ref.Span.Start, End: hir.ExprSpan(rhs).End}}
 }
 
 func (w *walker) forStmt(n *gts.Node) (hir.For, error) {
@@ -954,7 +984,7 @@ func (w *walker) forStmt(n *gts.Node) (hir.For, error) {
 		InitValue: initVal,
 		Cond:      cond,
 		PostName:  w.Text(w.Field(n, "update_name")),
-		PostValue: updateVal,
+		PostValue: w.assignmentValue(n, w.Field(n, "update_name"), updateVal),
 		Body:      body,
 		Span:      w.span(n),
 	}, nil

@@ -1,0 +1,28 @@
+// Light through a rippled sheet of glass over a tiled surface.
+material TidalGlass {
+    param ink : color = srgb8(9, 26, 51)
+    param foam : color = srgb8(103, 226, 243)
+    surface(geo) -> color {
+        let p = (geo.uv - vec2f(0.5)) * 2.0
+        var slope = vec2f(0.0)
+        for (var i = 1i; i <= 4i; i += 1i) {
+            let phase = float(i) * 2.4
+            let origin = vec2f(sin(phase), cos(phase)) * 0.58
+            let delta = p - origin
+            let invRadius = inverseSqrt(dot(delta, delta) + 0.012)
+            slope += delta * invRadius * sin(24.0 / invRadius + phase) * 0.12
+        }
+        let ray = normalize(vec3f(p * 0.26, -1.0))
+        let normalDir = normalize(vec3f(slope, 1.0))
+        let n = faceForward(normalDir, ray, normalDir)
+        let bent = refract(ray, n, 0.75)
+        let floorUV = (p + bent.xy * 0.75) * 4.0
+        let edge = abs(fract(floorUV) - vec2f(0.5))
+        let grout = smoothstep(0.44, 0.49, max(edge.x, edge.y))
+        let sky = reflect(ray, n)
+        let streak = exp(-110.0 * (sky.y - 0.3) * (sky.y - 0.3))
+        let sun = pow(max(0.0, dot(sky, normalize(vec3f(-0.4, 0.3, 1.0)))), 80.0)
+        let body = mix(ink, foam, saturate(0.26 + n.y * 0.42 - grout * 0.12))
+        return body + foam * (0.48 * streak) + vec3f(sun)
+    }
+}

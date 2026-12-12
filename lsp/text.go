@@ -121,11 +121,25 @@ func inComment(src []byte, offset int) bool {
 	return false
 }
 
-// stripComments blanks `//` comments, keeping offsets, so lexical scans do
+// stripComments blanks line and block comments, keeping offsets, so lexical scans do
 // not read words from prose.
 func stripComments(src []byte) []byte {
 	out := append([]byte(nil), src...)
 	for i := 0; i+1 < len(out); i++ {
+		if out[i] == '/' && out[i+1] == '*' {
+			end := i + 2
+			for end+1 < len(out) && (out[end] != '*' || out[end+1] != '/') {
+				end++
+			}
+			end = min(end+2, len(out))
+			for ; i < end; i++ {
+				if out[i] != '\n' {
+					out[i] = ' '
+				}
+			}
+			i--
+			continue
+		}
 		if out[i] == '/' && out[i+1] == '/' {
 			for i < len(out) && out[i] != '\n' {
 				out[i] = ' '

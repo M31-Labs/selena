@@ -17,7 +17,7 @@ void main() {
   vec3 n = normalize(vWorldNormal);
   vec3 v = normalize((cameraPos - vWorldPos));
   vec3 lit = (ambient * albedo);
-  for (int i = 0; (i < 8); i = (i + 1)) {
+  for (int i = 0; (i < 8); i += 1) {
     int selenaLib0 = i;
     vec3 selenaLib1 = vWorldPos;
     vec4 selenaLib2 = lights[(selenaLib0 * 4)];

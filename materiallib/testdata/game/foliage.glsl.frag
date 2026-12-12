@@ -23,7 +23,7 @@ void main() {
   vec3 selenaLib2 = ((dot(selenaLib0, selenaLib1) < 0.0) ? (-selenaLib0) : selenaLib0);
   vec3 n = selenaLib2;
   vec3 lit = ((ambient * leafColor) * (0.6 + (0.4 * leafUV.y)));
-  for (int i = 0; (i < 8); i = (i + 1)) {
+  for (int i = 0; (i < 8); i += 1) {
     int selenaLib3 = i;
     vec3 selenaLib4 = worldPos;
     vec4 selenaLib5 = lights[(selenaLib3 * 4)];

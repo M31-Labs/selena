@@ -6,7 +6,7 @@ uniform vec3 baseColor;
 void main() {
   int n = 4;
   int acc = 0;
-  for (int i = 0; (i < n); i = (i + 1)) {
+  for (int i = 0; (i < n); i += 1) {
     acc = (acc + 1);
   }
   float r = 0.0;
