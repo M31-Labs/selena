@@ -375,3 +375,116 @@ fn mlClothSheen(baseColor: vec3, sheenColor: vec3, nDotV: float, occlusion: floa
     let ao = clamp(occlusion, 0.2, 1.0)
     return max(baseColor, vec3f(0.0, 0.0, 0.0)) * ao + sheenColor * (grazing * ao)
 }
+
+// --- Horizontal LUT strips and chromatic aberration ---
+// A horizontal 2D LUT strip for size N is (N*N) x N texels: N blue slices
+// side by side, each an N x N tile (red across, green down). rgb.b picks the
+// slice position; interpolate between the lower and upper slices with
+// mlLUTStripMix so trilinear-style filtering matches a 3D LUT.
+
+fn mlLUTBlueSlice(rgb: vec3, size: float) -> float {
+    let n = max(size, 1.0)
+    return clamp(clamp(rgb.b, 0.0, 1.0) * n, 0.0, n - 1.0)
+}
+
+fn mlLUTSliceUV(rgb: vec3, size: float, slice: float) -> vec2 {
+    let n = max(size, 1.0)
+    let u = (slice + clamp(rgb.r, 0.0, 1.0)) / n
+    let v = clamp(rgb.g, 0.0, 1.0) / n
+    return vec2f(u, v)
+}
+
+// mlLUTStripSlice0UV is the UV in the lower blue slice for rgb.
+fn mlLUTStripSlice0UV(rgb: vec3, size: float) -> vec2 {
+    return mlLUTSliceUV(rgb, size, floor(mlLUTBlueSlice(rgb, size)))
+}
+
+// mlLUTStripSlice1UV is the UV in the next (upper) blue slice; clamped to
+// the last slice at the top of the blue range.
+fn mlLUTStripSlice1UV(rgb: vec3, size: float) -> vec2 {
+    let n = max(size, 1.0)
+    return mlLUTSliceUV(rgb, size, min(floor(mlLUTBlueSlice(rgb, size)) + 1.0, n - 1.0))
+}
+
+// mlLUTStripMix is the fraction between slices 0 and 1:
+// mix(sample(lut, mlLUTStripSlice0UV(c, N)), sample(lut, mlLUTStripSlice1UV(c, N)), mlLUTStripMix(c, N)).
+fn mlLUTStripMix(rgb: vec3, size: float) -> float {
+    let n = max(size, 1.0)
+    let b = clamp(clamp(rgb.b, 0.0, 1.0) * n, 0.0, n - 1.0)
+    return fract(b)
+}
+
+// mlChromaticOffset is the radial dispersion UV delta for chromatic
+// aberration: (uv - center) * dot(uv - center, uv - center) * strength.
+// Sample channels at uv, uv + offset and uv - offset for RGB fringing that
+// grows quadratically from center.
+fn mlChromaticOffset(uv: vec2, center: vec2, strength: float) -> vec2 {
+    let d = uv - center
+    return d * dot(d, d) * strength
+}
+
+// --- Wave B: film grain, halftone, barrel distortion, cross Kuwahara ---
+// All four are pure functions of their arguments (no texture sampling), so
+// they lower identically on every target.
+
+// mlFilmGrain returns an animated monochrome grain delta in
+// [-amount/2, amount/2] for uv (conventionally [0, 1]^2): interleaved
+// gradient noise (mlIGN) on a fixed 512x512 cell grid over uv, stepped every
+// 1/24 s of time and decorrelated per frame. amount 0 returns 0. Add the
+// result to a graded colour; tint it if coloured grain is wanted.
+fn mlFilmGrain(uv: vec2, time: float, amount: float) -> float {
+    let frame = floor(max(time, 0.0) * 24.0)
+    let offset = vec2f(mod(frame * 17.0, 512.0), mod(frame * 29.0, 512.0))
+    let coord = floor(uv * 512.0) + offset
+    return (mlIGN(coord) - 0.5) * max(amount, 0.0)
+}
+
+// mlHalftoneDot returns a halftone dot mask in [0, 1] (1 inside a dot) for a
+// grid of scale cells per uv unit, rotated by angle radians. luma (clamped
+// to [0, 1]) sets dot area: dot radius is 0.5*sqrt(luma) of a cell, so luma 0
+// is empty and luma 1 touches the cell corners. Edges are smoothed over
+// 0.05 cell and scales in with radius, so black stays exactly 0.
+fn mlHalftoneDot(uv: vec2, scale: float, angle: float, luma: float) -> float {
+    let c = cos(angle)
+    let s = sin(angle)
+    let rotated = vec2f(c * uv.x - s * uv.y, s * uv.x + c * uv.y)
+    let grid = rotated * max(scale, 0.000001)
+    let local = fract(grid) - vec2f(0.5, 0.5)
+    let radius = 0.5 * sqrt(clamp(luma, 0.0, 1.0))
+    let edge = 0.05
+    let dotMask = 1.0 - smoothstep(radius - edge, radius + edge, length(local))
+    return dotMask * smoothstep(0.0, edge, radius)
+}
+
+// mlBarrelDistortUV applies radial distortion about the uv centre (0.5, 0.5):
+// uv' = centre + (uv - centre) * (1 + k * |uv - centre|^2). k 0 is the
+// identity; positive k pushes samples outward quadratically (magnifying the
+// centre relative to the edges), negative k pulls them inward.
+fn mlBarrelDistortUV(uv: vec2, k: float) -> vec2 {
+    let centre = vec2f(0.5, 0.5)
+    let d = uv - centre
+    return centre + d * (1.0 + k * dot(d, d))
+}
+
+// mlKuwaharaCross is a pure, luma-guided cross-filter approximation in the
+// spirit of a Kuwahara / edge-preserving smoothing pass. It samples nothing:
+// neighborLuma carries the luminance of the four cross neighbours (left,
+// right, up, down). Let centre be the luminance of color, mean the mean
+// neighbour luminance and spread the mean absolute neighbour deviation from
+// centre. The smoothed target rescales color so its luminance becomes mean
+// (ratio clamped to [0, 2]); the result mixes that target back to the
+// original color by 1 - exp(-max(sharpness, 0) * spread), so flat areas take
+// the cross average while strong luminance edges are preserved intact, more
+// so at higher sharpness. sharpness 0 always returns the cross-averaged
+// target. Callers who already sampled neighbour colours can blend them in
+// before or after this helper; neighbour colours are never invented here.
+fn mlKuwaharaCross(color: vec3, neighborLuma: vec4, sharpness: float) -> vec3 {
+    let clamped = max(color, vec3f(0.0, 0.0, 0.0))
+    let centre = mlLuminance(clamped)
+    let mean = (neighborLuma.x + neighborLuma.y + neighborLuma.z + neighborLuma.w) * 0.25
+    let spread = (abs(neighborLuma.x - centre) + abs(neighborLuma.y - centre) + abs(neighborLuma.z - centre) + abs(neighborLuma.w - centre)) * 0.25
+    let ratio = clamp(mean / max(centre, 0.000001), 0.0, 2.0)
+    let target = clamped * ratio
+    let preserve = 1.0 - exp(-max(sharpness, 0.0) * spread)
+    return mix(target, clamped, preserve)
+}

@@ -36,8 +36,7 @@ func Emit(m ir.Module) (vertex, fragment string, err error) {
 		case ir.KindFeedback:
 			return emitFeedbackVertex(m), emitFeedbackFragment(m), nil
 		case ir.KindSurface:
-			// A surface hook has no vertex stage: the host's runs.
-			return "", emitSurface(m), nil
+			return emitSurfaceVertex(m), emitSurface(m), nil
 		default:
 			if m.VertexAuthored {
 				return emitVertexAuthored(m), emitFragmentAuthored(m), nil

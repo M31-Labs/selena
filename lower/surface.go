@@ -224,7 +224,11 @@ type surfaceDesugar struct {
 // and returns the body, one expression per active Surface field, whether the
 // material promoted to Surface ABI v2, and the canonical active v2 lobe list.
 func desugarSurface(m hir.Material) ([]hir.Stmt, []hir.Expr, bool, []string, error) {
-	v2 := surfaceUsesV2(m.Surface)
+	return desugarSurfaceWithOptions(m, false)
+}
+
+func desugarSurfaceWithOptions(m hir.Material, forceV2Record bool) ([]hir.Stmt, []hir.Expr, bool, []string, error) {
+	v2 := surfaceUsesV2(m.Surface) || forceV2Record
 	activeFields := ir.SurfaceFields
 	if v2 {
 		activeFields = ir.SurfaceV2Fields()
@@ -277,7 +281,7 @@ func desugarSurface(m hir.Material) ([]hir.Stmt, []hir.Expr, bool, []string, err
 				break
 			}
 		}
-		if !authoredV2 {
+		if !authoredV2 && !forceV2Record {
 			return body, outs[:len(ir.SurfaceFields)], false, nil, nil
 		}
 	}
@@ -815,10 +819,199 @@ func refersToAny(e hir.Expr, names []string) bool {
 	return found
 }
 
+// lowerSurfaceDisplace lowers a surface material's authored vertex()
+// displacement: `vertex(geo) -> vec3` (new position) or
+// `vertex(geo) -> Displace` returning displace(position, normal).
+// Returns the lowered body, the position expression, the normal
+// expression (Displace only), and whether a normal was authored.
+func lowerSurfaceDisplace(m hir.Material, paramKind map[string]hir.Type, plan uniformPlan, reserved map[string]string) ([]ir.Stmt, ir.Expr, ir.Expr, bool, error) {
+	v := m.Vertex
+	if v.Geo == "" {
+		return nil, nil, nil, false, diagnostic(CodeUnsupportedFeat, v.Span, "surface vertex() displacement requires a geometry parameter: vertex(geo) -> vec3 {...} or vertex(geo) -> Displace {...}")
+	}
+	varyingOf := map[string]string{"position": "selenaPos", "normal": "selenaNorm", "uv": "selenaUV", "time": "selenaTime"}
+	geoBuild := map[string]func() ir.Expr{
+		"position": func() ir.Expr { return ir.Ref{Name: "selenaPos"} },
+		"normal":   func() ir.Expr { return ir.Ref{Name: "selenaNorm"} },
+		"uv":       func() ir.Expr { return ir.Ref{Name: "selenaUV"} },
+		"time":     func() ir.Expr { return ir.Ref{Name: "selenaTime"} },
+	}
+	displaceGeo := map[string]geometrySpec{
+		"position": {typ: ir.Vec3, varying: "selenaPos", build: geoBuild["position"]},
+		"normal":   {typ: ir.Vec3, varying: "selenaNorm", build: geoBuild["normal"]},
+		"uv":       {typ: ir.Vec2, varying: "selenaUV", build: geoBuild["uv"]},
+		"time":     {typ: ir.Float, varying: "selenaTime", build: geoBuild["time"]},
+	}
+	body := v.Body
+	var dcall hir.Call
+	if v.Returns == "Displace" {
+		switch r := v.Result.(type) {
+		case hir.Call:
+			if r.Func != "displace" {
+				return nil, nil, nil, false, diagnostic(CodeTypeMismatch, hir.ExprSpan(v.Result), "surface vertex() -> Displace must return displace(position, normal)")
+			}
+			dcall = r
+		case hir.Ref:
+			found := false
+			filtered := make([]hir.Stmt, 0, len(body))
+			for _, s := range body {
+				var name string
+				var val hir.Expr
+				switch x := s.(type) {
+				case hir.Let:
+					name, val = x.Name, x.Value
+				case hir.VarDecl:
+					name, val = x.Name, x.Value
+				}
+				if !found && name == r.Name {
+					if c, ok := val.(hir.Call); ok && c.Func == "displace" {
+						dcall, found = c, true
+						continue
+					}
+				}
+				filtered = append(filtered, s)
+			}
+			if !found {
+				return nil, nil, nil, false, diagnostic(CodeTypeMismatch, r.Span, "surface vertex() -> Displace must return displace(position, normal), directly or via a let/var")
+			}
+			body = filtered
+		default:
+			return nil, nil, nil, false, diagnostic(CodeTypeMismatch, hir.ExprSpan(v.Result), "surface vertex() -> Displace must return displace(position, normal)")
+		}
+		if len(dcall.Args) != 2 {
+			return nil, nil, nil, false, diagnostic(CodeTypeMismatch, hir.ExprSpan(v.Result), "displace(position, normal) takes exactly 2 arguments, got %d", len(dcall.Args))
+		}
+	}
+	// Reject texture access, sampling calls, and fragment-only geo fields.
+	texCalls := map[string]bool{"sample": true, "sampleCube": true, "sampleLevel": true, "sampleDepth": true, "texture": true, "load": true, "texSize": true, "textureSize": true}
+	var scanErr error
+	var scanExpr func(hir.Expr)
+	var scanStmts func([]hir.Stmt)
+	scanExpr = func(e hir.Expr) {
+		if scanErr != nil || e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case hir.Ref:
+			switch paramKind[x.Name] {
+			case hir.Texture2D, hir.TextureCube, hir.TextureDepth2D, hir.TextureDepth2DArray:
+				scanErr = diagnostic(CodeUnsupportedFeat, x.Span, "surface vertex() cannot sample textures; displacement runs before the fragment stage")
+			}
+		case hir.Member:
+			if base, ok := x.E.(hir.Ref); ok && base.Name == v.Geo {
+				if _, ok := displaceGeo[x.Field]; !ok {
+					scanErr = diagnostic(CodeInvalidMember, x.Span, "unknown geometry field %q in surface vertex(); available fields are position, normal, uv, time", x.Field)
+					return
+				}
+			}
+			scanExpr(x.E)
+		case hir.Call:
+			if texCalls[x.Func] {
+				scanErr = diagnostic(CodeUnsupportedFeat, x.Span, "surface vertex() cannot sample textures (%s); displacement runs before the fragment stage", x.Func)
+				return
+			}
+			for _, a := range x.Args {
+				scanExpr(a)
+			}
+		case hir.Binary:
+			scanExpr(x.L)
+			scanExpr(x.R)
+		case hir.Unary:
+			scanExpr(x.E)
+		case hir.Conditional:
+			scanExpr(x.Cond)
+			scanExpr(x.Then)
+			scanExpr(x.Alt)
+		case hir.IndexExpr:
+			scanExpr(x.Arr)
+			scanExpr(x.Index)
+		}
+	}
+	scanStmts = func(ss []hir.Stmt) {
+		for _, s := range ss {
+			if scanErr != nil {
+				return
+			}
+			switch x := s.(type) {
+			case hir.Let:
+				scanExpr(x.Value)
+			case hir.VarDecl:
+				scanExpr(x.Value)
+			case hir.Assign:
+				scanExpr(x.Value)
+			case hir.IndexAssign:
+				scanExpr(x.Index)
+				scanExpr(x.Value)
+			case hir.If:
+				scanExpr(x.Cond)
+				scanStmts(x.Then)
+				scanStmts(x.Else)
+			case hir.For:
+				scanExpr(x.InitValue)
+				scanExpr(x.Cond)
+				scanExpr(x.PostValue)
+				scanStmts(x.Body)
+			case hir.Return:
+				scanErr = diagnostic(CodeUnsupportedFeat, x.Span, "surface vertex() cannot discard or use early returns; return the displaced position")
+			}
+		}
+	}
+	scanStmts(body)
+	if scanErr == nil && v.Returns == "vec3" {
+		scanExpr(v.Result)
+	}
+	if scanErr == nil && v.Returns == "Displace" {
+		for _, a := range dcall.Args {
+			scanExpr(a)
+		}
+	}
+	if scanErr != nil {
+		return nil, nil, nil, false, scanErr
+	}
+	dtp := &typer{paramKind: paramKind, geo: v.Geo, locals: map[string]ir.Type{}, mutableLocals: map[string]bool{}, paramArrays: plan.paramArrays, geoFields: displaceGeo, inVertexStage: true}
+	drs := &resolver{paramKind: paramKind, uniformOf: plan.uniformOf, varyingOf: varyingOf, geo: v.Geo, geoFields: displaceGeo, geoBuild: geoBuild, inVertexStage: true}
+	drs.tp = dtp
+	lc := &lowerCtx{reserved: reserved, rs: drs, tp: dtp, localKind: "vertex local"}
+	irBody, err := lc.lowerStmts(body)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	if v.Returns == "vec3" {
+		t, err := dtp.typeOf(v.Result)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		if t != ir.Vec3 {
+			return nil, nil, nil, false, diagnostic(CodeTypeMismatch, hir.ExprSpan(v.Result), "surface vertex() -> vec3 must return vec3, got %s", t)
+		}
+		pos, err := drs.expr(v.Result)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		return irBody, pos, nil, false, nil
+	}
+	var outs []ir.Expr
+	for _, a := range dcall.Args {
+		t, err := dtp.typeOf(a)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		if t != ir.Vec3 {
+			return nil, nil, nil, false, diagnostic(CodeTypeMismatch, hir.ExprSpan(a), "displace(position, normal) arguments must be vec3, got %s", t)
+		}
+		e, err := drs.expr(a)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		outs = append(outs, e)
+	}
+	return irBody, outs[0], outs[1], true, nil
+}
+
 // lowerSurface compiles a surface-kind material into a fragment hook module.
 func lowerSurface(m hir.Material) (ir.Module, bindings.Layout, error) {
 	switch {
-	case m.Vertex != nil:
+	case m.Vertex != nil && m.Vertex.Returns != "vec3" && m.Vertex.Returns != "Displace":
 		return ir.Module{}, bindings.Layout{}, diagnostic(CodeUnsupportedFeat, m.Vertex.Span,
 			"surface materials use the host's standard vertex stage; vertex() is not supported")
 	case len(m.Varyings) > 0:
@@ -864,7 +1057,7 @@ func lowerSurface(m hir.Material) (ir.Module, bindings.Layout, error) {
 			"surface material %q samples %d textures; the host binds at most %d", m.Name, len(plan.textures), bindings.SurfaceMaxTextures)
 	}
 
-	body, outs, isV2, v2Lobes, err := desugarSurface(m)
+	body, outs, isV2, v2Lobes, err := desugarSurfaceWithOptions(m, m.Vertex != nil)
 	if err != nil {
 		return ir.Module{}, bindings.Layout{}, err
 	}
@@ -910,6 +1103,23 @@ func lowerSurface(m hir.Material) (ir.Module, bindings.Layout, error) {
 		irBody = append(irBody, ir.Stmt{Target: outNames[i], Type: t, Value: v})
 	}
 
+	hasVertexDisplace := m.Vertex != nil
+	vertexEntry := ""
+	var vBody []ir.Stmt
+	var vPos, vNorm ir.Expr
+	var hasNormal bool
+	if hasVertexDisplace {
+		vertexEntry = "selenaDisplace"
+		if m.Vertex.Geo == "" {
+			return ir.Module{}, bindings.Layout{}, diagnostic(CodeUnsupportedFeat, m.Vertex.Span, "surface vertex() displacement requires a geometry parameter: vertex(geo) -> vec3 {...} or vertex(geo) -> Displace {...}")
+		}
+		var vErr error
+		vBody, vPos, vNorm, hasNormal, vErr = lowerSurfaceDisplace(m, paramKind, plan, reserved)
+		if vErr != nil {
+			return ir.Module{}, bindings.Layout{}, vErr
+		}
+	}
+
 	mod := ir.Module{
 		Name:              m.Name,
 		Kind:              ir.KindSurface,
@@ -920,6 +1130,14 @@ func lowerSurface(m hir.Material) (ir.Module, bindings.Layout, error) {
 		Fragment:          ir.Stage{Body: irBody, Output: ir.Lit{Value: 0}},
 		SurfaceOutputs:    outNames,
 		SurfaceABIVersion: abiVersion,
+	}
+	if hasVertexDisplace {
+		mod.Vertex = ir.Stage{Body: vBody, Output: vPos}
+		mod.SurfaceHasDisplace = true
+		mod.SurfaceDisplaceNormal = hasNormal
+		mod.SurfaceDisplacePos = vPos
+		mod.SurfaceDisplaceNorm = vNorm
+		mod.SurfaceABIVersion = bindings.SurfaceV2Version
 	}
 	ub := bindings.ComputeUniformBlock(plan.uniforms)
 	stampContextClass(ub.Fields, plan.contextNames)
@@ -943,13 +1161,16 @@ func lowerSurface(m hir.Material) (ir.Module, bindings.Layout, error) {
 		hook.ABI = bindings.SurfaceABIv2
 		hook.Version = bindings.SurfaceV2Version
 		hook.Outputs = v2Lobes
+		if hasVertexDisplace && hook.Outputs == nil {
+			hook.Outputs = []string{}
+		}
 	}
 	layout := bindings.Layout{
 		SchemaVersion:   bindings.DescriptorSchemaVersion,
 		LanguageVersion: bindings.LanguageVersion,
 		Material:        m.Name,
 		Kind:            bindings.SurfaceKindSurface,
-		EntryPoints:     bindings.EntryPoints{Fragment: "selenaSurface"},
+		EntryPoints:     bindings.EntryPoints{Vertex: vertexEntry, Fragment: "selenaSurface"},
 		UniformBlock:    ub,
 		Attributes:      []bindings.Attribute{},
 		Textures:        textures,

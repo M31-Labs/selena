@@ -116,6 +116,14 @@ var SurfaceGeoFields = []SurfaceField{
 	{"color", Vec4},
 }
 
+// SurfaceDisplaceFields are the host vertex inputs passed to selenaDisplace.
+var SurfaceDisplaceFields = []SurfaceField{
+	{Name: "position", Type: Vec3},
+	{Name: "normal", Type: Vec3},
+	{Name: "uv", Type: Vec2},
+	{Name: "time", Type: Float},
+}
+
 // Module is a complete material shader: a declared interface (uniforms,
 // per-vertex attributes, vertex->fragment varyings, sampled textures) plus the
 // two stages.
@@ -164,6 +172,13 @@ type Module struct {
 	SurfaceOutputs []string
 	// SurfaceABIVersion is 0/1 for selena.surface.v1 and 2 for selena.surface.v2.
 	SurfaceABIVersion int
+	// SurfaceHasDisplace is true when a KindSurface module authored a
+	// vertex(geo) -> vec3/Displace displacement; the host then runs
+	// selenaDisplace before its standard lighting.
+	SurfaceHasDisplace    bool
+	SurfaceDisplaceNormal bool
+	SurfaceDisplacePos    Expr
+	SurfaceDisplaceNorm   Expr
 }
 
 // FragmentOutput declares a typed fragment result field. Depth selects the

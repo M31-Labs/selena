@@ -157,3 +157,127 @@ fn mlMarbleVeinFiltered(p: vec2, frequency: float, warp: float, footprint: float
 fn mlMarbleVeinAA(p: vec2, frequency: float, warp: float) -> float {
     return mlMarbleVeinFiltered(p, frequency, warp, length(fwidth(p)))
 }
+
+// --- Wave B: Worley, curl, domain warp, cosine palette and 3D noise ---
+
+// mlWorleyPush folds one feature distance into a (F1, F2) pair, keeping
+// F1 <= F2. best must already satisfy best.x <= best.y.
+fn mlWorleyPush(best: vec2, d: float) -> vec2 {
+    let f1 = min(best.x, d)
+    let f2 = d < best.x ? best.x : min(best.y, d)
+    return vec2f(f1, f2)
+}
+
+// mlWorley2 returns the closest (F1) and second-closest (F2) cellular
+// feature-point distances at p, searching the 3x3 neighbourhood of jittered
+// lattice cells (feature points from mlHash22, in [0, 1)^2 per cell).
+// F2 - F1 is small near cell borders, which suits crackle and edge masks.
+fn mlWorley2(p: vec2) -> vec2 {
+    let cell = floor(p)
+    let o00 = vec2f(-1.0, -1.0)
+    let o10 = vec2f(-1.0, 0.0)
+    let o20 = vec2f(-1.0, 1.0)
+    let o01 = vec2f(0.0, -1.0)
+    let o11 = vec2f(0.0, 0.0)
+    let o21 = vec2f(0.0, 1.0)
+    let o02 = vec2f(1.0, -1.0)
+    let o12 = vec2f(1.0, 0.0)
+    let o22 = vec2f(1.0, 1.0)
+    let d00 = length(p - (cell + o00 + mlHash22(cell + o00)))
+    let d10 = length(p - (cell + o10 + mlHash22(cell + o10)))
+    let d20 = length(p - (cell + o20 + mlHash22(cell + o20)))
+    let d01 = length(p - (cell + o01 + mlHash22(cell + o01)))
+    let d11 = length(p - (cell + o11 + mlHash22(cell + o11)))
+    let d21 = length(p - (cell + o21 + mlHash22(cell + o21)))
+    let d02 = length(p - (cell + o02 + mlHash22(cell + o02)))
+    let d12 = length(p - (cell + o12 + mlHash22(cell + o12)))
+    let d22 = length(p - (cell + o22 + mlHash22(cell + o22)))
+    let s0 = mlWorleyPush(vec2f(1000000.0, 1000000.0), d00)
+    let s1 = mlWorleyPush(s0, d10)
+    let s2 = mlWorleyPush(s1, d20)
+    let s3 = mlWorleyPush(s2, d01)
+    let s4 = mlWorleyPush(s3, d11)
+    let s5 = mlWorleyPush(s4, d21)
+    let s6 = mlWorleyPush(s5, d02)
+    let s7 = mlWorleyPush(s6, d12)
+    return mlWorleyPush(s7, d22)
+}
+
+// mlCurl2 returns the 2D curl of the scalar value noise mlValueNoise2 at p
+// as a divergence-free vector field: with psi = mlValueNoise2, the result is
+// (d psi / dy, -d psi / dx), estimated by central finite differences with
+// step 0.1. Suitable for swirling flow that does not source or sink density.
+fn mlCurl2(p: vec2) -> vec2 {
+    let e = 0.1
+    let ex = vec2f(e, 0.0)
+    let ey = vec2f(0.0, e)
+    let gx = (mlValueNoise2(p + ex) - mlValueNoise2(p - ex)) / (2.0 * e)
+    let gy = (mlValueNoise2(p + ey) - mlValueNoise2(p - ey)) / (2.0 * e)
+    return vec2f(gy, -gx)
+}
+
+// mlDomainWarp2 displaces p by strength times a two-component fBm offset
+// (mlFBm4 sampled at two decorrelated domain offsets). mlFBm4 is centred
+// near zero, so strength 0 returns p unchanged and positive or negative
+// strength warps along or against the same flow field.
+fn mlDomainWarp2(p: vec2, strength: float) -> vec2 {
+    let offset = vec2f(mlFBm4(p + vec2f(5.2, 1.3)), mlFBm4(p + vec2f(-3.7, 2.9)))
+    return p + offset * strength
+}
+
+// mlCosinePalette evaluates the cosine palette a + b * cos(2*pi*(c*t + d))
+// componentwise (the palette popularised by Inigo Quilez). With
+// a, b, c, d in [0, 1]-ish ranges and t in [0, 1] it cycles smoothly through
+// a pleasing colour ramp; any component may exceed that range as data.
+fn mlCosinePalette(t: float, a: vec3, b: vec3, c: vec3, d: vec3) -> vec3 {
+    let w = 6.28318530718
+    return vec3f(
+        a.x + b.x * cos(w * (c.x * t + d.x)),
+        a.y + b.y * cos(w * (c.y * t + d.y)),
+        a.z + b.z * cos(w * (c.z * t + d.z)))
+}
+
+// mlHash31 hashes a vec3 lattice point to [0, 1). Like mlHash21 it folds the
+// coordinate modulo 256 into base-16 digits and mixes them with exactly
+// representable arithmetic, but it also folds in z. Hashes repeat every 256
+// units per axis; keep noise domains near the origin.
+fn mlHash31(p: vec3) -> float {
+    let n = p - 256.0 * floor(p * 0.00390625)
+    let hi = floor(n * 0.0625)
+    let lo = n - 16.0 * hi
+    let a = lo.x + 5.0 * lo.y + 3.0 * lo.z + 7.0 * hi.x + 11.0 * hi.y + 13.0 * hi.z
+    let q = a - 16.0 * floor(a * 0.0625)
+    let b = hi.x + 3.0 * hi.y + 7.0 * hi.z + 13.0 * lo.x + 17.0 * lo.y + 19.0 * lo.z
+    let r = b - 16.0 * floor(b * 0.0625)
+    let c = q + floor(r * r * 0.25)
+    let s = c - 16.0 * floor(c * 0.0625)
+    return mlHash11(r + 16.0 * s)
+}
+
+// mlValueNoise3 is trilinear value noise in [0, 1]: the eight mlHash31 lattice
+// values around p, blended by the smootherstep fade f*f*(3 - 2f) per axis.
+fn mlValueNoise3(p: vec3) -> float {
+    let cell = floor(p)
+    let f = fract(p)
+    let u = f * f * (3.0 - 2.0 * f)
+    let va = mlHash31(cell)
+    let vb = mlHash31(cell + vec3f(1.0, 0.0, 0.0))
+    let vc = mlHash31(cell + vec3f(0.0, 1.0, 0.0))
+    let vd = mlHash31(cell + vec3f(1.0, 1.0, 0.0))
+    let ve = mlHash31(cell + vec3f(0.0, 0.0, 1.0))
+    let vf = mlHash31(cell + vec3f(1.0, 0.0, 1.0))
+    let vg = mlHash31(cell + vec3f(0.0, 1.0, 1.0))
+    let vh = mlHash31(cell + vec3f(1.0, 1.0, 1.0))
+    let xa = mix(va, vb, u.x)
+    let xb = mix(vc, vd, u.x)
+    let xc = mix(ve, vf, u.x)
+    let xd = mix(vg, vh, u.x)
+    return mix(mix(xa, xb, u.y), mix(xc, xd, u.y), u.z)
+}
+
+// mlFBm3 is a four-octave fBm of mlValueNoise3 in [0, 1], normalised by the
+// octave weight sum 0.9375.
+fn mlFBm3(p: vec3) -> float {
+    let v = 0.5 * mlValueNoise3(p) + 0.25 * mlValueNoise3(p * 2.0) + 0.125 * mlValueNoise3(p * 4.0) + 0.0625 * mlValueNoise3(p * 8.0)
+    return v / 0.9375
+}

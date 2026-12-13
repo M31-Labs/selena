@@ -53,6 +53,7 @@ local per field during lowering, so the record costs nothing at run time.
 | `pbr(baseColor, roughness, metallic)` | A Surface with the defaults above. |
 | `withBaseColor(s, c)`, `withAlpha(s, a)`, `withNormal(s, n)`, `withRoughness(s, r)`, `withMetallic(s, m)`, `withOcclusion(s, ao)`, `withEmissive(s, e)`, `withSheen(s, k)`, `withTransmission(s, t)` | `s` with one field replaced. |
 | `withClearcoat(s, amount, roughness)` | `s` with the coat weight and roughness replaced. |
+| `withIridescence(s, amount, ior, thicknessNm)`, `withAnisotropy(s, strength, rotation)`, `withSheen(s, k)`, `withSheenColor(s, c)`, `withSheenRoughness(s, r)` | `s` with the thin-film iridescence, anisotropy, or sheen fields replaced (Surface v2). |
 | `mixSurface(a, b, t)` | Field-wise `mix`; the normal is renormalized. |
 | `s.roughness`, `s.normal`, ... | Reads a field. |
 | `cond ? a : b` | Picks a whole Surface. |
@@ -126,6 +127,28 @@ Both GoSX renderers replace the material-resolution block of their standard
 PBR fragment with a call to the hook, so a surface material and a
 StandardMaterial with the same inputs render the same pixels. The GoSX side is
 documented in `docs/scene3d-selena.md` in the GoSX repository.
+
+### Surface and LUT helper modules
+
+The `surface` module adds ready-made Surface v2 looks: `mlIridescentCoat`
+(clearcoat plus `withIridescence(..., 1.35, thicknessNm)`),
+`mlAnisotropicMetal` (metallic PBR plus anisotropy), and `mlVelvetSheen`
+(dielectric PBR plus sheen amount/color/roughness). For stylized and
+displacement work it also provides `mlStylizedBands(x, bands, softness)`
+(smooth-stepped quantization), `mlWaveDisplace(...)` (sine displacement along
+the normal; zero `dir`/`normal` fall back safely) and its analytic
+derivative `mlWaveDisplaceNormal(...)`. Wave displacement is normally used
+from a full material's native `vertex(geo) -> vec3 | Displace` hook, which
+returns the displaced position (see the lighting/material-library docs);
+surface-kind materials have no `vertex()` hook, so there the wave normal
+can be fed to `withNormal` as a shading-only perturbation.
+
+The `cinema` module grades through a horizontal 2D LUT strip
+(`(size*size) x size`, blue slices side by side): sample
+`mlLUTStripSlice0UV(c, N)` and `mlLUTStripSlice1UV(c, N)` and blend with
+`mlLUTStripMix(c, N)` (the fractional blue-slice position). `mlChromaticOffset(uv, center, strength)`
+returns the radial chromatic-aberration UV delta
+`(uv-center) * dot(uv-center, uv-center) * strength`.
 
 ## Full materials
 

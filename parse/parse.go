@@ -560,6 +560,9 @@ func (w *walker) vertexFn(n *gts.Node) (hir.Func, error) {
 	if g := w.Field(n, "geo"); g != nil {
 		f.Geo = w.Text(g)
 	}
+	if r := w.Field(n, "returns"); r != nil {
+		f.Returns = hir.Type(w.Text(r))
+	}
 	body := w.Field(n, "body")
 	stmts, result, _, err := w.blockBody(body)
 	if err != nil {

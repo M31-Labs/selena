@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## v0.10.0
+
+- Add `bindings.ParseHexColor`, a zero-allocation hex color parser supporting
+  `#rgb`, `#rgba`, `#rrggbb` and `#rrggbbaa` with sRGB-to-linear decoding,
+  plus uniform buffer layout and packing refinements.
+- Add surface vertex displacement emission across WGSL, GLSL and GLSL ES
+  (`surface_displace_test.go`, `lower/surface.go`).
+- Expand `materiallib` standard modules: `effects.sel` (`mlShockwaveOffset`,
+  `mlScanlineMask`, `mlEnergyPulse`, `mlFresnelRim`), `surface.sel`
+  (`mlTriplanarWeights` normalization fallback, `mlParallaxOffset`,
+  `mlHeightBlend`, 6-arg `mlIridescentClearcoat` alongside
+  `mlIridescentCoat`), plus `cinema.sel`, `procedural.sel` and `shapes.sel`
+  helpers.
+
 ## v0.9.0
 
 - Add native `faceForward` and `inverseSqrt` across WGSL, Metal and both

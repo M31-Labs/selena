@@ -56,3 +56,69 @@ fn mlImpactFlashWidth(p: vec2, center: vec2, age: float, intensity: float, durat
 fn mlImpactFlashAA(p: vec2, center: vec2, age: float, intensity: float, duration: float, radius: float) -> float {
     return mlImpactFlashWidth(p, center, age, intensity, duration, radius, mlSafeLength2(fwidth(p)))
 }
+
+// mlShockwaveOffset pushes uv radially away from center in a ring band at
+// radius: the offset peaks on the ring (dist == radius) and falls to zero
+// width away from the centreline. width is that falloff distance in uv
+// units (floored so a zero width still yields a thin finite ring); strength
+// is the peak offset in uv units and may be negative to pull inward. A point
+// exactly at center takes the +x direction.
+fn mlShockwaveOffset(uv: vec2, center: vec2, radius: float, width: float, strength: float) -> vec2 {
+    let q = uv - center
+    let dist = mlSafeLength2(q)
+    let distSafe = dist > 0.000001 ? dist : 1.0
+    let dir = dist > 0.000001 ? q / distSafe : vec2f(1.0, 0.0)
+    let ring = max(radius, 0.0)
+    let bandWidth = max(width, 0.0001)
+    let band = 1.0 - smoothstep(0.0, bandWidth, abs(dist - ring))
+    return dir * (band * strength)
+}
+
+// mlScanlineMask returns a multiplier for darkening scanlines: 1.0 between
+// lines and 1.0 - clamp(opacity, 0, 1) at each line centre (integer
+// multiples of 1/count along uv.y, shifted by phase in line units). A
+// non-positive count gives 1.0 (no lines), so the mask can never darken by
+// accident from a zero count.
+fn mlScanlineMask(uv: vec2, count: float, phase: float, opacity: float) -> float {
+    let lines = max(count, 0.0)
+    let coord = fract(uv.y * lines + phase)
+    let edgeDist = min(coord, 1.0 - coord)
+    let line = 1.0 - smoothstep(0.0, 0.5, edgeDist)
+    let amount = lines > 0.0 ? clamp(opacity, 0.0, 1.0) : 0.0
+    return 1.0 - amount * line
+}
+
+// mlEnergyPulse is a travelling pulse train along coord: 1.0 where coord
+// meets time * speed (mod period) and falling smoothly to 0.0 half a period
+// away. period is the spatial wavelength in coord units (its sign is
+// irrelevant; a near-zero period falls back to 1.0) and sharpness is the
+// exponent shaping the pulse, larger giving a narrower spike.
+fn mlEnergyPulse(coord: float, time: float, speed: float, period: float, sharpness: float) -> float {
+    let wavelength = abs(period) > 0.0001 ? period : 1.0
+    let phase = (coord - time * speed) / wavelength
+    let wave = 0.5 + 0.5 * cos(6.283185307179586 * phase)
+    let sharp = max(sharpness, 0.0001)
+    return pow(clamp(wave, 0.0, 1.0), sharp)
+}
+
+// mlFresnelRim is the classic rim term bias + (1 - bias) * (1 - dot(N, V))^power
+// with bias clamped to 0..1 and power floored above 0, so facing surfaces
+// return bias and grazing surfaces return 1. Both inputs are normalized
+// with a safe fallback (+z for viewDir, +z for normal) instead of dividing
+// by a zero length.
+fn mlFresnelRim(normal: vec3, viewDir: vec3, power: float, bias: float) -> float {
+    let nSize = max(max(abs(normal.x), abs(normal.y)), abs(normal.z))
+    let nScaled = normal / (nSize > 0.0 ? nSize : 1.0)
+    let nLen = sqrt(dot(nScaled, nScaled))
+    let nDiv = nLen > 0.000001 ? nLen : 1.0
+    let n = nLen > 0.000001 ? nScaled / nDiv : vec3f(0.0, 0.0, 1.0)
+    let vSize = max(max(abs(viewDir.x), abs(viewDir.y)), abs(viewDir.z))
+    let vScaled = viewDir / (vSize > 0.0 ? vSize : 1.0)
+    let vLen = sqrt(dot(vScaled, vScaled))
+    let vDiv = vLen > 0.000001 ? vLen : 1.0
+    let v = vLen > 0.000001 ? vScaled / vDiv : vec3f(0.0, 0.0, 1.0)
+    let ndv = clamp(dot(n, v), 0.0, 1.0)
+    let b = clamp(bias, 0.0, 1.0)
+    let p = max(power, 0.0001)
+    return clamp(b + (1.0 - b) * pow(1.0 - ndv, p), 0.0, 1.0)
+}

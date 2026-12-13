@@ -228,3 +228,184 @@ surface(geo) -> color {
 	}
 	validateArtifacts(t, res)
 }
+
+// The v2 surface helpers and wave displacement compile as a surface probe
+// (WGSL + GLES through naga/glslangValidator) and emit the expected lowering.
+func TestSurfaceV2HelpersAndWave(t *testing.T) {
+	source := []byte(`material V2 {
+param base : color = rgb(0.4, 0.3, 0.2)
+surface(geo) -> Surface {
+    let coat = mlIridescentCoat(base, 0.3, 0.9, 0.8, 0.1, 0.6, 400.0)
+    let metal = mlAnisotropicMetal(base, 0.25, 0.6, 0.3)
+    let velvet = mlVelvetSheen(base, 0.9, 0.5, rgb(0.8, 0.2, 0.2), 0.4)
+    let banded = mlStylizedBands(geo.uv.x, 4.0, 0.2)
+    let waved = mixSurface(coat, mixSurface(metal, velvet, banded), 0.5)
+    let n = mlWaveDisplaceNormal(geo.worldPos, geo.worldNormal, vec3f(1.0, 0.0, 0.0), 2.0, 0.05, 0.0)
+    let p = mlWaveDisplace(geo.worldPos, geo.worldNormal, vec3f(0.0, 0.0, 0.0), 2.0, 0.05, 0.0)
+    return withNormal(withOcclusion(waved, clamp(p.x + n.x + banded, 0.0, 1.0)), n)
+}}`)
+	res, err := Compile(source, selena.CompileOptions{}, Surface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, _ := res.Artifact(selena.TargetWGSL)
+	g, _ := res.Artifact(selena.TargetGLES)
+	if !strings.Contains(strings.ToLower(w.Source), "iridescen") || !strings.Contains(strings.ToLower(g.Fragment), "iridescen") {
+		t.Fatal("missing iridescence in V2 output")
+	}
+	shadertest.Shader(t, "naga", wgsl.SurfaceHarness(w.Source, len(res.Layout.Textures)), ".wgsl", nil)
+	shadertest.Shader(t, "glslangValidator", gles.SurfaceHarness(g.Fragment, len(res.Layout.Textures)), ".frag", nil)
+}
+
+// LUT strip UVs and chromatic offset compile across all targets; the mix
+// fraction is the fractional blue-slice position.
+func TestLUTStripAndChromaticHelpers(t *testing.T) {
+	source := []byte(`material Grading {
+param lut : texture2d
+param c : color = rgb(0.2, 0.4, 0.6)
+param uv : vec2 = vec2f(0.5, 0.5)
+surface(geo) -> color {
+    let lo = sample(lut, mlLUTStripSlice0UV(c, 32.0)).rgb
+    let hi = sample(lut, mlLUTStripSlice1UV(c, 32.0)).rgb
+    let graded = mix(lo, hi, mlLUTStripMix(c, 32.0))
+    let off = mlChromaticOffset(uv, vec2f(0.5, 0.5), 0.1)
+    let bands = mlStylizedBands(graded.r, 8.0, 0.1)
+    return rgb(graded.r + off.x + bands, graded.g, graded.b)
+}}`)
+	res, err := Compile(source, selena.CompileOptions{}, Cinema, Surface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validateArtifacts(t, res)
+	w, _ := res.Artifact(selena.TargetWGSL)
+	if !strings.Contains(w.Source, "fract") {
+		t.Fatal("missing fract() LUT slice mix in WGSL")
+	}
+}
+
+// Wave B helpers (procedural/shapes/cinema) all compile and validate across
+// every backend target in one material, with dynamic params so no helper can
+// hide behind constant folding. TestEveryHelperConformsAcrossTargets also
+// probes each helper individually; this test pins the named Wave B set.
+func TestWaveBHelpersConformAcrossTargets(t *testing.T) {
+	source := []byte(`material WaveB {
+param p2 : vec2 = vec2f(0.3, 0.7)
+param p3 : vec3 = vec3f(0.1, 0.2, 0.3)
+param uv2 : vec2 = vec2f(0.4, 0.6)
+param a2 : vec2 = vec2f(-0.5, 0.0)
+param b2 : vec2 = vec2f(0.5, 0.2)
+param sc2 : vec2 = vec2f(0.6, 0.8)
+param period2 : vec2 = vec2f(1.5, 1.5)
+param pa : vec3 = vec3f(0.5, 0.5, 0.5)
+param pb : vec3 = vec3f(0.5, 0.5, 0.5)
+param pc : vec3 = vec3f(1.0, 1.0, 1.0)
+param pd : vec3 = vec3f(0.0, 0.33, 0.67)
+param neigh : vec4 = vec4f(0.2, 0.4, 0.6, 0.8)
+param timeF : float = 1.25
+surface(geo) -> color {
+    let wor = mlWorley2(p2)
+    let warped = mlDomainWarp2(p2, 0.25)
+    let curl = mlCurl2(warped)
+    let pal = mlCosinePalette(geo.uv.x, pa, pb, pc, pd)
+    let n3 = mlValueNoise3(p3) + mlFBm3(p3) + mlHash31(p3)
+    let rot = mlSDRotate2(p2, 0.5)
+    let rep = mlSDRepeat2(rot, period2)
+    let capsule = mlSDCapsule(rep, a2, b2, 0.3)
+    let ring = mlSDRing(rep, 0.4, 0.1)
+    let arc = mlSDArc(rep, sc2, 0.2, 0.5)
+    let sub = mlSDSmoothSubtract(capsule, ring, 0.1)
+    let inter = mlSDSmoothIntersection(capsule, ring, 0.1)
+    let glow = mlSDFGlow(inter, 0.2, 1.5)
+    let grain = mlFilmGrain(uv2, timeF, 0.1)
+    let halftone = mlHalftoneDot(uv2, 24.0, 0.7, geo.uv.y)
+    let barrel = mlBarrelDistortUV(uv2, 0.2)
+    let kuw = mlKuwaharaCross(pal, neigh, 2.0)
+    let edge = wor.x - wor.y + sub + arc + barrel.x + barrel.y + rot.x + rep.y + warped.x + warped.y
+    return rgb(kuw.r + n3 + capsule + ring + glow + grain + halftone + curl.x + edge, kuw.g + wor.y + curl.y, kuw.b + n3)
+}}`)
+	res, err := Compile(source, selena.CompileOptions{}, Procedural, Shapes, Cinema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validateArtifacts(t, res)
+}
+
+// The effects and surface helpers added for shockwaves, scanlines, energy
+// pulses, fresnel rims, triplanar weights, parallax offsets, height blends
+// and iridescent coats all compile and validate across their targets with
+// dynamic params, so no helper can hide behind constant folding. The seven
+// non-Surface helpers run in a color material, which validateArtifacts
+// checks on WGSL, GLES3, GLSL and Metal; mlIridescentCoat returns a Surface,
+// and surface-kind materials target only WGSL and GLES, so it is validated
+// in a surface probe through the naga/glslangValidator harnesses (exactly
+// like validateSurfaceProbe). TestEveryHelperConformsAcrossTargets also
+// probes each of the eight helpers individually.
+func TestWaveCEffectsAndSurfaceHelpersConformAcrossTargets(t *testing.T) {
+	source := []byte(`material WaveC {
+param uv2 : vec2 = vec2f(0.45, 0.55)
+param center2 : vec2 = vec2f(0.5, 0.5)
+param nrm3 : vec3 = vec3f(0.2, 0.3, 0.9)
+param view3 : vec3 = vec3f(0.1, 0.2, 0.97)
+param viewTS : vec3 = vec3f(0.3, -0.2, 0.05)
+param radiusF : float = 0.3
+param widthF : float = 0.08
+param strengthF : float = 0.05
+param countF : float = 24.0
+param phaseF : float = 0.25
+param opacityF : float = 0.35
+param coordF : float = 1.7
+param timeF : float = 2.3
+param speedF : float = 0.8
+param periodF : float = 1.5
+param sharpF : float = 3.0
+param powerF : float = 3.0
+param biasF : float = 0.04
+param sharpTriF : float = 4.0
+param heightF : float = 0.6
+param scaleF : float = 0.04
+param h1F : float = 0.3
+param h2F : float = 0.7
+param blendF : float = 0.5
+param contrastF : float = 0.08
+surface(geo) -> color {
+    let shock = mlShockwaveOffset(uv2, center2, radiusF, widthF, strengthF)
+    let scan = mlScanlineMask(uv2, countF, phaseF, opacityF)
+    let pulse = mlEnergyPulse(coordF, timeF, speedF, periodF, sharpF)
+    let rim = mlFresnelRim(nrm3, view3, powerF, biasF)
+    let tri = mlTriplanarWeights(nrm3, sharpTriF)
+    let par = mlParallaxOffset(uv2, viewTS, heightF, scaleF)
+    let hb = mlHeightBlend(h1F, h2F, blendF, contrastF)
+    return rgb(shock.x + par.x + tri.x + scan * pulse + rim + hb, shock.y + par.y + tri.y, tri.z + rim * hb)
+}}`)
+	res, err := Compile(source, selena.CompileOptions{}, Effects, Surface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validateArtifacts(t, res)
+
+	coatSource := []byte(`material WaveCCoat {
+param base : color = rgb(0.5, 0.25, 0.15)
+param roughF : float = 0.3
+param metalF : float = 0.9
+param coatF : float = 0.8
+param coatRoughF : float = 0.1
+param iorF : float = 1.35
+surface(geo) -> Surface {
+    let coat = mlIridescentClearcoat(base, roughF, metalF, coatF, coatRoughF, iorF)
+    return coat
+}}`)
+	res, err = Compile(coatSource, selena.CompileOptions{}, Surface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, ok := res.Artifact(selena.TargetWGSL)
+	g, ok2 := res.Artifact(selena.TargetGLES)
+	if !ok || !ok2 || len(res.Artifacts) != 2 {
+		t.Fatalf("surface coat probe artifacts: %d", len(res.Artifacts))
+	}
+	if !strings.Contains(strings.ToLower(w.Source), "iridescen") || !strings.Contains(strings.ToLower(g.Fragment), "iridescen") {
+		t.Fatal("missing iridescence in WaveC coat output")
+	}
+	shadertest.Shader(t, "naga", wgsl.SurfaceHarness(w.Source, len(res.Layout.Textures)), ".wgsl", nil)
+	shadertest.Shader(t, "glslangValidator", gles.SurfaceHarness(g.Fragment, len(res.Layout.Textures)), ".frag", nil)
+}

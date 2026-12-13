@@ -98,3 +98,75 @@ fn mlSDFMaskWidth(distance: float, pixelWidth: float) -> float {
 fn mlSDFMask(distance: float) -> float {
     return mlSDFMaskWidth(distance, fwidth(distance))
 }
+
+// --- Wave B: capsule, ring, arc, smooth booleans, domain helpers, glow ---
+
+// mlSDCapsule is the distance to the segment a-b inflated by radius
+// (a stadium / capsule), built on mlSDSegment.
+fn mlSDCapsule(p: vec2, a: vec2, b: vec2, r: float) -> float {
+    return mlSDSegment(p, a, b) - max(r, 0.0)
+}
+
+// mlSDRing is the distance to a circular ring of radius r and full
+// thickness (outer radius r + thickness/2, inner radius r - thickness/2).
+fn mlSDRing(p: vec2, r: float, thickness: float) -> float {
+    return abs(length(p) - max(r, 0.0)) - max(thickness, 0.0) * 0.5
+}
+
+// mlSDArc is the distance to a circular arc band (after Inigo Quilez): sc is
+// the unit direction of the arc bisector encoded as (sin, cos) of the
+// aperture half-angle convention of sdArc, ra is the inner radius and rb
+// the outer radius (argument order is honoured by clamping between them).
+// The band spans the radii from ra to rb around the bisector, with
+// ends formed by clamping the projected radius.
+fn mlSDArc(p: vec2, sc: vec2, ra: float, rb: float) -> float {
+    let q = vec2f(abs(p.x), -p.y)
+    let lo = min(ra, rb)
+    let hi = max(ra, rb)
+    let k = sc.y * q.y > sc.x * q.x ? dot(q, sc) : length(q)
+    return length(q - sc * clamp(k, lo, hi))
+}
+
+// mlSDSmoothSubtract is a polynomial smooth subtraction max(d1, -d2) with
+// roundness k (at least 1e-6): near the rim where d1 == -d2 it bulges
+// outward by up to k/4, and it reduces to the hard subtraction as k -> 0.
+fn mlSDSmoothSubtract(d1: float, d2: float, k: float) -> float {
+    let kk = max(k, 0.000001)
+    let other = -d2
+    let h = clamp(0.5 + 0.5 * (d1 - other) / kk, 0.0, 1.0)
+    return mix(other, d1, h) + kk * h * (1.0 - h)
+}
+
+// mlSDSmoothIntersection is a polynomial smooth intersection max(d1, d2)
+// with roundness k (at least 1e-6): near the rim where d1 == d2 it bulges
+// outward by up to k/4, and it reduces to the hard intersection as k -> 0.
+fn mlSDSmoothIntersection(d1: float, d2: float, k: float) -> float {
+    let kk = max(k, 0.000001)
+    let h = clamp(0.5 + 0.5 * (d1 - d2) / kk, 0.0, 1.0)
+    return mix(d2, d1, h) + kk * h * (1.0 - h)
+}
+
+// mlSDRotate2 rotates p by angle radians counterclockwise.
+fn mlSDRotate2(p: vec2, angle: float) -> vec2 {
+    let c = cos(angle)
+    let s = sin(angle)
+    return vec2f(c * p.x - s * p.y, s * p.x + c * p.y)
+}
+
+// mlSDRepeat2 folds p into one period cell centred at the origin:
+// mod(p, period) - period/2 per component. period components are clamped
+// to at least 1e-6. Apply before an SDF to tile it.
+fn mlSDRepeat2(p: vec2, period: vec2) -> vec2 {
+    let c = max(period, vec2f(0.000001, 0.000001))
+    return vec2f(mod(p.x, c.x), mod(p.y, c.y)) - c * 0.5
+}
+
+// mlSDFGlow is a soft halo mask for a signed distance: 1 inside and on the
+// edge (d <= 0), decaying outside as exp(-falloff * (d/width)^2) with width
+// at least 1e-6 and falloff clamped to at least 0. Multiply an emissive or
+// tint colour by this to fake a bloom / neon glow around an SDF shape.
+fn mlSDFGlow(d: float, width: float, falloff: float) -> float {
+    let w = max(width, 0.000001)
+    let x = max(d, 0.0) / w
+    return exp(-max(falloff, 0.0) * x * x)
+}

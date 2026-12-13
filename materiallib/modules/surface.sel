@@ -35,11 +35,19 @@ fn mlPBRSet(baseColor: texture2d, normalMap: texture2d, orm: texture2d, uv: vec2
     return mlSurfaceFromSet(sample(baseColor, uv), n, sample(orm, uv).rgb)
 }
 
-// mlTriplanarWeights gives the three projection weights for a world normal;
-// they sum to 1. Higher sharpness narrows the blend zone between faces.
+// mlTriplanarWeights gives the three positive projection weights for a
+// world normal; they sum to 1. Higher sharpness narrows the blend zone
+// between faces. The normal is scaled to unit max component before the
+// power, so a large sharpness cannot overflow, and a zero normal falls
+// back to +z (weights (0, 0, 1)); a zero weight sum would give equal thirds.
 fn mlTriplanarWeights(normal: vec3, sharpness: float) -> vec3 {
-    let w = pow(abs(normal), vec3f(sharpness, sharpness, sharpness))
-    return w / max(w.x + w.y + w.z, 0.0001)
+    let size = max(max(abs(normal.x), abs(normal.y)), abs(normal.z))
+    let n = size > 0.0 ? normal / size : vec3f(0.0, 0.0, 1.0)
+    let s = max(sharpness, 0.0001)
+    let w = pow(abs(n), vec3f(s, s, s))
+    let sum = w.x + w.y + w.z
+    let safeSum = sum > 0.0 ? sum : 1.0
+    return sum > 0.0 ? w / safeSum : vec3f(0.3333333333, 0.3333333333, 0.3333333333)
 }
 
 fn mlAxisSign(v: float) -> float {
@@ -109,12 +117,13 @@ fn mlHeightMask(height: float, low: float, high: float) -> float {
 
 // mlHeightBlend sharpens a layer weight with two height maps (0..1): where
 // layer B's height rises above A's, B wins first, so moss fills the cracks of
-// rock before it covers the bumps. contrast is the blend band in height
-// units; small values give crisp edges. Returns B's weight, 0..1.
-fn mlHeightBlend(heightA: float, heightB: float, weightB: float, contrast: float) -> float {
-    let w = clamp(weightB, 0.0, 1.0)
-    let a = heightA + 1.0 - w
-    let b = heightB + w
+// rock before it covers the bumps. blend is the layer B weight and contrast
+// is the blend band in height units; small values give crisp edges. Returns
+// B's weight, 0..1.
+fn mlHeightBlend(h1: float, h2: float, blend: float, contrast: float) -> float {
+    let w = clamp(blend, 0.0, 1.0)
+    let a = h1 + 1.0 - w
+    let b = h2 + w
     let top = max(a, b) - max(contrast, 0.0001)
     let wa = max(a - top, 0.0)
     let wb = max(b - top, 0.0)
@@ -152,4 +161,81 @@ fn mlDetailNormal(normal: vec3, detailMap: texture2d, uv: vec2, tiling: float, s
 // example a second, finer triplanar fetch) from the geometric normal to base.
 fn mlDetailWorldNormal(base: vec3, detail: vec3, geometric: vec3, strength: float) -> vec3 {
     return normalize(base + (detail - normalize(geometric)) * strength)
+}
+
+// mlIridescentCoat builds a clearcoated PBR surface whose coat carries
+// thin-film iridescence with the given amount and film thickness (nm).
+fn mlIridescentCoat(baseColor: color, roughness: float, metallic: float, coat: float, coatRoughness: float, iridescentAmount: float, thicknessNm: float) -> Surface {
+    return withIridescence(withClearcoat(pbr(baseColor, roughness, metallic), coat, coatRoughness), iridescentAmount, 1.35, thicknessNm)
+}
+
+// mlIridescentClearcoat builds a clearcoated PBR surface whose coat carries
+// thin-film iridescence: withIridescence(s, amount, ior, 400.0) over
+// withClearcoat. The iridescence amount follows the coat weight, clamped
+// to 0..1, and ior is floored at 1.0 (a physical index of refraction); the
+// film thickness is fixed at 400nm, mid-spectrum.
+fn mlIridescentClearcoat(baseColor: color, roughness: float, metallic: float, coat: float, coatRoughness: float, ior: float) -> Surface {
+    let amount = clamp(coat, 0.0, 1.0)
+    return withIridescence(withClearcoat(pbr(baseColor, roughness, metallic), coat, coatRoughness), amount, max(ior, 1.0), 400.0)
+}
+
+// mlAnisotropicMetal builds a fully metallic surface with anisotropy
+// strength and rotation (radians in the tangent frame).
+fn mlAnisotropicMetal(baseColor: color, roughness: float, strength: float, rotation: float) -> Surface {
+    return withAnisotropy(pbr(baseColor, roughness, 1.0), strength, rotation)
+}
+
+// mlVelvetSheen builds a dielectric surface with velvet-like grazing sheen.
+fn mlVelvetSheen(baseColor: color, roughness: float, sheenAmount: float, sheenColor: color, sheenRoughness: float) -> Surface {
+    return withSheenRoughness(withSheenColor(withSheen(pbr(baseColor, roughness, 0.0), sheenAmount), sheenColor), sheenRoughness)
+}
+
+// mlStylizedBands quantizes x (expected 0..1) into max(floor(bands),1)
+// smooth steps: each band holds flat, then softens into the next over the
+// last softness fraction of the band. softness 0 is hard stepping.
+fn mlStylizedBands(x: float, bands: float, softness: float) -> float {
+    let n = max(floor(bands), 1.0)
+    let soft = clamp(softness, 0.0, 1.0)
+    let scaled = x * n
+    let base = floor(scaled)
+    let frac = scaled - base
+    let edge = 1.0 - max(soft, 0.0001)
+    return (base + smoothstep(edge, 1.0, frac)) / n
+}
+
+fn mlSafeDir(dir: vec3) -> vec3 {
+    return length(dir) > 0.0001 ? normalize(dir) : vec3f(1.0, 0.0, 0.0)
+}
+
+fn mlSafeNormal(normal: vec3) -> vec3 {
+    return length(normal) > 0.0001 ? normalize(normal) : vec3f(0.0, 1.0, 0.0)
+}
+
+// mlWaveDisplace offsets pos along normalize(normal) by a sine wave travelling
+// along dir. A zero dir falls back to +x, a zero normal to +y.
+fn mlWaveDisplace(pos: vec3, normal: vec3, dir: vec3, freq: float, amp: float, phase: float) -> vec3 {
+    let d = mlSafeDir(dir)
+    let n = mlSafeNormal(normal)
+    return pos + n * (sin(dot(pos, d) * freq + phase) * amp)
+}
+
+// mlWaveDisplaceNormal is the analytic normal for mlWaveDisplace: the cosine
+// derivative of the wave tilts the (safe) normal in the plane spanned by the
+// wave direction projected onto the tangent plane. Always unit length.
+fn mlWaveDisplaceNormal(pos: vec3, normal: vec3, dir: vec3, freq: float, amp: float, phase: float) -> vec3 {
+    let d = mlSafeDir(dir)
+    let n = mlSafeNormal(normal)
+    let slope = cos(dot(pos, d) * freq + phase) * amp * freq
+    let tangentDir = d - n * dot(d, n)
+    return normalize(n - tangentDir * slope)
+}
+
+// mlParallaxOffset shifts uv by viewDirTS.xy scaled by height * scale over
+// viewDirTS.z, for sampling a height map in tangent space. Positive height
+// is depth into the surface (matching mlParallaxUV in the normals module),
+// so the returned uv is ready to sample height at. viewDirTS.z is floored
+// at 0.15 with max(...), so grazing view angles amplify the offset by at
+// most about 6.7 instead of blowing up as z approaches zero.
+fn mlParallaxOffset(uv: vec2, viewDirTS: vec3, height: float, scale: float) -> vec2 {
+    return uv - viewDirTS.xy * (height * scale / max(viewDirTS.z, 0.15))
 }

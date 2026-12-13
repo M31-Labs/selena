@@ -192,6 +192,13 @@ func emitArtifact(mod ir.Module, target Target) (Artifact, error) {
 		if err != nil {
 			return Artifact{}, fmt.Errorf("emit wgsl: %w", err)
 		}
+		if mod.Kind == ir.KindSurface && mod.SurfaceHasDisplace {
+			vsrc, err := wgsl.EmitSurfaceVertex(mod)
+			if err != nil {
+				return Artifact{}, fmt.Errorf("emit wgsl: %w", err)
+			}
+			return Artifact{Target: target, Source: src, Vertex: vsrc}, nil
+		}
 		return Artifact{Target: target, Source: src}, nil
 	case TargetMetal:
 		src, err := metal.Emit(mod)
