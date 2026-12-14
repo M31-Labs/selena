@@ -384,13 +384,13 @@ fn mlClothSheen(baseColor: vec3, sheenColor: vec3, nDotV: float, occlusion: floa
 
 fn mlLUTBlueSlice(rgb: vec3, size: float) -> float {
     let n = max(size, 1.0)
-    return clamp(clamp(rgb.b, 0.0, 1.0) * n, 0.0, n - 1.0)
+    return clamp(rgb.b, 0.0, 1.0) * (n - 1.0)
 }
 
 fn mlLUTSliceUV(rgb: vec3, size: float, slice: float) -> vec2 {
     let n = max(size, 1.0)
-    let u = (slice + clamp(rgb.r, 0.0, 1.0)) / n
-    let v = clamp(rgb.g, 0.0, 1.0) / n
+    let u = (slice * n + 0.5 + clamp(rgb.r, 0.0, 1.0) * (n - 1.0)) / (n * n)
+    let v = (0.5 + clamp(rgb.g, 0.0, 1.0) * (n - 1.0)) / n
     return vec2f(u, v)
 }
 
@@ -409,9 +409,7 @@ fn mlLUTStripSlice1UV(rgb: vec3, size: float) -> vec2 {
 // mlLUTStripMix is the fraction between slices 0 and 1:
 // mix(sample(lut, mlLUTStripSlice0UV(c, N)), sample(lut, mlLUTStripSlice1UV(c, N)), mlLUTStripMix(c, N)).
 fn mlLUTStripMix(rgb: vec3, size: float) -> float {
-    let n = max(size, 1.0)
-    let b = clamp(clamp(rgb.b, 0.0, 1.0) * n, 0.0, n - 1.0)
-    return fract(b)
+    return fract(mlLUTBlueSlice(rgb, size))
 }
 
 // mlChromaticOffset is the radial dispersion UV delta for chromatic

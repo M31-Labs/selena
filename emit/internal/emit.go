@@ -300,7 +300,10 @@ func (r Resolver) SampleLevel(tex, uv, lod string) string {
 	case dialect.GLES:
 		return "textureLod(" + tex + ", " + uv + ", " + lod + ")"
 	default:
-		// dialect.GLSL (GLSL ES 1.00).
+		// dialect.GLSL (GLSL ES 1.00): fragment explicit LOD uses GL_EXT_shader_texture_lod.
+		if r.Fragment {
+			return "texture2DLodEXT(" + tex + ", " + uv + ", " + lod + ")"
+		}
 		return "texture2DLod(" + tex + ", " + uv + ", " + lod + ")"
 	}
 }

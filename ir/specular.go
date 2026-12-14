@@ -149,6 +149,12 @@ func renameRefs(e Expr, names map[string]string) (Expr, bool) {
 		x.Arr = child(x.Arr)
 		x.Idx = child(x.Idx)
 		return x, ok
+	case Load:
+		x.X = child(x.X)
+		x.Y = child(x.Y)
+		return x, ok
+	case TextureSize:
+		return e, true
 	default:
 		return nil, false
 	}

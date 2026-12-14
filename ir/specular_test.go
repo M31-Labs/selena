@@ -43,3 +43,20 @@ func TestFusedSpecularRefusesCoverageOrMutableStages(t *testing.T) {
 		}
 	}
 }
+
+func TestFusedSpecularSupportsLoadAndTextureSize(t *testing.T) {
+	surface := Stage{Body: []Stmt{
+		{Target: "sz", Type: Vec2, Value: TextureSize{Texture: "lut"}},
+		{Target: "c", Type: Vec4, Value: Load{Texture: "lut", X: IntLit{Value: 0}, Y: IntLit{Value: 0}}},
+	}, Output: Ref{Name: "c"}}
+	spec := Stage{Body: []Stmt{
+		{Target: "dims", Type: Vec2, Value: TextureSize{Texture: "lut"}},
+		{Target: "px", Type: Int, Value: IntLit{Value: 1}},
+		{Target: "t", Type: Vec4, Value: Load{Texture: "lut", X: Ref{Name: "px"}, Y: Ref{Name: "px"}}},
+	}, Output: Ref{Name: "t"}}
+	m := Module{Textures: []Texture{{Name: "lut"}}, Fragment: surface, Specular: &spec}
+	body, _, companion, ok := FusedSpecular(m)
+	if !ok || len(body) != 4 || companion != (Ref{Name: "selenaMRTLocal1"}) {
+		t.Fatalf("expected Load/TextureSize fusion: ok=%v len=%d comp=%v", ok, len(body), companion)
+	}
+}

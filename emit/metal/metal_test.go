@@ -119,3 +119,24 @@ func TestMatrixUniformArrayErrorMessage(t *testing.T) {
 		}
 	}
 }
+
+func TestFeedbackEmitsArrayOnlyUserUniforms(t *testing.T) {
+	m := ir.Module{
+		Kind:          ir.KindFeedback,
+		StateField:    "grid",
+		ArrayUniforms: []ir.ArrayBinding{{Name: "weights", ElemType: ir.Float, Count: 4}},
+		Fragment: ir.Stage{
+			Output: ir.Construct{Type: ir.Vec4, Args: []ir.Expr{
+				ir.Index{Arr: ir.Ref{Name: "weights"}, Idx: ir.IntLit{Value: 0}},
+				ir.Lit{Value: 0}, ir.Lit{Value: 0}, ir.Lit{Value: 1},
+			}},
+		},
+	}
+	src, err := Emit(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(src, "constant UserUniforms& u [[buffer(3)]]") {
+		t.Fatalf("feedback MSL missing array-only UserUniforms buffer(3):\n%s", src)
+	}
+}

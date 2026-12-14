@@ -51,6 +51,17 @@ func StageUsesSceneSize(stage Stage) bool {
 	return stageMatches(stage, func(e Expr) bool { _, ok := e.(SceneSize); return ok })
 }
 
+// StageUsesSampleLevel reports whether stage calls sampleLevel() explicitly.
+func StageUsesSampleLevel(stage Stage) bool {
+	return stageMatches(stage, func(e Expr) bool { _, ok := e.(SampleLevel); return ok })
+}
+
+// UsesFragmentSampleLevel reports whether m's fragment stage (or its specular
+// companion) calls sampleLevel() explicitly.
+func UsesFragmentSampleLevel(m Module) bool {
+	return StageUsesSampleLevel(m.Fragment) || (m.Specular != nil && StageUsesSampleLevel(*m.Specular))
+}
+
 // StageUsesSceneSampleLevel reports whether stage samples the backdrop at an
 // explicit LOD. WebGL still needs its explicit-LOD extension for level-zero
 // taps, even when the host does not need to build scene-color mips.

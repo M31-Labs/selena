@@ -62,11 +62,16 @@ fn mlLightRadiance(i: int, n: vec3, worldPos: vec3) -> vec3 {
     let d = lights[i * 4i + 1i]
     let c = lights[i * 4i + 2i]
     let e = lights[i * 4i + 3i]
-    let dist = length(p.xyz - worldPos)
-    let ranged = pow(clamp(1.0 - pow(dist / max(d.w, 0.0001), 4.0), 0.0, 1.0), 2.0) / max(dist * dist, 0.0001)
+    let toLight = p.xyz - worldPos
+    let dist = length(toLight)
+    let r = dist / max(d.w, 0.0001)
+    let r2 = r * r
+    let w = clamp(1.0 - r2 * r2, 0.0, 1.0)
+    let ranged = (w * w) / max(dist * dist, 0.0001)
     let unranged = 1.0 / max(pow(max(dist, 0.0001), c.w), 0.0001)
     let falloff = (p.w == 2.0 || p.w == 3.0) ? (d.w > 0.0 ? ranged : unranged) : 1.0
-    let cosAxis = dot(-mlLightDir(i, worldPos), normalize(d.xyz + vec3f(0.0, 0.000001, 0.0)))
+    let lightDir = (p.w == 2.0 || p.w == 3.0) ? toLight / max(dist, 0.0001) : normalize(-d.xyz + vec3f(0.0, 0.000001, 0.0))
+    let cosAxis = dot(-lightDir, normalize(d.xyz + vec3f(0.0, 0.000001, 0.0)))
     let cone = p.w == 3.0 ? smoothstep(e.x, e.y, cosAxis) : 1.0
     let color = p.w == 4.0 ? mix(e.xyz, c.xyz, clamp(n.y * 0.5 + 0.5, 0.0, 1.0)) : c.xyz
     return color * falloff * cone * mlLightActive(i)

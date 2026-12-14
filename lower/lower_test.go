@@ -869,7 +869,10 @@ func TestLowerSampleLevel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glsl emit: %v", err)
 	}
-	if want := "texture2DLod(albedo, vUv, 0.0)"; !strings.Contains(sf, want) {
+	if want := "texture2DLodEXT(albedo, vUv, 0.0)"; !strings.Contains(sf, want) {
+		t.Errorf("GLSL missing %q\n--- got ---\n%s", want, sf)
+	}
+	if want := "#extension GL_EXT_shader_texture_lod : enable"; !strings.Contains(sf, want) {
 		t.Errorf("GLSL missing %q\n--- got ---\n%s", want, sf)
 	}
 }

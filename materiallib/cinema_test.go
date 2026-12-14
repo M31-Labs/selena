@@ -359,3 +359,21 @@ func TestCinemaPatternsCompile(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCinemaLUTStripUVMath(t *testing.T) {
+	const p = "    param c : vec3"
+	uv0Zero := cinemaProbe(t, p, "", "vec3f(mlLUTStripSlice0UV(c, 16.0), mlLUTStripMix(c, 16.0))", map[string]val{"c": {0, 0, 0}})
+	closeTo(t, "lut(0,0,0)", uv0Zero, []float64{0.5 / 256.0, 0.5 / 16.0, 0}, 1e-6)
+
+	uv0One := cinemaProbe(t, p, "", "vec3f(mlLUTStripSlice0UV(c, 16.0), mlLUTStripMix(c, 16.0))", map[string]val{"c": {1, 1, 1}})
+	closeTo(t, "lut0(1,1,1)", uv0One, []float64{(15.0*16.0 + 15.5) / 256.0, 15.5 / 16.0, 0}, 1e-6)
+
+	uv1One := cinemaProbe(t, p, "", "vec3f(mlLUTStripSlice1UV(c, 16.0), mlLUTStripMix(c, 16.0))", map[string]val{"c": {1, 1, 1}})
+	closeTo(t, "lut1(1,1,1)", uv1One, []float64{(15.0*16.0 + 15.5) / 256.0, 15.5 / 16.0, 0}, 1e-6)
+
+	uv0Mid := cinemaProbe(t, p, "", "vec3f(mlLUTStripSlice0UV(c, 16.0), mlLUTStripMix(c, 16.0))", map[string]val{"c": {0, 0.5, 0.5}})
+	closeTo(t, "lut0(0,0.5,0.5)", uv0Mid, []float64{(7.0*16.0 + 0.5) / 256.0, (0.5 + 0.5*15.0) / 16.0, 0.5}, 1e-6)
+
+	uv1Mid := cinemaProbe(t, p, "", "vec3f(mlLUTStripSlice1UV(c, 16.0), mlLUTStripMix(c, 16.0))", map[string]val{"c": {0, 0.5, 0.5}})
+	closeTo(t, "lut1(0,0.5,0.5)", uv1Mid, []float64{(8.0*16.0 + 0.5) / 256.0, (0.5 + 0.5*15.0) / 16.0, 0.5}, 1e-6)
+}
