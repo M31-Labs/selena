@@ -266,6 +266,28 @@ func (r *resolver) expr(e hir.Expr) (ir.Expr, error) {
 			}
 			return ir.SampleLevel{Texture: texRef.Name, UV: uv, LOD: lod}, nil
 		}
+		if x.Func == "sampleGrad" {
+			if len(x.Args) != 4 {
+				return nil, diagnostic(CodeInvalidCall, x.Span, "sampleGrad(texture, uv, dx, dy) takes 4 arguments")
+			}
+			texRef, err := textureArg("sampleGrad", x.Args[0], r.paramKind, x.Span)
+			if err != nil {
+				return nil, err
+			}
+			uv, err := r.expr(x.Args[1])
+			if err != nil {
+				return nil, err
+			}
+			dx, err := r.expr(x.Args[2])
+			if err != nil {
+				return nil, err
+			}
+			dy, err := r.expr(x.Args[3])
+			if err != nil {
+				return nil, err
+			}
+			return ir.SampleGrad{Texture: texRef.Name, UV: uv, DX: dx, DY: dy}, nil
+		}
 		if x.Func == "load" || x.Func == "size" {
 			return r.resolveTexelCall(x)
 		}

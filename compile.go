@@ -10,6 +10,7 @@ import (
 	"m31labs.dev/selena/emit/wgsl"
 	"m31labs.dev/selena/hir"
 	"m31labs.dev/selena/ir"
+	"m31labs.dev/selena/ir/opt"
 	"m31labs.dev/selena/lower"
 	"m31labs.dev/selena/parse"
 	"m31labs.dev/selena/result"
@@ -90,6 +91,9 @@ func CompileProgram(p hir.Program, opts CompileOptions) (Result, error) {
 	}
 	if err := placeInstanceAttributes(&mod, &layout, opts.FirstInstanceLocation); err != nil {
 		return Result{}, compileError(err)
+	}
+	if opts.Optimize {
+		mod = opt.Optimize(mod)
 	}
 	meshMRT := opts.SpecularMRT && (mod.Kind == "" || mod.Kind == ir.KindMesh)
 	if opts.SpecularMRT && len(mod.FragmentOutputs) > 0 {

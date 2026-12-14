@@ -30,10 +30,7 @@ func modules(t *testing.T) []Module {
 	return out
 }
 
-// moduleContext is the context block a probe declares for a module whose
-// helpers read engine inputs by name.
-var moduleContext = map[Module]string{
-	Lighting: `context {
+const lightingContext = `context {
     cameraPos       : vec3
     cameraForward   : vec3
     fog             : vec4
@@ -48,7 +45,13 @@ var moduleContext = map[Module]string{
     shadowMap0      : textureDepth2dArray
     shadowMap1      : textureDepth2dArray
 }
-`,
+`
+
+// moduleContext is the context block a probe declares for a module whose
+// helpers read engine inputs by name.
+var moduleContext = map[Module]string{
+	Lighting:    lightingContext,
+	LightingPBR: lightingContext,
 }
 
 // Every helper is called with dynamic parameters so validators cannot hide

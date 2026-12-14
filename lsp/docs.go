@@ -59,6 +59,7 @@ var builtinDocs = map[string]builtinDoc{
 	"sampleCube":      {"sampleCube(tex: textureCube, dir: vec3) -> vec4", "Samples a cube map along a direction."},
 	"sampleCubeLevel": {"sampleCubeLevel(tex: textureCube, dir: vec3, lod: float) -> vec4", "Samples a cube map at an explicit mip level, for roughness-filtered environments."},
 	"sampleDepth":     {"sampleDepth(tex: textureDepth2d, uv: vec2) -> float", "Reads depth 0..1 from an engine depth texture at its base level. sampleDepth(tex, uv, layer) reads one cascade of a textureDepth2dArray shadow map. Works in vertex() and inside branches."},
+	"sampleGrad":      {"sampleGrad(tex: texture2d, uv: vec2, dx: vec2, dy: vec2) -> vec4", "Filtered texture read using explicit screen-space UV gradients. Preserves anisotropic mips inside branches and triplanar blends."},
 	"sampleLevel":     {"sampleLevel(tex: texture2d, uv: vec2, lod: float) -> vec4", "Filtered texture read at an explicit mip level. Allowed in vertex() and inside branches."},
 	"saturate":        {"saturate(x: T) -> T", "clamp(x, 0.0, 1.0), per component; x is evaluated once. T is float or vec2/vec3/vec4. Don't saturate HDR radiance before tonemapping/exposure unless that clipping is intended."},
 	"sceneColor":      {"sceneColor(uv: vec2) -> vec4", "Backdrop color at a screen uv. Post materials only."},

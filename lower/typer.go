@@ -458,6 +458,35 @@ func (t *typer) callType(c hir.Call) (ir.Type, error) {
 			return "", diagnostic(CodeTypeMismatch, c.Span, "sampleLevel: third argument must be a float lod, got %s", lod)
 		}
 		return ir.Vec4, nil
+	case builtinSampleGrad:
+		if len(c.Args) != spec.arity {
+			return "", diagnostic(CodeInvalidCall, c.Span, "sampleGrad(texture, uv, dx, dy) takes 4 arguments")
+		}
+		if _, err := textureArg("sampleGrad", c.Args[0], t.paramKind, c.Span); err != nil {
+			return "", err
+		}
+		uv, err := t.typeOf(c.Args[1])
+		if err != nil {
+			return "", err
+		}
+		if uv != ir.Vec2 {
+			return "", diagnostic(CodeTypeMismatch, c.Span, "sampleGrad: second argument must be vec2 uv, got %s", uv)
+		}
+		dx, err := t.typeOf(c.Args[2])
+		if err != nil {
+			return "", err
+		}
+		if dx != ir.Vec2 {
+			return "", diagnostic(CodeTypeMismatch, c.Span, "sampleGrad: third argument must be vec2 dx, got %s", dx)
+		}
+		dy, err := t.typeOf(c.Args[3])
+		if err != nil {
+			return "", err
+		}
+		if dy != ir.Vec2 {
+			return "", diagnostic(CodeTypeMismatch, c.Span, "sampleGrad: fourth argument must be vec2 dy, got %s", dy)
+		}
+		return ir.Vec4, nil
 	case builtinSampleCube:
 		if len(c.Args) != spec.arity {
 			return "", diagnostic(CodeInvalidCall, c.Span, "sampleCube(texture, dir) takes 2 arguments")

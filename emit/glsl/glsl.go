@@ -277,7 +277,7 @@ func writeFragmentExtensions(b *strings.Builder, m ir.Module) {
 	if ir.UsesDerivatives(m) {
 		b.WriteString("#extension GL_OES_standard_derivatives : enable\n")
 	}
-	if ir.UsesFragmentSampleLevel(m) || ir.UsesSceneSampleLevel(m) || ir.UsesCubeSampleLevel(m) {
+	if ir.UsesFragmentSampleLevel(m) || ir.UsesSceneSampleLevel(m) || ir.UsesCubeSampleLevel(m) || ir.UsesFragmentSampleGrad(m) {
 		// GLSL ES 1.00 defines texture2DLod in the vertex stage only;
 		// GL_EXT_shader_texture_lod adds the fragment-stage texture2DLodEXT form.
 		b.WriteString("#extension GL_EXT_shader_texture_lod : enable\n")

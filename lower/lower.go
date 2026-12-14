@@ -109,7 +109,7 @@ func hostRequirements(mod ir.Module) bindings.Requirements {
 	if ir.UsesDerivatives(mod) {
 		req.GLExtensions = append(req.GLExtensions, "OES_standard_derivatives")
 	}
-	if ir.UsesFragmentSampleLevel(mod) || ir.UsesSceneSampleLevel(mod) || ir.UsesCubeSampleLevel(mod) {
+	if ir.UsesFragmentSampleLevel(mod) || ir.UsesSceneSampleLevel(mod) || ir.UsesCubeSampleLevel(mod) || ir.UsesFragmentSampleGrad(mod) {
 		req.GLExtensions = append(req.GLExtensions, "EXT_shader_texture_lod")
 		req.SceneColorMips = ir.RequiresSceneColorMips(mod)
 	}
