@@ -80,3 +80,30 @@ func TestEmitEarlyReturnValueUsingDerivativeEnablesExtension(t *testing.T) {
 		t.Fatalf("GLSL fragment does not enable derivatives for a dpdx packed into an early return:\n%s", frag)
 	}
 }
+
+func TestEmitFragmentSampleLevelUsesEXTAndDirective(t *testing.T) {
+	mod := ir.Module{
+		Textures: []ir.Texture{{Name: "tex", Format: ir.FormatRGBA8Unorm}},
+		Vertex: ir.Stage{
+			Output: ir.Construct{Type: ir.Vec4, Args: []ir.Expr{ir.Lit{Value: 0}, ir.Lit{Value: 0}, ir.Lit{Value: 0}, ir.Lit{Value: 1}}},
+		},
+		Fragment: ir.Stage{
+			Body: []ir.Stmt{{
+				Target: "c",
+				Type:   ir.Vec4,
+				Value:  ir.SampleLevel{Texture: "tex", UV: ir.Construct{Type: ir.Vec2, Args: []ir.Expr{ir.Lit{Value: 0.5}, ir.Lit{Value: 0.5}}}, LOD: ir.Lit{Value: 1}},
+			}},
+			Output: ir.Ref{Name: "c"},
+		},
+	}
+	_, frag, err := Emit(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(frag, "#extension GL_EXT_shader_texture_lod : enable") {
+		t.Fatalf("GLSL fragment missing EXT_shader_texture_lod directive:\n%s", frag)
+	}
+	if !strings.Contains(frag, "texture2DLodEXT(tex, vec2(0.5, 0.5), 1.0)") {
+		t.Fatalf("GLSL fragment missing texture2DLodEXT call:\n%s", frag)
+	}
+}

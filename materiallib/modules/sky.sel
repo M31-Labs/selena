@@ -17,20 +17,24 @@
 // Use highp float precision: the extinction terms span many orders of
 // magnitude (the engine's own passes compile with highp).
 fn physicalSky(dir: vec3, betaR: vec4, betaM: vec4, sun: vec4, g: float) -> vec3 {
-    let zenith = acos(clamp(dir.y, 0.0, 1.0))
-    let inv = 1.0 / (cos(zenith) + 0.15 * pow(93.885 - zenith * 57.29577951, -1.253))
+    let cosZ = clamp(dir.y, 0.0, 1.0)
+    let zenith = acos(cosZ)
+    let inv = 1.0 / (cosZ + 0.15 * pow(93.885 - zenith * 57.29577951, -1.253))
     let fex = exp(-(betaR.xyz * (8400.0 * inv) + betaM.xyz * (1250.0 * inv)))
     let ct = dot(dir, sun.xyz)
     let rPhase = 0.0596831 * (1.0 + ct * ct)
     let g2 = g * g
-    let mPhase = 0.0795775 * (1.0 - g2) / pow(max(1.0 - 2.0 * g * ct + g2, 0.000001), 1.5)
+    let mBase = max(1.0 - 2.0 * g * ct + g2, 0.000001)
+    let mPhase = 0.0795775 * (1.0 - g2) / (mBase * sqrt(mBase))
     let tiny = vec3f(0.000000000000000000000000000001, 0.000000000000000000000000000001, 0.000000000000000000000000000001)
     let zero = vec3f(0.0, 0.0, 0.0)
     let scatter = (betaR.xyz * rPhase + betaM.xyz * mPhase) / max(betaR.xyz + betaM.xyz, tiny)
     let inscatter = max(betaR.w * scatter * (1.0 - fex), zero)
-    let lin0 = pow(inscatter, vec3f(1.5, 1.5, 1.5))
-    let horizon = clamp(pow(max(1.0 - sun.y, 0.0), 5.0), 0.0, 1.0)
-    let lin = lin0 * mix(vec3f(1.0, 1.0, 1.0), pow(max(betaR.w * scatter * fex, zero), vec3f(0.5, 0.5, 0.5)), horizon)
+    let lin0 = inscatter * sqrt(inscatter)
+    let h1 = max(1.0 - sun.y, 0.0)
+    let h2 = h1 * h1
+    let horizon = clamp(h2 * h2 * h1, 0.0, 1.0)
+    let lin = lin0 * mix(vec3f(1.0, 1.0, 1.0), sqrt(max(betaR.w * scatter * fex, zero)), horizon)
     let disk = sun.w <= 1.0 ? smoothstep(sun.w, sun.w + 0.00002, ct) : 0.0
     let l0 = 0.1 * fex + betaR.w * 19000.0 * fex * disk
     let c = (lin + l0) * 0.04 + vec3f(0.0, 0.0003, 0.00075)

@@ -39,8 +39,9 @@ func PackUniformBlockWithDefaults(block UniformBlock, values map[string]any) ([]
 
 func packUniformBlock(block UniformBlock, values map[string]any, useDefaults bool) ([]byte, error) {
 	out := make([]byte, block.Size)
-	defaults := map[string]DefaultValue{}
-	if useDefaults {
+	var defaults map[string]DefaultValue
+	if useDefaults && len(block.Defaults) > 0 {
+		defaults = make(map[string]DefaultValue, len(block.Defaults))
 		for _, d := range block.Defaults {
 			defaults[d.Name] = d
 		}
@@ -136,7 +137,60 @@ func componentCount(t string) (int, bool) {
 	}
 }
 
+func finiteFloat32(f float64) (float32, error) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("non-finite value %v", f)
+	}
+	return float32(f), nil
+}
+
 func numericValues(v any) ([]float32, error) {
+	switch x := v.(type) {
+	case float32:
+		f, err := finiteFloat32(float64(x))
+		if err != nil {
+			return nil, err
+		}
+		return []float32{f}, nil
+	case float64:
+		f, err := finiteFloat32(x)
+		if err != nil {
+			return nil, err
+		}
+		return []float32{f}, nil
+	case int:
+		return []float32{float32(x)}, nil
+	case int32:
+		return []float32{float32(x)}, nil
+	case []float32:
+		out := make([]float32, len(x))
+		for i, elem := range x {
+			f, err := finiteFloat32(float64(elem))
+			if err != nil {
+				return nil, fmt.Errorf("component %d: %w", i, err)
+			}
+			out[i] = f
+		}
+		return out, nil
+	case []float64:
+		out := make([]float32, len(x))
+		for i, elem := range x {
+			f, err := finiteFloat32(elem)
+			if err != nil {
+				return nil, fmt.Errorf("component %d: %w", i, err)
+			}
+			out[i] = f
+		}
+		return out, nil
+	case [2]float32:
+		return numericValues(x[:])
+	case [3]float32:
+		return numericValues(x[:])
+	case [4]float32:
+		return numericValues(x[:])
+	case [16]float32:
+		return numericValues(x[:])
+	}
 	rv := reflect.ValueOf(v)
 	if !rv.IsValid() {
 		return nil, fmt.Errorf("nil value")
@@ -205,6 +259,16 @@ func fieldNumericValues(field Field, value any) ([]float32, error) {
 // firstHexColor reports the first string starting with '#' found in value
 // (or in a nested slice/array element), if any.
 func firstHexColor(value any) (string, bool) {
+	switch s := value.(type) {
+	case string:
+		if strings.HasPrefix(s, "#") {
+			return s, true
+		}
+		return "", false
+	case float32, float64, int, int32, int64, uint, uint32, bool,
+		[]float32, []float64, []int, [2]float32, [3]float32, [4]float32, [16]float32:
+		return "", false
+	}
 	return firstHexColorValue(reflect.ValueOf(value))
 }
 
@@ -290,14 +354,20 @@ func isIntLike(t string) bool { return t == "int" || t == "uint" || t == "bool" 
 
 func rawElements(value any) ([]reflect.Value, error) {
 	rv := reflect.ValueOf(value)
-	if !rv.IsValid() { return nil, fmt.Errorf("nil value") }
+	if !rv.IsValid() {
+		return nil, fmt.Errorf("nil value")
+	}
 	for rv.Kind() == reflect.Interface || rv.Kind() == reflect.Pointer {
-		if rv.IsNil() { return nil, fmt.Errorf("nil value") }
+		if rv.IsNil() {
+			return nil, fmt.Errorf("nil value")
+		}
 		rv = rv.Elem()
 	}
 	if rv.Kind() == reflect.Array || rv.Kind() == reflect.Slice {
 		out := make([]reflect.Value, rv.Len())
-		for i := range out { out[i] = rv.Index(i) }
+		for i := range out {
+			out[i] = rv.Index(i)
+		}
 		return out, nil
 	}
 	return []reflect.Value{rv}, nil
@@ -305,26 +375,48 @@ func rawElements(value any) ([]reflect.Value, error) {
 
 func unwrap(v reflect.Value) reflect.Value {
 	for v.Kind() == reflect.Interface || v.Kind() == reflect.Pointer {
-		if v.IsNil() { return v }
+		if v.IsNil() {
+			return v
+		}
 		v = v.Elem()
 	}
 	return v
 }
 
 func packIntLikeField(out []byte, field Field, value any) error {
-	elems, err := rawElements(value); if err != nil { return err }
-	count := field.Count; if count <= 0 { count = 1 }
-	if len(elems) != count { return fmt.Errorf("%s needs %d components, got %d", field.Type, count, len(elems)) }
-	stride := field.Stride; if stride == 0 { stride = 4 }
+	elems, err := rawElements(value)
+	if err != nil {
+		return err
+	}
+	count := field.Count
+	if count <= 0 {
+		count = 1
+	}
+	if len(elems) != count {
+		return fmt.Errorf("%s needs %d components, got %d", field.Type, count, len(elems))
+	}
+	stride := field.Stride
+	if stride == 0 {
+		stride = 4
+	}
 	for i, e := range elems {
-		var u uint32; var err error
+		var u uint32
+		var err error
 		switch field.Type {
-		case "int": u, err = toInt32(e)
-		case "uint": u, err = toUint32(e)
-		case "bool": u, err = toBool32(e)
+		case "int":
+			u, err = toInt32(e)
+		case "uint":
+			u, err = toUint32(e)
+		case "bool":
+			u, err = toBool32(e)
 		}
-		if err != nil { return err }
-		off := field.Offset; if field.Count > 1 { off += i * stride }
+		if err != nil {
+			return err
+		}
+		off := field.Offset
+		if field.Count > 1 {
+			off += i * stride
+		}
 		binary.LittleEndian.PutUint32(out[off:off+4], u)
 	}
 	return nil
@@ -334,36 +426,83 @@ func toInt32(v reflect.Value) (uint32, error) {
 	v = unwrap(v)
 	switch v.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		iv := v.Int(); if iv < math.MinInt32 || iv > math.MaxInt32 { return 0, fmt.Errorf("int value %d out of range", iv) }; return uint32(int32(iv)), nil
+		iv := v.Int()
+		if iv < math.MinInt32 || iv > math.MaxInt32 {
+			return 0, fmt.Errorf("int value %d out of range", iv)
+		}
+		return uint32(int32(iv)), nil
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		uv := v.Uint(); if uv > math.MaxInt32 { return 0, fmt.Errorf("int value %d out of range", uv) }; return uint32(int32(uv)), nil
+		uv := v.Uint()
+		if uv > math.MaxInt32 {
+			return 0, fmt.Errorf("int value %d out of range", uv)
+		}
+		return uint32(int32(uv)), nil
 	case reflect.Float32, reflect.Float64:
-		f := v.Convert(reflect.TypeOf(float64(0))).Float(); if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < math.MinInt32 || f > math.MaxInt32 { return 0, fmt.Errorf("int value %v out of range or non-integral", f) }; return uint32(int32(f)), nil
-	default: return 0, fmt.Errorf("unsupported component type %s", v.Kind())
+		f := v.Convert(reflect.TypeOf(float64(0))).Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < math.MinInt32 || f > math.MaxInt32 {
+			return 0, fmt.Errorf("int value %v out of range or non-integral", f)
+		}
+		return uint32(int32(f)), nil
+	default:
+		return 0, fmt.Errorf("unsupported component type %s", v.Kind())
 	}
 }
 func toUint32(v reflect.Value) (uint32, error) {
 	v = unwrap(v)
 	switch v.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		iv := v.Int(); if iv < 0 || iv > math.MaxUint32 { return 0, fmt.Errorf("uint value %d out of range", iv) }; return uint32(iv), nil
+		iv := v.Int()
+		if iv < 0 || iv > math.MaxUint32 {
+			return 0, fmt.Errorf("uint value %d out of range", iv)
+		}
+		return uint32(iv), nil
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		uv := v.Uint(); if uv > math.MaxUint32 { return 0, fmt.Errorf("uint value %d out of range", uv) }; return uint32(uv), nil
+		uv := v.Uint()
+		if uv > math.MaxUint32 {
+			return 0, fmt.Errorf("uint value %d out of range", uv)
+		}
+		return uint32(uv), nil
 	case reflect.Float32, reflect.Float64:
-		f := v.Convert(reflect.TypeOf(float64(0))).Float(); if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < 0 || f > math.MaxUint32 { return 0, fmt.Errorf("uint value %v out of range or non-integral", f) }; return uint32(f), nil
-	default: return 0, fmt.Errorf("unsupported component type %s", v.Kind())
+		f := v.Convert(reflect.TypeOf(float64(0))).Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < 0 || f > math.MaxUint32 {
+			return 0, fmt.Errorf("uint value %v out of range or non-integral", f)
+		}
+		return uint32(f), nil
+	default:
+		return 0, fmt.Errorf("unsupported component type %s", v.Kind())
 	}
 }
 func toBool32(v reflect.Value) (uint32, error) {
 	v = unwrap(v)
 	switch v.Kind() {
-	case reflect.Bool: if v.Bool() { return 1, nil }; return 0, nil
+	case reflect.Bool:
+		if v.Bool() {
+			return 1, nil
+		}
+		return 0, nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		if v.Int() == 0 { return 0, nil }; if v.Int() == 1 { return 1, nil }
+		if v.Int() == 0 {
+			return 0, nil
+		}
+		if v.Int() == 1 {
+			return 1, nil
+		}
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		if v.Uint() == 0 { return 0, nil }; if v.Uint() == 1 { return 1, nil }
+		if v.Uint() == 0 {
+			return 0, nil
+		}
+		if v.Uint() == 1 {
+			return 1, nil
+		}
 	case reflect.Float32, reflect.Float64:
-		f := v.Convert(reflect.TypeOf(float64(0))).Float(); if f == 0 { return 0, nil }; if f == 1 { return 1, nil }; return 0, fmt.Errorf("bool value %v out of range", f)
+		f := v.Convert(reflect.TypeOf(float64(0))).Float()
+		if f == 0 {
+			return 0, nil
+		}
+		if f == 1 {
+			return 1, nil
+		}
+		return 0, fmt.Errorf("bool value %v out of range", f)
 	}
 	return 0, fmt.Errorf("bool value %v out of range", v)
 }

@@ -84,7 +84,7 @@ func emitFeedback(m ir.Module) (string, error) {
 	b.WriteString("  const device float4* inState [[buffer(0)]],\n")
 	b.WriteString("  device float4* outState [[buffer(1)]],\n")
 	b.WriteString("  constant GridUniforms& _grid [[buffer(2)]]")
-	if len(m.Uniforms) > 0 {
+	if len(m.Uniforms) > 0 || len(m.ArrayUniforms) > 0 {
 		b.WriteString(",\n  constant UserUniforms& u [[buffer(3)]]")
 	}
 	b.WriteString("\n) {\n")

@@ -166,7 +166,8 @@ func emitFeedbackFragment(m ir.Module) string {
 	}
 	b.WriteString("\n")
 	res := internal.Resolver{
-		Dialect: prismDialect,
+		Dialect:  prismDialect,
+		Fragment: true,
 		StateSampleFn: func(dx, dy int64) string {
 			if dx == 0 && dy == 0 {
 				return "texture2D(stateTex, vUV)"
@@ -276,7 +277,7 @@ func writeFragmentExtensions(b *strings.Builder, m ir.Module) {
 	if ir.UsesDerivatives(m) {
 		b.WriteString("#extension GL_OES_standard_derivatives : enable\n")
 	}
-	if ir.UsesSceneSampleLevel(m) || ir.UsesCubeSampleLevel(m) {
+	if ir.UsesFragmentSampleLevel(m) || ir.UsesSceneSampleLevel(m) || ir.UsesCubeSampleLevel(m) {
 		// GLSL ES 1.00 defines texture2DLod in the vertex stage only;
 		// GL_EXT_shader_texture_lod adds the fragment-stage texture2DLodEXT form.
 		b.WriteString("#extension GL_EXT_shader_texture_lod : enable\n")
@@ -439,6 +440,7 @@ func emitPostFragment(m ir.Module) string {
 	// Scene sample function for GLSL: delegate to texture2D.
 	res := internal.Resolver{
 		Dialect:  prismDialect,
+		Fragment: true,
 		Uniforms: internal.NameSet(m.Uniforms),
 		SceneSampleFn: func(name, uv string) string {
 			switch name {

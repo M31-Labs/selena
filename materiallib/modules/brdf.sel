@@ -41,7 +41,7 @@ fn mlClearCoat(base: vec3, nv: float, nl: float, nh: float, vh: float, roughness
 fn mlCharlieD(nh: float, roughness: float) -> float {
     let inverseR = 1.0 / max(clamp(roughness, 0.0, 1.0), 0.07)
     let c = clamp(nh, 0.0, 1.0)
-    return (2.0 + inverseR) * pow(max(1.0 - c * c, 0.0), inverseR * 0.5) / 6.28318530718
+    return (2.0 + inverseR) * pow(max(1.0 - c * c, 0.0001), inverseR * 0.5) / 6.28318530718
 }
 fn mlSheenCharlie(nv: float, nl: float, nh: float, roughness: float, tint: vec3) -> vec3 {
     let v = clamp(nv, 0.0, 1.0)
