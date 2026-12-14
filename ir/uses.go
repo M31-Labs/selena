@@ -62,6 +62,17 @@ func UsesFragmentSampleLevel(m Module) bool {
 	return StageUsesSampleLevel(m.Fragment) || (m.Specular != nil && StageUsesSampleLevel(*m.Specular))
 }
 
+// StageUsesSampleGrad reports whether stage calls sampleGrad() explicitly.
+func StageUsesSampleGrad(stage Stage) bool {
+	return stageMatches(stage, func(e Expr) bool { _, ok := e.(SampleGrad); return ok })
+}
+
+// UsesFragmentSampleGrad reports whether m's fragment stage (or its specular
+// companion) calls sampleGrad() explicitly.
+func UsesFragmentSampleGrad(m Module) bool {
+	return StageUsesSampleGrad(m.Fragment) || (m.Specular != nil && StageUsesSampleGrad(*m.Specular))
+}
+
 // StageUsesSceneSampleLevel reports whether stage samples the backdrop at an
 // explicit LOD. WebGL still needs its explicit-LOD extension for level-zero
 // taps, even when the host does not need to build scene-color mips.
@@ -259,6 +270,7 @@ func (x Swizzle) children() []Expr { return []Expr{x.E} }
 
 func (x Sample) children() []Expr      { return []Expr{x.UV} }
 func (x SampleLevel) children() []Expr { return []Expr{x.UV, x.LOD} }
+func (x SampleGrad) children() []Expr  { return []Expr{x.UV, x.DX, x.DY} }
 func (x SampleDepth) children() []Expr {
 	if x.Layer != nil {
 		return []Expr{x.UV, x.Layer}
@@ -327,6 +339,8 @@ func FragmentSampledTextures(m Module) []string {
 			case Sample:
 				used[s.Texture] = true
 			case SampleLevel:
+				used[s.Texture] = true
+			case SampleGrad:
 				used[s.Texture] = true
 			case SampleDepth:
 				used[s.Texture] = true

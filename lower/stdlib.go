@@ -95,6 +95,7 @@ const (
 	// control flow, so authors use it for sample() calls that must live inside
 	// an if/for.
 	builtinSampleLevel builtinKind = "sample_level"
+	builtinSampleGrad  builtinKind = "sample_grad"
 	// builtinSampleDepth: sampleDepth(tex, uv) reads a textureDepth2d engine
 	// texture at its base level, returning float. Legal in both stages.
 	builtinSampleDepth builtinKind = "sample_depth"
@@ -216,6 +217,7 @@ var stdlib = stdlibRegistry{
 		"distance":        {kind: builtinDistance, arity: 2},
 		"sample":          {kind: builtinSample, arity: 2},
 		"sampleLevel":     {kind: builtinSampleLevel, arity: 3},
+		"sampleGrad":      {kind: builtinSampleGrad, arity: 4},
 		"sampleDepth":     {kind: builtinSampleDepth, arity: 2},
 		"load":            {kind: builtinLoad, arity: 3},
 		"size":            {kind: builtinTextureSize, arity: 1},

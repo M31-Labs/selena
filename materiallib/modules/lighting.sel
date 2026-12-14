@@ -93,7 +93,9 @@ fn mlLightDiffuse(i: int, n: vec3, worldPos: vec3) -> vec3 {
 fn mlLightSpecular(i: int, n: vec3, v: vec3, worldPos: vec3, shininess: float) -> vec3 {
     let kind = mlLightKind(i)
     let l = mlLightDir(i, worldPos)
-    let h = normalize(l + v)
+    let hv = l + v
+    let hv2 = dot(hv, hv)
+    let h = hv2 > 0.00000001 ? hv / sqrt(hv2) : n
     let facing = dot(n, l) > 0.0 && kind != 0.0 && kind != 4.0 ? 1.0 : 0.0
     let norm = (shininess + 8.0) / 25.1327412287
     return mlLightRadiance(i, n, worldPos) * pow(max(dot(n, h), 0.0), shininess) * norm * facing

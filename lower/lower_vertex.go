@@ -330,6 +330,8 @@ func vertexSampleRejection(fn string) string {
 		return fn + "() is not available in the vertex stage: it needs implicit derivatives; use sampleLevel(texture, uv, lod)"
 	case "sampleCubeLevel":
 		return fn + "() is not available in the vertex stage yet; only sampleLevel(texture, uv, lod) is supported there"
+	case "sampleGrad":
+		return "sampleGrad() is not available in the vertex stage: use sampleLevel(texture, uv, lod)"
 	}
 	return ""
 }

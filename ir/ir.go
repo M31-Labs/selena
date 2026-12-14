@@ -503,6 +503,18 @@ type CubeLevelDialect interface {
 	SampleCubeLevel(tex, dir, lod string) string
 }
 
+// SampleGrad samples Texture at UV with explicit screen-space gradients DX and DY,
+// preserving anisotropic filtering without requiring uniform control flow in WGSL.
+type SampleGrad struct {
+	Texture    string
+	UV, DX, DY Expr
+}
+
+// GradDialect is optional so custom dialects remain compatible.
+type GradDialect interface {
+	SampleGrad(tex, uv, dx, dy string) string
+}
+
 // SceneSample samples one of the engine-provided post-pass textures at UV.
 // Name is "sceneColor" or "sceneDepth". These are NOT in Module.Textures —
 // they are at fixed engine binding slots the post emitter knows. The return
@@ -593,6 +605,7 @@ func (SampleLevel) isExpr()     {}
 func (SampleDepth) isExpr()     {}
 func (SampleCube) isExpr()      {}
 func (SampleCubeLevel) isExpr() {}
+func (SampleGrad) isExpr()      {}
 func (SceneSample) isExpr()     {}
 
 func (SceneSampleLevel) isExpr() {}
@@ -749,6 +762,11 @@ func Print(e Expr, d Dialect) string {
 		}
 		emitPanic(CodeEmitUnwiredNode, "dialect does not support depth texture reads")
 		return ""
+	case SampleGrad:
+		if gd, ok := d.(GradDialect); ok {
+			return gd.SampleGrad(x.Texture, Print(x.UV, d), Print(x.DX, d), Print(x.DY, d))
+		}
+		return d.Sample(x.Texture, Print(x.UV, d))
 	case SampleCubeLevel:
 		if cd, ok := d.(CubeLevelDialect); ok {
 			return cd.SampleCubeLevel(x.Texture, Print(x.Dir, d), Print(x.LOD, d))

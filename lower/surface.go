@@ -883,7 +883,7 @@ func lowerSurfaceDisplace(m hir.Material, paramKind map[string]hir.Type, plan un
 		}
 	}
 	// Reject texture access, sampling calls, and fragment-only geo fields.
-	texCalls := map[string]bool{"sample": true, "sampleCube": true, "sampleLevel": true, "sampleDepth": true, "texture": true, "load": true, "texSize": true, "textureSize": true}
+	texCalls := map[string]bool{"sample": true, "sampleCube": true, "sampleLevel": true, "sampleGrad": true, "sampleDepth": true, "texture": true, "load": true, "texSize": true, "textureSize": true}
 	var scanErr error
 	var scanExpr func(hir.Expr)
 	var scanStmts func([]hir.Stmt)

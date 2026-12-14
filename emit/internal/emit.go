@@ -308,6 +308,22 @@ func (r Resolver) SampleLevel(tex, uv, lod string) string {
 	}
 }
 
+// SampleGrad renders a 2D texture sample with explicit screen-space derivatives
+// (dx, dy) across every backend.
+func (r Resolver) SampleGrad(tex, uv, dx, dy string) string {
+	tex = r.tex(tex)
+	switch r.Dialect.(type) {
+	case dialect.WGSL:
+		return "textureSampleGrad(" + tex + ", " + tex + "Sampler, " + uv + ", " + dx + ", " + dy + ")"
+	case dialect.Metal:
+		return tex + ".sample(" + tex + "Sampler, " + uv + ", gradient2d(" + dx + ", " + dy + "))"
+	case dialect.GLES:
+		return "textureGrad(" + tex + ", " + uv + ", " + dx + ", " + dy + ")"
+	default:
+		return "texture2DGradEXT(" + tex + ", " + uv + ", " + dx + ", " + dy + ")"
+	}
+}
+
 // SampleDepth renders a read of a depth texture at uv, returning a float. It
 // reads the base level with no derivatives, so it is legal in the vertex stage.
 //

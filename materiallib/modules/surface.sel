@@ -103,6 +103,20 @@ fn mlTriplanarWeighted(tex: texture2d, worldPos: vec3, normal: vec3, scale: floa
     return x * w.x + y * w.y + z * w.z
 }
 
+// mlTriplanarGrad samples tex along the three world axes with explicit screen-space
+// gradients from scaled worldPos so triplanar projections keep anisotropic mips
+// even across weighted face transitions.
+fn mlTriplanarGrad(tex: texture2d, worldPos: vec3, normal: vec3, scale: float, sharpness: float) -> vec4 {
+    let p = worldPos * scale
+    let w = mlTriplanarWeights(normal, sharpness)
+    let dx = dpdx(p)
+    let dy = dpdy(p)
+    let x = sampleGrad(tex, vec2f(p.z * mlAxisSign(normal.x), p.y), dx.zy, dy.zy)
+    let y = sampleGrad(tex, vec2f(p.x * mlAxisSign(normal.y), p.z), dx.xz, dy.xz)
+    let z = sampleGrad(tex, vec2f(0.0 - p.x * mlAxisSign(normal.z), p.y), dx.xy, dy.xy)
+    return x * w.x + y * w.y + z * w.z
+}
+
 fn mlTriplanarNormalWeighted(tex: texture2d, worldPos: vec3, n: vec3, scale: float, w: vec3, strength: float) -> vec3 {
     let p = worldPos * scale
     let sx = mlAxisSign(n.x)

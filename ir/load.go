@@ -121,6 +121,8 @@ func TextureAccess(m Module) (sampled, loaded map[string]bool) {
 			sampled[s.Texture] = true
 		case SampleLevel:
 			sampled[s.Texture] = true
+		case SampleGrad:
+			sampled[s.Texture] = true
 		case SampleCube:
 			sampled[s.Texture] = true
 		case SampleCubeLevel:

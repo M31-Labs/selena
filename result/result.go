@@ -40,7 +40,9 @@ type CompileOptions struct {
 	// variant writes zero RGB with the normal surface's coverage alpha.
 	// Non-mesh materials without a companion ignore this option.
 	SpecularMRT bool
-	Material    string
+	// Optimize runs straight-line IR optimizations (copy prop, pure CSE, DCE) before emission.
+	Optimize bool
+	Material string
 	Targets     []Target
 	// FirstInstanceLocation is the shader location of the first `instance`
 	// attribute. Zero means directly after the vertex attributes. A host that

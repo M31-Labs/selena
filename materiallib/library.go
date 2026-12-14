@@ -39,6 +39,10 @@ const Sky Module = "sky"
 // the renderer's scene lighting block (docs/engine-inputs.md#scene-lighting).
 const Lighting Module = "lighting"
 
+// LightingPBR provides physically based GGX + clearcoat per-light helpers backed
+// by BRDF and Lighting.
+const LightingPBR Module = "lighting_pbr"
+
 // Surface provides authoring helpers for surface-kind materials: PBR texture
 // sets, triplanar projection, height and slope layer masks, and detail normals
 // (docs/material-library/surface.md).
@@ -79,6 +83,14 @@ func Functions(modules ...Module) ([]hir.FuncDecl, error) {
 		}
 		if module == Effects {
 			if err := visit(Procedural); err != nil {
+				return err
+			}
+		}
+		if module == LightingPBR {
+			if err := visit(BRDF); err != nil {
+				return err
+			}
+			if err := visit(Lighting); err != nil {
 				return err
 			}
 		}
