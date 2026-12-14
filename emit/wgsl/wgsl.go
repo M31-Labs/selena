@@ -608,7 +608,7 @@ const _postUVs = array<vec2<f32>, 3>(
 			case "sceneColor":
 				return fmt.Sprintf("textureSample(_sceneColorTex, _sceneColorSamp, %s)", uv)
 			case "sceneDepth":
-				return fmt.Sprintf("textureSampleCompare(_sceneDepthTex, _sceneDepthSamp, %s, 0.0)", uv)
+				return internal.Resolver{Dialect: prismDialect}.SampleDepth("_sceneDepthTex", uv)
 			default:
 				return "vec4<f32>(0.0)"
 			}
@@ -620,7 +620,7 @@ const _postUVs = array<vec2<f32>, 3>(
 			case "sceneColor":
 				return fmt.Sprintf("textureSampleLevel(_sceneColorTex, _sceneColorSamp, %s, %s)", uv, lod)
 			case "sceneDepth":
-				return fmt.Sprintf("textureSampleCompareLevel(_sceneDepthTex, _sceneDepthSamp, %s, 0.0)", uv)
+				return internal.Resolver{Dialect: prismDialect}.SampleDepth("_sceneDepthTex", uv)
 			default:
 				return "vec4<f32>(0.0)"
 			}

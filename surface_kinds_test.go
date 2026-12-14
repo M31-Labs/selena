@@ -20,6 +20,7 @@ import (
 
 	"m31labs.dev/selena/bindings"
 	"m31labs.dev/selena/hir"
+	"m31labs.dev/selena/wgslcheck"
 )
 
 // ---- layout contract tests ----
@@ -566,13 +567,27 @@ func TestSceneDepthInPost(t *testing.T) {
         return rgb(d, d, d)
     }
 }`)
-	res, err := Compile(src, CompileOptions{Targets: []Target{TargetWGSL}})
+	res, err := Compile(src, CompileOptions{})
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
 	wgsl, _ := res.Artifact(TargetWGSL)
-	if !strings.Contains(wgsl.Source, "_sceneDepthTex") {
-		t.Error("WGSL depth viz does not reference _sceneDepthTex")
+	if !strings.Contains(wgsl.Source, "textureLoad(_sceneDepthTex") {
+		t.Errorf("WGSL depth viz should use textureLoad(_sceneDepthTex, ...), got:\n%s", wgsl.Source)
+	}
+	if strings.Contains(wgsl.Source, "textureSampleCompare") {
+		t.Errorf("WGSL depth viz must not emit textureSampleCompare without sampler_comparison")
+	}
+	if err := wgslcheck.Validate(wgsl.Source).Err(); err != nil {
+		t.Errorf("WGSL depth viz failed wgslcheck: %v", err)
+	}
+	gles, _ := res.Artifact(TargetGLES)
+	if !strings.Contains(gles.Fragment, "texture(_sceneDepth, ") || !strings.Contains(gles.Fragment, ").x") {
+		t.Errorf("GLES depth viz should read .x float channel, got:\n%s", gles.Fragment)
+	}
+	glsl, _ := res.Artifact(TargetGLSL)
+	if !strings.Contains(glsl.Fragment, "texture2D(_sceneDepth, ") || !strings.Contains(glsl.Fragment, ").x") {
+		t.Errorf("GLSL depth viz should read .x float channel, got:\n%s", glsl.Fragment)
 	}
 }
 
