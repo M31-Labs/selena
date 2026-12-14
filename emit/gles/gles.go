@@ -398,7 +398,7 @@ func emitPostFragment(m ir.Module) string {
 			case "sceneColor":
 				return fmt.Sprintf("texture(_sceneColor, %s)", uv)
 			case "sceneDepth":
-				return fmt.Sprintf("texture(_sceneDepth, %s)", uv)
+				return fmt.Sprintf("texture(_sceneDepth, %s).x", uv)
 			default:
 				return "vec4(0.0)"
 			}
@@ -410,7 +410,7 @@ func emitPostFragment(m ir.Module) string {
 			case "sceneColor":
 				return fmt.Sprintf("textureLod(_sceneColor, %s, %s)", uv, lod)
 			case "sceneDepth":
-				return fmt.Sprintf("textureLod(_sceneDepth, %s, %s)", uv, lod)
+				return fmt.Sprintf("textureLod(_sceneDepth, %s, %s).x", uv, lod)
 			default:
 				return "vec4(0.0)"
 			}
