@@ -41,3 +41,32 @@ fn physicalSky(dir: vec3, betaR: vec4, betaM: vec4, sun: vec4, g: float) -> vec3
     let e = 1.0 / (1.2 + 1.2 * betaM.w)
     return pow(max(c, zero), vec3f(e, e, e))
 }
+
+// mlHeightFog returns the exponential height-fog optical factor in [0, 1]
+// for the segment from camPos to worldPos: density is clamped to >= 0 and
+// falloff (the height decay rate) to >= 0.0001, with the integral guarded
+// against a zero dy.
+fn mlHeightFog(camPos: vec3, worldPos: vec3, density: float, falloff: float) -> float {
+    let ray = worldPos - camPos
+    let dist = length(ray)
+    let dy = ray.y
+    let k = max(falloff, 0.0001)
+    let d = max(density, 0.0)
+    let hStart = exp(-clamp(camPos.y * k, -40.0, 40.0))
+    let integ = abs(dy * k) > 0.0001 ? (1.0 - exp(-clamp(dy * k, -40.0, 40.0))) / (dy * k) : 1.0
+    let od = max(d * dist * hStart * integ, 0.0)
+    return clamp(1.0 - exp(-od), 0.0, 1.0)
+}
+
+// mlHenyeyGreensteinDual returns the dual-lobe Henyey-Greenstein phase
+// function at cosTheta: a mix (by weight clamped to [0, 1]) of the forward
+// lobe gForward and the back lobe gBack, each clamped to [-0.99, 0.99].
+fn mlHenyeyGreensteinDual(cosTheta: float, gForward: float, gBack: float, weight: float) -> float {
+    let gf = clamp(gForward, -0.99, 0.99)
+    let gb = clamp(gBack, -0.99, 0.99)
+    let df = max(1.0 + gf * gf - 2.0 * gf * cosTheta, 0.0001)
+    let db = max(1.0 + gb * gb - 2.0 * gb * cosTheta, 0.0001)
+    let pf = (1.0 - gf * gf) / (12.5663706144 * df * sqrt(df))
+    let pb = (1.0 - gb * gb) / (12.5663706144 * db * sqrt(db))
+    return mix(pb, pf, clamp(weight, 0.0, 1.0))
+}

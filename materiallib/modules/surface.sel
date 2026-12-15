@@ -109,11 +109,14 @@ fn mlTriplanarWeighted(tex: texture2d, worldPos: vec3, normal: vec3, scale: floa
 fn mlTriplanarGrad(tex: texture2d, worldPos: vec3, normal: vec3, scale: float, sharpness: float) -> vec4 {
     let p = worldPos * scale
     let w = mlTriplanarWeights(normal, sharpness)
+    let sx = mlAxisSign(normal.x)
+    let sy = mlAxisSign(normal.y)
+    let sz = mlAxisSign(normal.z)
     let dx = dpdx(p)
     let dy = dpdy(p)
-    let x = sampleGrad(tex, vec2f(p.z * mlAxisSign(normal.x), p.y), dx.zy, dy.zy)
-    let y = sampleGrad(tex, vec2f(p.x * mlAxisSign(normal.y), p.z), dx.xz, dy.xz)
-    let z = sampleGrad(tex, vec2f(0.0 - p.x * mlAxisSign(normal.z), p.y), dx.xy, dy.xy)
+    let x = sampleGrad(tex, vec2f(p.z * sx, p.y), vec2f(dx.z * sx, dx.y), vec2f(dy.z * sx, dy.y))
+    let y = sampleGrad(tex, vec2f(p.x * sy, p.z), vec2f(dx.x * sy, dx.z), vec2f(dy.x * sy, dy.z))
+    let z = sampleGrad(tex, vec2f(0.0 - p.x * sz, p.y), vec2f(0.0 - dx.x * sz, dx.y), vec2f(0.0 - dy.x * sz, dy.y))
     return x * w.x + y * w.y + z * w.z
 }
 
@@ -272,4 +275,102 @@ fn mlWaveDisplaceNormal(pos: vec3, normal: vec3, dir: vec3, freq: float, amp: fl
 // most about 6.7 instead of blowing up as z approaches zero.
 fn mlParallaxOffset(uv: vec2, viewDirTS: vec3, height: float, scale: float) -> vec2 {
     return uv - viewDirTS.xy * (height * scale / max(viewDirTS.z, 0.15))
+}
+
+// mlStochasticHash22 hashes a 2D lattice coordinate to a random 2D offset in
+// 0..1 with fract and dot only (Dave Hoskins' sine-free hash), so the result
+// is identical on every GPU; mlSampleStochasticGrad uses it to pick a
+// per-cell uv shift.
+fn mlStochasticHash22(p: vec2) -> vec2 {
+    let p3 = fract(vec3f(p.x, p.y, p.x) * vec3f(0.1031, 0.1030, 0.0973))
+    let d = dot(p3, vec3f(p3.y + 33.33, p3.z + 33.33, p3.x + 33.33))
+    let q = p3 + vec3f(d, d, d)
+    return fract(vec2f((q.x + q.y) * q.z, (q.x + q.z) * q.y))
+}
+
+// mlBiplanarGrad projects tex along the two faces the world normal leans
+// toward (Inigo Quilez's biplanar mapping): the major axis of the safe normal
+// and the next-closest axis, blended by a sharpened weight, so flat faces pay
+// for two projections instead of three. The major and median axes are picked
+// so that they are always distinct, even on the diagonal (1, 1, 1) where all
+// three components are equal. Both samples are sampleGrad calls, so the
+// anisotropic mips follow the projection each axis actually reads.
+fn mlBiplanarGrad(tex: texture2d, worldPos: vec3, normal: vec3, scale: float, sharpness: float) -> vec4 {
+    let p = worldPos * scale
+    let dx = dpdx(p)
+    let dy = dpdy(p)
+    let an = abs(mlSafeNormal(normal))
+    let isMaxX = an.x >= an.y && an.x >= an.z
+    let isMaxY = !isMaxX && an.y >= an.z
+    let isMinX = an.x <= an.y && an.x <= an.z
+    let isMinY = !isMinX && an.y <= an.z
+    let isMinZ = !isMinX && !isMinY
+    let meIsX = !isMaxX && (isMaxY ? isMinZ : isMinY)
+    let meIsY = isMaxX ? isMinZ : (!isMaxY && !isMinY)
+    let uA = isMaxX ? p.z : p.x
+    let vA = isMaxX ? p.y : (isMaxY ? p.z : p.y)
+    let dxuA = isMaxX ? dx.z : dx.x
+    let dxvA = isMaxX ? dx.y : (isMaxY ? dx.z : dx.y)
+    let dyuA = isMaxX ? dy.z : dy.x
+    let dyvA = isMaxX ? dy.y : (isMaxY ? dy.z : dy.y)
+    let uB = meIsX ? p.z : p.x
+    let vB = meIsX ? p.y : (meIsY ? p.z : p.y)
+    let dxuB = meIsX ? dx.z : dx.x
+    let dxvB = meIsX ? dx.y : (meIsY ? dx.z : dx.y)
+    let dyuB = meIsX ? dy.z : dy.x
+    let dyvB = meIsX ? dy.y : (meIsY ? dy.z : dy.y)
+    let anMa = isMaxX ? an.x : (isMaxY ? an.y : an.z)
+    let anMe = meIsX ? an.x : (meIsY ? an.y : an.z)
+    let raw = max((vec2f(anMa, anMe) - vec2f(0.57735027, 0.57735027)) / 0.42264973, vec2f(0.0001, 0.0001))
+    let s = max(sharpness, 0.0001)
+    let pw = pow(raw, vec2f(s, s))
+    let w = pw / max(pw.x + pw.y, 0.0001)
+    let a = sampleGrad(tex, vec2f(uA, vA), vec2f(dxuA, dxvA), vec2f(dyuA, dyvA))
+    let b = sampleGrad(tex, vec2f(uB, vB), vec2f(dxuB, dxvB), vec2f(dyuB, dyvB))
+    return a * w.x + b * w.y
+}
+
+// mlSampleStochasticGrad breaks texture tiling without a Voronoi scramble: uv
+// is skewed into the simplex grid (k = 0.36602540378), and the three vertices
+// of the simplex triangle that contains uv each sample the texture at uv plus
+// their own mlStochasticHash22 offset, blended by the barycentric weights of
+// the triangle. Gradients come from uv itself, because the per-cell offsets
+// are constant inside a cell, so stochastic lookups keep correct mips.
+fn mlSampleStochasticGrad(tex: texture2d, uv: vec2) -> vec4 {
+    let gu = dpdx(uv)
+    let gv = dpdy(uv)
+    let sk = (uv.x + uv.y) * 0.36602540378
+    let skewed = vec2f(uv.x + sk, uv.y + sk)
+    let cell = floor(skewed)
+    let fr = skewed - cell
+    let upper = fr.x > fr.y
+    let w0 = max(upper ? 1.0 - fr.x : 1.0 - fr.y, 0.0)
+    let w1 = max(upper ? fr.x - fr.y : fr.y - fr.x, 0.0)
+    let w2 = max(upper ? fr.y : fr.x, 0.0)
+    let dir1 = upper ? vec2f(1.0, 0.0) : vec2f(0.0, 1.0)
+    let v1 = cell + dir1
+    let v2 = cell + vec2f(1.0, 1.0)
+    let h0 = mlStochasticHash22(cell)
+    let h1 = mlStochasticHash22(v1)
+    let h2 = mlStochasticHash22(v2)
+    let t0 = sampleGrad(tex, uv + h0, gu, gv) * w0
+    let t1 = sampleGrad(tex, uv + h1, gu, gv) * w1
+    let t2 = sampleGrad(tex, uv + h2, gu, gv) * w2
+    let inv = 1.0 / max(w0 + w1 + w2, 0.0001)
+    return (t0 + t1 + t2) * inv
+}
+
+// mlSpecularAA widens roughness by the geometric normal's screen-space
+// variance (Tokuyoshi and Kaplanyan, "Improved Geometric Specular
+// Antialiasing", 2016): where the normal swings fast inside one pixel the
+// specular lobe is broadened by the kernel variance, capped at threshold, so
+// thin geometry stops sparkling.
+fn mlSpecularAA(worldNormal: vec3, roughness: float, variance: float, threshold: float) -> float {
+    let n = mlSafeNormal(worldNormal)
+    let dndu = dpdx(n)
+    let dndv = dpdy(n)
+    let v2 = max(variance, 0.0) * (dot(dndu, dndu) + dot(dndv, dndv))
+    let kernelR2 = min(2.0 * v2, max(threshold, 0.0))
+    let r = clamp(roughness, 0.0, 1.0)
+    return sqrt(clamp(r * r + kernelR2, 0.0, 1.0))
 }

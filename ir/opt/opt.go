@@ -8,16 +8,24 @@ import (
 	"m31labs.dev/selena/ir"
 )
 
-// Optimize runs semantics-preserving straight-line optimizations (immutable alias
-// copy propagation, pure structural CSE, and dead immutable-local elimination)
-// on m without altering control-flow stages, sampling order, or ABI outputs.
+// Optimize runs semantics-preserving optimizations on m: immutable alias copy
+// propagation, pure / explicit-LOD structural CSE, strength reduction and
+// derivative stripping (simplifyExpr / expandSmallPows), loop-invariant code
+// motion, and structured dead-code elimination.
+//
+// The pass never changes a Stage's shape: every if/for keeps its structure and
+// every statement whose expression carries an observable effect (implicit-LOD
+// sampling, derivative builtins, statefield gathers, unknown calls) survives
+// even when its result is unused. Explicit-LOD / explicit-gradient reads are
+// treated as read-only resources, so a dead one is eliminated and two identical
+// ones collapse into one.
 func Optimize(m ir.Module) ir.Module {
 	var vertexRoots []string
 	for _, v := range m.Varyings {
 		vertexRoots = append(vertexRoots, v.Name)
 	}
+	displaceRefs := make(map[string]bool)
 	if m.SurfaceHasDisplace {
-		displaceRefs := make(map[string]bool)
 		markRefs(m.SurfaceDisplacePos, displaceRefs)
 		if m.SurfaceDisplaceNormal {
 			markRefs(m.SurfaceDisplaceNorm, displaceRefs)
@@ -26,7 +34,17 @@ func Optimize(m ir.Module) ir.Module {
 			vertexRoots = append(vertexRoots, name)
 		}
 	}
-	m.Vertex = optimizeStage(m.Vertex, vertexRoots...)
+	// The vertex stage is optimized first so its alias map can also rewrite the
+	// displacement roots the host consumes; those roots were seeded as live
+	// above, so whatever they now point at survives the vertex DCE.
+	var vertexAlias map[string]string
+	m.Vertex, vertexAlias = optimizeStage(m.Vertex, vertexRoots...)
+	if m.SurfaceHasDisplace {
+		m.SurfaceDisplacePos = rewriteAliases(m.SurfaceDisplacePos, vertexAlias)
+		if m.SurfaceDisplaceNormal {
+			m.SurfaceDisplaceNorm = rewriteAliases(m.SurfaceDisplaceNorm, vertexAlias)
+		}
+	}
 	var fragRoots []string
 	for _, fo := range m.FragmentOutputs {
 		fragRoots = append(fragRoots, fo.Name)
@@ -34,173 +52,620 @@ func Optimize(m ir.Module) ir.Module {
 	for _, so := range m.SurfaceOutputs {
 		fragRoots = append(fragRoots, so)
 	}
-	m.Fragment = optimizeStage(m.Fragment, fragRoots...)
+	m.Fragment, _ = optimizeStage(m.Fragment, fragRoots...)
 	if m.Specular != nil {
-		sp := optimizeStage(*m.Specular)
+		sp, _ := optimizeStage(*m.Specular)
 		m.Specular = &sp
 	}
 	return m
 }
 
-func optimizeStage(st ir.Stage, extraLiveNames ...string) ir.Stage {
+// optEnv is the forward-pass environment shared by optimizeBlock and its
+// mutually recursive branch/loop bodies. Every map is per-scope: a branch or
+// loop body works on a clone so nothing it learns leaks outward.
+type optEnv struct {
+	// alias maps an immutable local to the immutable name holding its value.
+	// Aliases are only ever created for immutable bindings, so a rewrite stays
+	// valid for the rest of the scope.
+	alias map[string]string
+	// defs maps an immutable local to its defining expression for simplifyExpr.
+	defs map[string]ir.Expr
+	// varTypes is the IR type of every local seen so far.
+	varTypes map[string]ir.Type
+	// exprTable maps a CSE key to the immutable local holding that value.
+	exprTable map[string]string
+	// mutVer is bumped every time a mutable variable is written; the version
+	// participates in CSE keys so a read before a write never aliases a read
+	// after it.
+	mutVer map[string]int
+	// mutVars marks names that are mutable (var declarations, assignment and
+	// index-assignment targets, local arrays, loop induction variables).
+	mutVars map[string]bool
+	// freshSeq and usedNames are shared across clones so generated temporaries
+	// stay unique in the whole stage.
+	freshSeq  *int
+	usedNames map[string]bool
+}
+
+func newOptEnv() *optEnv {
+	seq := 0
+	return &optEnv{
+		alias:     make(map[string]string),
+		defs:      make(map[string]ir.Expr),
+		varTypes:  make(map[string]ir.Type),
+		exprTable: make(map[string]string),
+		mutVer:    make(map[string]int),
+		mutVars:   make(map[string]bool),
+		freshSeq:  &seq,
+		usedNames: make(map[string]bool),
+	}
+}
+
+// clone copies every scope-local map so a branch or loop body can register
+// aliases, definitions and CSE entries without leaking them outward. freshSeq
+// and usedNames are deliberately shared: temporaries must be unique stage-wide.
+func (e *optEnv) clone() *optEnv {
+	return &optEnv{
+		alias:     optCopyStrMap(e.alias),
+		defs:      optCopyExprMap(e.defs),
+		varTypes:  optCopyTypeMap(e.varTypes),
+		exprTable: optCopyStrMap(e.exprTable),
+		mutVer:    optCopyIntMap(e.mutVer),
+		mutVars:   optCopyBoolMap(e.mutVars),
+		freshSeq:  e.freshSeq,
+		usedNames: e.usedNames,
+	}
+}
+
+// fresh returns an unused identifier of the form prefix_optN and reserves it.
+func (e *optEnv) fresh(prefix string) string {
+	for {
+		*e.freshSeq = *e.freshSeq + 1
+		name := prefix + "_opt" + strconv.Itoa(*e.freshSeq)
+		if !e.usedNames[name] {
+			e.usedNames[name] = true
+			return name
+		}
+	}
+}
+
+// optimizeStage runs the forward pass over st, then the backward DCE seeded
+// with the stage output and extraLiveNames. It returns the stage and the
+// top-level immutable alias map so callers can rewrite ABI roots that name a
+// stage local (the displacement expressions).
+func optimizeStage(st ir.Stage, extraLiveNames ...string) (ir.Stage, map[string]string) {
 	if len(st.Body) == 0 {
-		return st
+		return st, map[string]string{}
 	}
-	for _, s := range st.Body {
-		if s.CF != nil || s.Mutable || s.Target == "" {
-			return st
-		}
-	}
-	alias := make(map[string]string, len(st.Body))
-	exprTable := make(map[string]string, len(st.Body))
-	body := make([]ir.Stmt, 0, len(st.Body))
+	topEnv := newOptEnv()
+	optCollectStageNames(st, topEnv.usedNames)
+	body := optimizeBlock(st.Body, topEnv)
 
-	for _, s := range st.Body {
-		val := rewriteAliases(s.Value, alias)
-		if ref, ok := val.(ir.Ref); ok {
-			alias[s.Target] = ref.Name
-			s.Value = val
-			body = append(body, s)
-			continue
-		}
-		if key, ok := pureExprKey(s.Type, val); ok {
-			if prev, exists := exprTable[key]; exists {
-				alias[s.Target] = prev
-				s.Value = ir.Ref{Name: prev}
-				body = append(body, s)
-				continue
-			}
-			exprTable[key] = s.Target
-		}
-		s.Value = val
-		body = append(body, s)
-	}
+	outExpr := optSimplifyAt(st.Output, topEnv)
 
-	outExpr := rewriteAliases(st.Output, alias)
-	live := make(map[string]bool, len(st.Body))
+	live := make(map[string]bool, len(st.Body)+len(extraLiveNames))
 	markRefs(outExpr, live)
 	for _, name := range extraLiveNames {
-		live[name] = true
-	}
-	keep := make([]bool, len(body))
-	for i := len(body) - 1; i >= 0; i-- {
-		s := body[i]
-		if live[s.Target] || hasObservableSideEffect(s.Value) {
-			keep[i] = true
-			markRefs(s.Value, live)
+		if name != "" {
+			live[name] = true
 		}
 	}
-	compacted := make([]ir.Stmt, 0, len(body))
-	for i, s := range body {
-		if keep[i] {
-			compacted = append(compacted, s)
-		}
-	}
-	st.Body = compacted
+	st.Body = dceStmts(body, live)
 	st.Output = outExpr
-	return st
+	return st, topEnv.alias
 }
 
-func markRefs(e ir.Expr, live map[string]bool) {
+// optSimplifyAt rewrites aliases in e and hands the result to simplifyExpr.
+func optSimplifyAt(e ir.Expr, env *optEnv) ir.Expr {
 	if e == nil {
+		return nil
+	}
+	return simplifyExpr(rewriteAliases(e, env.alias), env.defs, env.varTypes)
+}
+
+// optimizeBlock runs the forward pass over a statement block: alias copy
+// propagation, structural CSE, strength reduction, and recursion into nested
+// control flow. The returned block is the input block's statements with their
+// expressions rewritten; nothing is removed here (dceStmts does that).
+func optimizeBlock(stmts []ir.Stmt, env *optEnv) []ir.Stmt {
+	if len(stmts) == 0 {
+		return stmts
+	}
+	out := make([]ir.Stmt, 0, len(stmts))
+	for _, s := range stmts {
+		if s.CF == nil {
+			if s.Mutable {
+				// A mutable declaration reads its initial value before the
+				// variable becomes writable, then joins the mutable set.
+				s.Value = optSimplifyAt(s.Value, env)
+				optMarkMutated(env, s.Target)
+				if s.Target != "" {
+					env.varTypes[s.Target] = s.Type
+				}
+				out = append(out, s)
+				continue
+			}
+			if s.Target == "" {
+				s.Value = optSimplifyAt(s.Value, env)
+				out = append(out, s)
+				continue
+			}
+			s.Value = optSimplifyAt(s.Value, env)
+			// Strength reduction may split one declaration into a fresh
+			// temporary plus the original binding; each resulting statement is
+			// registered so later reads can still be CSE'd.
+			for _, ex := range expandSmallPows(s, env.fresh) {
+				out = optEmitLet(ex, env, out)
+			}
+			continue
+		}
+		switch cf := s.CF.(type) {
+		case ir.AssignCF:
+			cf.Value = optSimplifyAt(cf.Value, env)
+			optMarkMutated(env, cf.Target)
+			if cf.Target != "" {
+				if _, ok := env.varTypes[cf.Target]; !ok {
+					env.varTypes[cf.Target] = optExprType(cf.Value)
+				}
+			}
+			s.CF = cf
+			out = append(out, s)
+		case ir.IndexAssignCF:
+			cf.Index = optSimplifyAt(cf.Index, env)
+			cf.Value = optSimplifyAt(cf.Value, env)
+			optMarkMutated(env, cf.Target)
+			s.CF = cf
+			out = append(out, s)
+		case ir.VarArrayCF:
+			optMarkMutated(env, cf.Target)
+			s.CF = cf
+			out = append(out, s)
+		case ir.ReturnCF:
+			cf.Value = optSimplifyAt(cf.Value, env)
+			s.CF = cf
+			out = append(out, s)
+		case ir.DiscardCF, ir.BreakCF, ir.ContinueCF:
+			out = append(out, s)
+		case ir.IfCF:
+			cf.Cond = optSimplifyAt(cf.Cond, env)
+			cf.Then = optimizeBlock(cf.Then, env.clone())
+			if len(cf.Else) > 0 {
+				cf.Else = optimizeBlock(cf.Else, env.clone())
+			}
+			// Whatever either branch may write is mutable from here on.
+			written := make(map[string]bool)
+			collectWrittenVars(cf.Then, written)
+			collectWrittenVars(cf.Else, written)
+			for w := range written {
+				optMarkMutated(env, w)
+			}
+			s.CF = cf
+			out = append(out, s)
+		case ir.ForCF:
+			cf.InitValue = optSimplifyAt(cf.InitValue, env)
+			written := make(map[string]bool)
+			if cf.InitTarget != "" {
+				written[cf.InitTarget] = true
+			}
+			if cf.PostTarget != "" {
+				written[cf.PostTarget] = true
+			}
+			collectWrittenVars(cf.Body, written)
+
+			// Inside the loop every written name is mutable and its version is
+			// bumped, so nothing hoisted or cached outside can be matched
+			// against a loop-body read.
+			loopEnv := env.clone()
+			for w := range written {
+				loopEnv.mutVars[w] = true
+				loopEnv.mutVer[w] = loopEnv.mutVer[w] + 1
+				delete(loopEnv.alias, w)
+				delete(loopEnv.defs, w)
+			}
+			for k, v := range loopEnv.alias {
+				if written[v] {
+					delete(loopEnv.alias, k)
+				}
+			}
+			if cf.InitTarget != "" {
+				loopEnv.varTypes[cf.InitTarget] = cf.InitType
+			}
+			cf.Cond = optSimplifyAt(cf.Cond, loopEnv)
+			cf.PostValue = optSimplifyAt(cf.PostValue, loopEnv)
+			cf.Body = optimizeBlock(cf.Body, loopEnv)
+
+			hoisted := hoistLoopInvariants(&cf)
+			for _, h := range hoisted {
+				out = optEmitLet(h, env, out)
+			}
+			s.CF = cf
+			out = append(out, s)
+			for w := range written {
+				optMarkMutated(env, w)
+			}
+		default:
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// optEmitLet registers one immutable declaration in env and appends it to out.
+// A declaration whose value is already a plain immutable name becomes an alias;
+// one whose value matches a previously registered expression is CSE'd into a
+// reference to that earlier target.
+func optEmitLet(s ir.Stmt, env *optEnv, out []ir.Stmt) []ir.Stmt {
+	if s.CF != nil {
+		return append(out, s)
+	}
+	if s.Mutable || s.Target == "" {
+		return append(out, s)
+	}
+	env.varTypes[s.Target] = s.Type
+	if ref, ok := s.Value.(ir.Ref); ok && !env.mutVars[ref.Name] {
+		env.alias[s.Target] = ref.Name
+		delete(env.defs, s.Target)
+		return append(out, s)
+	}
+	delete(env.alias, s.Target)
+	if key, ok := cseKey(s.Type, s.Value, env); ok {
+		if prev, exists := env.exprTable[key]; exists {
+			env.alias[s.Target] = prev
+			s.Value = ir.Ref{Name: prev}
+			delete(env.defs, s.Target)
+			return append(out, s)
+		}
+		env.exprTable[key] = s.Target
+	}
+	if s.Value != nil && exprEffect(s.Value) <= effectDerivQuery {
+		env.defs[s.Target] = s.Value
+	} else {
+		delete(env.defs, s.Target)
+	}
+	return append(out, s)
+}
+
+// optMarkMutated records that name is (now) writable: every outstanding alias and
+// definition for it is dropped and its version is bumped so CSE keys computed
+// before the write can never match one computed after.
+func optMarkMutated(env *optEnv, name string) {
+	if name == "" {
 		return
 	}
-	switch x := e.(type) {
-	case ir.Ref:
-		live[x.Name] = true
-	case ir.Construct:
-		for _, a := range x.Args {
-			markRefs(a, live)
+	env.mutVars[name] = true
+	env.mutVer[name] = env.mutVer[name] + 1
+	delete(env.alias, name)
+	delete(env.defs, name)
+	for k, v := range env.alias {
+		if v == name {
+			delete(env.alias, k)
 		}
-	case ir.Call:
-		for _, a := range x.Args {
-			markRefs(a, live)
-		}
-	case ir.Binary:
-		markRefs(x.L, live)
-		markRefs(x.R, live)
-	case ir.Unary:
-		markRefs(x.E, live)
-	case ir.Swizzle:
-		markRefs(x.E, live)
-	case ir.Sample:
-		markRefs(x.UV, live)
-	case ir.SampleLevel:
-		markRefs(x.UV, live)
-		markRefs(x.LOD, live)
-	case ir.SampleGrad:
-		markRefs(x.UV, live)
-		markRefs(x.DX, live)
-		markRefs(x.DY, live)
-	case ir.SampleDepth:
-		markRefs(x.UV, live)
-		markRefs(x.Layer, live)
-	case ir.SampleCube:
-		markRefs(x.Dir, live)
-	case ir.SampleCubeLevel:
-		markRefs(x.Dir, live)
-		markRefs(x.LOD, live)
-	case ir.SceneSample:
-		markRefs(x.UV, live)
-	case ir.SceneSampleLevel:
-		markRefs(x.UV, live)
-		markRefs(x.LOD, live)
-	case ir.Conditional:
-		markRefs(x.Cond, live)
-		markRefs(x.Then, live)
-		markRefs(x.Alt, live)
-	case ir.StateSampleUV:
-		markRefs(x.UV, live)
-	case ir.Index:
-		markRefs(x.Arr, live)
-		markRefs(x.Idx, live)
-	case ir.Load:
-		markRefs(x.X, live)
-		markRefs(x.Y, live)
 	}
 }
 
-func hasObservableSideEffect(e ir.Expr) bool {
-	if e == nil {
-		return false
+// dceStmts eliminates dead declarations and dead pure assignments from stmts,
+// propagating liveness backward. live carries the names live after the block;
+// names needed inside the block (branches and loop bodies) are unioned back
+// into it, so callers see everything the block reads from outside.
+func dceStmts(stmts []ir.Stmt, live map[string]bool) []ir.Stmt {
+	if len(stmts) == 0 {
+		return stmts
 	}
+	kept := make([]ir.Stmt, len(stmts))
+	keep := make([]bool, len(stmts))
+	for i := len(stmts) - 1; i >= 0; i-- {
+		s := stmts[i]
+		if s.CF == nil {
+			// Both let and var: a write to a dead variable is droppable, since
+			// nothing reads it and a declaration has no observable effect.
+			if (s.Target != "" && live[s.Target]) || hasObservableSideEffect(s.Value) {
+				keep[i] = true
+				kept[i] = s
+				markRefs(s.Value, live)
+			}
+			continue
+		}
+		switch cf := s.CF.(type) {
+		case ir.AssignCF:
+			if (cf.Target != "" && live[cf.Target]) || hasObservableSideEffect(cf.Value) {
+				keep[i] = true
+				s.CF = cf
+				kept[i] = s
+				markRefs(cf.Value, live)
+			}
+		case ir.IndexAssignCF:
+			if (cf.Target != "" && live[cf.Target]) ||
+				hasObservableSideEffect(cf.Index) || hasObservableSideEffect(cf.Value) {
+				keep[i] = true
+				s.CF = cf
+				kept[i] = s
+				markRefs(cf.Index, live)
+				markRefs(cf.Value, live)
+				if cf.Target != "" {
+					live[cf.Target] = true
+				}
+			}
+		case ir.VarArrayCF:
+			if cf.Target != "" && live[cf.Target] {
+				keep[i] = true
+				kept[i] = s
+			}
+		case ir.ReturnCF:
+			// An early return is an observable transfer of control.
+			keep[i] = true
+			s.CF = cf
+			kept[i] = s
+			markRefs(cf.Value, live)
+		case ir.DiscardCF, ir.BreakCF, ir.ContinueCF:
+			keep[i] = true
+			kept[i] = s
+		case ir.IfCF:
+			// Names live after the if are live at the end of both branches;
+			// whatever a branch needs is live before the if.
+			liveThen := optCopyBoolMap(live)
+			liveElse := optCopyBoolMap(live)
+			cf.Then = dceStmts(cf.Then, liveThen)
+			cf.Else = dceStmts(cf.Else, liveElse)
+			for name := range liveThen {
+				live[name] = true
+			}
+			for name := range liveElse {
+				live[name] = true
+			}
+			if len(cf.Then) > 0 || len(cf.Else) > 0 || hasObservableSideEffect(cf.Cond) {
+				keep[i] = true
+				s.CF = cf
+				kept[i] = s
+				markRefs(cf.Cond, live)
+			}
+		case ir.ForCF:
+			// The body runs an unknown number of times: anything live after the
+			// loop may be produced by the body, the condition and the update run
+			// every iteration, and what the body reads from an iteration before
+			// must stay live at the loop entry. Iterate to a fixed point; the
+			// live set only grows, so it terminates.
+			loopLive := optCopyBoolMap(live)
+			body := cf.Body
+			for {
+				markRefs(cf.Cond, loopLive)
+				markRefs(cf.PostValue, loopLive)
+				next := optCopyBoolMap(loopLive)
+				body = dceStmts(cf.Body, next)
+				changed := false
+				for name := range next {
+					if !loopLive[name] {
+						loopLive[name] = true
+						changed = true
+					}
+				}
+				if !changed {
+					break
+				}
+			}
+			cf.Body = body
+			if len(cf.Body) > 0 || hasObservableSideEffect(cf.Cond) ||
+				hasObservableSideEffect(cf.InitValue) || hasObservableSideEffect(cf.PostValue) {
+				keep[i] = true
+				s.CF = cf
+				kept[i] = s
+				for name := range loopLive {
+					live[name] = true
+				}
+				markRefs(cf.InitValue, live)
+			}
+		default:
+			keep[i] = true
+			kept[i] = s
+		}
+	}
+	out := make([]ir.Stmt, 0, len(stmts))
+	for i := range kept {
+		if keep[i] {
+			out = append(out, kept[i])
+		}
+	}
+	return out
+}
+
+// cseKey returns a structural key for e when e may be commoned out: pure
+// expressions and explicitly addressed resource reads (explicit-LOD /
+// explicit-gradient samples, texel loads, texture sizes). Implicit-derivative
+// expressions (implicit-LOD samples, derivative builtins, statefield gathers)
+// and unknown calls are never keyed, so they are never merged or dropped.
+func cseKey(typ ir.Type, e ir.Expr, env *optEnv) (string, bool) {
+	if e == nil || exprEffect(e) > effectReadOnlyResource {
+		return "", false
+	}
+	var b strings.Builder
+	b.WriteString(string(typ))
+	b.WriteByte('=')
+	if !writeCSEKey(&b, e, env) {
+		return "", false
+	}
+	return b.String(), true
+}
+
+// writeCSEKey encodes e into b. Reads of a mutable variable carry that
+// variable's current version, so `let t = m + 1` before `m = m + 1` never
+// shares a key with the same expression after the write.
+func writeCSEKey(b *strings.Builder, e ir.Expr, env *optEnv) bool {
 	switch x := e.(type) {
-	case ir.Sample, ir.SampleLevel, ir.SampleGrad, ir.SampleDepth, ir.SampleCube, ir.SampleCubeLevel,
-		ir.SceneSample, ir.SceneSampleLevel, ir.StateSample, ir.StateSampleUV, ir.Load:
+	case ir.Ref:
+		b.WriteString("r:")
+		b.WriteString(x.Name)
+		if env != nil && env.mutVars[x.Name] {
+			b.WriteByte('@')
+			b.WriteString(strconv.Itoa(env.mutVer[x.Name]))
+		}
+		b.WriteByte(';')
+		return true
+	case ir.Lit:
+		b.WriteString("f:")
+		b.WriteString(strconv.FormatUint(math.Float64bits(x.Value), 16))
+		b.WriteByte(';')
+		return true
+	case ir.IntLit:
+		b.WriteString("i:")
+		b.WriteString(strconv.FormatInt(x.Value, 10))
+		b.WriteByte(';')
+		return true
+	case ir.UintLit:
+		b.WriteString("u:")
+		b.WriteString(strconv.FormatUint(x.Value, 10))
+		b.WriteByte(';')
+		return true
+	case ir.SceneSize:
+		b.WriteString("sz;")
+		return true
+	case ir.CellUV:
+		b.WriteString("cu;")
+		return true
+	case ir.TextureSize:
+		b.WriteString("ts:")
+		b.WriteString(x.Texture)
+		b.WriteByte(';')
+		return true
+	case ir.Construct:
+		b.WriteString("co:")
+		b.WriteString(string(x.Type))
+		b.WriteByte('(')
+		for _, a := range x.Args {
+			if !writeCSEKey(b, a, env) {
+				return false
+			}
+		}
+		b.WriteByte(')')
 		return true
 	case ir.Call:
 		if !isPureBuiltin(x.Func) {
-			return true
+			return false
 		}
+		b.WriteString("ca:")
+		b.WriteString(x.Func)
+		if len(x.ArgTypes) > 0 {
+			b.WriteByte('[')
+			for _, t := range x.ArgTypes {
+				b.WriteString(string(t))
+				b.WriteByte(',')
+			}
+			b.WriteByte(']')
+		}
+		b.WriteByte('(')
 		for _, a := range x.Args {
-			if hasObservableSideEffect(a) {
-				return true
+			if !writeCSEKey(b, a, env) {
+				return false
 			}
 		}
-		return false
-	case ir.Construct:
-		for _, a := range x.Args {
-			if hasObservableSideEffect(a) {
-				return true
-			}
-		}
+		b.WriteByte(')')
+		return true
 	case ir.Binary:
-		return hasObservableSideEffect(x.L) || hasObservableSideEffect(x.R)
+		b.WriteString("bi:")
+		b.WriteString(x.Op)
+		b.WriteByte('(')
+		ok := writeCSEKey(b, x.L, env) && writeCSEKey(b, x.R, env)
+		b.WriteByte(')')
+		return ok
 	case ir.Unary:
-		return hasObservableSideEffect(x.E)
+		b.WriteString("un:")
+		b.WriteString(x.Op)
+		b.WriteByte('(')
+		ok := writeCSEKey(b, x.E, env)
+		b.WriteByte(')')
+		return ok
 	case ir.Swizzle:
-		return hasObservableSideEffect(x.E)
+		b.WriteString("sw:")
+		b.WriteString(x.Field)
+		b.WriteByte('(')
+		ok := writeCSEKey(b, x.E, env)
+		b.WriteByte(')')
+		return ok
 	case ir.Conditional:
-		return hasObservableSideEffect(x.Cond) || hasObservableSideEffect(x.Then) || hasObservableSideEffect(x.Alt)
+		b.WriteString("cd(")
+		ok := writeCSEKey(b, x.Cond, env) && writeCSEKey(b, x.Then, env) && writeCSEKey(b, x.Alt, env)
+		b.WriteByte(')')
+		return ok
 	case ir.Index:
-		return hasObservableSideEffect(x.Arr) || hasObservableSideEffect(x.Idx)
+		b.WriteString("ix(")
+		ok := writeCSEKey(b, x.Arr, env) && writeCSEKey(b, x.Idx, env)
+		b.WriteByte(')')
+		return ok
+	case ir.SampleLevel:
+		b.WriteString("sl:")
+		b.WriteString(x.Texture)
+		b.WriteByte('(')
+		ok := writeCSEKey(b, x.UV, env) && writeCSEKey(b, x.LOD, env)
+		b.WriteByte(')')
+		return ok
+	case ir.SampleGrad:
+		b.WriteString("sg:")
+		b.WriteString(x.Texture)
+		b.WriteByte('(')
+		ok := writeCSEKey(b, x.UV, env) && writeCSEKey(b, x.DX, env) && writeCSEKey(b, x.DY, env)
+		b.WriteByte(')')
+		return ok
+	case ir.SampleDepth:
+		b.WriteString("sd:")
+		b.WriteString(x.Texture)
+		b.WriteByte('(')
+		ok := writeCSEKey(b, x.UV, env)
+		if x.Layer != nil {
+			b.WriteByte('/')
+			ok = ok && writeCSEKey(b, x.Layer, env)
+		}
+		b.WriteByte(')')
+		return ok
+	case ir.SampleCubeLevel:
+		b.WriteString("scl:")
+		b.WriteString(x.Texture)
+		b.WriteByte('(')
+		ok := writeCSEKey(b, x.Dir, env) && writeCSEKey(b, x.LOD, env)
+		b.WriteByte(')')
+		return ok
+	case ir.SceneSampleLevel:
+		b.WriteString("ssl:")
+		b.WriteString(x.Name)
+		b.WriteByte('(')
+		ok := writeCSEKey(b, x.UV, env) && writeCSEKey(b, x.LOD, env)
+		b.WriteByte(')')
+		return ok
+	case ir.Load:
+		b.WriteString("ld:")
+		b.WriteString(x.Texture)
+		b.WriteByte('(')
+		ok := writeCSEKey(b, x.X, env) && writeCSEKey(b, x.Y, env)
+		b.WriteByte(')')
+		return ok
+	case ir.Sample, ir.SampleCube, ir.SceneSample, ir.StateSample, ir.StateSampleUV:
+		// Implicit-derivative / statefield gathers keep their evaluation order.
+		return false
+	default:
+		return false
 	}
-	return false
 }
 
+// optExprType is a best-effort type lookup for an assignment whose target was
+// never declared in this stage (a stage-level mutable), used only to seed
+// varTypes for simplifyExpr.
+func optExprType(e ir.Expr) ir.Type {
+	switch x := e.(type) {
+	case ir.Lit, ir.Binary, ir.Unary, ir.Call:
+		return ir.Float
+	case ir.IntLit:
+		return ir.Int
+	case ir.UintLit:
+		return ir.Uint
+	case ir.Construct:
+		return x.Type
+	default:
+		return ""
+	}
+}
+
+// rewriteAliases replaces every immutable alias reference in e with the name
+// holding its value.
 func rewriteAliases(e ir.Expr, alias map[string]string) ir.Expr {
-	if e == nil {
-		return nil
+	if e == nil || len(alias) == 0 {
+		return e
 	}
 	switch x := e.(type) {
 	case ir.Ref:
@@ -287,107 +752,91 @@ func rewriteAliases(e ir.Expr, alias map[string]string) ir.Expr {
 	}
 }
 
-func isPureBuiltin(name string) bool {
-	switch name {
-	case "abs", "acos", "asin", "atan", "ceil", "clamp", "cos", "cross", "degrees",
-		"distance", "dot", "exp", "exp2", "floor", "fract", "inversesqrt", "length",
-		"log", "log2", "max", "min", "mix", "mod", "normalize", "pow", "radians",
-		"reflect", "refract", "round", "sign", "sin", "smoothstep", "sqrt", "step",
-		"tan", "rgb":
-		return true
+// optCollectStageNames records every identifier the stage mentions, so generated
+// temporaries never collide with an author name.
+func optCollectStageNames(st ir.Stage, out map[string]bool) {
+	for _, s := range st.Body {
+		optCollectStmtNames(s, out)
 	}
-	return false
+	markRefs(st.Output, out)
 }
 
-func writePureKey(b *strings.Builder, e ir.Expr) bool {
-	switch x := e.(type) {
-	case ir.Ref:
-		b.WriteString("r:")
-		b.WriteString(x.Name)
-		b.WriteByte(';')
-		return true
-	case ir.Lit:
-		b.WriteString("f:")
-		b.WriteString(strconv.FormatUint(math.Float64bits(x.Value), 16))
-		b.WriteByte(';')
-		return true
-	case ir.IntLit:
-		b.WriteString("i:")
-		b.WriteString(strconv.FormatInt(x.Value, 10))
-		b.WriteByte(';')
-		return true
-	case ir.UintLit:
-		b.WriteString("u:")
-		b.WriteString(strconv.FormatUint(x.Value, 10))
-		b.WriteByte(';')
-		return true
-	case ir.Construct:
-		b.WriteString("co:")
-		b.WriteString(string(x.Type))
-		b.WriteByte('(')
-		for _, a := range x.Args {
-			if !writePureKey(b, a) {
-				return false
-			}
+func optCollectStmtNames(s ir.Stmt, out map[string]bool) {
+	if s.Target != "" {
+		out[s.Target] = true
+	}
+	if s.CF == nil {
+		markRefs(s.Value, out)
+		return
+	}
+	switch cf := s.CF.(type) {
+	case ir.AssignCF:
+		out[cf.Target] = true
+		markRefs(cf.Value, out)
+	case ir.IndexAssignCF:
+		out[cf.Target] = true
+		markRefs(cf.Index, out)
+		markRefs(cf.Value, out)
+	case ir.VarArrayCF:
+		out[cf.Target] = true
+	case ir.ReturnCF:
+		markRefs(cf.Value, out)
+	case ir.IfCF:
+		markRefs(cf.Cond, out)
+		for _, b := range cf.Then {
+			optCollectStmtNames(b, out)
 		}
-		b.WriteByte(')')
-		return true
-	case ir.Call:
-		if !isPureBuiltin(x.Func) {
-			return false
+		for _, b := range cf.Else {
+			optCollectStmtNames(b, out)
 		}
-		b.WriteString("ca:")
-		b.WriteString(x.Func)
-		b.WriteByte('(')
-		for _, a := range x.Args {
-			if !writePureKey(b, a) {
-				return false
-			}
+	case ir.ForCF:
+		out[cf.InitTarget] = true
+		out[cf.PostTarget] = true
+		markRefs(cf.InitValue, out)
+		markRefs(cf.Cond, out)
+		markRefs(cf.PostValue, out)
+		for _, b := range cf.Body {
+			optCollectStmtNames(b, out)
 		}
-		b.WriteByte(')')
-		return true
-	case ir.Binary:
-		b.WriteString("bi:")
-		b.WriteString(x.Op)
-		b.WriteByte('(')
-		ok := writePureKey(b, x.L) && writePureKey(b, x.R)
-		b.WriteByte(')')
-		return ok
-	case ir.Unary:
-		b.WriteString("un:")
-		b.WriteString(x.Op)
-		b.WriteByte('(')
-		ok := writePureKey(b, x.E)
-		b.WriteByte(')')
-		return ok
-	case ir.Swizzle:
-		b.WriteString("sw:")
-		b.WriteString(x.Field)
-		b.WriteByte('(')
-		ok := writePureKey(b, x.E)
-		b.WriteByte(')')
-		return ok
-	case ir.Conditional:
-		b.WriteString("cd(")
-		ok := writePureKey(b, x.Cond) && writePureKey(b, x.Then) && writePureKey(b, x.Alt)
-		b.WriteByte(')')
-		return ok
-	case ir.Index:
-		b.WriteString("ix(")
-		ok := writePureKey(b, x.Arr) && writePureKey(b, x.Idx)
-		b.WriteByte(')')
-		return ok
-	default:
-		return false
 	}
 }
 
-func pureExprKey(typ ir.Type, e ir.Expr) (string, bool) {
-	var b strings.Builder
-	b.WriteString(string(typ))
-	b.WriteByte('=')
-	if !writePureKey(&b, e) {
-		return "", false
+func optCopyBoolMap(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		out[k] = v
 	}
-	return b.String(), true
+	return out
+}
+
+func optCopyStrMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func optCopyIntMap(in map[string]int) map[string]int {
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func optCopyTypeMap(in map[string]ir.Type) map[string]ir.Type {
+	out := make(map[string]ir.Type, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func optCopyExprMap(in map[string]ir.Expr) map[string]ir.Expr {
+	out := make(map[string]ir.Expr, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }

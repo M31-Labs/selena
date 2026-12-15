@@ -85,7 +85,7 @@ func CompileProgram(p hir.Program, opts CompileOptions) (Result, error) {
 	if err != nil {
 		return Result{}, compileError(err)
 	}
-	mod, layout, err := lower.LowerProgram(p, idx)
+	mod, layout, err := lower.LowerProgramAdaptive(p, idx, opts.Optimize)
 	if err != nil {
 		return Result{}, compileError(fmt.Errorf("lower %s: %w", p.Materials[idx].Name, err))
 	}
@@ -94,6 +94,7 @@ func CompileProgram(p hir.Program, opts CompileOptions) (Result, error) {
 	}
 	if opts.Optimize {
 		mod = opt.Optimize(mod)
+		layout.Requires = lower.HostRequirements(mod)
 	}
 	meshMRT := opts.SpecularMRT && (mod.Kind == "" || mod.Kind == ir.KindMesh)
 	if opts.SpecularMRT && len(mod.FragmentOutputs) > 0 {

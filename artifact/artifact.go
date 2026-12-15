@@ -75,6 +75,8 @@ type Source struct {
 
 // Options records how the file was built.
 type Options struct {
+	// Optimize enables optimizations.
+	Optimize bool `json:"optimize,omitempty"`
 	// Targets lists the emitted shader targets in emission order.
 	Targets []result.Target `json:"targets"`
 	// SpecularMRT is true when mesh materials carry the additive color/specular

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	gts "github.com/odvcencio/gotreesitter"
 	walk "github.com/odvcencio/gotreesitter/taproot/walk"
@@ -36,6 +37,26 @@ func (e *Error) Error() string {
 // pre-generated parse table. Grammar-free: no grammargen fallback.
 func language() (*gts.Language, error) {
 	return walk.LanguageFromBlob("selena", grammarBlob)
+}
+
+var (
+	selenaParserPoolOnce sync.Once
+	selenaParserPool     *gts.ParserPool
+	selenaParserLang     *gts.Language
+	selenaParserPoolErr  error
+)
+
+func parserPool() (*gts.ParserPool, *gts.Language, error) {
+	selenaParserPoolOnce.Do(func() {
+		l, err := language()
+		if err != nil {
+			selenaParserPoolErr = err
+			return
+		}
+		selenaParserLang = l
+		selenaParserPool = gts.NewParserPool(l)
+	})
+	return selenaParserPool, selenaParserLang, selenaParserPoolErr
 }
 
 // Material parses src and returns the first material it declares.
@@ -84,11 +105,11 @@ func Program(src []byte) (hir.Program, error) {
 }
 
 func parseSource(src []byte) (*gts.Tree, *walker, error) {
-	l, err := language()
+	pool, l, err := parserPool()
 	if err != nil {
 		return nil, nil, fmt.Errorf("load selena language: %w", err)
 	}
-	tree, err := gts.NewParser(l).Parse(src)
+	tree, err := pool.Parse(src)
 	if err != nil || tree == nil {
 		if tree != nil {
 			tree.Release()

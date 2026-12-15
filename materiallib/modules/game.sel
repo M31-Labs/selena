@@ -247,3 +247,35 @@ fn mlRectMask(uv: vec2, rect: vec4) -> float {
 fn mlAtlasUV(local: vec2, region: vec4) -> vec2 {
     return mix(region.xy, region.zw, clamp(local, vec2f(0.0, 0.0), vec2f(1.0, 1.0)))
 }
+
+// mlGerstnerWave returns the displacement offset of one Gerstner wave at
+// worldPos: dir is the XZ propagation direction (normalised inside, with
+// (1, 0) as fallback), steepness is clamped to [0, 1], wavelength is in
+// metres and time in seconds. Add the result to a vertex position.
+fn mlGerstnerWave(worldPos: vec3, dir: vec2, steepness: float, wavelength: float, time: float) -> vec3 {
+    let dLen = length(dir)
+    let d = dLen > 0.0001 ? dir / dLen : vec2f(1.0, 0.0)
+    let k = 6.28318530718 / max(wavelength, 0.001)
+    let c = sqrt(9.81 / k)
+    let f = k * (dot(d, worldPos.xz) - c * time)
+    let s = clamp(steepness, 0.0, 1.0)
+    let a = s / k
+    return vec3f(d.x * (a * cos(f)), a * sin(f), d.y * (a * cos(f)))
+}
+
+// mlSnellRefract refracts the unit incident ray viewDir at a surface with
+// normal normal by eta (n1 / n2) by Snell's law, falling back to reflect
+// on total internal reflection. Both vectors are normalised inside.
+fn mlSnellRefract(viewDir: vec3, normal: vec3, eta: float) -> vec3 {
+    let i = normalize(viewDir)
+    let n = normalize(normal)
+    let ndi = dot(n, i)
+    let k = 1.0 - eta * eta * (1.0 - ndi * ndi)
+    return k < 0.0 ? reflect(i, n) : i * eta - n * (eta * ndi + sqrt(max(k, 0.0)))
+}
+
+// mlBeerLambertRGB returns the transmittance exp(-absorption * depth) per
+// channel. Negative absorption and depth are clamped to 0.
+fn mlBeerLambertRGB(absorption: vec3, depth: float) -> vec3 {
+    return exp(-max(absorption, vec3f(0.0, 0.0, 0.0)) * max(depth, 0.0))
+}
