@@ -145,6 +145,10 @@ func mergeContext(parent, child []hir.ContextField) []hir.ContextField {
 // LowerProgram resolves extends and inlines functions for material i in p, then
 // lowers it to an ir.Module + binding layout.
 func LowerProgram(p hir.Program, i int) (ir.Module, bindings.Layout, error) {
+	return LowerProgramAdaptive(p, i, false)
+}
+
+func LowerProgramAdaptive(p hir.Program, i int, adaptiveInline bool) (ir.Module, bindings.Layout, error) {
 	if i < 0 || i >= len(p.Materials) {
 		return ir.Module{}, bindings.Layout{}, fmt.Errorf("material index %d out of range", i)
 	}
@@ -152,7 +156,7 @@ func LowerProgram(p hir.Program, i int) (ir.Module, bindings.Layout, error) {
 	if err != nil {
 		return ir.Module{}, bindings.Layout{}, err
 	}
-	inlined, err := inlineFuncs(flat, p.Funcs)
+	inlined, err := inlineFuncsAdaptive(flat, p.Funcs, adaptiveInline)
 	if err != nil {
 		return ir.Module{}, bindings.Layout{}, err
 	}

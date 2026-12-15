@@ -46,6 +46,8 @@ type Options struct {
 	FirstInstanceLocation int
 	// Compiler overrides the recorded Selena version. Empty records Version().
 	Compiler string
+	// Optimize enables compiler optimizations when building artifacts.
+	Optimize bool
 }
 
 // Version returns the Selena module version linked into the running program:
@@ -122,8 +124,14 @@ func Build(source []byte, opts Options) (artifact.File, error) {
 		Compiler:        opts.Compiler,
 		LanguageVersion: bindings.LanguageVersion,
 		Source:          artifact.Source{Path: opts.Path, SHA256: artifact.Hash(source)},
-		Options:         artifact.Options{Targets: targets, SpecularMRT: opts.SpecularMRT, Modules: moduleNames(opts.Modules), FirstInstanceLocation: opts.FirstInstanceLocation},
-		Default:         defaultName(program, names),
+		Options: artifact.Options{
+			Targets:               targets,
+			SpecularMRT:           opts.SpecularMRT,
+			Modules:               moduleNames(opts.Modules),
+			FirstInstanceLocation: opts.FirstInstanceLocation,
+			Optimize:              opts.Optimize,
+		},
+		Default: defaultName(program, names),
 	}
 	if file.Compiler == "" {
 		file.Compiler = Version()
@@ -138,6 +146,7 @@ func Build(source []byte, opts Options) (artifact.File, error) {
 			Material:    name,
 			SpecularMRT: opts.SpecularMRT,
 			Targets:     targets,
+			Optimize:    opts.Optimize,
 
 			FirstInstanceLocation: opts.FirstInstanceLocation,
 		})
@@ -195,6 +204,7 @@ func Check(shipped artifact.File, source []byte) error {
 		SpecularMRT: shipped.Options.SpecularMRT,
 		Modules:     modules,
 		Compiler:    shipped.Compiler,
+		Optimize:    shipped.Options.Optimize,
 
 		FirstInstanceLocation: shipped.Options.FirstInstanceLocation,
 	})

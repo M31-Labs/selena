@@ -12,11 +12,18 @@ import (
 // non-recursive, so this terminates and needs no backend function support — the
 // LIR and all emitters are untouched.
 func inlineFuncs(m hir.Material, funcs []hir.FuncDecl) (hir.Material, error) {
+	return inlineFuncsAdaptive(m, funcs, false)
+}
+
+// inlineFuncsAdaptive is inlineFuncs with an optional adaptive mode that only
+// materializes bindings for expressions that are actually worth hoisting
+// (used more than once, or containing a call/conditional).
+func inlineFuncsAdaptive(m hir.Material, funcs []hir.FuncDecl, adaptive bool) (hir.Material, error) {
 	fm := make(map[string]hir.FuncDecl, len(funcs))
 	for _, f := range funcs {
 		fm[f.Name] = f
 	}
-	in := &inliner{funcs: fm, names: materialNames(m)}
+	in := &inliner{funcs: fm, names: materialNames(m), adaptive: adaptive}
 
 	out := m
 	body, err := in.stmts(m.Surface.Body, nil)
@@ -62,12 +69,13 @@ func inlineFuncs(m hir.Material, funcs []hir.FuncDecl) (hir.Material, error) {
 }
 
 type inliner struct {
-	funcs   map[string]hir.FuncDecl
-	parent  *hir.Func // parent material's surface, for super.surface(...)
-	depth   int
-	pending []hir.Stmt
-	names   map[string]bool
-	serial  int
+	funcs    map[string]hir.FuncDecl
+	parent   *hir.Func // parent material's surface, for super.surface(...)
+	depth    int
+	pending  []hir.Stmt
+	names    map[string]bool
+	serial   int
+	adaptive bool
 }
 
 // stmts applies substitutions + inlining to all statements in a slice.
@@ -304,23 +312,32 @@ func (in *inliner) expr(e hir.Expr, env map[string]hir.Expr) (hir.Expr, error) {
 			return nil, diagnostic(CodeInvalidCall, x.Span, "fn inlining too deep (recursive call to %s?)", fn.Name)
 		}
 		env2 := make(map[string]hir.Expr, len(fn.Params)+len(fn.Body))
+		var paramUses map[string]int
+		var localUses []int
+		if in.adaptive && !fn.BindLocals {
+			paramUses, localUses = countFuncUses(fn)
+		}
 		for i, p := range fn.Params {
 			// Texture handles are bindings, not numeric values. Keep their
 			// references through library calls so sample builtins resolve the
 			// original material texture and descriptor instead of a local copy.
 			if fn.BindLocals && p.Type != hir.Texture2D && p.Type != hir.TextureCube {
 				env2[p.Name] = in.bind(args[i], p.Type, x.Span)
+			} else if in.adaptive && !fn.BindLocals && !isHandleParamType(p.Type) && !isTrivialHIRExpr(args[i]) && (paramUses[p.Name] > 1 || hasCallOrCondHIR(args[i])) {
+				env2[p.Name] = in.bind(args[i], p.Type, x.Span)
 			} else {
 				env2[p.Name] = args[i]
 			}
 		}
-		for _, l := range fn.Body {
+		for li, l := range fn.Body {
 			v, err := in.expr(l.Value, env2)
 			if err != nil {
 				in.depth--
 				return nil, err
 			}
 			if fn.BindLocals {
+				v = in.bind(v, "", x.Span)
+			} else if in.adaptive && !isTrivialHIRExpr(v) && (localUses[li] > 1 || hasCallOrCondHIR(v)) {
 				v = in.bind(v, "", x.Span)
 			}
 			env2[l.Name] = v
@@ -391,4 +408,95 @@ func (in *inliner) expr(e hir.Expr, env map[string]hir.Expr) (hir.Expr, error) {
 		return in.expr(in.parent.Result, env2)
 	}
 	return nil, fmt.Errorf("unsupported expression %T in inliner", e)
+}
+
+// isHandleParamType reports whether t is a texture or sun handle. Handles are
+// bindings, not numeric values, so they are never copied into a local.
+func isHandleParamType(t hir.Type) bool {
+	switch t {
+	case hir.Texture2D, hir.TextureCube, hir.TextureDepth2D, hir.TextureDepth2DArray, hir.Sun:
+		return true
+	}
+	return false
+}
+
+// isTrivialHIRExpr reports whether e is cheap enough to duplicate freely
+// instead of hoisting it into a binding.
+func isTrivialHIRExpr(e hir.Expr) bool {
+	switch x := e.(type) {
+	case hir.Lit, hir.IntLit, hir.UintLit, hir.Ref:
+		return true
+	case hir.Member:
+		_, ok := x.E.(hir.Ref)
+		return ok
+	}
+	return false
+}
+
+// hasCallOrCondHIR reports whether e contains a call, conditional, or super
+// call that must not be duplicated by substitution.
+func hasCallOrCondHIR(e hir.Expr) bool {
+	switch x := e.(type) {
+	case hir.Call, hir.Conditional, hir.SuperCall:
+		return true
+	case hir.Member:
+		return hasCallOrCondHIR(x.E)
+	case hir.Binary:
+		return hasCallOrCondHIR(x.L) || hasCallOrCondHIR(x.R)
+	case hir.Unary:
+		return hasCallOrCondHIR(x.E)
+	case hir.IndexExpr:
+		return hasCallOrCondHIR(x.Arr) || hasCallOrCondHIR(x.Index)
+	}
+	return false
+}
+
+// countFuncUses counts how many times each param and each body local is
+// referenced by fn's body values and result, respecting shadowing.
+func countFuncUses(fn hir.FuncDecl) (map[string]int, []int) {
+	paramUses := make(map[string]int, len(fn.Params))
+	localUses := make([]int, len(fn.Body))
+	shadowedParams := make(map[string]bool)
+	activeLocal := make(map[string]int, len(fn.Body))
+	var visit func(e hir.Expr)
+	visit = func(e hir.Expr) {
+		switch x := e.(type) {
+		case hir.Lit, hir.IntLit, hir.UintLit:
+		case hir.Ref:
+			if idx, ok := activeLocal[x.Name]; ok {
+				localUses[idx]++
+			} else if !shadowedParams[x.Name] {
+				paramUses[x.Name]++
+			}
+		case hir.Member:
+			visit(x.E)
+		case hir.Binary:
+			visit(x.L)
+			visit(x.R)
+		case hir.Unary:
+			visit(x.E)
+		case hir.Call:
+			for _, a := range x.Args {
+				visit(a)
+			}
+		case hir.Conditional:
+			visit(x.Cond)
+			visit(x.Then)
+			visit(x.Alt)
+		case hir.IndexExpr:
+			visit(x.Arr)
+			visit(x.Index)
+		case hir.SuperCall:
+			for _, a := range x.Args {
+				visit(a)
+			}
+		}
+	}
+	for li, l := range fn.Body {
+		visit(l.Value)
+		shadowedParams[l.Name] = true
+		activeLocal[l.Name] = li
+	}
+	visit(fn.Result)
+	return paramUses, localUses
 }

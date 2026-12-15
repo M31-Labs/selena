@@ -26,9 +26,9 @@ fn mlLightPBR(i: int, worldPos: vec3, n: vec3, v: vec3, baseColor: vec3, roughne
 
 fn mlLightPBRClearCoat(i: int, worldPos: vec3, n: vec3, v: vec3, baseColor: vec3, roughness: float, metallic: float, singleScatterEnergy: float, coatRoughness: float, coatWeight: float) -> vec3 {
     let kind = mlLightKind(i)
-    let base = mlLightPBR(i, worldPos, n, v, baseColor, roughness, metallic, singleScatterEnergy)
-    let ambient = kind == 0.0 || kind == 4.0
     let radiance = mlLightRadiance(i, n, worldPos)
+    let m = clamp(metallic, 0.0, 1.0)
+    let ambient = kind == 0.0 || kind == 4.0
     let l = mlLightDir(i, worldPos)
     let hv = l + v
     let hv2 = dot(hv, hv)
@@ -37,9 +37,15 @@ fn mlLightPBRClearCoat(i: int, worldPos: vec3, n: vec3, v: vec3, baseColor: vec3
     let nl = max(dot(n, l), 0.0)
     let nh = max(dot(n, h), 0.0)
     let vh = max(dot(v, h), 0.0)
+    let f0 = mix(vec3f(0.04, 0.04, 0.04), baseColor, m)
+    let fresnel = mlFresnelSchlick(vh, f0)
+    let kD = (vec3f(1.0, 1.0, 1.0) - fresnel) * (1.0 - m)
+    let spec = mlGGX(nv, nl, nh, vh, roughness, f0, singleScatterEnergy)
+    let direct = radiance * nl * (kD * baseColor / 3.14159265359 + spec)
+    let indirect = radiance * baseColor * (1.0 - m)
     let fv = 0.04 + 0.96 * mlPow5(1.0 - nv)
     let fl = 0.04 + 0.96 * mlPow5(1.0 - nl)
     let w = clamp(coatWeight, 0.0, 1.0)
     let coat = mlGGX(nv, nl, nh, vh, coatRoughness, vec3f(0.04, 0.04, 0.04), 1.0)
-    return ambient ? base : (base * (1.0 - w * fv) * (1.0 - w * fl) + radiance * nl * coat * w)
+    return ambient ? indirect : (direct * (1.0 - w * fv) * (1.0 - w * fl) + radiance * nl * coat * w)
 }

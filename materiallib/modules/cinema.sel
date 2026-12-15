@@ -486,3 +486,22 @@ fn mlKuwaharaCross(color: vec3, neighborLuma: vec4, sharpness: float) -> vec3 {
     let preserve = 1.0 - exp(-max(sharpness, 0.0) * spread)
     return mix(target, clamped, preserve)
 }
+
+// mlTonemapPBRNeutral is the Khronos PBR Neutral tone mapper: it returns
+// linear display RGB in [0, 1], compressing the peak above startCompression
+// while desaturating toward white in the highlights.
+fn mlTonemapPBRNeutral(color: vec3) -> vec3 {
+    let c = max(color, vec3f(0.0, 0.0, 0.0))
+    let startComp = 0.8 - 0.04
+    let f = 0.04
+    let mn = min(c.x, min(c.y, c.z))
+    let offset = mn < 0.08 ? mn - 6.25 * mn * mn : 0.04
+    let col = c - vec3f(offset, offset, offset)
+    let peak = max(col.x, max(col.y, col.z))
+    let d = 1.0 - startComp
+    let newPeak = 1.0 - d * d / max(peak + d - startComp, 0.0001)
+    let scaled = col * (newPeak / max(peak, 0.0001))
+    let g = 1.0 - 1.0 / (0.15 * max(peak - newPeak, 0.0) + 1.0)
+    let mapped = mix(scaled, vec3f(newPeak, newPeak, newPeak), vec3f(g, g, g))
+    return clamp(peak < startComp ? col : mapped, vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0))
+}

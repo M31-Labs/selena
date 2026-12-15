@@ -96,6 +96,8 @@ func lowerByKind(m hir.Material) (ir.Module, bindings.Layout, error) {
 // a WebGL extension, build a mip chain, or measure a render target — and a host
 // that does none of it loses the effect silently in the browser rather than
 // failing at compile time. See bindings.Requirements.
+func HostRequirements(mod ir.Module) bindings.Requirements { return hostRequirements(mod) }
+
 func hostRequirements(mod ir.Module) bindings.Requirements {
 	var req bindings.Requirements
 	if len(mod.FragmentOutputs) > 0 && ir.GLSLFragmentOutputsUnsupported(mod) == "" {

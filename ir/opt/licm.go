@@ -1,0 +1,59 @@
+package opt
+
+import "m31labs.dev/selena/ir"
+
+// hoistLoopInvariants removes loop-invariant let declarations from the top
+// level of cf.Body and returns them in source order so the caller can place
+// them immediately before the loop. Only pure expressions whose inputs do not
+// depend on loop-written or not-yet-hoisted loop-body variables are hoisted;
+// texture reads and implicit-derivative operations are never moved out of a
+// loop. Hoisted statements are removed from cf.Body.
+func hoistLoopInvariants(cf *ir.ForCF) []ir.Stmt {
+	if cf == nil || len(cf.Body) == 0 {
+		return nil
+	}
+
+	written := make(map[string]bool)
+	if cf.InitTarget != "" {
+		written[cf.InitTarget] = true
+	}
+	if cf.PostTarget != "" {
+		written[cf.PostTarget] = true
+	}
+	collectWrittenVars(cf.Body, written)
+
+	blocked := make(map[string]bool)
+	collectDeclaredVars(cf.Body, blocked)
+	for name := range written {
+		blocked[name] = true
+	}
+
+	var hoisted []ir.Stmt
+	kept := make([]ir.Stmt, 0, len(cf.Body))
+	hoistedNames := make(map[string]bool)
+
+	for _, s := range cf.Body {
+		canHoist := s.CF == nil &&
+			!s.Mutable &&
+			s.Target != "" &&
+			s.Value != nil &&
+			!written[s.Target] &&
+			!hoistedNames[s.Target] &&
+			exprEffect(s.Value) == effectPure &&
+			!exprReadsAny(s.Value, blocked)
+		if !canHoist {
+			kept = append(kept, s)
+			continue
+		}
+		hoisted = append(hoisted, s)
+		hoistedNames[s.Target] = true
+		// Allow later statements to hoist once they depend only on already
+		// hoisted invariants. Loop-written names stay blocked permanently.
+		if !written[s.Target] {
+			delete(blocked, s.Target)
+		}
+	}
+
+	cf.Body = kept
+	return hoisted
+}
