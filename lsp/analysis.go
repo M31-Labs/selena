@@ -1,6 +1,8 @@
 package lsp
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -70,7 +72,43 @@ type analysis struct {
 	parseErr error
 }
 
+var (
+	analysisCacheMu    sync.Mutex
+	analysisCache      = map[string]*analysis{}
+	analysisCacheOrder []string
+	analysisCacheHits  uint64
+)
+
 func analyze(src []byte, opts Options) *analysis {
+	hash := sha256.Sum256(src)
+	key := hex.EncodeToString(hash[:])
+	for _, module := range opts.Modules {
+		key += "\\x00" + string(module)
+	}
+	analysisCacheMu.Lock()
+	if cached := analysisCache[key]; cached != nil {
+		analysisCacheHits++
+		analysisCacheMu.Unlock()
+		return cached
+	}
+	analysisCacheMu.Unlock()
+	a := analyzeUncached(src, opts)
+	analysisCacheMu.Lock()
+	if existing := analysisCache[key]; existing != nil {
+		a = existing
+	} else {
+		analysisCache[key] = a
+		analysisCacheOrder = append(analysisCacheOrder, key)
+		if len(analysisCacheOrder) > 64 {
+			delete(analysisCache, analysisCacheOrder[0])
+			analysisCacheOrder = analysisCacheOrder[1:]
+		}
+	}
+	analysisCacheMu.Unlock()
+	return a
+}
+
+func analyzeUncached(src []byte, opts Options) *analysis {
 	a := &analysis{src: src, results: map[string]selena.Result{}}
 	program, err := parse.Program(src)
 	if err != nil {

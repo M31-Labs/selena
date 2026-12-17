@@ -1,8 +1,105 @@
 package opt
 
-import "m31labs.dev/selena/ir"
+import (
+	"strconv"
 
-// effectClass orders expressions by how strongly they constrain reordering,
+	"m31labs.dev/selena/ir"
+)
+
+// NonUniformSamplingDiagnostic identifies implicit-LOD sampling under
+// conditional control flow. It is advisory: callers decide whether to report
+// it as a warning or an error for their target environment.
+type NonUniformSamplingDiagnostic struct {
+	Stage   string
+	Path    string
+	Code    string
+	Message string
+}
+
+// CheckNonUniformImplicitSampling finds fragment implicit-LOD samples nested
+// beneath an if. Conditions are conservatively considered potentially
+// non-uniform; loop control is intentionally not diagnosed here.
+func CheckNonUniformImplicitSampling(m ir.Module) []NonUniformSamplingDiagnostic {
+	var out []NonUniformSamplingDiagnostic
+	var scanExpr func(ir.Expr) bool
+	scanExpr = func(e ir.Expr) bool {
+		switch x := e.(type) {
+		case ir.Sample, ir.SampleCube, ir.SceneSample:
+			return true
+		case ir.Construct:
+			for _, a := range x.Args {
+				if scanExpr(a) {
+					return true
+				}
+			}
+		case ir.Call:
+			for _, a := range x.Args {
+				if scanExpr(a) {
+					return true
+				}
+			}
+		case ir.Binary:
+			return scanExpr(x.L) || scanExpr(x.R)
+		case ir.Unary:
+			return scanExpr(x.E)
+		case ir.Swizzle:
+			return scanExpr(x.E)
+		case ir.Conditional:
+			return scanExpr(x.Cond) || scanExpr(x.Then) || scanExpr(x.Alt)
+		case ir.SampleLevel:
+			return scanExpr(x.UV) || scanExpr(x.LOD)
+		case ir.SampleGrad:
+			return scanExpr(x.UV) || scanExpr(x.DX) || scanExpr(x.DY)
+		case ir.SampleDepth:
+			return scanExpr(x.UV) || scanExpr(x.Layer)
+		case ir.SampleCubeLevel:
+			return scanExpr(x.Dir) || scanExpr(x.LOD)
+		case ir.SceneSampleLevel:
+			return scanExpr(x.UV) || scanExpr(x.LOD)
+		case ir.StateSampleUV:
+			return scanExpr(x.UV)
+		case ir.Index:
+			return scanExpr(x.Arr) || scanExpr(x.Idx)
+		case ir.Load:
+			return scanExpr(x.X) || scanExpr(x.Y)
+		}
+		return false
+	}
+	var walk func([]ir.Stmt, string, bool)
+	walk = func(stmts []ir.Stmt, path string, conditional bool) {
+		for i, s := range stmts {
+			p := path + "/" + strconv.Itoa(i)
+			if s.CF == nil {
+				if conditional && scanExpr(s.Value) {
+					out = append(out, NonUniformSamplingDiagnostic{Stage: "fragment", Path: p, Code: "SELW001", Message: "implicit-LOD texture sampling occurs inside potentially non-uniform control flow"})
+				}
+				continue
+			}
+			switch cf := s.CF.(type) {
+			case ir.IfCF:
+				walk(cf.Then, p+"/then", true)
+				walk(cf.Else, p+"/else", true)
+			case ir.AssignCF:
+				if conditional && scanExpr(cf.Value) {
+					out = append(out, NonUniformSamplingDiagnostic{Stage: "fragment", Path: p, Code: "SELW001", Message: "implicit-LOD texture sampling occurs inside potentially non-uniform control flow"})
+				}
+			case ir.ReturnCF:
+				if conditional && scanExpr(cf.Value) {
+					out = append(out, NonUniformSamplingDiagnostic{Stage: "fragment", Path: p, Code: "SELW001", Message: "implicit-LOD texture sampling occurs inside potentially non-uniform control flow"})
+				}
+			case ir.ForCF:
+				walk(cf.Body, p+"/loop", conditional)
+			}
+		}
+	}
+	walk(m.Fragment.Body, "fragment", false)
+	if scanExpr(m.Fragment.Output) {
+		// Output expressions execute unconditionally unless represented by an
+		// explicit IR conditional, whose branches are handled by scanExpr.
+	}
+	return out
+}
+
 // common-subexpression elimination (CSE), and dead-code elimination (DCE).
 // The classes are monotonic: a higher value is strictly harder to move or
 // discard than a lower one, so maxEffect picks the strongest effect across an

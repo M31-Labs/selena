@@ -33,6 +33,14 @@ func hoistLoopInvariants(cf *ir.ForCF) []ir.Stmt {
 	hoistedNames := make(map[string]bool)
 
 	for _, s := range cf.Body {
+		if ifCF, ok := s.CF.(ir.IfCF); ok {
+			// Pure invariant declarations in nested branches are safe to
+			// execute once before the loop. Keep the branch structure and all
+			// declarations whose values depend on branch/loop-local state.
+			nested := hoistNestedIf(&ifCF, blocked, written, hoistedNames)
+			hoisted = append(hoisted, nested...)
+			s.CF = ifCF
+		}
 		canHoist := s.CF == nil &&
 			!s.Mutable &&
 			s.Target != "" &&
@@ -41,6 +49,10 @@ func hoistLoopInvariants(cf *ir.ForCF) []ir.Stmt {
 			!hoistedNames[s.Target] &&
 			exprEffect(s.Value) <= effectReadOnlyResource &&
 			!exprReadsAny(s.Value, blocked)
+		if s.CF != nil {
+			// Preserve a rewritten nested branch when it contains declarations
+			// that could not be hoisted.
+		}
 		if !canHoist {
 			kept = append(kept, s)
 			continue
@@ -55,5 +67,39 @@ func hoistLoopInvariants(cf *ir.ForCF) []ir.Stmt {
 	}
 
 	cf.Body = kept
+	return hoisted
+}
+
+// hoistNestedIf removes invariant declarations from both arms of an if. The
+// declarations are returned in source order and remain valid at the enclosing
+// loop-body scope; branch-local and effectful values are left untouched.
+func hoistNestedIf(cf *ir.IfCF, blocked, written, hoistedNames map[string]bool) []ir.Stmt {
+	if cf == nil {
+		return nil
+	}
+	var hoisted []ir.Stmt
+	for _, arm := range []*[]ir.Stmt{&cf.Then, &cf.Else} {
+		kept := make([]ir.Stmt, 0, len(*arm))
+		for _, s := range *arm {
+			if nested, ok := s.CF.(ir.IfCF); ok {
+				hoisted = append(hoisted, hoistNestedIf(&nested, blocked, written, hoistedNames)...)
+				s.CF = nested
+			}
+			if s.CF != nil || s.Mutable || s.Target == "" || s.Value == nil ||
+				written[s.Target] || hoistedNames[s.Target] ||
+				exprEffect(s.Value) != effectPure {
+				kept = append(kept, s)
+				continue
+			}
+			if exprReadsAny(s.Value, blocked) {
+				kept = append(kept, s)
+				continue
+			}
+			delete(blocked, s.Target)
+			hoisted = append(hoisted, s)
+			hoistedNames[s.Target] = true
+		}
+		*arm = kept
+	}
 	return hoisted
 }

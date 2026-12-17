@@ -1,6 +1,25 @@
 // Physically based scene lighting helpers bridging modules/lighting.sel and modules/brdf.sel.
-// Authors require the same scene lighting context (lights, lightCount) plus unit normal n and
-// unit view vector v (surface toward camera).
+// Evaluate one direct light with GGX specular and diffuse energy conservation.
+// radiance and directions are world-space values supplied by the caller.
+fn mlEvaluatePBRLight(n: vec3, v: vec3, l: vec3, radiance: vec3, baseColor: vec3, roughness: float, metallic: float, singleScatterEnergy: float) -> vec3 {
+    let normal = normalize(n)
+    let view = normalize(v)
+    let light = normalize(l)
+    let sum = view + light
+    let h = dot(sum, sum) > 0.00000001 ? normalize(sum) : normal
+    let nv = max(dot(normal, view), 0.0)
+    let nl = max(dot(normal, light), 0.0)
+    let nh = max(dot(normal, h), 0.0)
+    let vh = max(dot(view, h), 0.0)
+    let m = clamp(metallic, 0.0, 1.0)
+    let f0 = mix(vec3f(0.04, 0.04, 0.04), baseColor, m)
+    let fresnel = mlFresnelSchlick(vh, f0)
+    let diffuseWeight = (vec3f(1.0, 1.0, 1.0) - fresnel) * (1.0 - m)
+    let specular = mlGGX(nv, nl, nh, vh, roughness, f0, singleScatterEnergy)
+    let multiScatter = mlMultiScatterGGXCompensation(f0, roughness, nv)
+    let diffuse = diffuseWeight * baseColor / 3.14159265359
+    return radiance * nl * (diffuse + specular * multiScatter)
+}
 
 fn mlLightPBR(i: int, worldPos: vec3, n: vec3, v: vec3, baseColor: vec3, roughness: float, metallic: float, singleScatterEnergy: float) -> vec3 {
     let kind = mlLightKind(i)
