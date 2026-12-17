@@ -1,7 +1,12 @@
 package selena
 
 import (
+	"container/list"
+	"crypto/sha256"
 	"fmt"
+	"reflect"
+	"runtime"
+	"sync"
 
 	"m31labs.dev/selena/bindings"
 	"m31labs.dev/selena/emit/gles"
@@ -63,7 +68,7 @@ type Result = result.Result
 // Compile parses source, selects a material, lowers it, and emits requested
 // shader targets.
 func Compile(source []byte, opts CompileOptions) (Result, error) {
-	p, err := parse.Program(source)
+	p, err := cachedProgram(source)
 	if err != nil {
 		return Result{}, compileError(err)
 	}
@@ -174,20 +179,155 @@ func compileTargets(targets []Target) []Target {
 
 func emitArtifacts(mod ir.Module, targets []Target) ([]Artifact, error) {
 	targets = compileTargets(targets)
-	artifacts := make([]Artifact, 0, len(targets))
 	seen := map[Target]bool{}
 	for _, target := range targets {
 		if seen[target] {
 			return nil, fmt.Errorf("target %q requested more than once", target)
 		}
 		seen[target] = true
-		artifact, err := emitArtifact(mod, target)
+	}
+	artifacts := make([]Artifact, len(targets))
+	errs := make([]error, len(targets))
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 4 {
+		workers = 4
+	}
+	if workers > len(targets) {
+		workers = len(targets)
+	}
+	var wg sync.WaitGroup
+	jobs := make(chan int)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for index := range jobs {
+				artifacts[index], errs[index] = emitArtifact(mod, targets[index])
+			}
+		}()
+	}
+	for i := range targets {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return nil, err
 		}
-		artifacts = append(artifacts, artifact)
 	}
 	return artifacts, nil
+}
+
+const parsedProgramCacheCapacity = 64
+
+type parsedProgramEntry struct {
+	hash    [32]byte
+	program hir.Program
+}
+
+var parsedProgramCache = struct {
+	sync.Mutex
+	lru   *list.List
+	items map[[32]byte]*list.Element
+}{lru: list.New(), items: make(map[[32]byte]*list.Element)}
+
+// cachedProgram returns an independent copy so callers cannot mutate the
+// immutable AST retained by the bounded cache.
+func cachedProgram(source []byte) (hir.Program, error) {
+	hash := sha256.Sum256(source)
+	parsedProgramCache.Lock()
+	if element := parsedProgramCache.items[hash]; element != nil {
+		parsedProgramCache.lru.MoveToFront(element)
+		program := cloneHIR(element.Value.(*parsedProgramEntry).program)
+		parsedProgramCache.Unlock()
+		return program, nil
+	}
+	parsedProgramCache.Unlock()
+
+	program, err := parse.Program(source)
+	if err != nil {
+		return hir.Program{}, err
+	}
+	parsedProgramCache.Lock()
+	if element := parsedProgramCache.items[hash]; element != nil {
+		parsedProgramCache.lru.MoveToFront(element)
+		program = cloneHIR(element.Value.(*parsedProgramEntry).program)
+	} else {
+		entry := &parsedProgramEntry{hash: hash, program: cloneHIR(program)}
+		parsedProgramCache.items[hash] = parsedProgramCache.lru.PushFront(entry)
+		if parsedProgramCache.lru.Len() > parsedProgramCacheCapacity {
+			oldest := parsedProgramCache.lru.Back()
+			delete(parsedProgramCache.items, oldest.Value.(*parsedProgramEntry).hash)
+			parsedProgramCache.lru.Remove(oldest)
+		}
+	}
+	parsedProgramCache.Unlock()
+	return program, nil
+}
+
+func cloneHIR(program hir.Program) hir.Program {
+	return cloneReflect(reflect.ValueOf(program)).Interface().(hir.Program)
+}
+
+// cloneReflect copies the exported AST tree recursively; private marker fields
+// are copied as-is and are not exposed for caller mutation.
+func cloneReflect(value reflect.Value) reflect.Value {
+	if !value.IsValid() {
+		return value
+	}
+	switch value.Kind() {
+	case reflect.Interface:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		copy := reflect.New(value.Type()).Elem()
+		copy.Set(cloneReflect(value.Elem()))
+		return copy
+	case reflect.Pointer:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		copy := reflect.New(value.Type().Elem())
+		copy.Elem().Set(cloneReflect(value.Elem()))
+		return copy
+	case reflect.Slice:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		copy := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
+		for i := 0; i < value.Len(); i++ {
+			copy.Index(i).Set(cloneReflect(value.Index(i)))
+		}
+		return copy
+	case reflect.Array:
+		copy := reflect.New(value.Type()).Elem()
+		for i := 0; i < value.Len(); i++ {
+			copy.Index(i).Set(cloneReflect(value.Index(i)))
+		}
+		return copy
+	case reflect.Map:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		copy := reflect.MakeMapWithSize(value.Type(), value.Len())
+		iter := value.MapRange()
+		for iter.Next() {
+			copy.SetMapIndex(cloneReflect(iter.Key()), cloneReflect(iter.Value()))
+		}
+		return copy
+	case reflect.Struct:
+		copy := reflect.New(value.Type()).Elem()
+		copy.Set(value)
+		for i := 0; i < value.NumField(); i++ {
+			if copy.Field(i).CanSet() && value.Field(i).CanInterface() {
+				copy.Field(i).Set(cloneReflect(value.Field(i)))
+			}
+		}
+		return copy
+	default:
+		return value
+	}
 }
 
 func emitArtifact(mod ir.Module, target Target) (Artifact, error) {

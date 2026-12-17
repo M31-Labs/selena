@@ -75,13 +75,22 @@ func (s *Session) Definition(uri string, pos Position) []Location {
 	return []Location{}
 }
 
+// SignatureHelp answers textDocument/signatureHelp.
+func (s *Session) SignatureHelp(uri string, pos Position) *SignatureHelp {
+	if a := s.docs[uri]; a != nil {
+		return a.signatureHelp(pos)
+	}
+	return nil
+}
+
 // Capabilities is the server capability object this package implements.
 func Capabilities() map[string]any {
 	return map[string]any{
-		"textDocumentSync":   map[string]any{"openClose": true, "change": 1},
-		"hoverProvider":      true,
-		"definitionProvider": true,
-		"completionProvider": map[string]any{"triggerCharacters": []string{".", ":"}},
+		"textDocumentSync":      map[string]any{"openClose": true, "change": 1},
+		"hoverProvider":         true,
+		"definitionProvider":    true,
+		"completionProvider":    map[string]any{"triggerCharacters": []string{".", ":"}},
+		"signatureHelpProvider": map[string]any{"triggerCharacters": []string{"(", ","}},
 	}
 }
 
@@ -151,6 +160,8 @@ func Serve(in io.Reader, out io.Writer) error {
 			err = WriteMessage(out, response(req.ID, s.Completion(uri, p.Position)))
 		case "textDocument/definition":
 			err = WriteMessage(out, response(req.ID, s.Definition(uri, p.Position)))
+		case "textDocument/signatureHelp":
+			err = WriteMessage(out, response(req.ID, s.SignatureHelp(uri, p.Position)))
 		default:
 			if len(req.ID) > 0 {
 				err = WriteMessage(out, response(req.ID, nil))

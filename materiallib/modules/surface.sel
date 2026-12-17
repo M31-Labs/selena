@@ -497,6 +497,46 @@ fn mlHexTileOffset(uv: vec2) -> vec2 {
     return vec2f(h, k)
 }
 
+// mlBiplanarSet samples a complete PBR texture set through the two dominant
+// normal projections while retaining the gradients of each projection.
+fn mlBiplanarSet(baseColor: texture2d, normalMap: texture2d, orm: texture2d, worldPos: vec3, normal: vec3, scale: float, sharpness: float, normalStrength: float) -> Surface {
+    let n = mlSafeNormal(normal)
+    let base = mlBiplanarGrad(baseColor, worldPos, n, scale, sharpness)
+    let packed = mlBiplanarGrad(orm, worldPos, n, scale, sharpness)
+    let mapped = mlBiplanarNormalGrad(normalMap, worldPos, n, scale, sharpness, normalStrength)
+    return mlSurfaceFromSet(base, mapped, packed.rgb)
+}
+
+// mlHexTileGrad blends three gradient-filtered stochastic hex tiles.
+fn mlHexTileGrad(tex: texture2d, uv: vec2, scale: float) -> vec4 {
+    let p = uv * scale
+    let dx = dpdx(p)
+    let dy = dpdy(p)
+    let w = mlHexWeights(p)
+    let o = mlHexTileOffset(p)
+    let q = vec2f(1.0, 0.0)
+    let r = vec2f(0.0, 1.0)
+    let a = sampleGrad(tex, p + o, dx, dy)
+    let b = sampleGrad(tex, p + q + mlHexTileOffset(p + q), dx, dy)
+    let c = sampleGrad(tex, p + r + mlHexTileOffset(p + r), dx, dy)
+    return a * w.x + b * w.y + c * w.z
+}
+
+// mlHexTileNormalGrad uses the same hex tile blend for tangent normal maps.
+fn mlHexTileNormalGrad(tex: texture2d, uv: vec2, scale: float, strength: float) -> vec3 {
+    let p = uv * scale
+    let dx = dpdx(p)
+    let dy = dpdy(p)
+    let w = mlHexWeights(p)
+    let o = mlHexTileOffset(p)
+    let q = vec2f(1.0, 0.0)
+    let r = vec2f(0.0, 1.0)
+    let a = mlUnpackNormal(sampleGrad(tex, p + o, dx, dy).rgb, strength)
+    let b = mlUnpackNormal(sampleGrad(tex, p + q + mlHexTileOffset(p + q), dx, dy).rgb, strength)
+    let c = mlUnpackNormal(sampleGrad(tex, p + r + mlHexTileOffset(p + r), dx, dy).rgb, strength)
+    return normalize(a * w.x + b * w.y + c * w.z)
+}
+
 // PBR foliage response: wind displacement is applied to worldPos by the
 // caller; this returns base albedo plus a thin-leaf back-light contribution.
 fn mlFoliageSurface(albedo: vec3, normal: vec3, viewDir: vec3, lightDir: vec3, thickness: float) -> vec3 {

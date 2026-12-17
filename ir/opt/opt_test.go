@@ -331,15 +331,57 @@ func TestOptimizeLoopLICM(t *testing.T) {
 	}
 }
 
+func TestOptimizePrunesUnusedVertexVaryings(t *testing.T) {
+	m := ir.Module{
+		Varyings: []ir.Binding{{Name: "used", Type: ir.Vec2}, {Name: "unused", Type: ir.Float}},
+		Vertex: ir.Stage{
+			Body: []ir.Stmt{
+				{Target: "used", Type: ir.Vec2, Value: ir.Ref{Name: "uv"}},
+				{Target: "unused", Type: ir.Float, Value: ir.Lit{Value: 3}},
+			},
+			Output: ir.Ref{Name: "position"},
+		},
+		Fragment: ir.Stage{Output: ir.Ref{Name: "used"}},
+	}
+	got := opt.Optimize(m)
+	if len(got.Varyings) != 1 || got.Varyings[0].Name != "used" {
+		t.Fatalf("varyings = %#v, want only fragment-read varying used", got.Varyings)
+	}
+	if len(got.Vertex.Body) != 1 || got.Vertex.Body[0].Target != "used" {
+		t.Fatalf("vertex body = %#v, want unused varying computation pruned", got.Vertex.Body)
+	}
+}
+
+func TestOptimizeJoinCSEsCommonBranchExpression(t *testing.T) {
+	expr := ir.Call{Func: "sin", Args: []ir.Expr{ir.Ref{Name: "x"}}}
+	branch := ir.IfCF{Cond: ir.Ref{Name: "condition"}}
+	branch.Then = []ir.Stmt{{Target: "left", Type: ir.Float, Value: expr}}
+	branch.Else = []ir.Stmt{{Target: "right", Type: ir.Float, Value: expr}}
+	stage := ir.Stage{Output: ir.Ref{Name: "after"}}
+	stage.Body = []ir.Stmt{
+		{CF: branch},
+		{Target: "after", Type: ir.Float, Value: expr},
+	}
+	got := opt.Optimize(ir.Module{Fragment: stage})
+	if len(got.Fragment.Body) != 1 || !strings.HasPrefix(got.Fragment.Body[0].Target, "join_opt") {
+		t.Fatalf("common branch expression was not materialized at join: %#v", got.Fragment.Body)
+	}
+	if _, ok := got.Fragment.Body[0].Value.(ir.Call); !ok {
+		t.Fatalf("join declaration value = %T, want pure call", got.Fragment.Body[0].Value)
+	}
+}
+
 func TestOptimizeBranchJoinRetainsCommonCSEFacts(t *testing.T) {
 	expr := ir.Binary{Op: "+", L: ir.Ref{Name: "x"}, R: ir.Ref{Name: "y"}}
+	branch := ir.IfCF{
+		Cond: ir.Ref{Name: "condition"},
+		Then: []ir.Stmt{{Target: "left", Type: ir.Float, Value: ir.Call{Func: "sin", Args: []ir.Expr{ir.Ref{Name: "x"}}}}},
+		Else: []ir.Stmt{{Target: "right", Type: ir.Float, Value: ir.Call{Func: "cos", Args: []ir.Expr{ir.Ref{Name: "y"}}}}},
+	}
 	m := ir.Module{Fragment: ir.Stage{
 		Body: []ir.Stmt{
 			{Target: "before", Type: ir.Float, Value: expr},
-			{CF: ir.IfCF{Cond: ir.Ref{Name: "condition"},
-				Then: []ir.Stmt{{Target: "left", Type: ir.Float, Value: ir.Call{Func: "sin", Args: []ir.Expr{ir.Ref{Name: "x"}}}}},
-				Else: []ir.Stmt{{Target: "right", Type: ir.Float, Value: ir.Call{Func: "cos", Args: []ir.Expr{ir.Ref{Name: "y"}}}}},
-			}},
+			{CF: branch},
 			{Target: "after", Type: ir.Float, Value: expr},
 		},
 		Output: ir.Ref{Name: "after"},
@@ -791,4 +833,85 @@ func countCalls(e ir.Expr, name string) int {
 		return countCalls(x.Arr, name) + countCalls(x.Idx, name)
 	}
 	return 0
+}
+
+func TestOptimizeFMAContractsMatchingFloatTypesOnly(t *testing.T) {
+	m := ir.Module{
+		Uniforms: []ir.Binding{
+			{Name: "a", Type: ir.Float},
+			{Name: "b", Type: ir.Float},
+			{Name: "c", Type: ir.Float},
+			{Name: "v", Type: ir.Vec3},
+			{Name: "w", Type: ir.Vec3},
+		},
+		FragmentOutputs: []ir.FragmentOutput{
+			{Name: "floatFMA", Type: ir.Float, Location: 0},
+			{Name: "vecFMA", Type: ir.Vec3, Location: 1},
+			{Name: "mixedVecScalar", Type: ir.Vec3, Location: 2},
+			{Name: "intArith", Type: ir.Int, Location: 3},
+		},
+		Fragment: ir.Stage{
+			Body: []ir.Stmt{
+				{
+					Target: "floatFMA",
+					Type:   ir.Float,
+					Value: ir.Binary{
+						Op: "+",
+						L:  ir.Binary{Op: "*", L: ir.Ref{Name: "a"}, R: ir.Ref{Name: "b"}},
+						R:  ir.Ref{Name: "c"},
+					},
+				},
+				{
+					Target: "vecFMA",
+					Type:   ir.Vec3,
+					Value: ir.Binary{
+						Op: "+",
+						L:  ir.Binary{Op: "*", L: ir.Ref{Name: "v"}, R: ir.Ref{Name: "w"}},
+						R:  ir.Ref{Name: "v"},
+					},
+				},
+				{
+					Target: "mixedVecScalar",
+					Type:   ir.Vec3,
+					Value: ir.Binary{
+						Op: "+",
+						L:  ir.Binary{Op: "*", L: ir.Ref{Name: "v"}, R: ir.Ref{Name: "a"}},
+						R:  ir.Ref{Name: "w"},
+					},
+				},
+				{
+					Target: "intArith",
+					Type:   ir.Int,
+					Value: ir.Binary{
+						Op: "+",
+						L:  ir.Binary{Op: "*", L: ir.IntLit{Value: 0}, R: ir.IntLit{Value: 4}},
+						R:  ir.IntLit{Value: 1},
+					},
+				},
+			},
+			Output: ir.Construct{
+				Type: ir.Vec4,
+				Args: []ir.Expr{ir.Ref{Name: "floatFMA"}, ir.Ref{Name: "vecFMA"}},
+			},
+		},
+	}
+	got := opt.Optimize(m)
+	byTarget := make(map[string]ir.Expr)
+	for _, s := range got.Fragment.Body {
+		if s.CF == nil {
+			byTarget[s.Target] = s.Value
+		}
+	}
+	if countCalls(byTarget["floatFMA"], "fma") != 1 {
+		t.Fatalf("expected scalar float FMA contraction, got %#v", byTarget["floatFMA"])
+	}
+	if countCalls(byTarget["vecFMA"], "fma") != 1 {
+		t.Fatalf("expected matching vec3 FMA contraction, got %#v", byTarget["vecFMA"])
+	}
+	if gotExpr, ok := byTarget["mixedVecScalar"]; !ok || countCalls(gotExpr, "fma") != 0 {
+		t.Fatalf("unexpected/missing mixed vec3*float+vec3: ok=%v expr=%#v", ok, gotExpr)
+	}
+	if gotExpr, ok := byTarget["intArith"]; !ok || countCalls(gotExpr, "fma") != 0 {
+		t.Fatalf("unexpected/missing integer arith: ok=%v expr=%#v", ok, gotExpr)
+	}
 }

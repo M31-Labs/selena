@@ -19,7 +19,7 @@ var prismDialect = dialect.GLSL{}
 // (ir.EmitError, raised by ir.Print or emit/internal's shared statement
 // emitter — see their doc comments) into this function's normal error return.
 func Emit(m ir.Module) (vertex, fragment string, err error) {
-	return internal.RecoverSplit(func() (string, string, error) {
+	vertex, fragment, err = internal.RecoverSplit(func() (string, string, error) {
 		if why := ir.GLSLFragmentOutputsUnsupported(m); why != "" {
 			return "", "", fmt.Errorf("material %q: %s", m.Name, why)
 		}
@@ -44,6 +44,19 @@ func Emit(m ir.Module) (vertex, fragment string, err error) {
 			return emitVertex(m), emitFragment(m), nil
 		}
 	})
+	if err != nil {
+		return "", "", err
+	}
+	return glslFMACompat(vertex), glslFMACompat(fragment), nil
+}
+
+// GLSL ES 1.00 has no fma builtin. Preserve valid output by expanding opted-in
+// fma expressions through a macro on this backend; Metal keeps native fma.
+func glslFMACompat(source string) string {
+	if !strings.Contains(source, "fma(") {
+		return source
+	}
+	return "#define fma(a, b, c) ((a) * (b) + (c))\n" + source
 }
 
 // emitVertexAuthored emits the WebGL1 (GLSL ES 1.00) vertex shader for a material

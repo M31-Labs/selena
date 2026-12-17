@@ -31,9 +31,9 @@ surface(geo) -> color { return tint * scale * (offset.x + (xform * vec4f(geo.pos
 		"mvp":          []float32{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
 		"normalMatrix": []float32{1, 0, 0, 0, 1, 0, 0, 0, 1},
 		"tint":         []float32{0.8, 0.3, 0.1},
-		"scale":  float32(3.0),
-		"offset": []float32{0.2, 0.4},
-		"xform":  []float32{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+		"scale":        float32(3.0),
+		"offset":       []float32{0.2, 0.4},
+		"xform":        []float32{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
 	}
 	want, err := bindings.PackUniformsWithDefaults(res.Layout, vals)
 	if err != nil {

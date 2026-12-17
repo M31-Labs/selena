@@ -35,6 +35,11 @@ func Emit(m ir.Module) (string, error) {
 	})
 }
 
+// FeedbackWorkgroupSize controls the number of invocations in each feedback
+// compute workgroup. Hosts should configure this before emitting modules.
+// The default preserves the historical WGSL output exactly.
+var FeedbackWorkgroupSize = 64
+
 // emitFeedback emits a WGSL compute kernel for a feedback-kind simulation step.
 //
 // One @compute @workgroup_size(64) entry computes the cell index from the
@@ -96,7 +101,9 @@ func emitFeedback(m ir.Module) (string, error) {
 		},
 	}
 
-	b.WriteString("\n@compute @workgroup_size(64)\nfn computeMain(@builtin(global_invocation_id) gid : vec3<u32>) {\n")
+	b.WriteString("\n@compute @workgroup_size(")
+	fmt.Fprintf(&b, "%d", FeedbackWorkgroupSize)
+	b.WriteString(")\nfn computeMain(@builtin(global_invocation_id) gid : vec3<u32>) {\n")
 	b.WriteString("  let cellIndex = gid.x;\n")
 	b.WriteString("  if (cellIndex >= _grid.gridLen) { return; }\n")
 	internal.EmitStmtList(&b, m.Fragment.Body, fs, "  ", true)

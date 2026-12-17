@@ -42,6 +42,33 @@ fn physicalSky(dir: vec3, betaR: vec4, betaM: vec4, sun: vec4, g: float) -> vec3
     return pow(max(c, zero), vec3f(e, e, e))
 }
 
+// mlPhaseHG evaluates the Henyey-Greenstein phase function; g is clamped to
+// avoid the singular forward/backward limit.
+fn mlPhaseHG(cosTheta: float, g: float) -> float {
+    let a = clamp(g, -0.99, 0.99)
+    let d = max(1.0 + a * a - 2.0 * a * clamp(cosTheta, -1.0, 1.0), 0.0001)
+    return (1.0 - a * a) / (12.5663706144 * d * sqrt(d))
+}
+
+// mlVolumeStep integrates one homogeneous Beer-Lambert segment. The returned
+// vec4 is RGB inscattering followed by the remaining view transmittance.
+fn mlVolumeStep(density: float, stepLength: float, albedo: vec3, lightColor: vec3, phase: float, transmittance: float) -> vec4 {
+    let extinction = max(density, 0.0)
+    let stepT = exp(-extinction * max(stepLength, 0.0))
+    let lost = max(transmittance, 0.0) * (1.0 - stepT)
+    let scatter = lightColor * albedo * (max(phase, 0.0) * lost)
+    return vec4f(scatter.x, scatter.y, scatter.z, max(transmittance, 0.0) * stepT)
+}
+
+// mlVolumetricScatter4 is a statically unrolled four-segment integration.
+fn mlVolumetricScatter4(density: float, stepLength: float, albedo: vec3, lightColor: vec3, phase: float, initialTransmittance: float) -> vec4 {
+    let a = mlVolumeStep(density, stepLength, albedo, lightColor, phase, initialTransmittance)
+    let b = mlVolumeStep(density, stepLength, albedo, lightColor, phase, a.w)
+    let c = mlVolumeStep(density, stepLength, albedo, lightColor, phase, b.w)
+    let d = mlVolumeStep(density, stepLength, albedo, lightColor, phase, c.w)
+    return vec4f(a.xyz + b.xyz + c.xyz + d.xyz, d.w)
+}
+
 // mlBeerPowder combines Beer-Lambert attenuation with a clamped powder
 // sugar-scattering response and a forward-scattering boost for clouds.
 fn mlBeerPowder(density: float, cosTheta: float, sigma: float) -> float {

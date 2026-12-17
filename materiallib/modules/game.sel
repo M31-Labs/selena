@@ -211,6 +211,36 @@ fn mlIceTint(surface: vec3, deep: vec3, n: vec3, v: vec3) -> vec3 {
 
 // --- Subsurface ---
 
+// mlSkinLighting combines a tight pore/oil GGX lobe and broad scatter lobe
+// with wrapped diffuse and thickness-attenuated colored backlight.
+fn mlSkinLighting(n: vec3, v: vec3, l: vec3, albedo: vec3, specularColor: vec3, scatterColor: vec3, roughness: float, poreRoughness: float, wrap: float, thickness: float, scatterStrength: float) -> vec3 {
+    let nn = normalize(n)
+    let vv = normalize(v)
+    let ll = normalize(l)
+    let h = normalize(vv + ll)
+    let nv = max(dot(nn, vv), 0.0001)
+    let nl = max(dot(nn, ll), 0.0)
+    let nh = max(dot(nn, h), 0.0001)
+    let vh = max(dot(vv, h), 0.0)
+    let poreA = max(poreRoughness * poreRoughness, 0.025)
+    let poreA2 = poreA * poreA
+    let poreDen = nh * nh * (poreA2 - 1.0) + 1.0
+    let poreD = poreA2 / (3.14159265 * poreDen * poreDen)
+    let broadA = max(roughness * roughness, 0.04)
+    let broadA2 = broadA * broadA
+    let broadDen = nh * nh * (broadA2 - 1.0) + 1.0
+    let broadD = broadA2 / (3.14159265 * broadDen * broadDen)
+    let gv = 2.0 * nv / max(nv + sqrt(poreA2 + (1.0 - poreA2) * nv * nv), 0.0001)
+    let gl = 2.0 * nl / max(nl + sqrt(poreA2 + (1.0 - poreA2) * nl * nl), 0.0001)
+    let f = specularColor + (vec3f(1.0, 1.0, 1.0) - specularColor) * pow(1.0 - vh, 5.0)
+    let denominator = max(4.0 * nv * max(nl, 0.0001), 0.0001)
+    let pore = f * (poreD * gv * gl / denominator)
+    let broad = f * (broadD * gv * gl / denominator)
+    let diffuse = albedo * (mlSubsurfaceWrap(nn, ll, wrap) / 3.14159265)
+    let back = scatterColor * (pow(clamp(dot(vv, -ll), 0.0, 1.0), 2.0) * clamp(scatterStrength, 0.0, 1.0) * exp(-max(thickness, 0.0) * 4.0))
+    return (diffuse + pore + broad * 0.35 + back) * nl
+}
+
 // mlSubsurfaceWrap is wrapped diffuse from vectors: light reaches past the
 // shadow line by wrap 0..1, which softens the terminator of skin and wax.
 fn mlSubsurfaceWrap(n: vec3, l: vec3, wrap: float) -> float {

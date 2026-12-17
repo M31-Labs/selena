@@ -254,6 +254,52 @@ func TestDefinition(t *testing.T) {
 	}
 }
 
+func TestSignatureHelp(t *testing.T) {
+	s, _ := open(t, sample)
+	uri := "file:///tmp/m.sel"
+	for name, tc := range map[string]struct {
+		needle           string
+		n, delta, active int
+		label, doc       string
+	}{
+		"builtin":          {"normalize(geo.worldNormal)", 0, 11, 0, "normalize(v: T) -> T", "Selena builtin"},
+		"user function":    {"tint(lit, 1.0)", 0, 11, 1, "fn tint(c: vec3, k: float) -> vec3", "tint scales a color"},
+		"library function": {"mlFog(tint(lit, 1.0), geo.worldPos)", 0, 23, 1, "fn mlFog(color: vec3, worldPos: vec3) -> vec3", "module `lighting`"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := s.SignatureHelp(uri, at(t, sample, tc.needle, tc.n, tc.delta))
+			if h == nil || len(h.Signatures) != 1 {
+				t.Fatalf("signature help = %+v", h)
+			}
+			if h.Signatures[0].Label != tc.label {
+				t.Errorf("signature = %q, want %q", h.Signatures[0].Label, tc.label)
+			}
+			if h.ActiveParameter == nil || *h.ActiveParameter != tc.active {
+				t.Errorf("active parameter = %v, want %d", h.ActiveParameter, tc.active)
+			}
+			if h.Signatures[0].Documentation == nil || !strings.Contains(h.Signatures[0].Documentation.Value, tc.doc) {
+				t.Errorf("signature documentation = %+v, want %q", h.Signatures[0].Documentation, tc.doc)
+			}
+		})
+	}
+
+	const nested = `fn pair(a: float, b: float) -> float { return a + b }
+fn outer(a: float, b: float) -> float { return a + b }
+material M { surface(geo) -> color { return rgb(outer(pair(1.0, 2.0), 3.0), 0.0, 0.0) } }
+`
+	s, _ = open(t, nested)
+	h := s.SignatureHelp("file:///tmp/m.sel", at(t, nested, "outer(pair(1.0, 2.0), 3.0)", 0, 24))
+	if h == nil || h.ActiveParameter == nil || *h.ActiveParameter != 1 {
+		t.Fatalf("nested call active parameter = %+v, want outer argument 2", h)
+	}
+	if got := Capabilities()["signatureHelpProvider"].(map[string]any)["triggerCharacters"]; !slices.Equal(got.([]string), []string{"(", ","}) {
+		t.Fatalf("signature help triggers = %v", got)
+	}
+	if h := s.SignatureHelp("file:///tmp/m.sel", at(t, nested, "return rgb", 0, 10)); h != nil {
+		t.Fatalf("signature help outside a call = %+v", h)
+	}
+}
+
 func TestSessionKeepsLastProgramThroughSyntaxErrors(t *testing.T) {
 	s, _ := open(t, sample)
 	broken := strings.Replace(sample, "return super.surface(geo) * glow", "return super.surface(geo) * glow +", 1)
@@ -278,9 +324,11 @@ func TestServeSpeaksJSONRPC(t *testing.T) {
 	send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
 	send(map[string]any{"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": map[string]any{
 		"textDocument": map[string]any{"uri": uri, "languageId": "selena", "version": 1, "text": sample}}})
-	send(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": map[string]any{
+	send(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": map[string]any{
 		"textDocument": map[string]any{"uri": uri}, "position": at(t, sample, "normalize(", 0, 1)}})
-	send(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "shutdown"})
+	send(map[string]any{"jsonrpc": "2.0", "id": 4, "method": "textDocument/signatureHelp", "params": map[string]any{
+		"textDocument": map[string]any{"uri": uri}, "position": at(t, sample, "normalize(", 0, 11)}})
+	send(map[string]any{"jsonrpc": "2.0", "id": 5, "method": "shutdown"})
 	send(map[string]any{"jsonrpc": "2.0", "method": "exit"})
 	var out bytes.Buffer
 	if err := Serve(&in, &out); err != nil {
@@ -299,11 +347,11 @@ func TestServeSpeaksJSONRPC(t *testing.T) {
 		}
 		messages = append(messages, m)
 	}
-	if len(messages) != 4 {
+	if len(messages) != 5 {
 		t.Fatalf("got %d messages: %v", len(messages), messages)
 	}
 	caps := messages[0]["result"].(map[string]any)["capabilities"].(map[string]any)
-	if caps["completionProvider"] == nil || caps["hoverProvider"] != true {
+	if caps["completionProvider"] == nil || caps["hoverProvider"] != true || caps["signatureHelpProvider"] == nil {
 		t.Fatalf("capabilities = %v", caps)
 	}
 	if messages[1]["method"] != "textDocument/publishDiagnostics" {
@@ -312,6 +360,10 @@ func TestServeSpeaksJSONRPC(t *testing.T) {
 	hover := messages[2]["result"].(map[string]any)["contents"].(map[string]any)["value"].(string)
 	if !strings.Contains(hover, "normalize(v: T) -> T") {
 		t.Fatalf("hover = %q", hover)
+	}
+	signature := messages[3]["result"].(map[string]any)["signatures"].([]any)
+	if len(signature) != 1 || !strings.Contains(signature[0].(map[string]any)["label"].(string), "normalize(v: T) -> T") {
+		t.Fatalf("signature help response = %v", messages[3]["result"])
 	}
 }
 

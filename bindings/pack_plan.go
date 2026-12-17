@@ -6,15 +6,15 @@ import (
 )
 
 type packPlanField struct {
-	field       Field
-	elemComps   int
-	count       int
-	stride      int
-	intLike     bool
-	isMat3      bool
-	hasDefault  bool
-	defFloats   []float32
-	defRaw      []float32
+	field      Field
+	elemComps  int
+	count      int
+	stride     int
+	intLike    bool
+	isMat3     bool
+	hasDefault bool
+	defFloats  []float32
+	defRaw     []float32
 }
 
 // PackPlan precomputes std140 field offsets, validation bounds, and default

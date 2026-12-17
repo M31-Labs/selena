@@ -483,6 +483,106 @@ func (a *analysis) definition(uri string, pos Position) []Location {
 	return nil
 }
 
+// signatureHelp answers textDocument/signatureHelp.
+func (a *analysis) signatureHelp(pos Position) *SignatureHelp {
+	offset := offsetAt(a.src, pos)
+	if offset < 0 || offset > len(a.src) || inComment(a.src, offset) {
+		return nil
+	}
+	// A comment-masked copy preserves offsets while preventing its punctuation
+	// from affecting the enclosing-call and active-argument scan.
+	src := stripComments(a.src)
+	var opens []int
+	for i := 0; i < offset; i++ {
+		switch src[i] {
+		case '(':
+			opens = append(opens, i)
+		case ')':
+			if len(opens) != 0 {
+				opens = opens[:len(opens)-1]
+			}
+		}
+	}
+	if len(opens) == 0 {
+		return nil
+	}
+	open := opens[len(opens)-1]
+	_, end := prevNonSpace(src, open)
+	if end < 0 {
+		return nil
+	}
+	word, start, _, ok := wordAt(src, end)
+	if !ok || precededByWord(src, start, "fn") {
+		return nil
+	}
+	m, _ := a.material(start)
+	sym, ok := a.calleeFor(word, m, start)
+	if !ok {
+		return nil
+	}
+	label, documentation, ok := signatureDetails(sym.Hover)
+	if !ok {
+		return nil
+	}
+
+	active := 0
+	paren, bracket, brace := 0, 0, 0
+	for i := open + 1; i < offset; i++ {
+		switch src[i] {
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
+		case '[':
+			bracket++
+		case ']':
+			if bracket > 0 {
+				bracket--
+			}
+		case '{':
+			brace++
+		case '}':
+			if brace > 0 {
+				brace--
+			}
+		case ',':
+			if paren == 0 && bracket == 0 && brace == 0 {
+				active++
+			}
+		}
+	}
+	info := SignatureInformation{Label: label}
+	if documentation != "" {
+		info.Documentation = ptr(markdown(documentation))
+	}
+	return &SignatureHelp{
+		Signatures:      []SignatureInformation{info},
+		ActiveSignature: ptr(0),
+		ActiveParameter: ptr(active),
+	}
+}
+
+// signatureDetails extracts the signature and prose from the standard hover
+// rendering used for user functions, builtins, surface builtins and library
+// helpers.
+func signatureDetails(hover string) (label, documentation string, ok bool) {
+	const fence = "```selena\n"
+	start := strings.Index(hover, fence)
+	if start < 0 {
+		return "", "", false
+	}
+	start += len(fence)
+	end := strings.Index(hover[start:], "\n```")
+	if end < 0 {
+		return "", "", false
+	}
+	label = hover[start : start+end]
+	documentation = strings.TrimSpace(hover[start+end+len("\n```"):])
+	return label, documentation, label != ""
+}
+
 // libraryFile writes a module's source to the user cache directory, so an
 // editor can open it, and returns the path. The file is rewritten only when
 // its bytes differ.
@@ -677,6 +777,7 @@ func (a *analysis) scopeCompletions(m hir.Material, inMaterial bool, offset int,
 }
 
 // inContextBlock reports whether offset sits inside a `context { ... }` block.
+// inContextBlock reports whether offset is inside a material context block.
 func (a *analysis) inContextBlock(offset int) bool {
 	text := stripComments(a.src[:offset])
 	i := lastWord(text, "context")

@@ -83,7 +83,7 @@ type inliner struct {
 }
 
 type funcUseCounts struct {
-	params  map[string]int
+	params map[string]int
 	locals []int
 }
 
