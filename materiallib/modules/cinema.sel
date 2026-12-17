@@ -81,6 +81,18 @@ fn mlLinearToSRGB(c: vec3) -> vec3 {
     return vec3f(mlLinearToSRGBChannel(c.x), mlLinearToSRGBChannel(c.y), mlLinearToSRGBChannel(c.z))
 }
 
+// mlSRGBToLinearChannel decodes one sRGB channel with the exact IEC
+// 61966-2-1 inverse transfer curve.
+fn mlSRGBToLinearChannel(c: float) -> float {
+    let x = clamp(c, 0.0, 1.0)
+    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4)
+}
+
+// mlSRGBToLinear decodes display sRGB in [0, 1] to linear RGB.
+fn mlSRGBToLinear(c: vec3) -> vec3 {
+    return vec3f(mlSRGBToLinearChannel(c.x), mlSRGBToLinearChannel(c.y), mlSRGBToLinearChannel(c.z))
+}
+
 // mlIGN returns Jorge Jimenez's Interleaved Gradient Noise in [0, 1) for a
 // pixel coordinate. Use it to rotate sample disks per pixel or to break up
 // 8-bit banding.

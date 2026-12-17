@@ -311,6 +311,49 @@ fn mlHash31Fast(p: vec3) -> float {
     return fract((q.x + q.y) * q.z)
 }
 
+// mlValueNoise3Fast is trilinear value noise using the sine-free lattice hash.
+fn mlValueNoise3Fast(p: vec3) -> float {
+    let cell = floor(p)
+    let f = fract(p)
+    let u = f * f * (3.0 - 2.0 * f)
+    let va = mlHash31Fast(cell)
+    let vb = mlHash31Fast(cell + vec3f(1.0, 0.0, 0.0))
+    let vc = mlHash31Fast(cell + vec3f(0.0, 1.0, 0.0))
+    let vd = mlHash31Fast(cell + vec3f(1.0, 1.0, 0.0))
+    let ve = mlHash31Fast(cell + vec3f(0.0, 0.0, 1.0))
+    let vf = mlHash31Fast(cell + vec3f(1.0, 0.0, 1.0))
+    let vg = mlHash31Fast(cell + vec3f(0.0, 1.0, 1.0))
+    let vh = mlHash31Fast(cell + vec3f(1.0, 1.0, 1.0))
+    return mix(mix(mix(va, vb, u.x), mix(vc, vd, u.x), u.y), mix(mix(ve, vf, u.x), mix(vg, vh, u.x), u.y), u.z)
+}
+
+// mlWorley2Fast returns F1 and F2-F1 using a sine-free hash for each feature.
+fn mlWorley2Fast(p: vec2) -> vec2 {
+    let cell = floor(p)
+    let f = fract(p)
+    let d00 = f - (vec2f(-1.0, -1.0) + fract(vec2f(mlHash21Fast(cell + vec2f(-1.0, -1.0)), mlHash21Fast(cell + vec2f(-1.0, -1.0) + vec2f(37.0, 101.0)))))
+    let d10 = f - (vec2f(-1.0, 0.0) + fract(vec2f(mlHash21Fast(cell + vec2f(-1.0, 0.0)), mlHash21Fast(cell + vec2f(-1.0, 0.0) + vec2f(37.0, 101.0)))))
+    let d20 = f - (vec2f(-1.0, 1.0) + fract(vec2f(mlHash21Fast(cell + vec2f(-1.0, 1.0)), mlHash21Fast(cell + vec2f(-1.0, 1.0) + vec2f(37.0, 101.0)))))
+    let d01 = f - (vec2f(0.0, -1.0) + fract(vec2f(mlHash21Fast(cell + vec2f(0.0, -1.0)), mlHash21Fast(cell + vec2f(0.0, -1.0) + vec2f(37.0, 101.0)))))
+    let d11 = f - (vec2f(0.0, 0.0) + fract(vec2f(mlHash21Fast(cell), mlHash21Fast(cell + vec2f(37.0, 101.0)))))
+    let d21 = f - (vec2f(0.0, 1.0) + fract(vec2f(mlHash21Fast(cell + vec2f(0.0, 1.0)), mlHash21Fast(cell + vec2f(0.0, 1.0) + vec2f(37.0, 101.0)))))
+    let d02 = f - (vec2f(1.0, -1.0) + fract(vec2f(mlHash21Fast(cell + vec2f(1.0, -1.0)), mlHash21Fast(cell + vec2f(1.0, -1.0) + vec2f(37.0, 101.0)))))
+    let d12 = f - (vec2f(1.0, 0.0) + fract(vec2f(mlHash21Fast(cell + vec2f(1.0, 0.0)), mlHash21Fast(cell + vec2f(1.0, 0.0) + vec2f(37.0, 101.0)))))
+    let d22 = f - (vec2f(1.0, 1.0) + fract(vec2f(mlHash21Fast(cell + vec2f(1.0, 1.0)), mlHash21Fast(cell + vec2f(1.0, 1.0) + vec2f(37.0, 101.0)))))
+    let s0 = mlWorleyPush(vec2f(1000000.0, 1000000.0), dot(d00, d00))
+    let s1 = mlWorleyPush(s0, dot(d10, d10))
+    let s2 = mlWorleyPush(s1, dot(d20, d20))
+    let s3 = mlWorleyPush(s2, dot(d01, d01))
+    let s4 = mlWorleyPush(s3, dot(d11, d11))
+    let s5 = mlWorleyPush(s4, dot(d21, d21))
+    let s6 = mlWorleyPush(s5, dot(d02, d02))
+    let s7 = mlWorleyPush(s6, dot(d12, d12))
+    let best = mlWorleyPush(s7, dot(d22, d22))
+    let f1 = sqrt(max(best.x, 0.0))
+    let f2 = sqrt(max(best.y, 0.0))
+    return vec2f(f1, f2 - f1)
+}
+
 // mlRidgedFBm2 is a 4-octave ridged multifractal noise in [0, 1] from
 // mlGradientNoise2: each octave is 1 - abs(noise), squared and weighted.
 fn mlRidgedFBm2(p: vec2) -> float {

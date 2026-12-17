@@ -2,6 +2,7 @@ package ir
 
 import (
 	"strconv"
+	"strings"
 )
 
 // Type is a shader value type. The set is intentionally small for the first
@@ -705,119 +706,140 @@ type PostDialect interface {
 
 // Print renders e using d for the backend-specific spellings.
 func Print(e Expr, d Dialect) string {
+	var b strings.Builder
+	PrintTo(&b, e, d)
+	return b.String()
+}
+
+// PrintTo writes e using d for backend-specific spellings.
+func PrintTo(b *strings.Builder, e Expr, d Dialect) {
 	switch x := e.(type) {
 	case Ref:
-		return d.Ref(x.Name)
+		b.WriteString(d.Ref(x.Name))
 	case Lit:
-		return formatFloat(x.Value)
+		b.WriteString(formatFloat(x.Value))
 	case IntLit:
-		return d.IntLit(x.Value)
+		b.WriteString(d.IntLit(x.Value))
 	case UintLit:
-		return d.UintLit(x.Value)
+		b.WriteString(d.UintLit(x.Value))
 	case Construct:
-		return d.TypeName(x.Type) + "(" + joinArgs(printArgs(x.Args, d)) + ")"
+		b.WriteString(d.TypeName(x.Type))
+		b.WriteByte('(')
+		writeArgs(b, x.Args, d)
+		b.WriteByte(')')
 	case Call:
+		parts := printArgs(x.Args, d)
 		if len(x.ArgTypes) > 0 {
-			return d.CallTyped(x.Func, printArgs(x.Args, d), x.ArgTypes)
+			b.WriteString(d.CallTyped(x.Func, parts, x.ArgTypes))
+		} else {
+			b.WriteString(d.Call(x.Func, parts))
 		}
-		return d.Call(x.Func, printArgs(x.Args, d))
 	case Binary:
-		return "(" + Print(x.L, d) + " " + x.Op + " " + Print(x.R, d) + ")"
+		b.WriteByte('(')
+		PrintTo(b, x.L, d)
+		b.WriteByte(' ')
+		b.WriteString(x.Op)
+		b.WriteByte(' ')
+		PrintTo(b, x.R, d)
+		b.WriteByte(')')
 	case Unary:
-		return "(" + x.Op + Print(x.E, d) + ")"
+		b.WriteByte('(')
+		b.WriteString(x.Op)
+		PrintTo(b, x.E, d)
+		b.WriteByte(')')
 	case Swizzle:
-		// Every Expr's Print output is already atomic — a bare reference, a
-		// call, an index, or (for Binary/Unary/Conditional) an expression the
-		// case itself parenthesizes — except CellUV: Dialect.CellUV's WGSL and
-		// Metal implementations render an unparenthesized division expression
-		// (see emit/wgsl and emit/metal's CellUVFn), so appending ".field"
-		// straight to it binds the swizzle to the denominator instead of the
-		// whole UV. Parenthesize defensively for CellUV specifically, so an
-		// inline cell.uv.x renders correctly without changing the output of
-		// every other (already-atomic) swizzle base — see
-		// testdata/conformance/water-sim-inline-cell-uv.sel, the corpus
-		// material that exercises this directly.
 		if _, ok := x.E.(CellUV); ok {
-			return "(" + Print(x.E, d) + ")." + x.Field
+			b.WriteByte('(')
+			PrintTo(b, x.E, d)
+			b.WriteString(").")
+		} else {
+			PrintTo(b, x.E, d)
+			b.WriteByte('.')
 		}
-		return Print(x.E, d) + "." + x.Field
+		b.WriteString(x.Field)
 	case Sample:
-		return d.Sample(x.Texture, Print(x.UV, d))
+		b.WriteString(d.Sample(x.Texture, Print(x.UV, d)))
 	case SampleLevel:
-		return d.SampleLevel(x.Texture, Print(x.UV, d), Print(x.LOD, d))
+		b.WriteString(d.SampleLevel(x.Texture, Print(x.UV, d), Print(x.LOD, d)))
 	case Load:
-		return printLoad(x, d)
+		b.WriteString(printLoad(x, d))
 	case TextureSize:
-		return printTextureSize(x, d)
+		b.WriteString(printTextureSize(x, d))
 	case SampleDepth:
 		if x.Layer != nil {
 			if dd, ok := d.(DepthArrayDialect); ok {
-				return dd.SampleDepthLayer(x.Texture, Print(x.UV, d), Print(x.Layer, d))
+				b.WriteString(dd.SampleDepthLayer(x.Texture, Print(x.UV, d), Print(x.Layer, d)))
+				return
 			}
 			emitPanic(CodeEmitUnwiredNode, "dialect does not support layered depth texture reads")
-			return ""
+			return
 		}
 		if dd, ok := d.(DepthDialect); ok {
-			return dd.SampleDepth(x.Texture, Print(x.UV, d))
+			b.WriteString(dd.SampleDepth(x.Texture, Print(x.UV, d)))
+			return
 		}
 		emitPanic(CodeEmitUnwiredNode, "dialect does not support depth texture reads")
-		return ""
 	case SampleGrad:
 		if gd, ok := d.(GradDialect); ok {
-			return gd.SampleGrad(x.Texture, Print(x.UV, d), Print(x.DX, d), Print(x.DY, d))
+			b.WriteString(gd.SampleGrad(x.Texture, Print(x.UV, d), Print(x.DX, d), Print(x.DY, d)))
+		} else {
+			b.WriteString(d.Sample(x.Texture, Print(x.UV, d)))
 		}
-		return d.Sample(x.Texture, Print(x.UV, d))
 	case SampleCubeLevel:
 		if cd, ok := d.(CubeLevelDialect); ok {
-			return cd.SampleCubeLevel(x.Texture, Print(x.Dir, d), Print(x.LOD, d))
+			b.WriteString(cd.SampleCubeLevel(x.Texture, Print(x.Dir, d), Print(x.LOD, d)))
+		} else {
+			emitPanic(CodeEmitUnwiredNode, "dialect does not support explicit cubemap LOD")
 		}
-		emitPanic(CodeEmitUnwiredNode, "dialect does not support explicit cubemap LOD")
-		return ""
 	case SampleCube:
-		return d.SampleCube(x.Texture, Print(x.Dir, d))
+		b.WriteString(d.SampleCube(x.Texture, Print(x.Dir, d)))
 	case SceneSample:
-		return d.SceneSample(x.Name, Print(x.UV, d))
+		b.WriteString(d.SceneSample(x.Name, Print(x.UV, d)))
 	case SceneSampleLevel:
-		// PostDialect is an optional extension of Dialect so adding the
-		// backdrop-LOD form does not break existing Dialect implementations.
 		if pd, ok := d.(PostDialect); ok {
-			return pd.SceneSampleLevel(x.Name, Print(x.UV, d), Print(x.LOD, d))
+			b.WriteString(pd.SceneSampleLevel(x.Name, Print(x.UV, d), Print(x.LOD, d)))
+		} else {
+			b.WriteString(d.SceneSample(x.Name, Print(x.UV, d)))
 		}
-		return d.SceneSample(x.Name, Print(x.UV, d))
 	case SceneSize:
 		if pd, ok := d.(PostDialect); ok {
-			return pd.SceneSize()
+			b.WriteString(pd.SceneSize())
+		} else {
+			b.WriteString("vec2(0.0, 0.0)")
 		}
-		return "vec2(0.0, 0.0)"
 	case Conditional:
-		return d.Ternary(Print(x.Cond, d), Print(x.Then, d), Print(x.Alt, d))
+		b.WriteString(d.Ternary(Print(x.Cond, d), Print(x.Then, d), Print(x.Alt, d)))
 	case StateSample:
-		return d.StateSample(x.DX, x.DY)
+		b.WriteString(d.StateSample(x.DX, x.DY))
 	case StateSampleUV:
-		return d.StateSampleUV(Print(x.UV, d))
+		b.WriteString(d.StateSampleUV(Print(x.UV, d)))
 	case CellUV:
-		return d.CellUV()
+		b.WriteString(d.CellUV())
 	case Index:
 		arr, idx := Print(x.Arr, d), Print(x.Idx, d)
 		if r, ok := x.Arr.(Ref); ok {
 			if rd, ok := d.(IndexReader); ok {
 				if s, ok := rd.IndexRead(r.Name, arr, idx); ok {
-					return s
+					b.WriteString(s)
+					return
 				}
 			}
 		}
-		return arr + "[" + idx + "]"
+		b.WriteString(arr)
+		b.WriteByte('[')
+		b.WriteString(idx)
+		b.WriteByte(']')
 	default:
-		// Every Expr variant in this package has a case above. Reaching here
-		// means a new variant's Print case was never added — the emission
-		// counterpart of the compile-time-exhaustive Expr.children guard in
-		// ir/uses.go, which only covers usage-scanning, not rendering. A
-		// silently-emitted "/* unknown expr */" comment would be exactly the
-		// class of defect this project exists to remove: a compile that
-		// reports success and emits a shader that does not match the
-		// authored source. See EmitError and CodeEmitUnknownExpr.
 		emitPanic(CodeEmitUnknownExpr, "ir.Print: no rendering for expression of type %T", e)
-		return ""
+	}
+}
+
+func writeArgs(b *strings.Builder, args []Expr, d Dialect) {
+	for i, a := range args {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		PrintTo(b, a, d)
 	}
 }
 
@@ -830,14 +852,14 @@ func printArgs(args []Expr, d Dialect) []string {
 }
 
 func joinArgs(parts []string) string {
-	out := ""
+	var b strings.Builder
 	for i, p := range parts {
 		if i > 0 {
-			out += ", "
+			b.WriteString(", ")
 		}
-		out += p
+		b.WriteString(p)
 	}
-	return out
+	return b.String()
 }
 
 // formatFloat renders a float literal with a decimal point, as both WGSL and

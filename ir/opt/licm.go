@@ -4,10 +4,10 @@ import "m31labs.dev/selena/ir"
 
 // hoistLoopInvariants removes loop-invariant let declarations from the top
 // level of cf.Body and returns them in source order so the caller can place
-// them immediately before the loop. Only pure expressions whose inputs do not
-// depend on loop-written or not-yet-hoisted loop-body variables are hoisted;
-// texture reads and implicit-derivative operations are never moved out of a
-// loop. Hoisted statements are removed from cf.Body.
+// them immediately before the loop. Pure expressions and explicit-LOD/read-only
+// resource reads whose inputs do not depend on loop-written or not-yet-hoisted
+// loop-body variables are hoisted; implicit-derivative operations stay in-loop.
+// Hoisted statements are removed from cf.Body.
 func hoistLoopInvariants(cf *ir.ForCF) []ir.Stmt {
 	if cf == nil || len(cf.Body) == 0 {
 		return nil
@@ -39,7 +39,7 @@ func hoistLoopInvariants(cf *ir.ForCF) []ir.Stmt {
 			s.Value != nil &&
 			!written[s.Target] &&
 			!hoistedNames[s.Target] &&
-			exprEffect(s.Value) == effectPure &&
+			exprEffect(s.Value) <= effectReadOnlyResource &&
 			!exprReadsAny(s.Value, blocked)
 		if !canHoist {
 			kept = append(kept, s)

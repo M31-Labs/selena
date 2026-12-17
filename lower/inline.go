@@ -24,6 +24,9 @@ func inlineFuncsAdaptive(m hir.Material, funcs []hir.FuncDecl, adaptive bool) (h
 		fm[f.Name] = f
 	}
 	in := &inliner{funcs: fm, names: materialNames(m), adaptive: adaptive}
+	if adaptive {
+		in.funcUseCache = make(map[string]funcUseCounts, len(funcs))
+	}
 
 	out := m
 	body, err := in.stmts(m.Surface.Body, nil)
@@ -69,13 +72,19 @@ func inlineFuncsAdaptive(m hir.Material, funcs []hir.FuncDecl, adaptive bool) (h
 }
 
 type inliner struct {
-	funcs    map[string]hir.FuncDecl
-	parent   *hir.Func // parent material's surface, for super.surface(...)
-	depth    int
-	pending  []hir.Stmt
-	names    map[string]bool
-	serial   int
-	adaptive bool
+	funcs        map[string]hir.FuncDecl
+	parent       *hir.Func // parent material's surface, for super.surface(...)
+	depth        int
+	pending      []hir.Stmt
+	names        map[string]bool
+	serial       int
+	adaptive     bool
+	funcUseCache map[string]funcUseCounts
+}
+
+type funcUseCounts struct {
+	params  map[string]int
+	locals []int
 }
 
 // stmts applies substitutions + inlining to all statements in a slice.
@@ -315,7 +324,12 @@ func (in *inliner) expr(e hir.Expr, env map[string]hir.Expr) (hir.Expr, error) {
 		var paramUses map[string]int
 		var localUses []int
 		if in.adaptive && !fn.BindLocals {
-			paramUses, localUses = countFuncUses(fn)
+			counts, ok := in.funcUseCache[fn.Name]
+			if !ok {
+				counts.params, counts.locals = countFuncUses(fn)
+				in.funcUseCache[fn.Name] = counts
+			}
+			paramUses, localUses = counts.params, counts.locals
 		}
 		for i, p := range fn.Params {
 			// Texture handles are bindings, not numeric values. Keep their

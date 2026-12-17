@@ -42,6 +42,24 @@ fn physicalSky(dir: vec3, betaR: vec4, betaM: vec4, sun: vec4, g: float) -> vec3
     return pow(max(c, zero), vec3f(e, e, e))
 }
 
+// mlBeerPowder combines Beer-Lambert attenuation with a clamped powder
+// sugar-scattering response and a forward-scattering boost for clouds.
+fn mlBeerPowder(density: float, cosTheta: float, sigma: float) -> float {
+    let tau = max(density, 0.0) * max(sigma, 0.0) / max(abs(cosTheta), 0.05)
+    let beer = exp(-tau)
+    let powder = max(1.0 - 2.0 * exp(-2.0 * tau), 0.0)
+    let forward = 1.0 + 0.5 * pow(max(cosTheta, 0.0), 8.0)
+    return beer * powder * forward
+}
+
+// mlAerialPerspective blends distant color toward fog and adds phase-weighted
+// sunlight in-scattering; fogFactor is the amount of fog along the view ray.
+fn mlAerialPerspective(color: vec3, sunInscatter: vec3, fogFactor: float, phase: float) -> vec3 {
+    let fog = clamp(fogFactor, 0.0, 1.0)
+    let scatter = max(phase, 0.0) * fog
+    return color * (1.0 - fog) + sunInscatter * scatter
+}
+
 // mlHeightFog returns the exponential height-fog optical factor in [0, 1]
 // for the segment from camPos to worldPos: density is clamped to >= 0 and
 // falloff (the height decay rate) to >= 0.0001, with the integral guarded

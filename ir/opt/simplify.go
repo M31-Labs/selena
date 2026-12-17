@@ -69,19 +69,44 @@ func simplifyExpr(e ir.Expr, defs map[string]ir.Expr, varTypes map[string]ir.Typ
 		return nil
 	}
 	switch x := e.(type) {
-	case ir.Construct:
-		args := make([]ir.Expr, len(x.Args))
-		for i, a := range x.Args {
-			args[i] = simplifyExpr(a, defs, varTypes)
+	case ir.Ref:
+		if defs != nil {
+			if d, ok := defs[x.Name]; ok && isConstantExpr(d) {
+				return d
+			}
 		}
-		x.Args = args
+		return x
+	case ir.Construct:
+		var args []ir.Expr
+		for i, a := range x.Args {
+			na := simplifyExpr(a, defs, varTypes)
+			if args == nil && !sameExpr(a, na) {
+				args = make([]ir.Expr, len(x.Args))
+				copy(args, x.Args[:i])
+			}
+			if args != nil {
+				args[i] = na
+			}
+		}
+		if args != nil {
+			x.Args = args
+		}
 		return simpConstruct(x, varTypes)
 	case ir.Call:
-		args := make([]ir.Expr, len(x.Args))
+		var args []ir.Expr
 		for i, a := range x.Args {
-			args[i] = simplifyExpr(a, defs, varTypes)
+			na := simplifyExpr(a, defs, varTypes)
+			if args == nil && !sameExpr(a, na) {
+				args = make([]ir.Expr, len(x.Args))
+				copy(args, x.Args[:i])
+			}
+			if args != nil {
+				args[i] = na
+			}
 		}
-		x.Args = args
+		if args != nil {
+			x.Args = args
+		}
 		return simpCall(x)
 	case ir.Binary:
 		l := simplifyExpr(x.L, defs, varTypes)
@@ -97,6 +122,9 @@ func simplifyExpr(e ir.Expr, defs map[string]ir.Expr, varTypes map[string]ir.Typ
 		x.Cond = simplifyExpr(x.Cond, defs, varTypes)
 		x.Then = simplifyExpr(x.Then, defs, varTypes)
 		x.Alt = simplifyExpr(x.Alt, defs, varTypes)
+		if sameExpr(x.Then, x.Alt) && exprEffect(x.Cond) == effectPure && exprEffect(x.Then) == effectPure {
+			return x.Then
+		}
 		return x
 	case ir.Index:
 		x.Arr = simplifyExpr(x.Arr, defs, varTypes)
@@ -148,6 +176,19 @@ func simplifyExpr(e ir.Expr, defs map[string]ir.Expr, varTypes map[string]ir.Typ
 	}
 }
 
+func isConstantExpr(e ir.Expr) bool {
+	switch x := e.(type) {
+	case ir.Lit:
+		return simpIsFinite(x.Value)
+	case ir.IntLit, ir.UintLit:
+		return true
+	case ir.Construct:
+		for _, a := range x.Args { if !isConstantExpr(a) { return false } }
+		return true
+	}
+	return false
+}
+
 // simpUnary folds double negation and negation of a finite float literal.
 func simpUnary(x ir.Unary) ir.Expr {
 	switch x.Op {
@@ -170,75 +211,59 @@ func simpUnary(x ir.Unary) ir.Expr {
 // NaN and signed zero. Multiplication by 0 and x-x are deliberately never
 // rewritten: they turn NaN into 0 and lose signed zero.
 func simpBinary(op string, l, r ir.Expr) ir.Expr {
-	switch op {
-	case "+", "-", "*", "/":
-	default:
+	if op == "&&" || op == "||" {
+		lv, lok := constantBool(l)
+		rv, rok := constantBool(r)
+		if lok && rok {
+			v := lv && rv
+			if op == "||" { v = lv || rv }
+			if v { return ir.Binary{Op: "==", L: ir.Lit{Value: 1}, R: ir.Lit{Value: 1}} }
+			return ir.Binary{Op: "!=", L: ir.Lit{Value: 1}, R: ir.Lit{Value: 1}}
+		}
 		return ir.Binary{Op: op, L: l, R: r}
 	}
-
-	if lv, lok := simpFiniteLit(l); lok {
-		if rv, rok := simpFiniteLit(r); rok {
-			if op != "/" || rv != 0 {
-				var v float64
-				switch op {
-				case "+":
-					v = lv + rv
-				case "-":
-					v = lv - rv
-				case "*":
-					v = lv * rv
-				case "/":
-					v = lv / rv
-				}
-				if simpIsFinite(v) {
-					return ir.Lit{Value: v}
-				}
+	if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+		if lv, lok := simpFiniteLit(l); lok {
+			if rv, rok := simpFiniteLit(r); rok {
+				v := false
+				switch op { case "==": v=lv==rv; case "!=": v=lv!=rv; case "<": v=lv<rv; case "<=": v=lv<=rv; case ">": v=lv>rv; case ">=": v=lv>=rv }
+				// The IR has no boolean literal node; 1==1 and 1!=1 encode truth values.
+				if v { return ir.Binary{Op:"==",L:ir.Lit{Value:1},R:ir.Lit{Value:1}} }
+				return ir.Binary{Op:"!=",L:ir.Lit{Value:1},R:ir.Lit{Value:1}}
 			}
 		}
+		return ir.Binary{Op:op,L:l,R:r}
 	}
-
+	switch op { case "+", "-", "*", "/": default: return ir.Binary{Op:op,L:l,R:r} }
+	if op == "*" {
+		if v,ok:=simpFiniteLit(r);ok&&v == -1{return ir.Unary{Op:"-",E:l}}
+		if v,ok:=simpFiniteLit(l);ok&&v == -1{return ir.Unary{Op:"-",E:r}}
+	}
+	if op == "+" {
+		if n,ok:=r.(ir.Unary);ok&&n.Op=="-"{return ir.Binary{Op:"-",L:l,R:n.E}}
+		if n,ok:=l.(ir.Unary);ok&&n.Op=="-"{return ir.Binary{Op:"-",L:r,R:n.E}}
+	}
+	if op == "/" { if c,ok:=simpFiniteLit(r);ok&&c!=0 { inv:=1/c; if simpIsFinite(inv)&&math.Abs(inv)>0&&inv!=c{return ir.Binary{Op:"*",L:l,R:ir.Lit{Value:inv}}} } }
+	if op == "*"||op=="+" { if inner,ok:=l.(ir.Binary);ok&&inner.Op==op { if a,ok:=simpFiniteLit(inner.R);ok { if b,ok:=simpFiniteLit(r);ok { v:=a+b;if op=="*"{v=a*b};if simpIsFinite(v){return ir.Binary{Op:op,L:inner.L,R:ir.Lit{Value:v}}} } } } }
+	if lv,lok:=simpFiniteLit(l);lok { if rv,rok:=simpFiniteLit(r);rok { if op!="/"||rv!=0 { var v float64;switch op{case "+":v=lv+rv;case "-":v=lv-rv;case "*":v=lv*rv;case "/":v=lv/rv};if simpIsFinite(v){return ir.Lit{Value:v}} } } }
 	switch op {
-	case "+":
-		if simpIsLitZero(r) {
-			return l
-		}
-		if simpIsLitZero(l) {
-			return r
-		}
-	case "-":
-		if simpIsLitZero(r) {
-			return l
-		}
-		if simpIsLitZero(l) {
-			if inner, ok := r.(ir.Unary); ok && inner.Op == "-" {
-				return inner.E
-			}
-			return ir.Unary{Op: "-", E: r}
-		}
-	case "*":
-		if simpIsLitOne(r) {
-			return l
-		}
-		if simpIsLitOne(l) {
-			return r
-		}
-	case "/":
-		if simpIsLitOne(r) {
-			return l
-		}
-		// 1.0 / sqrt(x) is the reciprocal square root builtin.
-		if base, ok := simpFiniteLit(l); ok && base == 1 {
-			if call, ok := r.(ir.Call); ok && call.Func == "sqrt" && len(call.Args) == 1 {
-				return ir.Call{Func: "inverseSqrt", Args: []ir.Expr{call.Args[0]}}
-			}
-		}
+	case "+": if simpIsLitZero(r){return l};if simpIsLitZero(l){return r}
+	case "-": if simpIsLitZero(r){return l};if simpIsLitZero(l){if n,ok:=r.(ir.Unary);ok&&n.Op=="-"{return n.E};return ir.Unary{Op:"-",E:r}}
+	case "*": if simpIsLitOne(r){return l};if simpIsLitOne(l){return r}
+	case "/": if simpIsLitOne(r){return l};if v,ok:=simpFiniteLit(l);ok&&v==1{if c,ok:=r.(ir.Call);ok&&c.Func=="sqrt"&&len(c.Args)==1{return ir.Call{Func:"inverseSqrt",Args:[]ir.Expr{c.Args[0]}}}}
 	}
-	return ir.Binary{Op: op, L: l, R: r}
+	return ir.Binary{Op:op,L:l,R:r}
 }
 
 // simpCall folds scalar pure math builtins on finite literal arguments and
 // applies the mix/clamp/pow algebraic rules.
 func simpCall(x ir.Call) ir.Expr {
+	if x.Func == "sqrt" && len(x.Args) == 1 {
+		if dot, ok := x.Args[0].(ir.Call); ok && dot.Func == "dot" && len(dot.Args) == 2 &&
+			sameExpr(dot.Args[0], dot.Args[1]) && exprEffect(dot.Args[0]) == effectPure {
+			return ir.Call{Func: "length", Args: []ir.Expr{dot.Args[0]}}
+		}
+	}
 	if lit, ok := simpFoldScalarCall(x); ok {
 		return lit
 	}
@@ -266,6 +291,15 @@ func simpCall(x ir.Call) ir.Expr {
 		if len(x.Args) == 2 {
 			base, exp := x.Args[0], x.Args[1]
 			if ev, ok := simpFiniteLit(exp); ok {
+				if ev == -0.5 {
+					return ir.Call{Func: "inverseSqrt", Args: []ir.Expr{base}}
+				}
+				if ev == -1 {
+					return ir.Binary{Op: "/", L: ir.Lit{Value: 1}, R: base}
+				}
+				if ev >= 2 && ev <= 8 && math.Trunc(ev) == ev {
+					return ir.Call{Func: "pow", Args: []ir.Expr{base, exp}}
+				}
 				switch ev {
 				case 1:
 					return base
@@ -717,7 +751,7 @@ func simpSwizzle(x ir.Swizzle, defs map[string]ir.Expr, varTypes map[string]ir.T
 }
 
 // expandSmallPows strength-reduces let y = pow(x, n) for small integer
-// exponents n in {2,3,4,5} into a chain of binary multiplies, hoisting a
+// exponents n in {2,...,8} into a multiplication chain, hoisting a
 // non-trivial base into a temporary so it is evaluated once. Statements that
 // are not immutable let declarations of a pow call are returned unchanged.
 func expandSmallPows(s ir.Stmt, fresh func(string) string) []ir.Stmt {
@@ -732,9 +766,7 @@ func expandSmallPows(s ir.Stmt, fresh func(string) string) []ir.Stmt {
 	if !ok {
 		return []ir.Stmt{s}
 	}
-	switch exp {
-	case 2, 3, 4, 5:
-	default:
+	if exp < 2 || exp > 8 || math.Trunc(exp) != exp {
 		return []ir.Stmt{s}
 	}
 	x := call.Args[0]
@@ -754,29 +786,20 @@ func expandSmallPows(s ir.Stmt, fresh func(string) string) []ir.Stmt {
 		base = ir.Ref{Name: bName}
 	}
 	var sqName, x4Name string
-	if exp != 2 {
-		sqName = fresh(s.Target + "_sq")
-		out = append(out, ir.Stmt{
-			Target: sqName,
-			Type:   xType,
-			Value:  ir.Binary{Op: "*", L: base, R: base},
-		})
-	}
-	switch exp {
-	case 2:
-		s.Value = ir.Binary{Op: "*", L: base, R: base}
-	case 3:
-		s.Value = ir.Binary{Op: "*", L: ir.Ref{Name: sqName}, R: base}
-	case 4:
-		s.Value = ir.Binary{Op: "*", L: ir.Ref{Name: sqName}, R: ir.Ref{Name: sqName}}
-	case 5:
+	sqName = fresh(s.Target + "_sq")
+	out = append(out, ir.Stmt{Target: sqName, Type: xType, Value: ir.Binary{Op: "*", L: base, R: base}})
+	if exp >= 4 {
 		x4Name = fresh(s.Target + "_x4")
-		out = append(out, ir.Stmt{
-			Target: x4Name,
-			Type:   xType,
-			Value:  ir.Binary{Op: "*", L: ir.Ref{Name: sqName}, R: ir.Ref{Name: sqName}},
-		})
-		s.Value = ir.Binary{Op: "*", L: ir.Ref{Name: x4Name}, R: base}
+		out = append(out, ir.Stmt{Target: x4Name, Type: xType, Value: ir.Binary{Op: "*", L: ir.Ref{Name: sqName}, R: ir.Ref{Name: sqName}}})
+	}
+	switch int(exp) {
+	case 2: s.Value = ir.Binary{Op:"*",L:base,R:base}
+	case 3: s.Value = ir.Binary{Op:"*",L:ir.Ref{Name:sqName},R:base}
+	case 4: s.Value = ir.Ref{Name: x4Name}
+	case 5: s.Value = ir.Binary{Op:"*",L:ir.Ref{Name:x4Name},R:base}
+	case 6: s.Value = ir.Binary{Op:"*",L:ir.Ref{Name:x4Name},R:ir.Ref{Name:sqName}}
+	case 7: s.Value = ir.Binary{Op:"*",L:ir.Binary{Op:"*",L:ir.Ref{Name:x4Name},R:ir.Ref{Name:sqName}},R:base}
+	case 8: s.Value = ir.Binary{Op:"*",L:ir.Ref{Name:x4Name},R:ir.Ref{Name:x4Name}}
 	}
 	out = append(out, s)
 	return out
