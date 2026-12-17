@@ -292,6 +292,88 @@ func (CellUV) children() []Expr          { return nil }
 
 func (x Index) children() []Expr { return []Expr{x.Arr, x.Idx} }
 
+// ModuleUsage summarizes module features discovered in one traversal.
+type ModuleUsage struct {
+	UsesDerivatives             bool
+	UsesFragmentSampleLevel     bool
+	UsesSceneSampleLevel        bool
+	UsesCubeSampleLevel         bool
+	UsesFragmentSampleGrad      bool
+	RequiresSceneColorMips      bool
+	UsesSceneSize              bool
+	VertexSampledTextures      []string
+	TexSizeTextures            []string
+}
+
+// AnalyzeModuleUsage visits each module stage once and collects host-facing
+// feature requirements and texture accesses.
+func AnalyzeModuleUsage(m Module) ModuleUsage {
+	var usage ModuleUsage
+	vertexUsed := make(map[string]bool)
+	texSizeUsed := make(map[string]bool)
+	visitStage := func(stage Stage, vertex, fragment bool) {
+		var visitExpr func(Expr)
+		visitExpr = func(e Expr) {
+			if e == nil {
+				return
+			}
+			if vertex {
+				switch x := e.(type) {
+				case SampleLevel:
+					vertexUsed[x.Texture] = true
+				case SampleDepth:
+					vertexUsed[x.Texture] = true
+				case Load:
+					vertexUsed[x.Texture] = true
+				case TextureSize:
+					vertexUsed[x.Texture] = true
+				}
+			}
+			if _, ok := e.(Load); ok { texSizeUsed[e.(Load).Texture] = true }
+			if x, ok := e.(TextureSize); ok { texSizeUsed[x.Texture] = true }
+			if fragment {
+				switch x := e.(type) {
+				case Call:
+					if DerivativeBuiltins[x.Func] { usage.UsesDerivatives = true }
+				case SampleLevel:
+					usage.UsesFragmentSampleLevel = true
+				case SceneSampleLevel:
+					usage.UsesSceneSampleLevel = true
+					if !isLiteralZero(x.LOD) { usage.RequiresSceneColorMips = true }
+				case SampleCubeLevel:
+					usage.UsesCubeSampleLevel = true
+				case SampleGrad:
+					usage.UsesFragmentSampleGrad = true
+				case SceneSize:
+					usage.UsesSceneSize = true
+				}
+			}
+			for _, child := range e.children() { visitExpr(child) }
+		}
+		var visitStmts func([]Stmt)
+		visitStmts = func(stmts []Stmt) {
+			for _, s := range stmts {
+				if s.CF == nil {
+					visitExpr(s.Value)
+					continue
+				}
+				for _, e := range s.CF.exprs() { visitExpr(e) }
+				for _, nested := range s.CF.nestedStmts() { visitStmts(nested) }
+			}
+		}
+		visitStmts(stage.Body)
+		visitExpr(stage.Output)
+	}
+	visitStage(m.Vertex, true, false)
+	visitStage(m.Fragment, false, true)
+	if m.Specular != nil { visitStage(*m.Specular, false, true) }
+	for _, t := range m.Textures {
+		if vertexUsed[t.Name] { usage.VertexSampledTextures = append(usage.VertexSampledTextures, t.Name) }
+		if texSizeUsed[t.Name] { usage.TexSizeTextures = append(usage.TexSizeTextures, t.Name) }
+	}
+	return usage
+}
+
 // UsesCubeSampleLevel reports fragment-stage cube LOD taps needing the WebGL1 extension.
 func UsesCubeSampleLevel(m Module) bool {
 	pred := func(e Expr) bool { _, ok := e.(SampleCubeLevel); return ok }

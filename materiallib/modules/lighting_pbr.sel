@@ -24,6 +24,17 @@ fn mlLightPBR(i: int, worldPos: vec3, n: vec3, v: vec3, baseColor: vec3, roughne
     return ambient ? indirect : direct
 }
 
+fn mlIBLSplitSum(baseColor: vec3, roughness: float, metallic: float, nv: float, ao: float, irradiance: vec3, prefilteredEnv: vec3) -> vec3 {
+    let m = clamp(metallic, 0.0, 1.0)
+    let f0 = mix(vec3f(0.04, 0.04, 0.04), baseColor, m)
+    let dfg = mlEnvBRDFApprox(roughness, nv)
+    let specular = prefilteredEnv * (f0 * dfg.x + vec3f(dfg.y, dfg.y, dfg.y))
+        * mlMultiScatterGGXCompensation(f0, roughness, nv)
+        * mlSpecularOcclusion(nv, ao, roughness)
+    let diffuse = irradiance * baseColor * ((1.0 - m) * clamp(ao, 0.0, 1.0))
+    return diffuse + specular
+}
+
 fn mlLightPBRClearCoat(i: int, worldPos: vec3, n: vec3, v: vec3, baseColor: vec3, roughness: float, metallic: float, singleScatterEnergy: float, coatRoughness: float, coatWeight: float) -> vec3 {
     let kind = mlLightKind(i)
     let radiance = mlLightRadiance(i, n, worldPos)

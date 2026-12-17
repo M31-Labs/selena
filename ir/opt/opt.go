@@ -85,6 +85,7 @@ type optEnv struct {
 	// stay unique in the whole stage.
 	freshSeq  *int
 	usedNames map[string]bool
+	cseBuf    strings.Builder
 }
 
 func newOptEnv() *optEnv {
@@ -105,16 +106,23 @@ func newOptEnv() *optEnv {
 // aliases, definitions and CSE entries without leaking them outward. freshSeq
 // and usedNames are deliberately shared: temporaries must be unique stage-wide.
 func (e *optEnv) clone() *optEnv {
-	return &optEnv{
-		alias:     optCopyStrMap(e.alias),
-		defs:      optCopyExprMap(e.defs),
-		varTypes:  optCopyTypeMap(e.varTypes),
-		exprTable: optCopyStrMap(e.exprTable),
-		mutVer:    optCopyIntMap(e.mutVer),
-		mutVars:   optCopyBoolMap(e.mutVars),
+	clone := &optEnv{
+		alias:     make(map[string]string, len(e.alias)),
+		defs:      make(map[string]ir.Expr, len(e.defs)),
+		varTypes:  make(map[string]ir.Type, len(e.varTypes)),
+		exprTable: make(map[string]string, len(e.exprTable)),
+		mutVer:    make(map[string]int, len(e.mutVer)),
+		mutVars:   make(map[string]bool, len(e.mutVars)),
 		freshSeq:  e.freshSeq,
 		usedNames: e.usedNames,
 	}
+	for k, v := range e.alias { clone.alias[k] = v }
+	for k, v := range e.defs { clone.defs[k] = v }
+	for k, v := range e.varTypes { clone.varTypes[k] = v }
+	for k, v := range e.exprTable { clone.exprTable[k] = v }
+	for k, v := range e.mutVer { clone.mutVer[k] = v }
+	for k, v := range e.mutVars { clone.mutVars[k] = v }
+	return clone
 }
 
 // fresh returns an unused identifier of the form prefix_optN and reserves it.
@@ -232,6 +240,19 @@ func optimizeBlock(stmts []ir.Stmt, env *optEnv) []ir.Stmt {
 			if len(cf.Else) > 0 {
 				cf.Else = optimizeBlock(cf.Else, env.clone())
 			}
+			if take, known := constantBool(cf.Cond); known {
+				chosen := cf.Else
+				if take {
+					chosen = cf.Then
+				}
+				out = append(out, chosen...)
+				written := make(map[string]bool)
+				collectWrittenVars(chosen, written)
+				for w := range written {
+					optMarkMutated(env, w)
+				}
+				continue
+			}
 			// Whatever either branch may write is mutable from here on.
 			written := make(map[string]bool)
 			collectWrittenVars(cf.Then, written)
@@ -288,6 +309,40 @@ func optimizeBlock(stmts []ir.Stmt, env *optEnv) []ir.Stmt {
 		}
 	}
 	return out
+}
+
+func constantBool(e ir.Expr) (bool, bool) {
+	if u, ok := e.(ir.Unary); ok && u.Op == "!" {
+		v, known := constantBool(u.E)
+		return !v, known
+	}
+	if b, ok := e.(ir.Binary); ok && (b.Op == "&&" || b.Op == "||") {
+		l, lok := constantBool(b.L)
+		r, rok := constantBool(b.R)
+		if !lok || !rok {
+			return false, false
+		}
+		if b.Op == "&&" { return l && r, true }
+		return l || r, true
+	}
+	b, ok := e.(ir.Binary)
+	if !ok {
+		return false, false
+	}
+	l, lok := simpFiniteLit(b.L)
+	r, rok := simpFiniteLit(b.R)
+	if !lok || !rok {
+		return false, false
+	}
+	switch b.Op {
+	case "==": return l == r, true
+	case "!=": return l != r, true
+	case "<": return l < r, true
+	case "<=": return l <= r, true
+	case ">": return l > r, true
+	case ">=": return l >= r, true
+	}
+	return false, false
 }
 
 // optEmitLet registers one immutable declaration in env and appends it to out.
@@ -476,10 +531,15 @@ func cseKey(typ ir.Type, e ir.Expr, env *optEnv) (string, bool) {
 	if e == nil || exprEffect(e) > effectReadOnlyResource {
 		return "", false
 	}
-	var b strings.Builder
+	var local strings.Builder
+	b := &local
+	if env != nil {
+		b = &env.cseBuf
+		b.Reset()
+	}
 	b.WriteString(string(typ))
 	b.WriteByte('=')
-	if !writeCSEKey(&b, e, env) {
+	if !writeCSEKey(b, e, env) {
 		return "", false
 	}
 	return b.String(), true
@@ -551,9 +611,22 @@ func writeCSEKey(b *strings.Builder, e ir.Expr, env *optEnv) bool {
 			b.WriteByte(']')
 		}
 		b.WriteByte('(')
-		for _, a := range x.Args {
-			if !writeCSEKey(b, a, env) {
+		if (x.Func == "min" || x.Func == "max" || x.Func == "dot") && len(x.Args) == 2 {
+			var left, right strings.Builder
+			if !writeCSEKey(&left, x.Args[0], env) || !writeCSEKey(&right, x.Args[1], env) {
 				return false
+			}
+			leftKey, rightKey := left.String(), right.String()
+			if leftKey > rightKey {
+				leftKey, rightKey = rightKey, leftKey
+			}
+			b.WriteString(leftKey)
+			b.WriteString(rightKey)
+		} else {
+			for _, a := range x.Args {
+				if !writeCSEKey(b, a, env) {
+					return false
+				}
 			}
 		}
 		b.WriteByte(')')
@@ -562,6 +635,20 @@ func writeCSEKey(b *strings.Builder, e ir.Expr, env *optEnv) bool {
 		b.WriteString("bi:")
 		b.WriteString(x.Op)
 		b.WriteByte('(')
+		if x.Op == "+" || x.Op == "*" || x.Op == "==" || x.Op == "!=" {
+			var left, right strings.Builder
+			if !writeCSEKey(&left, x.L, env) || !writeCSEKey(&right, x.R, env) {
+				return false
+			}
+			leftKey, rightKey := left.String(), right.String()
+			if leftKey > rightKey {
+				leftKey, rightKey = rightKey, leftKey
+			}
+			b.WriteString(leftKey)
+			b.WriteString(rightKey)
+			b.WriteByte(')')
+			return true
+		}
 		ok := writeCSEKey(b, x.L, env) && writeCSEKey(b, x.R, env)
 		b.WriteByte(')')
 		return ok
@@ -676,18 +763,36 @@ func rewriteAliases(e ir.Expr, alias map[string]string) ir.Expr {
 	case ir.Lit, ir.IntLit, ir.UintLit, ir.SceneSize, ir.CellUV, ir.StateSample, ir.TextureSize:
 		return e
 	case ir.Construct:
-		out := make([]ir.Expr, len(x.Args))
+		var out []ir.Expr
 		for i, a := range x.Args {
-			out[i] = rewriteAliases(a, alias)
+			na := rewriteAliases(a, alias)
+			if out == nil && !sameExpr(a, na) {
+				out = make([]ir.Expr, len(x.Args))
+				copy(out, x.Args[:i])
+			}
+			if out != nil {
+				out[i] = na
+			}
 		}
-		x.Args = out
+		if out != nil {
+			x.Args = out
+		}
 		return x
 	case ir.Call:
-		out := make([]ir.Expr, len(x.Args))
+		var out []ir.Expr
 		for i, a := range x.Args {
-			out[i] = rewriteAliases(a, alias)
+			na := rewriteAliases(a, alias)
+			if out == nil && !sameExpr(a, na) {
+				out = make([]ir.Expr, len(x.Args))
+				copy(out, x.Args[:i])
+			}
+			if out != nil {
+				out[i] = na
+			}
 		}
-		x.Args = out
+		if out != nil {
+			x.Args = out
+		}
 		return x
 	case ir.Binary:
 		x.L = rewriteAliases(x.L, alias)
@@ -749,6 +854,30 @@ func rewriteAliases(e ir.Expr, alias map[string]string) ir.Expr {
 		return x
 	default:
 		return e
+	}
+}
+
+// sameExpr compares IR expression structure without comparing slice-backed
+// interface values directly.
+func sameExpr(a, b ir.Expr) bool {
+	if a == nil || b == nil { return a == nil && b == nil }
+	switch x := a.(type) {
+	case ir.Ref: y, ok := b.(ir.Ref); return ok && x == y
+	case ir.Lit: y, ok := b.(ir.Lit); return ok && x == y
+	case ir.IntLit: y, ok := b.(ir.IntLit); return ok && x == y
+	case ir.UintLit: y, ok := b.(ir.UintLit); return ok && x == y
+	case ir.Construct:
+		y, ok := b.(ir.Construct); if !ok || x.Type != y.Type || len(x.Args) != len(y.Args) { return false }; for i := range x.Args { if !sameExpr(x.Args[i], y.Args[i]) { return false } }; return true
+	case ir.Call:
+		y, ok := b.(ir.Call); if !ok || x.Func != y.Func || len(x.Args) != len(y.Args) || len(x.ArgTypes) != len(y.ArgTypes) { return false }; for i := range x.Args { if !sameExpr(x.Args[i], y.Args[i]) { return false } }; for i := range x.ArgTypes { if x.ArgTypes[i] != y.ArgTypes[i] { return false } }; return true
+	case ir.Binary:
+		y, ok := b.(ir.Binary); return ok && x.Op == y.Op && sameExpr(x.L,y.L) && sameExpr(x.R,y.R)
+	case ir.Unary:
+		y, ok := b.(ir.Unary); return ok && x.Op == y.Op && sameExpr(x.E,y.E)
+	case ir.Swizzle:
+		y, ok := b.(ir.Swizzle); return ok && x.Field == y.Field && sameExpr(x.E,y.E)
+	default:
+		return false
 	}
 }
 

@@ -555,23 +555,27 @@ func emitStmt(b *strings.Builder, s *ir.Stmt, d Resolver, indent string, wgsl bo
 		if !d.Fragment && d.Varyings[s.Target] {
 			// Authored vertex() varying write.
 			if d.Qualified {
-				fmt.Fprintf(b, "%sout.%s = %s;\n", indent, s.Target, ir.Print(s.Value, d))
+				fmt.Fprintf(b, "%sout.%s = ", indent, s.Target)
+				ir.PrintTo(b, s.Value, d)
+				b.WriteString(";\n")
 			} else {
-				fmt.Fprintf(b, "%s%s = %s;\n", indent, s.Target, ir.Print(s.Value, d))
+				fmt.Fprintf(b, "%s%s = ", indent, s.Target)
+				ir.PrintTo(b, s.Value, d)
+				b.WriteString(";\n")
 			}
 			return
 		}
-		// Simple let/var declaration.
-		val := ir.Print(s.Value, d)
 		if wgsl {
 			if s.Mutable {
-				fmt.Fprintf(b, "%svar %s : %s = %s;\n", indent, s.Target, d.TypeName(s.Type), val)
+				fmt.Fprintf(b, "%svar %s : %s = ", indent, s.Target, d.TypeName(s.Type))
 			} else {
-				fmt.Fprintf(b, "%slet %s = %s;\n", indent, s.Target, val)
+				fmt.Fprintf(b, "%slet %s = ", indent, s.Target)
 			}
 		} else {
-			fmt.Fprintf(b, "%s%s %s = %s;\n", indent, d.TypeName(s.Type), s.Target, val)
+			fmt.Fprintf(b, "%s%s %s = ", indent, d.TypeName(s.Type), s.Target)
 		}
+		ir.PrintTo(b, s.Value, d)
+		b.WriteString(";\n")
 		return
 	}
 	switch cf := s.CF.(type) {
@@ -587,7 +591,11 @@ func emitStmt(b *strings.Builder, s *ir.Stmt, d Resolver, indent string, wgsl bo
 		}
 	case ir.IndexAssignCF:
 		// Array element write — identical syntax across all four backends.
-		fmt.Fprintf(b, "%s%s[%s] = %s;\n", indent, cf.Target, ir.Print(cf.Index, d), ir.Print(cf.Value, d))
+		fmt.Fprintf(b, "%s%s[", indent, cf.Target)
+		ir.PrintTo(b, cf.Index, d)
+		b.WriteString("] = ")
+		ir.PrintTo(b, cf.Value, d)
+		b.WriteString(";\n")
 	case ir.ContinueCF:
 		fmt.Fprintf(b, "%scontinue;\n", indent)
 	case ir.BreakCF:
@@ -605,9 +613,13 @@ func emitStmt(b *strings.Builder, s *ir.Stmt, d Resolver, indent string, wgsl bo
 		// discard_fragment(); others use discard;).
 		fmt.Fprintf(b, "%s%s\n", indent, d.Discard())
 	case ir.AssignCF:
-		fmt.Fprintf(b, "%s%s = %s;\n", indent, cf.Target, ir.Print(cf.Value, d))
+		fmt.Fprintf(b, "%s%s = ", indent, cf.Target)
+		ir.PrintTo(b, cf.Value, d)
+		b.WriteString(";\n")
 	case ir.IfCF:
-		fmt.Fprintf(b, "%sif (%s) {\n", indent, ir.Print(cf.Cond, d))
+		fmt.Fprintf(b, "%sif (", indent)
+		ir.PrintTo(b, cf.Cond, d)
+		b.WriteString(") {\n")
 		EmitStmtList(b, cf.Then, d, indent+"  ", wgsl)
 		if len(cf.Else) > 0 {
 			fmt.Fprintf(b, "%s} else {\n", indent)

@@ -360,6 +360,64 @@ fn mlSampleStochasticGrad(tex: texture2d, uv: vec2) -> vec4 {
     return (t0 + t1 + t2) * inv
 }
 
+// mlBiplanarNormalGrad maps tangent normals through the two dominant
+// projections, retaining explicit screen-space gradients for each lookup.
+fn mlBiplanarNormalGrad(tex: texture2d, worldPos: vec3, normal: vec3, scale: float, sharpness: float, strength: float) -> vec3 {
+    let p = worldPos * scale
+    let dx = dpdx(p)
+    let dy = dpdy(p)
+    let n = mlSafeNormal(normal)
+    let an = abs(n)
+    let isMaxX = an.x >= an.y && an.x >= an.z
+    let isMaxY = !isMaxX && an.y >= an.z
+    let isMinX = an.x <= an.y && an.x <= an.z
+    let isMinY = !isMinX && an.y <= an.z
+    let isMinZ = !isMinX && !isMinY
+    let meIsX = !isMaxX && (isMaxY ? isMinZ : isMinY)
+    let meIsY = isMaxX ? isMinZ : (!isMaxY && !isMinY)
+    let uA = isMaxX ? p.z : p.x
+    let vA = isMaxX ? p.y : (isMaxY ? p.z : p.y)
+    let dxuA = isMaxX ? dx.z : dx.x
+    let dxvA = isMaxX ? dx.y : (isMaxY ? dx.z : dx.y)
+    let dyuA = isMaxX ? dy.z : dy.x
+    let dyvA = isMaxX ? dy.y : (isMaxY ? dy.z : dy.y)
+    let uB = meIsX ? p.z : p.x
+    let vB = meIsX ? p.y : (meIsY ? p.z : p.y)
+    let dxuB = meIsX ? dx.z : dx.x
+    let dxvB = meIsX ? dx.y : (meIsY ? dx.z : dx.y)
+    let dyuB = meIsX ? dy.z : dy.x
+    let dyvB = meIsX ? dy.y : (meIsY ? dy.z : dy.y)
+    let anMa = isMaxX ? an.x : (isMaxY ? an.y : an.z)
+    let anMe = meIsX ? an.x : (meIsY ? an.y : an.z)
+    let raw = max((vec2f(anMa, anMe) - vec2f(0.57735027, 0.57735027)) / 0.42264973, vec2f(0.0001, 0.0001))
+    let pw = pow(raw, vec2f(max(sharpness, 0.0001), max(sharpness, 0.0001)))
+    let w = pw / max(pw.x + pw.y, 0.0001)
+    let ta = mlUnpackNormal(sampleGrad(tex, vec2f(uA, vA), vec2f(dxuA, dxvA), vec2f(dyuA, dyvA)).rgb, strength)
+    let tb = mlUnpackNormal(sampleGrad(tex, vec2f(uB, vB), vec2f(dxuB, dxvB), vec2f(dyuB, dyvB)).rgb, strength)
+    let sa = mlAxisSign(isMaxX ? n.x : (isMaxY ? n.y : n.z))
+    let sb = mlAxisSign(meIsX ? n.x : (meIsY ? n.y : n.z))
+    let wa = isMaxX ? vec3f(abs(ta.z) * n.x, ta.y + n.y, ta.x * sa + n.z) : (isMaxY ? vec3f(ta.x * sa + n.x, abs(ta.z) * n.y, ta.y + n.z) : vec3f(n.x - ta.x * sa, ta.y + n.y, abs(ta.z) * n.z))
+    let wb = meIsX ? vec3f(abs(tb.z) * n.x, tb.y + n.y, tb.x * sb + n.z) : (meIsY ? vec3f(tb.x * sb + n.x, abs(tb.z) * n.y, tb.y + n.z) : vec3f(n.x - tb.x * sb, tb.y + n.y, abs(tb.z) * n.z))
+    return normalize(wa * w.x + wb * w.y)
+}
+
+// mlSplat4Height normalizes four terrain weights after height competition.
+fn mlSplat4Height(weights: vec4, heights: vec4, contrast: float) -> vec4 {
+    let base = max(weights, vec4f(0.0, 0.0, 0.0, 0.0))
+    let h = heights + base
+    let top = max(max(h.x, h.y), max(h.z, h.w))
+    let band = max(contrast, 0.0001)
+    let blended = max(base + heights - vec4f(top - band, top - band, top - band, top - band), vec4f(0.0, 0.0, 0.0, 0.0))
+    let sum = blended.x + blended.y + blended.z + blended.w
+    return blended / max(sum, 0.0001)
+}
+
+// mlSampleStochasticNormalGrad decodes the stochastic gradient-filtered map
+// and scales its tangent-space slope like mlUnpackNormal.
+fn mlSampleStochasticNormalGrad(tex: texture2d, uv: vec2, strength: float) -> vec3 {
+    return mlUnpackNormal(mlSampleStochasticGrad(tex, uv).rgb, strength)
+}
+
 // mlSpecularAA widens roughness by the geometric normal's screen-space
 // variance (Tokuyoshi and Kaplanyan, "Improved Geometric Specular
 // Antialiasing", 2016): where the normal swings fast inside one pixel the

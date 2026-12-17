@@ -23,6 +23,13 @@ fn mlGGXVisibility(nv: float, nl: float, roughness: float) -> float {
     let gl = v * sqrt(l * l * (1.0 - a2) + a2)
     return 0.5 / max(gv + gl, 0.000001)
 }
+fn mlGGXVisibilityFast(nv: float, nl: float, roughness: float) -> float {
+    let r = clamp(roughness, 0.0, 1.0)
+    let alpha = max(r * r, 0.0025)
+    let v = clamp(nv, 0.0, 1.0)
+    let l = clamp(nl, 0.0, 1.0)
+    return 0.5 / max(mix(2.0 * l * v, l + v, alpha), 0.000001)
+}
 fn mlGGXEnergyCompensation(f0: vec3, singleScatterEnergy: float) -> vec3 {
     let energy = clamp(singleScatterEnergy, 0.05, 1.0)
     return vec3f(1.0, 1.0, 1.0) + f0 * (1.0 / energy - 1.0)
@@ -86,6 +93,11 @@ fn mlMultiScatterGGXCompensation(f0: vec3, roughness: float, nv: float) -> vec3 
     let ems = 1.0 - ess
     let fAvg = f0 + (vec3f(1.0, 1.0, 1.0) - f0) / 21.0
     return vec3f(1.0, 1.0, 1.0) + fAvg * (ems / ess)
+}
+fn mlSpecularOcclusion(nv: float, ao: float, roughness: float) -> float {
+    let a = max(ao, 0.0)
+    let exponent = exp2(-16.0 * clamp(roughness, 0.0, 1.0) - 1.0)
+    return clamp(pow(max(nv, 0.0) + a, exponent) - 1.0 + a, 0.0, 1.0)
 }
 fn mlDiffuseBurley(nv: float, nl: float, vh: float, roughness: float) -> float {
     let fd90 = 0.5 + 2.0 * clamp(roughness, 0.0, 1.0) * vh * vh

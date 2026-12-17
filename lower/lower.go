@@ -108,12 +108,13 @@ func hostRequirements(mod ir.Module) bindings.Requirements {
 			req.GLExtensions = append(req.GLExtensions, "EXT_frag_depth")
 		}
 	}
-	if ir.UsesDerivatives(mod) {
+	usage := ir.AnalyzeModuleUsage(mod)
+	if usage.UsesDerivatives {
 		req.GLExtensions = append(req.GLExtensions, "OES_standard_derivatives")
 	}
-	if ir.UsesFragmentSampleLevel(mod) || ir.UsesSceneSampleLevel(mod) || ir.UsesCubeSampleLevel(mod) || ir.UsesFragmentSampleGrad(mod) {
+	if usage.UsesFragmentSampleLevel || usage.UsesSceneSampleLevel || usage.UsesCubeSampleLevel || usage.UsesFragmentSampleGrad {
 		req.GLExtensions = append(req.GLExtensions, "EXT_shader_texture_lod")
-		req.SceneColorMips = ir.RequiresSceneColorMips(mod)
+		req.SceneColorMips = usage.RequiresSceneColorMips
 	}
 	for _, t := range mod.Textures {
 		if t.Depth {
@@ -121,7 +122,7 @@ func hostRequirements(mod ir.Module) bindings.Requirements {
 			break
 		}
 	}
-	if ir.UsesSceneSize(mod) {
+	if usage.UsesSceneSize {
 		req.GLSceneSizeUniform = "_sceneSize"
 	}
 	if len(mod.InstanceAttributes) > 0 && len(ir.GLSLInstancingUnsupported(mod)) == 0 {
@@ -129,8 +130,8 @@ func hostRequirements(mod ir.Module) bindings.Requirements {
 		// material with no GLSL ES 1.00 form never needs the extension.
 		req.GLExtensions = append(req.GLExtensions, "ANGLE_instanced_arrays")
 	}
-	req.GLVertexTextureUnits = len(ir.VertexSampledTextures(mod))
-	for _, name := range ir.TexSizeTextures(mod) {
+	req.GLVertexTextureUnits = len(usage.VertexSampledTextures)
+	for _, name := range usage.TexSizeTextures {
 		req.GLTexSizeUniforms = append(req.GLTexSizeUniforms, ir.TexSizeUniform(name))
 	}
 	return req

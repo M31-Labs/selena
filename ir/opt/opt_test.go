@@ -465,10 +465,84 @@ return rgb(v.x, 0.0, 0.0)
 	}
 }
 
-// inspectCompileResult walks a compile result generically, independently of
-// artifact ordering: it returns the embedded ir.Module, every string / []byte
-// payload (artifact sources), and every string slice stored under a
-// GLExtensions field (the GLES layout's Requires.GLExtensions).
+// Wave 7 regressions: constant propagation, commutative CSE, power reductions,
+// branch folding, and read-only explicit-LOD LICM.
+func TestOptimizeWave7Regressions(t *testing.T) {
+	t.Run("constantScalarAndVector", func(t *testing.T) {
+		m := ir.Module{Fragment: ir.Stage{
+			Body: []ir.Stmt{
+				{Target: "scalar", Type: ir.Float, Value: ir.Lit{Value: 3.5}},
+				{Target: "splat", Type: ir.Vec3, Value: ir.Construct{Type: ir.Vec3, Args: []ir.Expr{ir.Lit{Value: 2}}}},
+			},
+			Output: ir.Construct{Type: ir.Vec4, Args: []ir.Expr{ir.Ref{Name: "scalar"}, ir.Ref{Name: "splat"}}},
+		}}
+		got := opt.Optimize(m)
+		out, ok := got.Fragment.Output.(ir.Construct)
+		if !ok || len(out.Args) != 2 { t.Fatalf("constant output = %#v", got.Fragment.Output) }
+		if out.Args[0] != (ir.Lit{Value: 3.5}) { t.Fatalf("scalar constant not propagated: %#v", out.Args[0]) }
+		vec, ok := out.Args[1].(ir.Construct)
+		if !ok || len(vec.Args) != 1 || vec.Args[0] != (ir.Lit{Value: 2}) { t.Fatalf("vector splat not propagated: %#v", out.Args[1]) }
+	})
+
+	t.Run("commutativeCSE", func(t *testing.T) {
+		for _, tc := range []struct { name string; typ ir.Type; a, b ir.Expr }{
+			{"multiply", ir.Float, ir.Binary{Op: "*", L: ir.Ref{Name: "a"}, R: ir.Ref{Name: "b"}}, ir.Binary{Op: "*", L: ir.Ref{Name: "b"}, R: ir.Ref{Name: "a"}}},
+			{"dot", ir.Float, ir.Call{Func: "dot", Args: []ir.Expr{ir.Ref{Name: "n"}, ir.Ref{Name: "l"}}}, ir.Call{Func: "dot", Args: []ir.Expr{ir.Ref{Name: "l"}, ir.Ref{Name: "n"}}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m := ir.Module{Fragment: ir.Stage{Body: []ir.Stmt{{Target: "first", Type: tc.typ, Value: tc.a}, {Target: "second", Type: tc.typ, Value: tc.b}}, Output: ir.Binary{Op: "+", L: ir.Ref{Name: "first"}, R: ir.Ref{Name: "second"}}}}
+				got := opt.Optimize(m)
+				if len(got.Fragment.Body) != 1 { t.Fatalf("CSE retained %d declarations: %#v", len(got.Fragment.Body), got.Fragment.Body) }
+			})
+		}
+	})
+
+	t.Run("largeAndNegativePowers", func(t *testing.T) {
+		for _, exponent := range []float64{6, 7, 8} {
+			m := ir.Module{Fragment: ir.Stage{Body: []ir.Stmt{{Target: "p", Type: ir.Float, Value: ir.Call{Func: "pow", Args: []ir.Expr{ir.Ref{Name: "x"}, ir.Lit{Value: exponent}}}}}, Output: ir.Ref{Name: "p"}}}
+			got := opt.Optimize(m)
+			if ir.StageCalls(got.Fragment, map[string]bool{"pow": true}) { t.Fatalf("pow(x, %v) survived", exponent) }
+		}
+		for _, tc := range []struct { exponent float64; want string }{{-0.5, "inverseSqrt"}, {-1, ""}} {
+			m := ir.Module{Fragment: ir.Stage{Body: []ir.Stmt{{Target: "p", Type: ir.Float, Value: ir.Call{Func: "pow", Args: []ir.Expr{ir.Ref{Name: "x"}, ir.Lit{Value: tc.exponent}}}}}, Output: ir.Ref{Name: "p"}}}
+			got := opt.Optimize(m)
+			if tc.want != "" && !ir.StageCalls(got.Fragment, map[string]bool{tc.want: true}) { t.Fatalf("pow exponent %v did not reduce: %#v", tc.exponent, got.Fragment) }
+			if tc.want == "" {
+				if len(got.Fragment.Body) == 0 { t.Fatalf("pow exponent -1 declaration was eliminated: %#v", got.Fragment) }
+				if _, ok := got.Fragment.Body[len(got.Fragment.Body)-1].Value.(ir.Binary); !ok { t.Fatalf("pow exponent -1 did not become reciprocal: %#v", got.Fragment.Body) }
+			}
+		}
+	})
+
+	t.Run("comparisonAndConstantBranch", func(t *testing.T) {
+		m := ir.Module{Fragment: ir.Stage{Body: []ir.Stmt{
+			{Target: "value", Type: ir.Float, Mutable: true, Value: ir.Lit{Value: 0}},
+			{CF: ir.IfCF{Cond: ir.Binary{Op: ">", L: ir.Lit{Value: 4}, R: ir.Lit{Value: 2}}, Then: []ir.Stmt{{CF: ir.AssignCF{Target: "value", Value: ir.Lit{Value: 9}}}}, Else: []ir.Stmt{{CF: ir.AssignCF{Target: "value", Value: ir.Lit{Value: 1}}}}}},
+		}, Output: ir.Ref{Name: "value"}}}
+		got := opt.Optimize(m)
+		if len(got.Fragment.Body) != 2 { t.Fatalf("constant if did not fold to declaration plus assignment: %#v", got.Fragment.Body) }
+		assign, ok := got.Fragment.Body[1].CF.(ir.AssignCF)
+		if !ok { t.Fatalf("folded branch statement = %#v", got.Fragment.Body[1]) }
+		if v, ok := assign.Value.(ir.Lit); !ok || v.Value != 9 { t.Fatalf("constant branch chose %#v, want assignment of 9", assign.Value) }
+	})
+
+	t.Run("explicitLODLICM", func(t *testing.T) {
+		loop := ir.ForCF{InitTarget: "i", InitType: ir.Int, InitValue: ir.IntLit{Value: 0}, Cond: ir.Binary{Op: "<", L: ir.Ref{Name: "i"}, R: ir.IntLit{Value: 2}}, PostTarget: "i", PostValue: ir.Binary{Op: "+", L: ir.Ref{Name: "i"}, R: ir.IntLit{Value: 1}}, Body: []ir.Stmt{
+			{Target: "sample", Type: ir.Vec4, Value: ir.SampleLevel{Texture: "tex", UV: ir.Ref{Name: "uv"}, LOD: ir.Lit{Value: 0}}},
+			{CF: ir.AssignCF{Target: "acc", Value: ir.Ref{Name: "sample"}}},
+		}}
+		got := opt.Optimize(ir.Module{Fragment: ir.Stage{Body: []ir.Stmt{{Target: "acc", Type: ir.Vec4, Mutable: true, Value: ir.Construct{Type: ir.Vec4, Args: []ir.Expr{ir.Lit{Value: 0}}}}, {CF: loop}}, Output: ir.Ref{Name: "acc"}}})
+		var optimizedLoop ir.ForCF
+		foundLoop, hoisted := false, false
+		for _, s := range got.Fragment.Body {
+			if s.CF == nil && s.Target == "sample" { hoisted = true }
+			if cf, ok := s.CF.(ir.ForCF); ok { optimizedLoop, foundLoop = cf, true }
+		}
+		if !foundLoop || !hoisted { t.Fatalf("explicit LOD sample not hoisted: %#v", got.Fragment.Body) }
+		for _, s := range optimizedLoop.Body { if s.CF == nil && s.Target == "sample" { t.Fatal("sample remained in loop") } }
+	})
+}
+
 func inspectCompileResult(res any) (mod ir.Module, found bool, texts []string, glextensions [][]string) {
 	visited := map[uintptr]bool{}
 	var walk func(reflect.Value)
