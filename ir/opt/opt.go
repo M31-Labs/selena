@@ -2,6 +2,7 @@ package opt
 
 import (
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -116,12 +117,24 @@ func (e *optEnv) clone() *optEnv {
 		freshSeq:  e.freshSeq,
 		usedNames: e.usedNames,
 	}
-	for k, v := range e.alias { clone.alias[k] = v }
-	for k, v := range e.defs { clone.defs[k] = v }
-	for k, v := range e.varTypes { clone.varTypes[k] = v }
-	for k, v := range e.exprTable { clone.exprTable[k] = v }
-	for k, v := range e.mutVer { clone.mutVer[k] = v }
-	for k, v := range e.mutVars { clone.mutVars[k] = v }
+	for k, v := range e.alias {
+		clone.alias[k] = v
+	}
+	for k, v := range e.defs {
+		clone.defs[k] = v
+	}
+	for k, v := range e.varTypes {
+		clone.varTypes[k] = v
+	}
+	for k, v := range e.exprTable {
+		clone.exprTable[k] = v
+	}
+	for k, v := range e.mutVer {
+		clone.mutVer[k] = v
+	}
+	for k, v := range e.mutVars {
+		clone.mutVars[k] = v
+	}
 	return clone
 }
 
@@ -171,7 +184,27 @@ func optSimplifyAt(e ir.Expr, env *optEnv) ir.Expr {
 	return simplifyExpr(rewriteAliases(e, env.alias), env.defs, env.varTypes)
 }
 
-// optimizeBlock runs the forward pass over a statement block: alias copy
+// mergeBranchValues intersects optimizer facts at a control-flow join. Only
+// names that existed before the branch are exported: branch-local declarations
+// do not dominate the join even if both branches happen to use the same name.
+func mergeBranchValues(dst, a, b *optEnv) {
+	for name, alias := range dst.alias {
+		if a.alias[name] != alias || b.alias[name] != alias {
+			delete(dst.alias, name)
+		}
+	}
+	for name, def := range dst.defs {
+		if !reflect.DeepEqual(a.defs[name], def) || !reflect.DeepEqual(b.defs[name], def) {
+			delete(dst.defs, name)
+		}
+	}
+	for key, target := range dst.exprTable {
+		if a.exprTable[key] != target || b.exprTable[key] != target || dst.varTypes[target] == "" {
+			delete(dst.exprTable, key)
+		}
+	}
+}
+
 // propagation, structural CSE, strength reduction, and recursion into nested
 // control flow. The returned block is the input block's statements with their
 // expressions rewritten; nothing is removed here (dceStmts does that).
@@ -236,9 +269,11 @@ func optimizeBlock(stmts []ir.Stmt, env *optEnv) []ir.Stmt {
 			out = append(out, s)
 		case ir.IfCF:
 			cf.Cond = optSimplifyAt(cf.Cond, env)
-			cf.Then = optimizeBlock(cf.Then, env.clone())
+			thenEnv := env.clone()
+			elseEnv := env.clone()
+			cf.Then = optimizeBlock(cf.Then, thenEnv)
 			if len(cf.Else) > 0 {
-				cf.Else = optimizeBlock(cf.Else, env.clone())
+				cf.Else = optimizeBlock(cf.Else, elseEnv)
 			}
 			if take, known := constantBool(cf.Cond); known {
 				chosen := cf.Else
@@ -252,6 +287,15 @@ func optimizeBlock(stmts []ir.Stmt, env *optEnv) []ir.Stmt {
 					optMarkMutated(env, w)
 				}
 				continue
+			}
+			// Retain only value facts that agree on every reaching path. In
+			// particular, a branch-local definition is never made available
+			// after the join; the target must already exist in the incoming
+			// scope. Writes are invalidated below after the intersection.
+			if len(cf.Else) == 0 {
+				mergeBranchValues(env, thenEnv, env.clone())
+			} else {
+				mergeBranchValues(env, thenEnv, elseEnv)
 			}
 			// Whatever either branch may write is mutable from here on.
 			written := make(map[string]bool)
@@ -322,7 +366,9 @@ func constantBool(e ir.Expr) (bool, bool) {
 		if !lok || !rok {
 			return false, false
 		}
-		if b.Op == "&&" { return l && r, true }
+		if b.Op == "&&" {
+			return l && r, true
+		}
 		return l || r, true
 	}
 	b, ok := e.(ir.Binary)
@@ -335,12 +381,18 @@ func constantBool(e ir.Expr) (bool, bool) {
 		return false, false
 	}
 	switch b.Op {
-	case "==": return l == r, true
-	case "!=": return l != r, true
-	case "<": return l < r, true
-	case "<=": return l <= r, true
-	case ">": return l > r, true
-	case ">=": return l >= r, true
+	case "==":
+		return l == r, true
+	case "!=":
+		return l != r, true
+	case "<":
+		return l < r, true
+	case "<=":
+		return l <= r, true
+	case ">":
+		return l > r, true
+	case ">=":
+		return l >= r, true
 	}
 	return false, false
 }
@@ -860,22 +912,58 @@ func rewriteAliases(e ir.Expr, alias map[string]string) ir.Expr {
 // sameExpr compares IR expression structure without comparing slice-backed
 // interface values directly.
 func sameExpr(a, b ir.Expr) bool {
-	if a == nil || b == nil { return a == nil && b == nil }
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
 	switch x := a.(type) {
-	case ir.Ref: y, ok := b.(ir.Ref); return ok && x == y
-	case ir.Lit: y, ok := b.(ir.Lit); return ok && x == y
-	case ir.IntLit: y, ok := b.(ir.IntLit); return ok && x == y
-	case ir.UintLit: y, ok := b.(ir.UintLit); return ok && x == y
+	case ir.Ref:
+		y, ok := b.(ir.Ref)
+		return ok && x == y
+	case ir.Lit:
+		y, ok := b.(ir.Lit)
+		return ok && x == y
+	case ir.IntLit:
+		y, ok := b.(ir.IntLit)
+		return ok && x == y
+	case ir.UintLit:
+		y, ok := b.(ir.UintLit)
+		return ok && x == y
 	case ir.Construct:
-		y, ok := b.(ir.Construct); if !ok || x.Type != y.Type || len(x.Args) != len(y.Args) { return false }; for i := range x.Args { if !sameExpr(x.Args[i], y.Args[i]) { return false } }; return true
+		y, ok := b.(ir.Construct)
+		if !ok || x.Type != y.Type || len(x.Args) != len(y.Args) {
+			return false
+		}
+		for i := range x.Args {
+			if !sameExpr(x.Args[i], y.Args[i]) {
+				return false
+			}
+		}
+		return true
 	case ir.Call:
-		y, ok := b.(ir.Call); if !ok || x.Func != y.Func || len(x.Args) != len(y.Args) || len(x.ArgTypes) != len(y.ArgTypes) { return false }; for i := range x.Args { if !sameExpr(x.Args[i], y.Args[i]) { return false } }; for i := range x.ArgTypes { if x.ArgTypes[i] != y.ArgTypes[i] { return false } }; return true
+		y, ok := b.(ir.Call)
+		if !ok || x.Func != y.Func || len(x.Args) != len(y.Args) || len(x.ArgTypes) != len(y.ArgTypes) {
+			return false
+		}
+		for i := range x.Args {
+			if !sameExpr(x.Args[i], y.Args[i]) {
+				return false
+			}
+		}
+		for i := range x.ArgTypes {
+			if x.ArgTypes[i] != y.ArgTypes[i] {
+				return false
+			}
+		}
+		return true
 	case ir.Binary:
-		y, ok := b.(ir.Binary); return ok && x.Op == y.Op && sameExpr(x.L,y.L) && sameExpr(x.R,y.R)
+		y, ok := b.(ir.Binary)
+		return ok && x.Op == y.Op && sameExpr(x.L, y.L) && sameExpr(x.R, y.R)
 	case ir.Unary:
-		y, ok := b.(ir.Unary); return ok && x.Op == y.Op && sameExpr(x.E,y.E)
+		y, ok := b.(ir.Unary)
+		return ok && x.Op == y.Op && sameExpr(x.E, y.E)
 	case ir.Swizzle:
-		y, ok := b.(ir.Swizzle); return ok && x.Field == y.Field && sameExpr(x.E,y.E)
+		y, ok := b.(ir.Swizzle)
+		return ok && x.Field == y.Field && sameExpr(x.E, y.E)
 	default:
 		return false
 	}

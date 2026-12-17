@@ -279,3 +279,26 @@ fn mlSnellRefract(viewDir: vec3, normal: vec3, eta: float) -> vec3 {
 fn mlBeerLambertRGB(absorption: vec3, depth: float) -> vec3 {
     return exp(-max(absorption, vec3f(0.0, 0.0, 0.0)) * max(depth, 0.0))
 }
+
+// Screen-space crosshatching with derivative-filtered line coverage.
+fn mlCrosshatch(uv: vec2, frequency: float, lineWidth: float, intensity: float) -> float {
+    let p = uv * max(frequency, 0.0001)
+    let a = p.x + p.y
+    let b = p.x - p.y
+    let wa = max(fwidth(a), 0.0001)
+    let wb = max(fwidth(b), 0.0001)
+    let la = abs(fract(a) - 0.5)
+    let lb = abs(fract(b) - 0.5)
+    let ca = 1.0 - smoothstep(lineWidth - wa, lineWidth + wa, la)
+    let cb = 1.0 - smoothstep(lineWidth - wb, lineWidth + wb, lb)
+    return clamp(max(ca, cb) * intensity, 0.0, 1.0)
+}
+
+// Depth/normal contour strength from four neighbouring samples.
+fn mlContourEdge(depth: float, neighborDepth: vec4, normal: vec3, neighborNormal: vec3, depthThreshold: float, normalThreshold: float) -> float {
+    let depthDelta = max(max(abs(depth - neighborDepth.x), abs(depth - neighborDepth.y)), max(abs(depth - neighborDepth.z), abs(depth - neighborDepth.w)))
+    let normalDelta = 1.0 - clamp(dot(normalize(normal), normalize(neighborNormal)), -1.0, 1.0)
+    let depthEdge = smoothstep(max(depthThreshold, 0.00001), max(depthThreshold * 2.0, 0.00002), depthDelta)
+    let normalEdge = smoothstep(max(normalThreshold, 0.00001), max(normalThreshold * 2.0, 0.00002), normalDelta)
+    return max(depthEdge, normalEdge)
+}

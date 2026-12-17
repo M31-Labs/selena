@@ -68,6 +68,21 @@ func TestBuiltinDocsCoverEveryBuiltin(t *testing.T) {
 	}
 }
 
+func TestAnalyzeReusesContentHashCache(t *testing.T) {
+	src := []byte(sample)
+	first := analyze(src, Options{})
+	analysisCacheMu.Lock()
+	hits := analysisCacheHits
+	analysisCacheMu.Unlock()
+	second := analyze(src, Options{})
+	analysisCacheMu.Lock()
+	after := analysisCacheHits
+	analysisCacheMu.Unlock()
+	if first != second || after != hits+1 {
+		t.Fatalf("identical content did not hit analysis cache: same=%v hits %d -> %d", first == second, hits, after)
+	}
+}
+
 func TestCleanFileHasNoDiagnosticsAndLinksLibrary(t *testing.T) {
 	_, diags := open(t, sample)
 	if diags == nil || len(diags) != 0 {

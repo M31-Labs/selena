@@ -423,6 +423,11 @@ fn mlSampleStochasticNormalGrad(tex: texture2d, uv: vec2, strength: float) -> ve
 // Antialiasing", 2016): where the normal swings fast inside one pixel the
 // specular lobe is broadened by the kernel variance, capped at threshold, so
 // thin geometry stops sparkling.
+
+// mlSpecularAA widens roughness by the geometric normal's screen-space
+// variance (Tokuyoshi and Kaplanyan, "Improved Geometric Specular
+// Antialiasing", 2016): where the normal swings fast inside one pixel the
+// specular lobe is broadened by the kernel variance, capped at threshold.
 fn mlSpecularAA(worldNormal: vec3, roughness: float, variance: float, threshold: float) -> float {
     let n = mlSafeNormal(worldNormal)
     let dndu = dpdx(n)
@@ -431,4 +436,83 @@ fn mlSpecularAA(worldNormal: vec3, roughness: float, variance: float, threshold:
     let kernelR2 = min(2.0 * v2, max(threshold, 0.0))
     let r = clamp(roughness, 0.0, 1.0)
     return sqrt(clamp(r * r + kernelR2, 0.0, 1.0))
+}
+
+// PBR height blending uses the same contrast-aware height competition as
+// mlHeightBlend and blends base color, normalized world normal and roughness.
+fn mlHeightBlendPBR(albedoA: vec3, normalA: vec3, roughnessA: float, heightA: float, albedoB: vec3, normalB: vec3, roughnessB: float, heightB: float, layerWeight: float, contrast: float) -> Surface {
+    let w = smoothstep(0.0, 1.0, mlHeightBlend(heightA, heightB, layerWeight, contrast))
+    let albedo = mix(albedoA, albedoB, w)
+    let normal = normalize(mix(normalA, normalB, w))
+    let roughness = mix(roughnessA, roughnessB, w)
+    return withNormal(pbr(rgb(albedo.x, albedo.y, albedo.z), roughness, 0.0), normal)
+}
+
+// Wet ground gathers water in low/noisy regions and on surfaces facing up.
+fn mlPuddleMask(worldPos: vec3, worldNormal: vec3, heightNoise: float, wetness: float) -> float {
+    let low = 1.0 - smoothstep(0.35, 0.7, heightNoise)
+    let flat = smoothstep(0.25, 0.8, dot(normalize(worldNormal), vec3f(0.0, 1.0, 0.0)))
+    let variation = 0.85 + 0.15 * fract(dot(floor(worldPos.xz * 3.0), vec2f(0.1031, 0.11369)))
+    return clamp(wetness, 0.0, 1.0) * low * flat * variation
+}
+
+fn mlSnowMask(worldPos: vec3, worldNormal: vec3, snowAmount: float, heightMin: float) -> float {
+    let up = smoothstep(0.35, 0.8, dot(normalize(worldNormal), vec3f(0.0, 1.0, 0.0)))
+    let altitude = smoothstep(heightMin - 0.5, heightMin + 0.5, worldPos.y)
+    return clamp(snowAmount, 0.0, 1.0) * up * altitude
+}
+
+fn mlMossMask(worldPos: vec3, worldNormal: vec3, mossAmount: float) -> float {
+    let slope = smoothstep(0.15, 0.75, dot(normalize(worldNormal), vec3f(0.0, 1.0, 0.0)))
+    let noise = fract(sin(dot(floor(worldPos.xz * 2.0), vec2f(127.1, 311.7))) * 43758.5453)
+    return clamp(mossAmount, 0.0, 1.0) * slope * smoothstep(0.15, 0.85, noise)
+}
+
+// Puddles darken porous albedo and approach a near-mirror roughness of .04.
+fn mlWetSurface(albedo: vec3, roughness: float, puddleMask: float) -> Surface {
+    let wet = clamp(puddleMask, 0.0, 1.0)
+    let darkened = albedo * (1.0 - 0.35 * wet)
+    let wetRoughness = mix(roughness, 0.04, wet)
+    return pbr(rgb(darkened.x, darkened.y, darkened.z), wetRoughness, 0.0)
+}
+
+// Three normalized weights for the vertices of the selected triangular half
+// of a hexagonal lattice cell. They are suitable for stochastic tile blending.
+fn mlHexWeights(uv: vec2) -> vec3 {
+    let q = vec2f(uv.x - uv.y * 0.57735027, uv.y * 1.15470054)
+    let f = fract(q)
+    let upper = f.x + f.y > 1.0
+    let a = upper ? 1.0 - f.x : 1.0 - f.x - f.y
+    let b = upper ? f.x + f.y - 1.0 : f.x
+    let c = upper ? 1.0 - f.y : f.y
+    let sum = max(a + b + c, 0.0001)
+    return vec3f(a, b, c) / sum
+}
+
+// Stable per-cell UV offset for hex/tile texture variation.
+fn mlHexTileOffset(uv: vec2) -> vec2 {
+    let cell = floor(vec2f(uv.x - uv.y * 0.57735027, uv.y * 1.15470054))
+    let h = fract(sin(dot(cell, vec2f(127.1, 311.7))) * 43758.5453)
+    let k = fract(sin(dot(cell + vec2f(19.19, 73.73), vec2f(269.5, 183.3))) * 24634.6345)
+    return vec2f(h, k)
+}
+
+// PBR foliage response: wind displacement is applied to worldPos by the
+// caller; this returns base albedo plus a thin-leaf back-light contribution.
+fn mlFoliageSurface(albedo: vec3, normal: vec3, viewDir: vec3, lightDir: vec3, thickness: float) -> vec3 {
+    let n = normalize(normal)
+    let v = normalize(viewDir)
+    let l = normalize(lightDir)
+    let back = pow(clamp(dot(-n, l), 0.0, 1.0), 2.0) * clamp(1.0 - thickness, 0.0, 1.0)
+    let forward = pow(clamp(dot(v, -l), 0.0, 1.0), 2.0)
+    return albedo * (1.0 + 0.5 * back * forward)
+}
+
+// World-space microfacet sparkle, filtered by screen-space UV footprint.
+fn mlGlintSpecular(worldDir: vec3, viewDir: vec3, uv: vec2, density: float, sharpness: float) -> float {
+    let halfDir = normalize(normalize(worldDir) + normalize(viewDir))
+    let phase = dot(halfDir, normalize(vec3f(sin(uv.x * density), cos(uv.y * density), 1.0)))
+    let width = max(fwidth(phase), 0.0001)
+    let facet = pow(clamp(phase, 0.0, 1.0), max(sharpness, 1.0))
+    return smoothstep(1.0 - width * 2.0, 1.0, facet)
 }

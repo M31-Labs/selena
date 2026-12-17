@@ -499,6 +499,56 @@ fn mlKuwaharaCross(color: vec3, neighborLuma: vec4, sharpness: float) -> vec3 {
     return mix(target, clamped, preserve)
 }
 
+fn mlKuwaharaRegion(tex: texture2d, uv: vec2, texelSize: vec2, sx: float, sy: float) -> vec4 {
+    let a = sample(tex, uv)
+    let b = sample(tex, uv + vec2f(texelSize.x * sx, 0.0))
+    let c = sample(tex, uv + vec2f(0.0, texelSize.y * sy))
+    let d = sample(tex, uv + vec2f(texelSize.x * sx, texelSize.y * sy))
+    let mean = (a.rgb + b.rgb + c.rgb + d.rgb) * 0.25
+    let la = mlLuminance(a.rgb) - mlLuminance(mean)
+    let lb = mlLuminance(b.rgb) - mlLuminance(mean)
+    let lc = mlLuminance(c.rgb) - mlLuminance(mean)
+    let ld = mlLuminance(d.rgb) - mlLuminance(mean)
+    let variance = (la * la + lb * lb + lc * lc + ld * ld) * 0.25
+    return vec4f(mean, variance)
+}
+
+// Edge-preserving 4-quadrant Kuwahara filter over a full 4x4 neighborhood.
+fn mlKuwaharaPost(tex: texture2d, uv: vec2, texelSize: vec2) -> vec4 {
+    let a = mlKuwaharaRegion(tex, uv, texelSize, -1.0, -1.0)
+    let b = mlKuwaharaRegion(tex, uv, texelSize, 1.0, -1.0)
+    let c = mlKuwaharaRegion(tex, uv, texelSize, -1.0, 1.0)
+    let d = mlKuwaharaRegion(tex, uv, texelSize, 1.0, 1.0)
+    let wa = 1.0 / (a.w + 0.0001)
+    let wb = 1.0 / (b.w + 0.0001)
+    let wc = 1.0 / (c.w + 0.0001)
+    let wd = 1.0 / (d.w + 0.0001)
+    let sum = wa + wb + wc + wd
+    return vec4f((a.rgb * wa + b.rgb * wb + c.rgb * wc + d.rgb * wd) / sum, (sample(tex, uv)).a)
+}
+
+// Separable 3x3 Gaussian kernel (1,2,1) x (1,2,1), normalized by 16.
+fn mlGaussianBlurPost(tex: texture2d, uv: vec2, texelSize: vec2) -> vec4 {
+    let tl = sample(tex, uv + texelSize * vec2f(-1.0, -1.0))
+    let tc = sample(tex, uv + texelSize * vec2f(0.0, -1.0))
+    let tr = sample(tex, uv + texelSize * vec2f(1.0, -1.0))
+    let ml = sample(tex, uv + texelSize * vec2f(-1.0, 0.0))
+    let mc = sample(tex, uv)
+    let mr = sample(tex, uv + texelSize * vec2f(1.0, 0.0))
+    let bl = sample(tex, uv + texelSize * vec2f(-1.0, 1.0))
+    let bc = sample(tex, uv + texelSize * vec2f(0.0, 1.0))
+    let br = sample(tex, uv + texelSize * vec2f(1.0, 1.0))
+    return (tl + tr + bl + br + (tc + ml + mr + bc) * 2.0 + mc * 4.0) / 16.0
+}
+
+// Unsharp 4-neighbour kernel; strength 1 is a conventional sharpen pass.
+fn mlSharpenPost(tex: texture2d, uv: vec2, texelSize: vec2, strength: float) -> vec4 {
+    let center = sample(tex, uv)
+    let neighbors = sample(tex, uv + vec2f(-texelSize.x, 0.0)) + sample(tex, uv + vec2f(texelSize.x, 0.0)) + sample(tex, uv + vec2f(0.0, -texelSize.y)) + sample(tex, uv + vec2f(0.0, texelSize.y))
+    let sharpened = center.rgb * (1.0 + 4.0 * strength) - neighbors.rgb * strength
+    return vec4f(sharpened, center.a)
+}
+
 // mlTonemapPBRNeutral is the Khronos PBR Neutral tone mapper: it returns
 // linear display RGB in [0, 1], compressing the peak above startCompression
 // while desaturating toward white in the highlights.

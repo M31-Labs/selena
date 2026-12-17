@@ -111,5 +111,49 @@ fn mlParallaxUV(uv: vec2, viewTangent: vec3, height: float, scale: float, maxOff
     let limit = max(maxOffset, 0.0) / (magnitude > 0.0 ? magnitude : 1.0)
     return uv - direction * min(size, limit)
 }
+// Fragment-only parallax occlusion mapping. heightTex stores depth in [0,1];
+// the ray marches 8 linear layers in pure expressions with crossing interpolation
+// so it compiles without control-flow divergence across WGSL, GLSL, GLES, and Metal.
+fn mlParallaxOcclusionUV(heightTex: texture2d, uv: vec2, viewTangent: vec3, heightScale: float, steps: int, maxOffset: float) -> vec2 {
+    let vz = max(viewTangent.z, 0.15)
+    let rawRay = viewTangent.xy * (max(heightScale, 0.0) / vz)
+    let rawMag = max(abs(rawRay.x), abs(rawRay.y))
+    let clampedMag = min(rawMag, max(maxOffset, 0.0))
+    let ray = rawMag > 0.000001 ? rawRay * (clampedMag / rawMag) : vec2f(0.0, 0.0)
+    let active = viewTangent.z > 0.15 && clampedMag > 0.00001 && steps > 0i
+    let s0 = sample(heightTex, uv).r
+    let s1 = sample(heightTex, uv - ray * 0.125).r
+    let s2 = sample(heightTex, uv - ray * 0.250).r
+    let s3 = sample(heightTex, uv - ray * 0.375).r
+    let s4 = sample(heightTex, uv - ray * 0.500).r
+    let s5 = sample(heightTex, uv - ray * 0.625).r
+    let s6 = sample(heightTex, uv - ray * 0.750).r
+    let s7 = sample(heightTex, uv - ray * 0.875).r
+    let s8 = sample(heightTex, uv - ray).r
+    let hitT = 0.0 < s0 ? (0.125 < s1 ? (0.250 < s2 ? (0.375 < s3 ? (0.500 < s4 ? (0.625 < s5 ? (0.750 < s6 ? (0.875 < s7 ? 1.000 : 0.875) : 0.750) : 0.625) : 0.500) : 0.375) : 0.250) : 0.125) : 0.0
+    let prevT = max(hitT - 0.125, 0.0)
+    let afterH = hitT < 0.20 ? s1 : (hitT < 0.30 ? s2 : (hitT < 0.40 ? s3 : (hitT < 0.55 ? s4 : (hitT < 0.65 ? s5 : (hitT < 0.80 ? s6 : (hitT < 0.90 ? s7 : s8))))))
+    let beforeH = prevT < 0.05 ? s0 : (prevT < 0.20 ? s1 : (prevT < 0.30 ? s2 : (prevT < 0.40 ? s3 : (prevT < 0.55 ? s4 : (prevT < 0.65 ? s5 : (prevT < 0.80 ? s6 : s7))))))
+    let afterD = afterH - hitT
+    let beforeD = beforeH - prevT
+    let w = clamp(afterD / min(afterD - beforeD, -0.00001), 0.0, 1.0)
+    let finalT = hitT > 0.0 ? mix(hitT, prevT, w) : 0.0
+    return active ? uv - ray * finalT : uv
+}
+
+// Height-field self shadow. The light direction points away from the surface;
+// four bounded samples walk toward the light and darken occluded areas.
+fn mlParallaxShadow(heightTex: texture2d, uv: vec2, lightTangent: vec3, heightScale: float, steps: int) -> float {
+    let active = lightTangent.z > 0.05 && heightScale > 0.0001 && steps > 0i
+    let ray = lightTangent.xy * (max(heightScale, 0.0) / max(lightTangent.z, 0.05))
+    let h0 = sample(heightTex, uv).r
+    let s1 = clamp(((h0 - 0.25) - sample(heightTex, uv + ray * 0.25).r) * 4.0, 0.0, 1.0)
+    let sh2 = steps >= 2i ? clamp(((h0 - 0.50) - sample(heightTex, uv + ray * 0.50).r) * 4.0, 0.0, 1.0) : 0.0
+    let sh3 = steps >= 3i ? clamp(((h0 - 0.75) - sample(heightTex, uv + ray * 0.75).r) * 4.0, 0.0, 1.0) : 0.0
+    let sh4 = steps >= 4i ? clamp(((h0 - 1.00) - sample(heightTex, uv + ray).r) * 4.0, 0.0, 1.0) : 0.0
+    let occ = max(max(s1, sh2), max(sh3, sh4))
+    return active ? 1.0 - occ : 1.0
+}
+
 // Select this in the phone program, so no height fetch or parallax is emitted.
 fn mlParallaxUVPhone(uv: vec2) -> vec2 { return uv }
