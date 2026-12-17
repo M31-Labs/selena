@@ -21,9 +21,31 @@ import (
 // treated as read-only resources, so a dead one is eliminated and two identical
 // ones collapse into one.
 func Optimize(m ir.Module) ir.Module {
+	baseTypes := moduleBaseTypes(m)
+	var fragRoots []string
+	for _, fo := range m.FragmentOutputs {
+		fragRoots = append(fragRoots, fo.Name)
+	}
+	for _, so := range m.SurfaceOutputs {
+		fragRoots = append(fragRoots, so)
+	}
+	m.Fragment, _ = optimizeStage(m.Fragment, baseTypes, fragRoots...)
+
+	fragmentPresent := len(m.Fragment.Body) > 0 || m.Fragment.Output != nil
+	fragmentRefs := make(map[string]bool)
+	if fragmentPresent {
+		optCollectStageRefs(m.Fragment, fragmentRefs)
+	}
 	var vertexRoots []string
+	liveVaryings := make([]ir.Binding, 0, len(m.Varyings))
 	for _, v := range m.Varyings {
-		vertexRoots = append(vertexRoots, v.Name)
+		if !fragmentPresent || fragmentRefs[v.Name] {
+			vertexRoots = append(vertexRoots, v.Name)
+			liveVaryings = append(liveVaryings, v)
+		}
+	}
+	if fragmentPresent {
+		m.Varyings = liveVaryings
 	}
 	displaceRefs := make(map[string]bool)
 	if m.SurfaceHasDisplace {
@@ -35,30 +57,38 @@ func Optimize(m ir.Module) ir.Module {
 			vertexRoots = append(vertexRoots, name)
 		}
 	}
-	// The vertex stage is optimized first so its alias map can also rewrite the
-	// displacement roots the host consumes; those roots were seeded as live
-	// above, so whatever they now point at survives the vertex DCE.
+	// The vertex stage is optimized after fragment varying liveness is known;
+	// displacement roots are also seeded live for host-side consumers.
 	var vertexAlias map[string]string
-	m.Vertex, vertexAlias = optimizeStage(m.Vertex, vertexRoots...)
+	m.Vertex, vertexAlias = optimizeStage(m.Vertex, baseTypes, vertexRoots...)
 	if m.SurfaceHasDisplace {
 		m.SurfaceDisplacePos = rewriteAliases(m.SurfaceDisplacePos, vertexAlias)
 		if m.SurfaceDisplaceNormal {
 			m.SurfaceDisplaceNorm = rewriteAliases(m.SurfaceDisplaceNorm, vertexAlias)
 		}
 	}
-	var fragRoots []string
-	for _, fo := range m.FragmentOutputs {
-		fragRoots = append(fragRoots, fo.Name)
-	}
-	for _, so := range m.SurfaceOutputs {
-		fragRoots = append(fragRoots, so)
-	}
-	m.Fragment, _ = optimizeStage(m.Fragment, fragRoots...)
 	if m.Specular != nil {
-		sp, _ := optimizeStage(*m.Specular)
+		sp, _ := optimizeStage(*m.Specular, baseTypes)
 		m.Specular = &sp
 	}
 	return m
+}
+
+func moduleBaseTypes(m ir.Module) map[string]ir.Type {
+	types := make(map[string]ir.Type, len(m.Uniforms)+len(m.Attributes)+len(m.InstanceAttributes)+len(m.Varyings))
+	for _, b := range m.Uniforms {
+		types[b.Name] = b.Type
+	}
+	for _, b := range m.Attributes {
+		types[b.Name] = b.Type
+	}
+	for _, b := range m.InstanceAttributes {
+		types[b.Name] = b.Type
+	}
+	for _, b := range m.Varyings {
+		types[b.Name] = b.Type
+	}
+	return types
 }
 
 // optEnv is the forward-pass environment shared by optimizeBlock and its
@@ -154,11 +184,14 @@ func (e *optEnv) fresh(prefix string) string {
 // with the stage output and extraLiveNames. It returns the stage and the
 // top-level immutable alias map so callers can rewrite ABI roots that name a
 // stage local (the displacement expressions).
-func optimizeStage(st ir.Stage, extraLiveNames ...string) (ir.Stage, map[string]string) {
-	if len(st.Body) == 0 {
+func optimizeStage(st ir.Stage, baseTypes map[string]ir.Type, extraLiveNames ...string) (ir.Stage, map[string]string) {
+	if len(st.Body) == 0 && st.Output == nil {
 		return st, map[string]string{}
 	}
 	topEnv := newOptEnv()
+	for name, typ := range baseTypes {
+		topEnv.varTypes[name] = typ
+	}
 	optCollectStageNames(st, topEnv.usedNames)
 	body := optimizeBlock(st.Body, topEnv)
 
@@ -176,7 +209,39 @@ func optimizeStage(st ir.Stage, extraLiveNames ...string) (ir.Stage, map[string]
 	return st, topEnv.alias
 }
 
-// optSimplifyAt rewrites aliases in e and hands the result to simplifyExpr.
+// optCollectStageRefs collects only reads from a stage, excluding declaration
+// targets so a name that happens to match an unused varying does not keep it.
+func optCollectStageRefs(st ir.Stage, out map[string]bool) {
+	markRefs(st.Output, out)
+	var collect func([]ir.Stmt)
+	collect = func(stmts []ir.Stmt) {
+		for _, s := range stmts {
+			if s.CF == nil {
+				markRefs(s.Value, out)
+				continue
+			}
+			switch cf := s.CF.(type) {
+			case ir.AssignCF:
+				markRefs(cf.Value, out)
+			case ir.IndexAssignCF:
+				markRefs(cf.Index, out)
+				markRefs(cf.Value, out)
+			case ir.ReturnCF:
+				markRefs(cf.Value, out)
+			case ir.IfCF:
+				markRefs(cf.Cond, out)
+				collect(cf.Then)
+				collect(cf.Else)
+			case ir.ForCF:
+				markRefs(cf.InitValue, out)
+				markRefs(cf.Cond, out)
+				markRefs(cf.PostValue, out)
+				collect(cf.Body)
+			}
+		}
+	}
+	collect(st.Body)
+}
 func optSimplifyAt(e ir.Expr, env *optEnv) ir.Expr {
 	if e == nil {
 		return nil
@@ -203,6 +268,26 @@ func mergeBranchValues(dst, a, b *optEnv) {
 			delete(dst.exprTable, key)
 		}
 	}
+}
+
+// branchWrites reports whether either branch mutates a name. A pure common
+// expression can only be moved out of the branches when no writes occur.
+func branchWrites(a, b []ir.Stmt) bool {
+	written := make(map[string]bool)
+	collectWrittenVars(a, written)
+	collectWrittenVars(b, written)
+	return len(written) != 0
+}
+
+// topLevelLets indexes declarations that may be candidates for join CSE.
+func topLevelLets(stmts []ir.Stmt) map[string]ir.Stmt {
+	lets := make(map[string]ir.Stmt)
+	for _, s := range stmts {
+		if s.CF == nil && !s.Mutable && s.Target != "" {
+			lets[s.Target] = s
+		}
+	}
+	return lets
 }
 
 // propagation, structural CSE, strength reduction, and recursion into nested
@@ -297,6 +382,27 @@ func optimizeBlock(stmts []ir.Stmt, env *optEnv) []ir.Stmt {
 			} else {
 				mergeBranchValues(env, thenEnv, elseEnv)
 			}
+			// Materialize expressions computed on both paths at the join, but
+			// only when the branches have no writes. This keeps mutable-read and
+			// aliasing guards conservative; branch-local values are not exported.
+			var joined []ir.Stmt
+			if len(cf.Else) > 0 && !branchWrites(cf.Then, cf.Else) {
+				thenLets := topLevelLets(cf.Then)
+				elseLets := topLevelLets(cf.Else)
+				for key, thenTarget := range thenEnv.exprTable {
+					elseTarget, common := elseEnv.exprTable[key]
+					if !common || env.exprTable[key] != "" {
+						continue
+					}
+					left, lok := thenLets[thenTarget]
+					right, rok := elseLets[elseTarget]
+					if !lok || !rok || left.Type != right.Type || !reflect.DeepEqual(left.Value, right.Value) || exprEffect(left.Value) != effectPure {
+						continue
+					}
+					joined = append(joined, ir.Stmt{Target: env.fresh("join"), Type: left.Type, Value: left.Value})
+					break
+				}
+			}
 			// Whatever either branch may write is mutable from here on.
 			written := make(map[string]bool)
 			collectWrittenVars(cf.Then, written)
@@ -306,6 +412,10 @@ func optimizeBlock(stmts []ir.Stmt, env *optEnv) []ir.Stmt {
 			}
 			s.CF = cf
 			out = append(out, s)
+			for _, let := range joined {
+				out = optEmitLet(let, env, out)
+			}
+			continue
 		case ir.ForCF:
 			cf.InitValue = optSimplifyAt(cf.InitValue, env)
 			written := make(map[string]bool)

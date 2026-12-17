@@ -111,7 +111,13 @@ func simplifyExpr(e ir.Expr, defs map[string]ir.Expr, varTypes map[string]ir.Typ
 	case ir.Binary:
 		l := simplifyExpr(x.L, defs, varTypes)
 		r := simplifyExpr(x.R, defs, varTypes)
-		return simpBinary(x.Op, l, r)
+		res := simpBinary(x.Op, l, r)
+		if b, ok := res.(ir.Binary); ok {
+			if contracted, ok := simpFMA(b.Op, b.L, b.R, defs, varTypes); ok {
+				return contracted
+			}
+		}
+		return res
 	case ir.Unary:
 		x.E = simplifyExpr(x.E, defs, varTypes)
 		return simpUnary(x)
@@ -183,7 +189,11 @@ func isConstantExpr(e ir.Expr) bool {
 	case ir.IntLit, ir.UintLit:
 		return true
 	case ir.Construct:
-		for _, a := range x.Args { if !isConstantExpr(a) { return false } }
+		for _, a := range x.Args {
+			if !isConstantExpr(a) {
+				return false
+			}
+		}
 		return true
 	}
 	return false
@@ -207,6 +217,153 @@ func simpUnary(x ir.Unary) ir.Expr {
 	return x
 }
 
+// simpFMA contracts matching float or float-vector multiplication-plus-addition
+// expressions. It is reached only by the optimizer, which callers enable
+// explicitly; ordinary compilation retains the original expression tree.
+func simpFMA(op string, l, r ir.Expr, defs map[string]ir.Expr, varTypes map[string]ir.Type) (ir.Expr, bool) {
+	if op != "+" && op != "-" {
+		return nil, false
+	}
+	var a, b, c ir.Expr
+	if product, ok := l.(ir.Binary); ok && product.Op == "*" {
+		a, b, c = product.L, product.R, r
+		if op == "-" {
+			c = simpUnary(ir.Unary{Op: "-", E: r})
+		}
+	} else if product, ok := r.(ir.Binary); ok && product.Op == "*" {
+		if op == "+" {
+			a, b, c = product.L, product.R, l
+		} else {
+			a, b, c = simpUnary(ir.Unary{Op: "-", E: product.L}), product.R, l
+		}
+	} else {
+		return nil, false
+	}
+	ta, oka := simpFloatType(a, defs, varTypes)
+	tb, okb := simpFloatType(b, defs, varTypes)
+	tc, okc := simpFloatType(c, defs, varTypes)
+	if !oka || !okb || !okc || ta != tb || tb != tc {
+		return nil, false
+	}
+	return ir.Call{Func: "fma", Args: []ir.Expr{a, b, c}}, true
+}
+
+func simpIsFloatValueType(t ir.Type) bool {
+	return t == ir.Float || t == ir.Vec2 || t == ir.Vec3 || t == ir.Vec4
+}
+
+func simpFloatType(e ir.Expr, defs map[string]ir.Expr, varTypes map[string]ir.Type) (ir.Type, bool) {
+	return simpFloatTypeDepth(e, defs, varTypes, 0)
+}
+
+func simpFloatTypeDepth(e ir.Expr, defs map[string]ir.Expr, varTypes map[string]ir.Type, depth int) (ir.Type, bool) {
+	if e == nil || depth > 8 {
+		return "", false
+	}
+	switch x := e.(type) {
+	case ir.Lit:
+		return ir.Float, true
+	case ir.IntLit, ir.UintLit:
+		return "", false
+	case ir.Ref:
+		if varTypes != nil {
+			if t, ok := varTypes[x.Name]; ok {
+				return t, simpIsFloatValueType(t)
+			}
+		}
+		if defs != nil {
+			if d, ok := defs[x.Name]; ok {
+				return simpFloatTypeDepth(d, defs, varTypes, depth+1)
+			}
+		}
+		return "", false
+	case ir.Construct:
+		return x.Type, simpIsFloatValueType(x.Type)
+	case ir.Swizzle:
+		if _, ok := simpFloatTypeDepth(x.E, defs, varTypes, depth+1); !ok {
+			return "", false
+		}
+		switch len(x.Field) {
+		case 1:
+			return ir.Float, true
+		case 2:
+			return ir.Vec2, true
+		case 3:
+			return ir.Vec3, true
+		case 4:
+			return ir.Vec4, true
+		}
+		return "", false
+	case ir.Unary:
+		if x.Op == "+" || x.Op == "-" {
+			return simpFloatTypeDepth(x.E, defs, varTypes, depth+1)
+		}
+		return "", false
+	case ir.Binary:
+		if x.Op != "+" && x.Op != "-" && x.Op != "*" && x.Op != "/" {
+			return "", false
+		}
+		lt, lok := simpFloatTypeDepth(x.L, defs, varTypes, depth+1)
+		rt, rok := simpFloatTypeDepth(x.R, defs, varTypes, depth+1)
+		if !lok || !rok {
+			return "", false
+		}
+		if lt == rt {
+			return lt, true
+		}
+		if lt == ir.Float && simpIsFloatValueType(rt) {
+			return rt, true
+		}
+		if rt == ir.Float && simpIsFloatValueType(lt) {
+			return lt, true
+		}
+		return "", false
+	case ir.Sample, ir.SampleLevel, ir.SampleGrad, ir.SampleCube, ir.SampleCubeLevel,
+		ir.SceneSample, ir.SceneSampleLevel, ir.StateSample, ir.StateSampleUV, ir.Load:
+		return ir.Vec4, true
+	case ir.SampleDepth:
+		return ir.Float, true
+	case ir.Call:
+		switch x.Func {
+		case "dot", "length", "distance":
+			return ir.Float, true
+		case "cross":
+			return ir.Vec3, true
+		case "sin", "cos", "tan", "asin", "acos", "atan",
+			"exp", "exp2", "log", "log2", "sqrt", "inverseSqrt",
+			"abs", "sign", "floor", "ceil", "round", "fract",
+			"normalize", "dFdx", "dFdy", "fwidth":
+			if len(x.Args) > 0 {
+				return simpFloatTypeDepth(x.Args[0], defs, varTypes, depth+1)
+			}
+		case "min", "max", "pow", "step", "mod", "reflect":
+			if len(x.Args) == 2 {
+				lt, lok := simpFloatTypeDepth(x.Args[0], defs, varTypes, depth+1)
+				rt, rok := simpFloatTypeDepth(x.Args[1], defs, varTypes, depth+1)
+				if !lok || !rok {
+					return "", false
+				}
+				if lt == rt {
+					return lt, true
+				}
+				if rt == ir.Float {
+					return lt, true
+				}
+				if lt == ir.Float {
+					return rt, true
+				}
+			}
+		case "fma", "mix", "clamp", "smoothstep", "refract":
+			if len(x.Args) > 0 {
+				return simpFloatTypeDepth(x.Args[0], defs, varTypes, depth+1)
+			}
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
 // simpBinary folds constant arithmetic and applies identities that preserve
 // NaN and signed zero. Multiplication by 0 and x-x are deliberately never
 // rewritten: they turn NaN into 0 and lose signed zero.
@@ -216,8 +373,12 @@ func simpBinary(op string, l, r ir.Expr) ir.Expr {
 		rv, rok := constantBool(r)
 		if lok && rok {
 			v := lv && rv
-			if op == "||" { v = lv || rv }
-			if v { return ir.Binary{Op: "==", L: ir.Lit{Value: 1}, R: ir.Lit{Value: 1}} }
+			if op == "||" {
+				v = lv || rv
+			}
+			if v {
+				return ir.Binary{Op: "==", L: ir.Lit{Value: 1}, R: ir.Lit{Value: 1}}
+			}
 			return ir.Binary{Op: "!=", L: ir.Lit{Value: 1}, R: ir.Lit{Value: 1}}
 		}
 		return ir.Binary{Op: op, L: l, R: r}
@@ -226,33 +387,129 @@ func simpBinary(op string, l, r ir.Expr) ir.Expr {
 		if lv, lok := simpFiniteLit(l); lok {
 			if rv, rok := simpFiniteLit(r); rok {
 				v := false
-				switch op { case "==": v=lv==rv; case "!=": v=lv!=rv; case "<": v=lv<rv; case "<=": v=lv<=rv; case ">": v=lv>rv; case ">=": v=lv>=rv }
+				switch op {
+				case "==":
+					v = lv == rv
+				case "!=":
+					v = lv != rv
+				case "<":
+					v = lv < rv
+				case "<=":
+					v = lv <= rv
+				case ">":
+					v = lv > rv
+				case ">=":
+					v = lv >= rv
+				}
 				// The IR has no boolean literal node; 1==1 and 1!=1 encode truth values.
-				if v { return ir.Binary{Op:"==",L:ir.Lit{Value:1},R:ir.Lit{Value:1}} }
-				return ir.Binary{Op:"!=",L:ir.Lit{Value:1},R:ir.Lit{Value:1}}
+				if v {
+					return ir.Binary{Op: "==", L: ir.Lit{Value: 1}, R: ir.Lit{Value: 1}}
+				}
+				return ir.Binary{Op: "!=", L: ir.Lit{Value: 1}, R: ir.Lit{Value: 1}}
 			}
 		}
-		return ir.Binary{Op:op,L:l,R:r}
+		return ir.Binary{Op: op, L: l, R: r}
 	}
-	switch op { case "+", "-", "*", "/": default: return ir.Binary{Op:op,L:l,R:r} }
+	switch op {
+	case "+", "-", "*", "/":
+	default:
+		return ir.Binary{Op: op, L: l, R: r}
+	}
 	if op == "*" {
-		if v,ok:=simpFiniteLit(r);ok&&v == -1{return ir.Unary{Op:"-",E:l}}
-		if v,ok:=simpFiniteLit(l);ok&&v == -1{return ir.Unary{Op:"-",E:r}}
+		if v, ok := simpFiniteLit(r); ok && v == -1 {
+			return ir.Unary{Op: "-", E: l}
+		}
+		if v, ok := simpFiniteLit(l); ok && v == -1 {
+			return ir.Unary{Op: "-", E: r}
+		}
 	}
 	if op == "+" {
-		if n,ok:=r.(ir.Unary);ok&&n.Op=="-"{return ir.Binary{Op:"-",L:l,R:n.E}}
-		if n,ok:=l.(ir.Unary);ok&&n.Op=="-"{return ir.Binary{Op:"-",L:r,R:n.E}}
+		if n, ok := r.(ir.Unary); ok && n.Op == "-" {
+			return ir.Binary{Op: "-", L: l, R: n.E}
+		}
+		if n, ok := l.(ir.Unary); ok && n.Op == "-" {
+			return ir.Binary{Op: "-", L: r, R: n.E}
+		}
 	}
-	if op == "/" { if c,ok:=simpFiniteLit(r);ok&&c!=0 { inv:=1/c; if simpIsFinite(inv)&&math.Abs(inv)>0&&inv!=c{return ir.Binary{Op:"*",L:l,R:ir.Lit{Value:inv}}} } }
-	if op == "*"||op=="+" { if inner,ok:=l.(ir.Binary);ok&&inner.Op==op { if a,ok:=simpFiniteLit(inner.R);ok { if b,ok:=simpFiniteLit(r);ok { v:=a+b;if op=="*"{v=a*b};if simpIsFinite(v){return ir.Binary{Op:op,L:inner.L,R:ir.Lit{Value:v}}} } } } }
-	if lv,lok:=simpFiniteLit(l);lok { if rv,rok:=simpFiniteLit(r);rok { if op!="/"||rv!=0 { var v float64;switch op{case "+":v=lv+rv;case "-":v=lv-rv;case "*":v=lv*rv;case "/":v=lv/rv};if simpIsFinite(v){return ir.Lit{Value:v}} } } }
+	if op == "/" {
+		if c, ok := simpFiniteLit(r); ok && c != 0 {
+			inv := 1 / c
+			if simpIsFinite(inv) && math.Abs(inv) > 0 && inv != c {
+				return ir.Binary{Op: "*", L: l, R: ir.Lit{Value: inv}}
+			}
+		}
+	}
+	if op == "*" || op == "+" {
+		if inner, ok := l.(ir.Binary); ok && inner.Op == op {
+			if a, ok := simpFiniteLit(inner.R); ok {
+				if b, ok := simpFiniteLit(r); ok {
+					v := a + b
+					if op == "*" {
+						v = a * b
+					}
+					if simpIsFinite(v) {
+						return ir.Binary{Op: op, L: inner.L, R: ir.Lit{Value: v}}
+					}
+				}
+			}
+		}
+	}
+	if lv, lok := simpFiniteLit(l); lok {
+		if rv, rok := simpFiniteLit(r); rok {
+			if op != "/" || rv != 0 {
+				var v float64
+				switch op {
+				case "+":
+					v = lv + rv
+				case "-":
+					v = lv - rv
+				case "*":
+					v = lv * rv
+				case "/":
+					v = lv / rv
+				}
+				if simpIsFinite(v) {
+					return ir.Lit{Value: v}
+				}
+			}
+		}
+	}
 	switch op {
-	case "+": if simpIsLitZero(r){return l};if simpIsLitZero(l){return r}
-	case "-": if simpIsLitZero(r){return l};if simpIsLitZero(l){if n,ok:=r.(ir.Unary);ok&&n.Op=="-"{return n.E};return ir.Unary{Op:"-",E:r}}
-	case "*": if simpIsLitOne(r){return l};if simpIsLitOne(l){return r}
-	case "/": if simpIsLitOne(r){return l};if v,ok:=simpFiniteLit(l);ok&&v==1{if c,ok:=r.(ir.Call);ok&&c.Func=="sqrt"&&len(c.Args)==1{return ir.Call{Func:"inverseSqrt",Args:[]ir.Expr{c.Args[0]}}}}
+	case "+":
+		if simpIsLitZero(r) {
+			return l
+		}
+		if simpIsLitZero(l) {
+			return r
+		}
+	case "-":
+		if simpIsLitZero(r) {
+			return l
+		}
+		if simpIsLitZero(l) {
+			if n, ok := r.(ir.Unary); ok && n.Op == "-" {
+				return n.E
+			}
+			return ir.Unary{Op: "-", E: r}
+		}
+	case "*":
+		if simpIsLitOne(r) {
+			return l
+		}
+		if simpIsLitOne(l) {
+			return r
+		}
+	case "/":
+		if simpIsLitOne(r) {
+			return l
+		}
+		if v, ok := simpFiniteLit(l); ok && v == 1 {
+			if c, ok := r.(ir.Call); ok && c.Func == "sqrt" && len(c.Args) == 1 {
+				return ir.Call{Func: "inverseSqrt", Args: []ir.Expr{c.Args[0]}}
+			}
+		}
 	}
-	return ir.Binary{Op:op,L:l,R:r}
+	return ir.Binary{Op: op, L: l, R: r}
 }
 
 // simpCall folds scalar pure math builtins on finite literal arguments and
@@ -793,13 +1050,20 @@ func expandSmallPows(s ir.Stmt, fresh func(string) string) []ir.Stmt {
 		out = append(out, ir.Stmt{Target: x4Name, Type: xType, Value: ir.Binary{Op: "*", L: ir.Ref{Name: sqName}, R: ir.Ref{Name: sqName}}})
 	}
 	switch int(exp) {
-	case 2: s.Value = ir.Binary{Op:"*",L:base,R:base}
-	case 3: s.Value = ir.Binary{Op:"*",L:ir.Ref{Name:sqName},R:base}
-	case 4: s.Value = ir.Ref{Name: x4Name}
-	case 5: s.Value = ir.Binary{Op:"*",L:ir.Ref{Name:x4Name},R:base}
-	case 6: s.Value = ir.Binary{Op:"*",L:ir.Ref{Name:x4Name},R:ir.Ref{Name:sqName}}
-	case 7: s.Value = ir.Binary{Op:"*",L:ir.Binary{Op:"*",L:ir.Ref{Name:x4Name},R:ir.Ref{Name:sqName}},R:base}
-	case 8: s.Value = ir.Binary{Op:"*",L:ir.Ref{Name:x4Name},R:ir.Ref{Name:x4Name}}
+	case 2:
+		s.Value = ir.Binary{Op: "*", L: base, R: base}
+	case 3:
+		s.Value = ir.Binary{Op: "*", L: ir.Ref{Name: sqName}, R: base}
+	case 4:
+		s.Value = ir.Ref{Name: x4Name}
+	case 5:
+		s.Value = ir.Binary{Op: "*", L: ir.Ref{Name: x4Name}, R: base}
+	case 6:
+		s.Value = ir.Binary{Op: "*", L: ir.Ref{Name: x4Name}, R: ir.Ref{Name: sqName}}
+	case 7:
+		s.Value = ir.Binary{Op: "*", L: ir.Binary{Op: "*", L: ir.Ref{Name: x4Name}, R: ir.Ref{Name: sqName}}, R: base}
+	case 8:
+		s.Value = ir.Binary{Op: "*", L: ir.Ref{Name: x4Name}, R: ir.Ref{Name: x4Name}}
 	}
 	out = append(out, s)
 	return out

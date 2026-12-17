@@ -83,3 +83,16 @@ type CompletionItem struct {
 }
 
 func markdown(text string) MarkupContent { return MarkupContent{Kind: "markdown", Value: text} }
+
+// SignatureHelp is the answer to textDocument/signatureHelp.
+type SignatureHelp struct {
+	Signatures      []SignatureInformation `json:"signatures"`
+	ActiveSignature *int                   `json:"activeSignature,omitempty"`
+	ActiveParameter *int                   `json:"activeParameter,omitempty"`
+}
+
+// SignatureInformation describes one callable signature.
+type SignatureInformation struct {
+	Label         string         `json:"label"`
+	Documentation *MarkupContent `json:"documentation,omitempty"`
+}

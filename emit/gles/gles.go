@@ -25,7 +25,7 @@ const fragmentPrecision = "#version 300 es\nprecision highp float;\nprecision hi
 // (ir.EmitError, raised by ir.Print or emit/internal's shared statement
 // emitter — see their doc comments) into this function's normal error return.
 func Emit(m ir.Module) (vertex, fragment string, err error) {
-	return internal.RecoverSplit(func() (string, string, error) {
+	vertex, fragment, err = internal.RecoverSplit(func() (string, string, error) {
 		switch m.Kind {
 		case ir.KindPoints:
 			return emitPointsVertex(m), emitPointsFragment(m), nil
@@ -44,6 +44,25 @@ func Emit(m ir.Module) (vertex, fragment string, err error) {
 			return emitVertex(m), emitFragment(m), nil
 		}
 	})
+	if err != nil {
+		return "", "", err
+	}
+	return glesFMACompat(vertex), glesFMACompat(fragment), nil
+}
+
+// GLSL ES 3.00 has no built-in fma function. When the optimizer emits an
+// opt-in fma call, expand it through a preprocessor macro right after the
+// #version directive.
+func glesFMACompat(source string) string {
+	if !strings.Contains(source, "fma(") {
+		return source
+	}
+	const versionPrefix = "#version 300 es\n"
+	const macro = "#define fma(a, b, c) ((a) * (b) + (c))\n"
+	if strings.HasPrefix(source, versionPrefix) {
+		return versionPrefix + macro + strings.TrimPrefix(source, versionPrefix)
+	}
+	return macro + source
 }
 
 // emitVertexAuthored emits the GLES3 (GLSL ES 3.00) vertex shader for a material

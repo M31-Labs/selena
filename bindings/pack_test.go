@@ -143,7 +143,7 @@ func TestPackUniformsWithDefaults(t *testing.T) {
 	}
 }
 
-func u32At(buf []byte, off int) uint32 { return binary.LittleEndian.Uint32(buf[off:off+4]) }
+func u32At(buf []byte, off int) uint32 { return binary.LittleEndian.Uint32(buf[off : off+4]) }
 
 func TestPackIntUintBoolScalarAndArray(t *testing.T) {
 	block := UniformBlock{Size: 80, Fields: []Field{
@@ -158,26 +158,64 @@ func TestPackIntUintBoolScalarAndArray(t *testing.T) {
 		"i": -3, "u": uint32(0x80000001), "b": true,
 		"ia": []int{7, -1}, "ua": []uint64{1, 0xffffffff}, "ba": []any{false, 1},
 	})
-	if err != nil { t.Fatal(err) }
-	if got := u32At(buf,0); got != 0xfffffffd { t.Fatalf("int -3 = %#x", got) }
-	if got := u32At(buf,4); got != 0x80000001 { t.Fatalf("uint = %#x", got) }
-	if got := u32At(buf,8); got != 1 { t.Fatalf("bool = %d", got) }
-	if got := u32At(buf,16); got != 7 { t.Fatalf("ia0 = %d", got) }
-	if got := u32At(buf,16+16); got != 0xffffffff { t.Fatalf("ia1 = %#x", got) }
-	if got := u32At(buf,48); got != 1 { t.Fatalf("ua0 = %d", got) }
-	if got := u32At(buf,56); got != 0xffffffff { t.Fatalf("ua1 = %#x", got) }
-	if got := u32At(buf,64); got != 0 { t.Fatalf("ba0 = %d", got) }
-	if got := u32At(buf,72); got != 1 { t.Fatalf("ba1 = %d", got) }
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := u32At(buf, 0); got != 0xfffffffd {
+		t.Fatalf("int -3 = %#x", got)
+	}
+	if got := u32At(buf, 4); got != 0x80000001 {
+		t.Fatalf("uint = %#x", got)
+	}
+	if got := u32At(buf, 8); got != 1 {
+		t.Fatalf("bool = %d", got)
+	}
+	if got := u32At(buf, 16); got != 7 {
+		t.Fatalf("ia0 = %d", got)
+	}
+	if got := u32At(buf, 16+16); got != 0xffffffff {
+		t.Fatalf("ia1 = %#x", got)
+	}
+	if got := u32At(buf, 48); got != 1 {
+		t.Fatalf("ua0 = %d", got)
+	}
+	if got := u32At(buf, 56); got != 0xffffffff {
+		t.Fatalf("ua1 = %#x", got)
+	}
+	if got := u32At(buf, 64); got != 0 {
+		t.Fatalf("ba0 = %d", got)
+	}
+	if got := u32At(buf, 72); got != 1 {
+		t.Fatalf("ba1 = %d", got)
+	}
 	// bool false scalar & float64 defaults
 	block2 := UniformBlock{Size: 16, Fields: []Field{{Name: "b", Type: "bool", Offset: 0, Count: 1}, {Name: "b2", Type: "bool", Offset: 4, Count: 1}}, Defaults: []DefaultValue{{Name: "b", Type: "bool", Values: []float32{1}}, {Name: "b2", Type: "bool", Values: []float32{0}}}}
-	buf2, err := PackUniformBlockWithDefaults(block2, map[string]any{}); if err != nil { t.Fatal(err) }
-	if u32At(buf2,0)!=1 || u32At(buf2,4)!=0 { t.Fatalf("bool defaults = %d %d", u32At(buf2,0), u32At(buf2,4)) }
-	buf3, err := PackUniformBlock(block, map[string]any{"i": int32(-3), "u": 5, "b": false, "ia": []float64{1,-2}, "ua": []float32{2,3}, "ba": []float64{1,0}}); if err != nil { t.Fatal(err) }; _ = buf3
+	buf2, err := PackUniformBlockWithDefaults(block2, map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u32At(buf2, 0) != 1 || u32At(buf2, 4) != 0 {
+		t.Fatalf("bool defaults = %d %d", u32At(buf2, 0), u32At(buf2, 4))
+	}
+	buf3, err := PackUniformBlock(block, map[string]any{"i": int32(-3), "u": 5, "b": false, "ia": []float64{1, -2}, "ua": []float32{2, 3}, "ba": []float64{1, 0}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = buf3
 }
 func TestPackIntUintBoolErrors(t *testing.T) {
-	mk := func(typ string) UniformBlock { return UniformBlock{Size: 16, Fields: []Field{{Name: "x", Type: typ, Offset: 0, Count: 1}}} }
-	cases := []struct{typ string; v any}{{"int", 1.5}, {"int", true}, {"int", math.NaN()}, {"uint", -1}, {"uint", -1.0}, {"uint", 1.2}, {"bool", 2}, {"bool", 2.0}, {"bool", "true"}, {"float", true}}
-	for _, tc := range cases { if _, err := PackUniformBlock(mk(tc.typ), map[string]any{"x": tc.v}); err == nil { t.Fatalf("%s %v succeeded", tc.typ, tc.v) } }
+	mk := func(typ string) UniformBlock {
+		return UniformBlock{Size: 16, Fields: []Field{{Name: "x", Type: typ, Offset: 0, Count: 1}}}
+	}
+	cases := []struct {
+		typ string
+		v   any
+	}{{"int", 1.5}, {"int", true}, {"int", math.NaN()}, {"uint", -1}, {"uint", -1.0}, {"uint", 1.2}, {"bool", 2}, {"bool", 2.0}, {"bool", "true"}, {"float", true}}
+	for _, tc := range cases {
+		if _, err := PackUniformBlock(mk(tc.typ), map[string]any{"x": tc.v}); err == nil {
+			t.Fatalf("%s %v succeeded", tc.typ, tc.v)
+		}
+	}
 }
 
 func seq(n int) []float32 {

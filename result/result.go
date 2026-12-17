@@ -43,7 +43,7 @@ type CompileOptions struct {
 	// Optimize runs straight-line IR optimizations (copy prop, pure CSE, DCE) before emission.
 	Optimize bool
 	Material string
-	Targets     []Target
+	Targets  []Target
 	// FirstInstanceLocation is the shader location of the first `instance`
 	// attribute. Zero means directly after the vertex attributes. A host that
 	// binds its own per-instance data at fixed locations sets it above them;

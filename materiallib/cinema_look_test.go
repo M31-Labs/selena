@@ -46,9 +46,9 @@ func TestCinemaHelpersMath(t *testing.T) {
 	}
 
 	m := machine{env: map[string]val{
-		"hdrColor":            {0.18, 0.18, 0.18},
-		"pix":                 {17.0, 43.0},
-		"dir":                 {0.0, 1.0, 0.0},
+		"hdrColor":              {0.18, 0.18, 0.18},
+		"pix":                   {17.0, 43.0},
+		"dir":                   {0.0, 1.0, 0.0},
 		"selenaGeo_worldNormal": {0, 1, 0},
 	}}
 	if _, err := m.run(res.Module.Fragment); err != nil {
@@ -138,9 +138,9 @@ func TestCinemaLensAndClothHelpers(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := machine{env: map[string]val{
-		"col":                 {0.8, 0.2, 0.2},
-		"uvCenter":            {0.5, 0.5},
-		"uvCorner":            {0.02, 0.02},
+		"col":                   {0.8, 0.2, 0.2},
+		"uvCenter":              {0.5, 0.5},
+		"uvCorner":              {0.02, 0.02},
 		"selenaGeo_worldNormal": {0, 1, 0},
 	}}
 	if _, err := m.run(res.Module.Fragment); err != nil {

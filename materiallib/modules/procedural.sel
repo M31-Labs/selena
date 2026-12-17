@@ -327,6 +327,21 @@ fn mlValueNoise3Fast(p: vec3) -> float {
     return mix(mix(mix(va, vb, u.x), mix(vc, vd, u.x), u.y), mix(mix(ve, vf, u.x), mix(vg, vh, u.x), u.y), u.z)
 }
 
+// mlFBm3Fast sums four octaves of sine-free 3D value noise in [0, 1].
+fn mlFBm3Fast(p: vec3) -> float {
+    let value = 0.5 * mlValueNoise3Fast(p) + 0.25 * mlValueNoise3Fast(p * 2.0) + 0.125 * mlValueNoise3Fast(p * 4.0) + 0.0625 * mlValueNoise3Fast(p * 8.0)
+    return value / 0.9375
+}
+
+// mlFBm3Filtered attenuates unresolved octaves toward their 0.5 mean.
+fn mlFBm3Filtered(p: vec3, footprint: float) -> float {
+    let a = 0.5 + (mlValueNoise3Fast(p) - 0.5) * mlNoiseFilter(footprint)
+    let b = 0.5 + (mlValueNoise3Fast(p * 2.0) - 0.5) * mlNoiseFilter(footprint * 2.0)
+    let c = 0.5 + (mlValueNoise3Fast(p * 4.0) - 0.5) * mlNoiseFilter(footprint * 4.0)
+    let d = 0.5 + (mlValueNoise3Fast(p * 8.0) - 0.5) * mlNoiseFilter(footprint * 8.0)
+    return (0.5 * a + 0.25 * b + 0.125 * c + 0.0625 * d) / 0.9375
+}
+
 // mlWorley2Fast returns F1 and F2-F1 using a sine-free hash for each feature.
 fn mlWorley2Fast(p: vec2) -> vec2 {
     let cell = floor(p)

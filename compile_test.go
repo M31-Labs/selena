@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"m31labs.dev/selena/hir"
@@ -42,6 +43,93 @@ func TestCompileDefaultsToAllTargets(t *testing.T) {
 	}
 	if glsl.Vertex == "" || glsl.Fragment == "" || glsl.Source != "" {
 		t.Fatalf("GLSL artifact shape = %+v, want split vertex/fragment", glsl)
+	}
+}
+
+func TestCompileCacheAndParallelEmissionAreDeterministic(t *testing.T) {
+	src, err := os.ReadFile("examples/textured.sel")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := []Target{TargetGLES, TargetMetal, TargetGLSL, TargetWGSL}
+	baseline, err := Compile(src, CompileOptions{Targets: targets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseline.Program.Materials[0].Name == "" {
+		t.Fatal("baseline program has no material")
+	}
+	baseline.Program.Materials[0].Name = "mutated caller copy"
+
+	const runs = 8
+	results := make([]Result, runs)
+	errs := make([]error, runs)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = Compile(src, CompileOptions{Targets: targets})
+		}(i)
+	}
+	wg.Wait()
+	for i, res := range results {
+		if errs[i] != nil {
+			t.Fatalf("compile %d: %v", i, errs[i])
+		}
+		if res.Program.Materials[0].Name == "mutated caller copy" {
+			t.Fatalf("compile %d returned a caller-mutated cached AST", i)
+		}
+		if len(res.Artifacts) != len(targets) {
+			t.Fatalf("compile %d returned %d artifacts, want %d", i, len(res.Artifacts), len(targets))
+		}
+		for j, target := range targets {
+			if res.Artifacts[j].Target != target {
+				t.Fatalf("compile %d artifact %d = %q, want requested order %q", i, j, res.Artifacts[j].Target, target)
+			}
+			if res.Artifacts[j] != baseline.Artifacts[j] {
+				t.Fatalf("compile %d artifact %d differs from baseline", i, j)
+			}
+		}
+	}
+}
+
+func TestCompileFMAContractionIsOptInAndEmitsOnGLSLAndMetal(t *testing.T) {
+	src := []byte(`material FMA {
+    param a : float
+    param b : float
+    param c : float
+    surface(geo) -> color {
+        return rgb(a * b + c, a * b - c, c - a * b)
+    }
+}`)
+	plain, err := Compile(src, CompileOptions{Targets: []Target{TargetGLSL, TargetMetal}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	optimized, err := Compile(src, CompileOptions{Optimize: true, Targets: []Target{TargetGLSL, TargetMetal}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []Target{TargetGLSL, TargetMetal} {
+		before, ok := plain.Artifact(target)
+		if !ok {
+			t.Fatalf("missing unoptimized %s artifact", target)
+		}
+		after, ok := optimized.Artifact(target)
+		if !ok {
+			t.Fatalf("missing optimized %s artifact", target)
+		}
+		if strings.Contains(fragmentSource(before), "fma(") {
+			t.Fatalf("default %s output unexpectedly contracted FMA:\n%s", target, fragmentSource(before))
+		}
+		wantCalls := 3
+		if target == TargetGLSL {
+			wantCalls++ // GLSL ES 1.00 compatibility macro declaration.
+		}
+		if strings.Count(fragmentSource(after), "fma(") != wantCalls {
+			t.Fatalf("optimized %s output should contain three valid fma calls:\n%s", target, fragmentSource(after))
+		}
 	}
 }
 
