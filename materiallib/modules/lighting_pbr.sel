@@ -1,6 +1,25 @@
 // Physically based scene lighting helpers bridging modules/lighting.sel and modules/brdf.sel.
 // Evaluate one direct light with GGX specular and diffuse energy conservation.
 // radiance and directions are world-space values supplied by the caller.
+
+fn mlEvaluatePBRSubsurface(n: vec3, v: vec3, l: vec3, radiance: vec3, baseColor: vec3, roughness: float, scatterTint: vec3, thickness: float) -> vec3 {
+    let normal = normalize(n)
+    let view = normalize(v)
+    let light = normalize(l)
+    let hsum = view + light
+    let h = dot(hsum, hsum) > 0.00000001 ? normalize(hsum) : normal
+    let nv = max(dot(normal, view), 0.0)
+    let nl = dot(normal, light)
+    let nh = max(dot(normal, h), 0.0)
+    let vh = max(dot(view, h), 0.0)
+    let f0 = vec3f(0.04, 0.04, 0.04)
+    let specular = mlGGX(nv, max(nl, 0.0), nh, vh, roughness, f0, 1.0)
+    let wrapped = mlPreIntegratedSkin(nl, 0.5, scatterTint)
+    let transmission = mlSubsurfaceBurley(max(thickness, 0.0001), max(scatterTint, vec3f(0.0001, 0.0001, 0.0001)))
+    let diffuse = baseColor * (wrapped / 3.14159265359 + transmission * max(-nl, 0.0))
+    return radiance * (max(nl, 0.0) * specular + diffuse * (max(nl, 0.0) + max(-nl, 0.0)))
+}
+
 fn mlEvaluatePBRLight(n: vec3, v: vec3, l: vec3, radiance: vec3, baseColor: vec3, roughness: float, metallic: float, singleScatterEnergy: float) -> vec3 {
     let normal = normalize(n)
     let view = normalize(v)

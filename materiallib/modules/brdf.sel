@@ -116,3 +116,46 @@ fn mlIridescenceFresnel(cosTheta: float, ior: float, thicknessNm: float, baseF0:
     let shift = vec3f(0.5, 0.5, 0.5) + 0.5 * cos(phase)
     return mlFresnelSchlick(c, mix(baseF0, clamp(shift, vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0)), 0.5 * clamp(thicknessNm / 400.0, 0.0, 1.0)))
 }
+fn mlSubsurfaceBurley(r: float, d: vec3) -> vec3 {
+    let dist = max(r, 0.0001)
+    let scale = max(d, vec3f(0.0001, 0.0001, 0.0001))
+    return (exp(-dist / scale) + exp(-dist / (3.0 * scale))) / (8.0 * 3.14159265359 * scale * dist)
+}
+fn mlPreIntegratedSkin(nl: float, curvature: float, scatterTint: vec3) -> vec3 {
+    let wrap = clamp(curvature, 0.0, 1.0) * 0.5
+    let diffuse = max(nl + wrap, 0.0) / (1.0 + wrap)
+    let scatter = max((nl + 0.5) / 1.5, 0.0) * (1.0 - clamp(curvature, 0.0, 1.0))
+    return vec3f(diffuse, diffuse, diffuse) + scatterTint * scatter * 0.35
+}
+fn mlMarschnerHairLobe(t: vec3, v: vec3, l: vec3, shift: float, roughness: float, tint: vec3) -> vec3 {
+    let tangent = normalize(t)
+    let view = normalize(v)
+    let light = normalize(l)
+    let hsum = view + light
+    let h = dot(hsum, hsum) > 0.00000001 ? normalize(hsum) : tangent
+    let sv = dot(view, tangent)
+    let sl = dot(light, tangent)
+    let width = max(clamp(roughness, 0.0, 1.0), 0.02)
+    let longitudinal = sv + sl - clamp(shift, -1.0, 1.0)
+    let lobe = exp(-(longitudinal * longitudinal) / (width * width)) / (width * 1.77245385)
+    let fresnel = 0.04 + 0.96 * mlPow5(1.0 - clamp(abs(dot(view, h)), 0.0, 1.0))
+    return tint * lobe * fresnel / (4.0 * max(abs(sv * sl), 0.1))
+}
+fn mlCauchyDispersionIOR(baseIOR: float, abbeNumber: float) -> vec3 {
+    let n = max(baseIOR, 1.0001)
+    let abbe = max(abbeNumber, 0.0001)
+    let b = (n - 1.0) / (abbe * (1.0 / (0.4861 * 0.4861) - 1.0 / (0.6563 * 0.6563)))
+    return vec3f(n + b / (0.6563 * 0.6563), n + b / (0.5876 * 0.5876), n + b / (0.4861 * 0.4861))
+}
+fn mlLTCEdgeIntegrate(v1: vec3, v2: vec3) -> vec3 {
+    let a = normalize(v1)
+    let b = normalize(v2)
+    let c = cross(a, b)
+    let lenC = length(c)
+    let angle = atan2(lenC, dot(a, b))
+    return c * (angle / max(lenC, 0.000001))
+}
+fn mlLTCPolygonFactor(v0: vec3, v1: vec3, v2: vec3, v3: vec3) -> float {
+    let integral = mlLTCEdgeIntegrate(v0, v1) + mlLTCEdgeIntegrate(v1, v2) + mlLTCEdgeIntegrate(v2, v3) + mlLTCEdgeIntegrate(v3, v0)
+    return max(integral.z, 0.0) * 0.15915494309
+}

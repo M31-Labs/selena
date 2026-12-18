@@ -456,6 +456,95 @@ fn mlPuddleMask(worldPos: vec3, worldNormal: vec3, heightNoise: float, wetness: 
     return clamp(wetness, 0.0, 1.0) * low * flat * variation
 }
 
+// Animated concentric wave fronts from several offset cellular centers.
+fn mlSurfaceCellNoise(p: vec2) -> float {
+    let cell = floor(p)
+    let f = fract(p)
+    let u = f * f * (3.0 - 2.0 * f)
+    let a = mlStochasticHash22(cell).x
+    let b = mlStochasticHash22(cell + vec2f(1.0, 0.0)).x
+    let c = mlStochasticHash22(cell + vec2f(0.0, 1.0)).x
+    let d = mlStochasticHash22(cell + vec2f(1.0, 1.0)).x
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) - 0.5
+}
+
+fn mlSurfaceFbm2(p: vec2) -> float {
+    return (0.5 * mlSurfaceCellNoise(p) + 0.25 * mlSurfaceCellNoise(p * 2.0) + 0.125 * mlSurfaceCellNoise(p * 4.0) + 0.0625 * mlSurfaceCellNoise(p * 8.0)) / 0.9375
+}
+
+fn mlSurfaceWorley2(p: vec2) -> vec2 {
+    let cell = floor(p)
+    let f = fract(p)
+    let a = mlStochasticHash22(cell + vec2f(-1.0, -1.0)) + vec2f(-1.0, -1.0) - f
+    let b = mlStochasticHash22(cell + vec2f(0.0, -1.0)) + vec2f(0.0, -1.0) - f
+    let c = mlStochasticHash22(cell + vec2f(1.0, -1.0)) + vec2f(1.0, -1.0) - f
+    let d = mlStochasticHash22(cell + vec2f(-1.0, 0.0)) + vec2f(-1.0, 0.0) - f
+    let e = mlStochasticHash22(cell) - f
+    let g = mlStochasticHash22(cell + vec2f(1.0, 0.0)) + vec2f(1.0, 0.0) - f
+    let h = mlStochasticHash22(cell + vec2f(-1.0, 1.0)) + vec2f(-1.0, 1.0) - f
+    let i = mlStochasticHash22(cell + vec2f(0.0, 1.0)) + vec2f(0.0, 1.0) - f
+    let j = mlStochasticHash22(cell + vec2f(1.0, 1.0)) + vec2f(1.0, 1.0) - f
+    let m0 = min(min(length(a), length(b)), min(length(c), length(d)))
+    let m1 = min(min(length(e), length(g)), min(length(h), length(i)))
+    let f1 = min(min(m0, m1), length(j))
+    let f2 = max(max(m0, m1), length(j))
+    return vec2f(f1, max(f2 - f1, 0.0))
+}
+
+fn mlRainRipples(worldXZ: vec2, time: float, intensity: float) -> vec3 {
+    let a = mlSurfaceWorley2(worldXZ * 1.7 + vec2f(time * 0.07, 0.0)).x
+    let b = mlSurfaceWorley2(worldXZ * 2.9 + vec2f(3.1, time * 0.11)).x
+    let phaseA = a * 18.0 - time * 3.0
+    let phaseB = b * 23.0 - time * 4.1
+    let sx = cos(phaseA) * 0.12 + cos(phaseB) * 0.07
+    let sy = sin(phaseA) * 0.12 + sin(phaseB) * 0.07
+    let strength = clamp(intensity, 0.0, 1.0)
+    return normalize(vec3f(-sx * strength, 1.0, -sy * strength))
+}
+
+// Interference of two cellular edge layers approximates focused caustic light.
+fn mlWaterCaustics(worldXZ: vec2, time: float, scale: float) -> float {
+    let p = worldXZ * max(scale, 0.0001)
+    let a = mlSurfaceWorley2(p + vec2f(time * 0.13, time * 0.07))
+    let b = mlSurfaceWorley2(p * 1.37 + vec2f(7.1, -time * 0.09))
+    let edgeA = 1.0 - smoothstep(0.015, 0.16, a.y)
+    let edgeB = 1.0 - smoothstep(0.015, 0.13, b.y)
+    return clamp(max(edgeA, edgeB) * (0.55 + 0.45 * edgeB), 0.0, 1.0)
+}
+
+// Sparse view-dependent microfacet glints over a snowy surface.
+fn mlSnowSparkle(worldPos: vec3, viewDir: vec3, normal: vec3, density: float) -> float {
+    let cell = floor(worldPos * max(density, 0.0001))
+    let rnd = mlStochasticHash22(cell.xy).x * 0.5 + mlStochasticHash22(cell.yz + vec2f(19.0, 31.0)).y * 0.5
+    let facet = normalize(normal + vec3f(mlStochasticHash22(cell.xy + vec2f(13.0, 0.0)).x - 0.5, mlStochasticHash22(cell.yz + vec2f(0.0, 17.0)).y - 0.5, 0.0) * 0.35)
+    let halfDir = normalize(mlSafeDir(viewDir) + vec3f(0.0, 1.0, 0.0))
+    let glint = pow(max(dot(facet, halfDir), 0.0), 96.0)
+    return step(0.94, rnd) * glint
+}
+
+// Noise-modulated curvature reveals worn material on convex edges.
+fn mlEdgeWearMask(curvature: float, noiseVal: float, amount: float) -> float {
+    let edge = smoothstep(0.0, 0.5, curvature)
+    return clamp(edge * (0.65 + 0.35 * noiseVal) * amount, 0.0, 1.0)
+}
+
+// Verdigris blends dielectric patina over the underlying metallic material.
+fn mlOxidizedPatina(baseColor: vec3, roughness: float, metallic: float, patinaMask: float, patinaColor: vec3) -> Surface {
+    let mask = clamp(patinaMask, 0.0, 1.0)
+    let color = mix(baseColor, patinaColor, mask)
+    let metal = mix(clamp(metallic, 0.0, 1.0), 0.0, mask)
+    let rough = mix(clamp(roughness, 0.0, 1.0), max(roughness, 0.8), mask)
+    return pbr(rgb(color.x, color.y, color.z), rough, metal)
+}
+
+// Soft directional pigment variation from stretched, layered brush noise.
+fn mlPainterlyPigment(baseColor: vec3, uv: vec2, brushScale: float, variation: float) -> vec3 {
+    let p = uv * max(brushScale, 0.0001)
+    let brush = mlSurfaceFbm2(vec2f(p.x * 0.35 + mlSurfaceFbm2(p), p.y * 2.5))
+    let tint = 1.0 + (brush - 0.5) * clamp(variation, 0.0, 1.0)
+    return baseColor * tint
+}
+
 fn mlSnowMask(worldPos: vec3, worldNormal: vec3, snowAmount: float, heightMin: float) -> float {
     let up = smoothstep(0.35, 0.8, dot(normalize(worldNormal), vec3f(0.0, 1.0, 0.0)))
     let altitude = smoothstep(heightMin - 0.5, heightMin + 0.5, worldPos.y)

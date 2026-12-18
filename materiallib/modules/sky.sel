@@ -115,3 +115,45 @@ fn mlHenyeyGreensteinDual(cosTheta: float, gForward: float, gBack: float, weight
     let pb = (1.0 - gb * gb) / (12.5663706144 * db * sqrt(db))
     return mix(pb, pf, clamp(weight, 0.0, 1.0))
 }
+
+// Adds a broad ozone absorption tint near the horizon.
+fn mlAtmosphereOzone(dir: vec3, sunDir: vec3, turbidity: float) -> vec3 {
+    let horizon = exp(-abs(dir.y) * 8.0)
+    let alignment = max(dot(dir, sunDir), 0.0)
+    let strength = clamp(turbidity, 0.0, 10.0) * horizon * (0.25 + 0.75 * alignment)
+    return vec3(0.75, 0.86, 1.0) * strength
+}
+
+// Produces a deterministic sparse starfield with gentle time twinkle.
+fn mlStarfield(dir: vec3, density: float, time: float) -> vec3 {
+    let cell = floor(dir * 1200.0)
+    let seed = dot(cell, vec3(127.1, 311.7, 74.7))
+    let noise = fract(sin(seed) * 43758.5453)
+    let twinkle = 0.7 + 0.3 * sin(time * 2.0 + seed)
+    let star = step(1.0 - clamp(density, 0.0, 1.0) * 0.01, noise) * twinkle
+    return vec3(star, star, star)
+}
+
+// Adds a soft luminous band around the galactic plane.
+fn mlMilkyWayBand(dir: vec3, intensity: float) -> vec3 {
+    let band = exp(-abs(dir.y + 0.15 * sin(dir.x * 6.0)) * 18.0)
+    let detail = 0.65 + 0.35 * sin(dir.x * 37.0 + dir.z * 19.0)
+    return vec3(0.35, 0.42, 0.62) * band * detail * max(intensity, 0.0)
+}
+
+// Creates a vertically wavering, colored aurora curtain near the horizon.
+fn mlAuroraCurtain(dir: vec3, time: float, intensity: float) -> vec3 {
+    let wave = sin(dir.x * 24.0 + time * 0.8) + 0.35 * sin(dir.x * 51.0 - time)
+    let curtain = exp(-abs(dir.y - 0.18 - wave * 0.025) * 22.0) * step(0.0, dir.y)
+    return vec3(0.12, 0.8, 0.48) * curtain * max(intensity, 0.0)
+}
+
+// Approximate cloud multiple scattering with a density-dependent ambient fill.
+fn mlCloudMultiScatter(density: float, shadowDepth: float, cosTheta: float, sunColor: vec3, ambientColor: vec3) -> vec3 {
+    let d = clamp(density, 0.0, 1.0)
+    let shadow = exp(-max(shadowDepth, 0.0))
+    let forward = 0.5 + 0.5 * max(cosTheta, 0.0)
+    let sunScatter = sunColor * (shadow * forward * (1.0 - exp(-d * 2.0)))
+    let ambientScatter = ambientColor * (d * (0.25 + 0.5 * (1.0 - shadow)))
+    return sunScatter + ambientScatter
+}

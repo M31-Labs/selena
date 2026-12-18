@@ -567,3 +567,52 @@ fn mlTonemapPBRNeutral(color: vec3) -> vec3 {
     let mapped = mix(scaled, vec3f(newPeak, newPeak, newPeak), vec3f(g, g, g))
     return clamp(peak < startComp ? col : mapped, vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0))
 }
+
+// Fitted ACES tone curve for linear scene-referred color.
+fn mlToneMapACESFitted(color: vec3) -> vec3 {
+    let x = max(color, vec3f(0.0, 0.0, 0.0))
+    let a = 2.51
+    let b = 0.03
+    let c = 2.43
+    let d = 0.59
+    let e = 0.14
+    return clamp((x * (a * x + vec3f(b, b, b))) / (x * (c * x + vec3f(d, d, d)) + vec3f(e, e, e)), vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0))
+}
+
+// Karis-style brightness weighting for reducing fireflies during bloom downsampling.
+fn mlKarisWeight(color: vec3) -> float {
+    return 1.0 / (1.0 + max(mlLuminance(max(color, vec3f(0.0, 0.0, 0.0))), 0.0))
+}
+
+// Anamorphic streak mask centered on sourceUV, elongated horizontally.
+fn mlAnamorphicStreak(uv: vec2, sourceUV: vec2, stretchLen: float, tightness: float) -> float {
+    let delta = uv - sourceUV
+    let lengthSafe = max(stretchLen, 0.0001)
+    let tight = max(tightness, 0.0001)
+    let along = exp(-abs(delta.x) / lengthSafe * tight)
+    let across = exp(-abs(delta.y) * tight)
+    return along * across
+}
+
+// Adds warm, luminance-driven halation to bloom.
+fn mlFilmicHalation(bloom: vec3, strength: float, warmth: float) -> vec3 {
+    let luma = mlLuminance(max(bloom, vec3f(0.0, 0.0, 0.0)))
+    let warmTint = vec3f(1.0, 0.55, 0.25)
+    let tint = mix(vec3f(1.0, 1.0, 1.0), warmTint, clamp(warmth, 0.0, 1.0))
+    return bloom + tint * (luma * max(strength, 0.0))
+}
+
+// Applies a simple temperature and tint white-balance adjustment.
+fn mlWhiteBalance(color: vec3, temperature: float, tint: float) -> vec3 {
+    let redScale = 1.0 + temperature * 0.1 + tint * 0.05
+    let greenScale = 1.0 - tint * 0.1
+    let blueScale = 1.0 - temperature * 0.1 + tint * 0.05
+    return color * vec3f(redScale, greenScale, blueScale)
+}
+
+// Applies lift, gamma, and gain grading to color.
+fn mlLiftGammaGain(color: vec3, lift: vec3, gamma: vec3, gain: vec3) -> vec3 {
+    let lifted = max(color + lift, vec3f(0.0, 0.0, 0.0))
+    let safeGamma = max(gamma, vec3f(0.0001, 0.0001, 0.0001))
+    return pow(lifted, vec3f(1.0, 1.0, 1.0) / safeGamma) * gain
+}
