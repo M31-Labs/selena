@@ -132,6 +132,10 @@ func (a *analysis) resolveWord(word string, start, end int) (symbol, bool) {
 		none.Hover = "```selena\n" + word + "\n```\n" + doc
 		return none, true
 	}
+	if doc, ok := irCapabilityDocs[word]; ok {
+		none.Hover = "```IR Module\n" + word + "\n```\n" + doc
+		return none, true
+	}
 	if doc, ok := renderDocs[word]; ok && inRenderBlock(a.src, start) {
 		none.Hover = "```selena\nrender { " + word + " ... }\n```\n" + doc
 		return none, true
@@ -743,6 +747,9 @@ func (a *analysis) scopeCompletions(m hir.Material, inMaterial bool, offset int,
 	}
 	for _, fn := range a.program.Funcs {
 		add(CompletionItem{Label: fn.Name, Kind: CompletionFunction, Detail: funcSignature(fn)})
+	}
+	for _, name := range sortedKeys(irCapabilityDocs) {
+		add(CompletionItem{Label: name, Kind: CompletionProperty, Detail: "IR capability or metadata", Documentation: ptr(markdown(irCapabilityDocs[name]))})
 	}
 	for _, name := range sortedKeys(builtinDocs) {
 		doc := builtinDocs[name]

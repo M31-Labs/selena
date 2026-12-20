@@ -103,9 +103,18 @@ var typeDocs = map[string]string{
 	"textureCube":         "Cube-map texture. Read with sampleCube or sampleCubeLevel.",
 	"textureDepth2d":      "Engine depth texture (context only), read with sampleDepth.",
 	"textureDepth2dArray": "Layered engine depth texture (context only), one layer per shadow cascade, read with sampleDepth(tex, uv, layer).",
-	"array":               "Fixed-size array: `array<T, N>`. Params and context fields pack each element at a 16-byte stride. Index with `[i]` and an int.",
+	"array":               "Fixed-size array: `array<T, N>`. Params and context fields pack each element at a 16-byte stride. Index with `[i]` and an int. IR resource arrays are separate descriptor metadata; see `resourceArrays`.",
 }
 
+var irCapabilityDocs = map[string]string{
+	"f16":            "IR capability enabling 16-bit floating-point operations in target shader source. This is IR Module metadata, not a Selena source type.",
+	"subgroups":      "IR capability enabling subgroup operations in target shader source. This is IR Module metadata; it does not add Selena builtins.",
+	"rayQueries":     "IR capability enabling ray-query shader support. This is IR Module metadata consumed by capable backends.",
+	"meshStages":     "IR capability enabling mesh-stage shader support. This is IR Module metadata consumed by capable backends.",
+	"resourceArrays": "IR Module metadata describing fixed-size resource arrays, including resource kind, count, binding, and whether descriptor indexing is used.",
+}
+
+// keywordList is Selena syntax keywords offered during completion.
 var keywordList = []string{
 	"material", "extends", "kind", "param", "context", "varying", "state",
 	"surface", "vertex", "specular", "feedback", "fn", "let", "var", "if",

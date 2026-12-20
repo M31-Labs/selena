@@ -20,7 +20,7 @@ import (
 // even when its result is unused. Explicit-LOD / explicit-gradient reads are
 // treated as read-only resources, so a dead one is eliminated and two identical
 // ones collapse into one.
-func Optimize(m ir.Module) ir.Module {
+func optimizeModule(m ir.Module) ir.Module {
 	baseTypes := moduleBaseTypes(m)
 	var fragRoots []string
 	for _, fo := range m.FragmentOutputs {

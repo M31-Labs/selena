@@ -11,6 +11,7 @@ import (
 
 	"m31labs.dev/selena/bindings"
 	"m31labs.dev/selena/hir"
+	"m31labs.dev/selena/ir"
 	"m31labs.dev/selena/parse"
 	"m31labs.dev/selena/result"
 )
@@ -343,5 +344,41 @@ func TestMaterialWithTargetsUnsupportedErrors(t *testing.T) {
 	}
 	if _, _, err := MaterialWithTargets(surf, nil, result.TargetGLSL); err == nil || !strings.Contains(err.Error(), "surface hook") {
 		t.Fatalf("surface+glsl err = %v, want clean surface hook error", err)
+	}
+}
+
+func TestShaderLayoutMapPublishesIROptInMetadata(t *testing.T) {
+	layout := bindings.Layout{}
+	programs := map[string]any{"wgsl": "shader"}
+	plain, err := shaderLayoutMap(layout, ir.Module{}, programs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := plain["capabilities"]; ok {
+		t.Fatalf("empty capabilities unexpectedly published: %#v", plain["capabilities"])
+	}
+	if _, ok := plain["resourceArrays"]; ok {
+		t.Fatalf("empty resource arrays unexpectedly published: %#v", plain["resourceArrays"])
+	}
+
+	mod := ir.Module{
+		Capabilities: ir.CapabilityF16 | ir.CapabilityRayQueries | ir.CapabilityMeshStages,
+		ResourceArrays: []ir.ResourceArray{{
+			Name: "images", Kind: ir.ResourceTexture2D, Count: 8, Binding: 3, DescriptorIndexing: true,
+		}},
+	}
+	got, err := shaderLayoutMap(layout, mod, programs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCaps := []string{"f16", "rayQueries", "meshStages"}
+	if !reflect.DeepEqual(got["capabilities"], wantCaps) {
+		t.Fatalf("capabilities = %#v, want %#v", got["capabilities"], wantCaps)
+	}
+	wantResources := []map[string]any{{
+		"name": "images", "kind": ir.ResourceTexture2D, "count": 8, "binding": 3, "descriptorIndexing": true,
+	}}
+	if !reflect.DeepEqual(got["resourceArrays"], wantResources) {
+		t.Fatalf("resourceArrays = %#v, want %#v", got["resourceArrays"], wantResources)
 	}
 }

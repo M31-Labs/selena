@@ -8,8 +8,14 @@ import (
 	"m31labs.dev/selena/ir"
 )
 
-// emitScreen emits a Metal screen pass.
-//
+// NormalizeClipZForMetal maps a GL normalized-device-coordinate clip-space z
+// value from [-1, 1] to Metal's [0, 1] depth range. Apply it to z / w (NDC),
+// or equivalently transform clip-space coordinates as z' = (z + w) / 2.
+// It is an opt-in helper: emitScreen's default vertex output is unchanged.
+func NormalizeClipZForMetal(z float32) float32 {
+	return (z + 1) * 0.5
+}
+
 // Buffer and texture indices follow a mesh material: Uniforms at [[buffer(0)]]
 // (only when the material has uniforms), texture i at [[texture(i)]] with its
 // sampler at [[sampler(i)]]. The vertex stage is a fullscreen triangle drawn

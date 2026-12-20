@@ -1,0 +1,35 @@
+// Compact skin shading terms: a Burley diffuse response, separable two-lobe
+// diffusion profile, pore-scale roughness variation, and back-scatter transfer.
+
+// Burley diffuse response for normalized normal, view, and light cosines.
+fn mlSkinBurleyDiffuse(nl: float, nv: float, lh: float, roughness: float) -> float {
+    let r = clamp(roughness, 0.0, 1.0)
+    let fd90 = 0.5 + 2.0 * r * lh * lh
+    let lightScatter = 1.0 + (fd90 - 1.0) * pow(1.0 - clamp(nl, 0.0, 1.0), 5.0)
+    let viewScatter = 1.0 + (fd90 - 1.0) * pow(1.0 - clamp(nv, 0.0, 1.0), 5.0)
+    return lightScatter * viewScatter / 3.14159265359
+}
+
+// Separable dual-lobe diffusion profile over radial distance and mean free path.
+fn mlSkinSeparableProfile(distance: float, meanFreePath: float) -> float {
+    let d = max(abs(distance), 0.0001)
+    let m = max(abs(meanFreePath), 0.0001)
+    let narrow = exp(-d / m) / (8.0 * m)
+    let broad = exp(-d / (3.0 * m)) / (24.0 * m)
+    return narrow + broad
+}
+
+// Add a bounded pore-frequency perturbation to perceptual surface roughness.
+fn mlSkinPoreRoughness(roughness: float, pore: float, frequency: float) -> float {
+    let detail = 0.5 + 0.5 * sin(6.28318530718 * frequency * pore)
+    let amplitude = clamp(frequency * 0.002, 0.0, 0.12)
+    return clamp(roughness + amplitude * detail, 0.04, 1.0)
+}
+
+// Approximate thin-layer back-scatter transmittance for light behind the surface.
+fn mlSkinBackscatter(nl: float, thickness: float, meanFreePath: float, tint: vec3) -> vec3 {
+    let path = max(meanFreePath, 0.0001)
+    let absorbed = 1.0 - exp(-max(thickness, 0.0) / path)
+    let wrapped = pow(clamp(-nl, 0.0, 1.0), 2.0)
+    return tint * (wrapped * absorbed)
+}

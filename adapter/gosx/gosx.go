@@ -194,6 +194,33 @@ func shaderLayoutMap(layout bindings.Layout, mod ir.Module, programs map[string]
 		}
 	}
 	out["programs"] = programs
+	if mod.Capabilities != 0 {
+		var capabilities []string
+		for _, capability := range []struct {
+			flag ir.Capability
+			name string
+		}{
+			{ir.CapabilityF16, "f16"},
+			{ir.CapabilitySubgroups, "subgroups"},
+			{ir.CapabilityRayQueries, "rayQueries"},
+			{ir.CapabilityMeshStages, "meshStages"},
+		} {
+			if mod.Capabilities.Has(capability.flag) {
+				capabilities = append(capabilities, capability.name)
+			}
+		}
+		out["capabilities"] = capabilities
+	}
+	if len(mod.ResourceArrays) > 0 {
+		resources := make([]map[string]any, 0, len(mod.ResourceArrays))
+		for _, resource := range mod.ResourceArrays {
+			resources = append(resources, map[string]any{
+				"name": resource.Name, "kind": resource.Kind, "count": resource.Count,
+				"binding": resource.Binding, "descriptorIndexing": resource.DescriptorIndexing,
+			})
+		}
+		out["resourceArrays"] = resources
+	}
 	return out, nil
 }
 

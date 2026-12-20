@@ -1,0 +1,37 @@
+// Optical caustic helpers for wavelength-dependent refraction, thin-film
+// interference, and a simple energy modulation for focused transmitted light.
+
+// Approximate RGB refractive indices around the nominal green wavelength.
+fn mlCausticDispersedIOR(ior: float, dispersion: float) -> vec3 {
+    let spread = max(dispersion, 0.0)
+    return max(vec3f(1.0, 1.0, 1.0), vec3f(ior - 0.5 * spread, ior, ior + 0.5 * spread))
+}
+
+// Return the refracted cosine for red, green, and blue using Snell's law.
+// Channels undergoing total internal reflection return zero.
+fn mlCausticSnellCosine(cosIncident: float, ior: float, dispersion: float) -> vec3 {
+    let ci = clamp(abs(cosIncident), 0.0, 1.0)
+    let indices = mlCausticDispersedIOR(ior, dispersion)
+    let eta = vec3f(1.0, 1.0, 1.0) / indices
+    let k = vec3f(1.0, 1.0, 1.0) - (1.0 - ci * ci) * eta * eta
+    return sqrt(max(k, vec3f(0.0, 0.0, 0.0)))
+}
+
+// Airy thin-film Fresnel modulation at representative RGB wavelengths (nm).
+fn mlCausticThinFilmFresnel(cosFilm: vec3, filmIOR: float, thicknessNm: float) -> vec3 {
+    let f = (filmIOR - 1.0) / (filmIOR + 1.0)
+    let f0 = f * f
+    let d = max(thicknessNm, 0.0)
+    let phase = vec3f(650.0, 510.0, 475.0) / vec3f(1.0, 1.0, 1.0)
+        * (6.28318530718 * filmIOR * d) * cosFilm / vec3f(650.0 * 0.5, 510.0 * 0.5, 475.0 * 0.5)
+    let interference = 0.5 + 0.5 * cos(phase)
+    return clamp(vec3f(f0, f0, f0) + vec3f(1.0 - f0, 1.0 - f0, 1.0 - f0) * interference, 0.0, 1.0)
+}
+
+// Modulate transmitted tint by focus concentration and grazing-incidence loss.
+fn mlCausticIntensity(cosIncident: float, cosTransmitted: vec3, focus: float, tint: vec3) -> vec3 {
+    let ci = clamp(abs(cosIncident), 0.0, 1.0)
+    let concentration = clamp(focus, 0.0, 8.0) / max(min(cosTransmitted.x, min(cosTransmitted.y, cosTransmitted.z)), 0.1)
+    let fresnelLoss = 1.0 - 0.25 * pow(1.0 - ci, 5.0)
+    return tint * (concentration * fresnelLoss)
+}

@@ -1,0 +1,45 @@
+// Cloth BRDF terms combining Charlie/Estevez-Kulla sheen, tangent-oriented
+// warp/weft microcylinder highlights, and a soft grazing fibre response.
+
+// Charlie sheen distribution with the Estevez-Kulla visibility approximation.
+fn mlClothCharlieSheen(n: vec3, v: vec3, l: vec3, roughness: float, sheenColor: vec3) -> vec3 {
+    let normal = normalize(n)
+    let view = normalize(v)
+    let light = normalize(l)
+    let sum = view + light
+    let halfVector = dot(sum, sum) > 0.00000001 ? normalize(sum) : normal
+    let nv = max(dot(normal, view), 0.0)
+    let nl = max(dot(normal, light), 0.0)
+    let nh = clamp(dot(normal, halfVector), 0.0, 1.0)
+    let alpha = max(roughness, 0.05)
+    let sinTheta = sqrt(max(1.0 - nh * nh, 0.0))
+    let distribution = (2.0 + 1.0 / alpha) * pow(sinTheta, 1.0 / alpha) / 6.28318530718
+    let visibility = 1.0 / max(4.0 * (nl + nv - nl * nv), 0.0001)
+    return sheenColor * (distribution * visibility * nl)
+}
+
+// Anisotropic dual-tangent GGX response; components are warp and weft lobes.
+fn mlClothWarpWeftSpecular(n: vec3, v: vec3, l: vec3, warp: vec3, weft: vec3, roughness: float, anisotropy: float) -> vec2 {
+    let normal = normalize(n)
+    let sum = normalize(v) + normalize(l)
+    let halfVector = dot(sum, sum) > 0.00000001 ? normalize(sum) : normal
+    let nh = max(dot(normal, halfVector), 0.0001)
+    let hw = dot(normalize(warp), halfVector)
+    let hf = dot(normalize(weft), halfVector)
+    let r = max(roughness, 0.04)
+    let a = clamp(anisotropy, -0.9, 0.9)
+    let alphaWarp = max(r * (1.0 - a), 0.025)
+    let alphaWeft = max(r * (1.0 + a), 0.025)
+    let warpDenom = hw * hw / (alphaWarp * alphaWarp) + hf * hf / (alphaWeft * alphaWeft) + nh * nh
+    let weftDenom = hw * hw / (alphaWeft * alphaWeft) + hf * hf / (alphaWarp * alphaWarp) + nh * nh
+    let warpLobe = 1.0 / max(3.14159265359 * alphaWarp * alphaWeft * warpDenom * warpDenom, 0.0001)
+    let weftLobe = 1.0 / max(3.14159265359 * alphaWarp * alphaWeft * weftDenom * weftDenom, 0.0001)
+    return vec2f(warpLobe, weftLobe)
+}
+
+// Soft fibre fuzz concentrated at grazing view angles.
+fn mlClothGrazingFuzz(n: vec3, v: vec3, fuzzColor: vec3, strength: float) -> vec3 {
+    let nv = clamp(dot(normalize(n), normalize(v)), 0.0, 1.0)
+    let grazing = pow(1.0 - nv, 5.0)
+    return fuzzColor * (clamp(strength, 0.0, 1.0) * grazing)
+}
