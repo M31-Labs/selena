@@ -109,10 +109,16 @@ func TestSurfaceKindHooks(t *testing.T) {
 }
 
 func TestSurfaceKindRejectsUnsupportedTargets(t *testing.T) {
-	for _, target := range []Target{TargetMetal, TargetGLSL} {
-		if _, err := Compile([]byte(surfaceRockSource), CompileOptions{Targets: []Target{target}}); err == nil || !strings.Contains(err.Error(), "no surface hook") {
-			t.Errorf("%s: err = %v, want no surface hook", target, err)
-		}
+	if _, err := Compile([]byte(surfaceRockSource), CompileOptions{Targets: []Target{TargetGLSL}}); err == nil || !strings.Contains(err.Error(), "no surface hook") {
+		t.Errorf("%s: err = %v, want no surface hook", TargetGLSL, err)
+	}
+	res, err := Compile([]byte(surfaceRockSource), CompileOptions{Targets: []Target{TargetMetal}})
+	if err != nil {
+		t.Fatalf("metal surface compile failed: %v", err)
+	}
+	m, ok := res.Artifact(TargetMetal)
+	if !ok || !strings.Contains(m.Source, "SelenaSurface selenaSurface(") {
+		t.Errorf("metal surface artifact missing selenaSurface hook:\n%s", m.Source)
 	}
 }
 

@@ -8,7 +8,7 @@ import (
 )
 
 var (
-	metalStructRE = regexp.MustCompile(`(?s)struct (Uniforms|UserUniforms) \{\n(.*?)\n\};`)
+	metalStructRE = regexp.MustCompile(`(?s)struct (Uniforms|UserUniforms|SelenaSurfaceParams) \{\n(.*?)\n\};`)
 	metalMemberRE = regexp.MustCompile(`^\s+(\w+) (\w+)(?:\[(\d+)\])?;$`)
 )
 
@@ -91,8 +91,7 @@ func TestMetalUniformLayoutMatchesDescriptor(t *testing.T) {
 	if checked == 0 {
 		t.Fatal("no material with uniforms was checked")
 	}
-	// The Metal target has no surface hook, so surface materials are not here.
-	for _, kind := range []string{"mesh", "points", "post", "feedback", "screen"} {
+	for _, kind := range []string{"mesh", "points", "post", "feedback", "screen", "surface"} {
 		if !kinds[kind] {
 			t.Errorf("no %s material with uniforms in the corpus", kind)
 		}

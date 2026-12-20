@@ -1,6 +1,7 @@
 package bindings
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -113,6 +114,101 @@ func TestLayoutJSONIncludesVersions(t *testing.T) {
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("descriptor JSON missing %s\n%s", want, got)
+		}
+	}
+}
+
+func TestComputeMetalSurfaceBinding(t *testing.T) {
+	if SurfaceMetalParamsBuffer != 2 {
+		t.Fatalf("SurfaceMetalParamsBuffer = %d, want 2", SurfaceMetalParamsBuffer)
+	}
+
+	empty := ComputeMetalSurfaceBinding(0)
+	if empty.ParamsBuffer != 2 || len(empty.Textures) != 0 {
+		t.Fatalf("empty metal surface binding = %+v, want paramsBuffer=2 and no textures", empty)
+	}
+
+	got := ComputeMetalSurfaceBinding(3)
+	if got.ParamsBuffer != 2 {
+		t.Fatalf("ParamsBuffer = %d, want 2", got.ParamsBuffer)
+	}
+	if len(got.Textures) != 3 {
+		t.Fatalf("got %d texture bindings, want 3", len(got.Textures))
+	}
+	for i, tex := range got.Textures {
+		want := MetalTexBinding{Texture: i, Sampler: i}
+		if tex != want {
+			t.Errorf("texture %d = %+v, want %+v", i, tex, want)
+		}
+	}
+
+	// Deterministic across calls.
+	again := ComputeMetalSurfaceBinding(3)
+	if again.ParamsBuffer != got.ParamsBuffer || len(again.Textures) != len(got.Textures) {
+		t.Fatalf("non-deterministic result: %+v vs %+v", got, again)
+	}
+	for i := range got.Textures {
+		if again.Textures[i] != got.Textures[i] {
+			t.Fatalf("non-deterministic texture %d: %+v vs %+v", i, got.Textures[i], again.Textures[i])
+		}
+	}
+}
+
+func TestSurfaceHookMetalJSONCompatibility(t *testing.T) {
+	// Without Metal set, JSON omits "metal" so existing WGSL/GLES descriptors stay unchanged.
+	base := Layout{
+		Material:     "SurfaceBase",
+		Kind:         SurfaceKindSurface,
+		UniformBlock: ComputeUniformBlock(nil),
+		Surface: &SurfaceHook{
+			ABI:             SurfaceABI,
+			Function:        "selenaSurface",
+			TextureNames:    []string{"selenaSurfaceTex0"},
+			GLUniformPrefix: "selena_",
+		},
+	}
+	baseJSON, err := base.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(baseJSON), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	surfaceMap, ok := parsed["surface"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing surface object in:\n%s", baseJSON)
+	}
+	if _, hasMetal := surfaceMap["metal"]; hasMetal {
+		t.Fatalf("SurfaceHook without Metal unexpectedly emitted surface.metal:\n%s", baseJSON)
+	}
+
+	// With Metal populated, JSON explicitly encodes paramsBuffer 2 and texture/sampler pairs.
+	metal := ComputeMetalSurfaceBinding(2)
+	withMetal := base
+	hookCopy := *base.Surface
+	hookCopy.TextureNames = []string{"selenaSurfaceTex0", "selenaSurfaceTex1"}
+	hookCopy.Metal = &metal
+	withMetal.Surface = &hookCopy
+	withMetal.Metal = MetalBinding{Buffer: SurfaceMetalParamsBuffer}
+	withMetal.Textures = ComputeTextures([]string{"albedo", "normal"})
+
+	js, err := withMetal.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"paramsBuffer": 2`,
+		`"texture": 0`,
+		`"sampler": 0`,
+		`"texture": 1`,
+		`"sampler": 1`,
+		`"glUniformPrefix": "selena_"`,
+		`"textureBinding": 1`,
+		`"samplerBinding": 2`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("Metal surface descriptor JSON missing %s\n%s", want, js)
 		}
 	}
 }

@@ -50,6 +50,43 @@ const SurfaceV2Version = 2
 // Hosts bind them in their standard material texture slots.
 const SurfaceMaxTextures = 6
 
+// SurfaceMetalParamsBuffer is the Metal [[buffer(i)]] index for a surface
+// hook's parameter uniform struct (SelenaSurfaceParams), matching
+// emit/metal/surface.go. Texture/sampler pair i binds at [[texture(i)]] /
+// [[sampler(i)]].
+const SurfaceMetalParamsBuffer = 2
+
+// MetalSurfaceBinding describes the deterministic Metal host resource slots for
+// a surface-kind hook (see emit/metal/surface.go). Because a Metal surface
+// hook is a helper called by the host's fragment entry point, these slots tell
+// the host where to bind the optional params struct and each texture/sampler
+// pair when invoking selenaSurface (and selenaDisplace).
+type MetalSurfaceBinding struct {
+	// ParamsBuffer is the [[buffer(i)]] index for SelenaSurfaceParams.
+	ParamsBuffer int `json:"paramsBuffer"`
+	// Textures lists the [[texture(i)]] / [[sampler(i)]] pairs in
+	// Layout.Textures / SurfaceHook.TextureNames order.
+	Textures []MetalTexBinding `json:"textures,omitempty"`
+}
+
+// ComputeMetalSurfaceBinding returns the deterministic Metal binding layout for
+// a surface hook with textureCount textures, matching emit/metal/surface.go:
+// params at [[buffer(2)]] and texture/sampler pair i at [[texture(i)]] /
+// [[sampler(i)]]. Callers validate textureCount against SurfaceMaxTextures.
+func ComputeMetalSurfaceBinding(textureCount int) MetalSurfaceBinding {
+	var textures []MetalTexBinding
+	if textureCount > 0 {
+		textures = make([]MetalTexBinding, textureCount)
+		for i := 0; i < textureCount; i++ {
+			textures[i] = MetalTexBinding{Texture: i, Sampler: i}
+		}
+	}
+	return MetalSurfaceBinding{
+		ParamsBuffer: SurfaceMetalParamsBuffer,
+		Textures:     textures,
+	}
+}
+
 // SurfaceHook describes a surface-kind material's fragment hook. The hook
 // source declares the SelenaSurfaceGeo and SelenaSurface records, the param
 // uniforms, and fn selenaSurface(geo) -> SelenaSurface; it does not declare
@@ -65,13 +102,19 @@ type SurfaceHook struct {
 	Outputs []string `json:"outputs,omitempty"`
 	// TextureNames is the identifier the hook uses for each texture, in
 	// Layout.Textures order: selenaSurfaceTex0, selenaSurfaceTex1, ... WGSL
-	// samples texture i with the sampler named TextureNames[i] + "Sampler".
-	// The host declares or renames them to its own bindings.
+	// and Metal sample texture i with the sampler named
+	// TextureNames[i] + "Sampler". The host declares or renames them to its
+	// own bindings.
 	TextureNames []string `json:"textureNames,omitempty"`
 	// GLUniformPrefix is prepended to every uniform-block field name in the
 	// GLES hook, so params cannot collide with host shader globals. WGSL reads
-	// the same fields from the struct at Layout.WGSL.
+	// the same fields from the struct at Layout.WGSL; Metal reads them from
+	// SelenaSurfaceParams at SurfaceMetalParamsBuffer ([[buffer(2)]]).
 	GLUniformPrefix string `json:"glUniformPrefix"`
+	// Metal describes the deterministic Metal host binding slots (params
+	// buffer 2, texture/sampler pairs 0..N-1) for this surface hook. Omitted
+	// when nil so existing WGSL/GLES descriptors remain unchanged.
+	Metal *MetalSurfaceBinding `json:"metal,omitempty"`
 }
 
 // EntryPoints names the shader entry functions in the emitted source.

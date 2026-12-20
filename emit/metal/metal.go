@@ -28,7 +28,7 @@ func Emit(m ir.Module) (string, error) {
 		case ir.KindFeedback:
 			return emitFeedback(m)
 		case ir.KindSurface:
-			return "", fmt.Errorf("surface material %q: the metal target has no surface hook; emit wgsl or gles", m.Name)
+			return emitSurface(m)
 		default:
 			return emitMesh(m)
 		}

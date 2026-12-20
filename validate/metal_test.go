@@ -5,9 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	selena "m31labs.dev/selena"
+	"m31labs.dev/selena/bindings"
+	"m31labs.dev/selena/ir"
 	"m31labs.dev/selena/materiallib"
 	"m31labs.dev/selena/mslcheck"
 	"m31labs.dev/selena/parse"
@@ -20,15 +23,9 @@ type metalMaterial struct {
 	source string
 }
 
-// metalNoCompileAllowed lists corpus materials that may fail to compile for
-// Metal. SculptedRock is a surface material, and the Metal target has no
-// surface hook. Any other failure is a regression, so the test fails on it.
-var metalNoCompileAllowed = map[string]bool{"sculpted-rock.sel/SculptedRock": true}
-
 // metalCorpus compiles the Metal output of every material in the conformance
-// corpus and the examples. Materials that do not compile are logged and left
-// out: they are meant to fail, or need a host-specific module set, and the
-// conformance tests cover them.
+// corpus and the examples, including ir.KindSurface hooks. Any compilation
+// failure is a regression, so the test fails on it.
 func metalCorpus(t *testing.T) []metalMaterial {
 	t.Helper()
 	var files []string
@@ -61,11 +58,7 @@ func metalCorpus(t *testing.T) []metalMaterial {
 			name := filepath.Base(file) + "/" + m.Name
 			res, err := selena.CompileProgram(linked, selena.CompileOptions{Material: m.Name, Targets: []selena.Target{selena.TargetMetal}})
 			if err != nil {
-				if metalNoCompileAllowed[name] {
-					t.Logf("%s: not compiled: %v", name, err)
-					continue
-				}
-				t.Errorf("%s: Metal compile failed and the material is not in the allowlist: %v", name, err)
+				t.Errorf("%s: Metal compile failed: %v", name, err)
 				continue
 			}
 			artifact, ok := res.Artifact(selena.TargetMetal)
@@ -199,5 +192,115 @@ func TestMetalLayoutFactsXcrun(t *testing.T) {
 	src += "static_assert(sizeof(float3[2]) == 32, \"float3 array stride\");\n"
 	if _, err := mslcheck.Compile(src); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestMetalSurfaceHooksEmitAndValidate checks that ir.KindSurface shaders emit
+// cleanly on Metal with the deterministic resource contract from
+// bindings.ComputeMetalSurfaceBinding (params at [[buffer(2)]], texture/sampler
+// pairs at [[texture(i)]]/[[sampler(i)]]) and pass mslcheck when the Metal
+// toolchain is available.
+func TestMetalSurfaceHooksEmitAndValidate(t *testing.T) {
+	r, err := selena.Compile([]byte(surfaceSource), selena.CompileOptions{Targets: []selena.Target{selena.TargetMetal}})
+	if err != nil {
+		t.Fatalf("surface hook failed to compile for Metal: %v", err)
+	}
+	if r.Module.Kind != ir.KindSurface || r.Layout.Kind != bindings.SurfaceKindSurface {
+		t.Fatalf("kind = %q / %q, want surface", r.Module.Kind, r.Layout.Kind)
+	}
+	art, ok := r.Artifact(selena.TargetMetal)
+	if !ok {
+		t.Fatal("missing Metal artifact")
+	}
+
+	ms := bindings.ComputeMetalSurfaceBinding(len(r.Layout.Textures))
+	if ms.ParamsBuffer != bindings.SurfaceMetalParamsBuffer {
+		t.Fatalf("params buffer = %d, want %d", ms.ParamsBuffer, bindings.SurfaceMetalParamsBuffer)
+	}
+	if len(ms.Textures) != len(r.Layout.Textures) {
+		t.Fatalf("got %d Metal texture bindings, want %d", len(ms.Textures), len(r.Layout.Textures))
+	}
+	for i, tex := range r.Layout.Textures {
+		want := bindings.MetalTexBinding{Texture: i, Sampler: i}
+		if ms.Textures[i] != want {
+			t.Errorf("metal surface texture %d = %+v, want %+v", i, ms.Textures[i], want)
+		}
+		if tex.Metal != want {
+			t.Errorf("layout texture %d Metal = %+v, want %+v", i, tex.Metal, want)
+		}
+	}
+
+	var wantArgs []string
+	wantArgs = append(wantArgs, "SelenaSurfaceGeo selenaGeo", "constant SelenaSurfaceParams& selenaParams")
+	for i := range ms.Textures {
+		name := ir.SurfaceTextureName(i)
+		wantArgs = append(wantArgs, "texture2d<float> "+name, "sampler "+name+"Sampler")
+	}
+	wantSig := "SelenaSurface selenaSurface(" + strings.Join(wantArgs, ", ") + ") {"
+	for _, want := range []string{
+		fmt.Sprintf("// Host resource slots: params [[buffer(%d)]], texture/sampler pairs [[texture(i)]]/[[sampler(i)]].", ms.ParamsBuffer),
+		"struct SelenaSurfaceParams {",
+		wantSig,
+	} {
+		if !strings.Contains(art.Source, want) {
+			t.Errorf("Metal surface hook missing %q\n--- got ---\n%s", want, art.Source)
+		}
+	}
+	if _, ok := mslcheck.Find(); ok {
+		if _, err := mslcheck.Compile(art.Source); err != nil {
+			t.Fatalf("xcrun metal rejected Metal surface hook: %v", err)
+		}
+	}
+}
+
+// TestMetalVsGLClipDepthConventions documents and locks the clip-space depth
+// convention mismatch across backends:
+//   - Metal and WebGPU (WGSL) map NDC z in [0, 1] to window depth [0, 1], so
+//     screen passes place their fullscreen triangle at z = 0.
+//   - OpenGL ES (GLSL / GLES) maps NDC z in [-1, 1] to window depth [0, 1], so
+//     screen passes place their fullscreen triangle at z = -1.0 to sit at
+//     window depth 0 under the default depth range.
+//
+// Hosts compiling mesh shaders must supply a matching projection matrix for
+// each API's clip-depth range.
+func TestMetalVsGLClipDepthConventions(t *testing.T) {
+	const screenSrc = `material DepthCheck kind screen {
+    surface(screen) -> color {
+        return vec3f(screen.uv.x, screen.uv.y, 0.0)
+    }
+}`
+	res, err := selena.Compile([]byte(screenSrc), selena.CompileOptions{
+		Targets: []selena.Target{selena.TargetMetal, selena.TargetWGSL, selena.TargetGLES, selena.TargetGLSL},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	metalArt, ok := res.Artifact(selena.TargetMetal)
+	if !ok {
+		t.Fatal("missing Metal artifact")
+	}
+	if !strings.Contains(metalArt.Source, "out.position = float4(pos[vid], 0, 1);") {
+		t.Errorf("Metal screen pass must emit z=0 for [0,1] clip depth:\n%s", metalArt.Source)
+	}
+	wgslArt, ok := res.Artifact(selena.TargetWGSL)
+	if !ok {
+		t.Fatal("missing WGSL artifact")
+	}
+	if !strings.Contains(wgslArt.Source, "out.position = vec4<f32>(_screenPositions[vi], 0.0, 1.0);") {
+		t.Errorf("WGSL screen pass must emit z=0.0 for [0,1] clip depth:\n%s", wgslArt.Source)
+	}
+	glesArt, ok := res.Artifact(selena.TargetGLES)
+	if !ok {
+		t.Fatal("missing GLES artifact")
+	}
+	if !strings.Contains(glesArt.Vertex, "gl_Position = vec4(positions[gl_VertexID], -1.0, 1.0);") {
+		t.Errorf("GLES screen pass must emit z=-1.0 for [-1,1] clip depth:\n%s", glesArt.Vertex)
+	}
+	glslArt, ok := res.Artifact(selena.TargetGLSL)
+	if !ok {
+		t.Fatal("missing GLSL artifact")
+	}
+	if !strings.Contains(glslArt.Vertex, "gl_Position = vec4(a_position, -1.0, 1.0);") {
+		t.Errorf("GLSL screen pass must emit z=-1.0 for [-1,1] clip depth:\n%s", glslArt.Vertex)
 	}
 }
