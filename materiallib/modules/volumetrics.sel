@@ -1,0 +1,36 @@
+// Volume rendering helpers for homogeneous media and froxel integration.
+
+// Henyey-Greenstein phase function, normalized over the sphere. g is the
+// mean cosine; cosTheta is the angle between incoming and outgoing directions.
+fn mlPhaseHenyeyGreenstein(cosTheta: float, g: float) -> float {
+    let anisotropy = clamp(g, -0.99, 0.99)
+    let denominator = max(1.0 + anisotropy * anisotropy - 2.0 * anisotropy * clamp(cosTheta, -1.0, 1.0), 0.000001)
+    return (1.0 - anisotropy * anisotropy) / (12.56637061436 * denominator * sqrt(denominator))
+}
+
+// Schlick's inexpensive approximation to a forward/backward phase lobe.
+fn mlPhaseSchlick(cosTheta: float, g: float) -> float {
+    let k = clamp(1.55 * g - 0.55 * g * g * g, -0.95, 0.95)
+    let denominator = max(1.0 - k * clamp(cosTheta, -1.0, 1.0), 0.000001)
+    return (1.0 - k * k) / (12.56637061436 * denominator * denominator)
+}
+
+// Beer-Lambert transmittance for RGB extinction coefficients and path length.
+fn mlBeerLambertTransmittance(extinction: vec3, distance: float) -> vec3 {
+    return exp(max(extinction, vec3f(0.0, 0.0, 0.0)) * -max(distance, 0.0))
+}
+
+// Integrate constant in-scattering over one froxel segment. scatter is the
+// source radiance per unit distance; transmittance is the segment attenuation.
+fn mlFroxelScatter(scatter: vec3, extinction: vec3, distance: float) -> vec3 {
+    let sigma = max(extinction, vec3f(0.0, 0.0, 0.0))
+    let d = max(distance, 0.0)
+    let transmittance = exp(sigma * -d)
+    let integral = (vec3f(1.0, 1.0, 1.0) - transmittance) / max(sigma, vec3f(0.000001, 0.000001, 0.000001))
+    return scatter * integral
+}
+
+// Composite a froxel's in-scattering and transmittance into accumulated light.
+fn mlFroxelAccumulate(radiance: vec3, transmittance: vec3, scatter: vec3) -> vec3 {
+    return radiance + transmittance * scatter
+}

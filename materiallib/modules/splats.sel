@@ -1,0 +1,41 @@
+// Gaussian splat helpers. Covariance components use symmetric order
+// (xx, xy, xz) and (yy, yz, zz); projected covariance is (xx, xy, yy).
+
+// Project a 3D covariance through the two rows of a screen-space Jacobian.
+fn mlSplatProjectCovariance(cov0: vec3, cov1: vec3, jacobianX: vec3, jacobianY: vec3) -> vec3 {
+    let xx = cov0.x * jacobianX.x * jacobianX.x + cov1.x * jacobianX.y * jacobianX.y + cov1.z * jacobianX.z * jacobianX.z + 2.0 * cov0.y * jacobianX.x * jacobianX.y + 2.0 * cov0.z * jacobianX.x * jacobianX.z + 2.0 * cov1.y * jacobianX.y * jacobianX.z
+    let xy = cov0.x * jacobianX.x * jacobianY.x + cov1.x * jacobianX.y * jacobianY.y + cov1.z * jacobianX.z * jacobianY.z + cov0.y * (jacobianX.x * jacobianY.y + jacobianX.y * jacobianY.x) + cov0.z * (jacobianX.x * jacobianY.z + jacobianX.z * jacobianY.x) + cov1.y * (jacobianX.y * jacobianY.z + jacobianX.z * jacobianY.y)
+    let yy = cov0.x * jacobianY.x * jacobianY.x + cov1.x * jacobianY.y * jacobianY.y + cov1.z * jacobianY.z * jacobianY.z + 2.0 * cov0.y * jacobianY.x * jacobianY.y + 2.0 * cov0.z * jacobianY.x * jacobianY.z + 2.0 * cov1.y * jacobianY.y * jacobianY.z
+    return vec3f(xx, xy, yy)
+}
+
+// Add a small isotropic pixel-space filter variance to the projected ellipse.
+fn mlSplatFilterCovariance(covariance: vec3, filterVariance: float) -> vec3 {
+    let filter = max(filterVariance, 0.0)
+    return vec3f(covariance.x + filter, covariance.y, covariance.z + filter)
+}
+
+// Evaluate an unnormalized 2D Gaussian from projected covariance (xx, xy, yy).
+fn mlSplatGaussian(offset: vec2, covariance: vec3) -> float {
+    let xx = max(covariance.x, 0.000001)
+    let xy = covariance.y
+    let yy = max(covariance.z, 0.000001)
+    let determinant = max(xx * yy - xy * xy, 0.00000001)
+    let mahalanobis = (yy * offset.x * offset.x - 2.0 * xy * offset.x * offset.y + xx * offset.y * offset.y) / determinant
+    return exp(-0.5 * max(mahalanobis, 0.0))
+}
+
+// Evaluate real, orthonormal spherical harmonics through degree one.
+fn mlSplatSH1(c0: vec3, c1: vec3, c2: vec3, c3: vec3, direction: vec3) -> vec3 {
+    let d = normalize(direction)
+    return c0 * 0.2820947918 - c1 * (0.4886025119 * d.y) + c2 * (0.4886025119 * d.z) - c3 * (0.4886025119 * d.x)
+}
+
+// Add the degree-two real SH contribution to an existing degree-zero/one sum.
+fn mlSplatSH2(base: vec3, c4: vec3, c5: vec3, c6: vec3, c7: vec3, c8: vec3, direction: vec3) -> vec3 {
+    let d = normalize(direction)
+    let x2 = d.x * d.x
+    let y2 = d.y * d.y
+    let z2 = d.z * d.z
+    return base + c4 * (1.0925484306 * d.x * d.y) + c5 * (1.0925484306 * d.y * d.z) + c6 * (0.3153915653 * (2.0 * z2 - x2 - y2)) + c7 * (1.0925484306 * d.x * d.z) + c8 * (0.5462742153 * (x2 - y2))
+}

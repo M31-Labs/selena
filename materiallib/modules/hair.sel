@@ -1,0 +1,36 @@
+// Strand shading terms for Kajiya-Kay and a compact three-lobe Marschner fit.
+
+// Kajiya-Kay diffuse and specular response for normalized strand, light, and
+// view vectors. The returned pair is (diffuse, specular).
+fn mlHairKajiyaKay(tangent: vec3, light: vec3, view: vec3, exponent: float) -> vec2 {
+    let t = normalize(tangent)
+    let l = normalize(light)
+    let v = normalize(view)
+    let halfVector = normalize(l + v)
+    let diffuse = sqrt(max(1.0 - dot(t, l) * dot(t, l), 0.0))
+    let halfAlignment = clamp(dot(t, halfVector), -1.0, 1.0)
+    let specular = pow(sqrt(max(1.0 - halfAlignment * halfAlignment, 0.0)), max(exponent, 1.0))
+    return vec2f(diffuse, specular)
+}
+
+// Longitudinal Gaussian lobe around the strand's half-angle.
+fn mlHairMarschnerLongitudinal(thetaH: float, beta: float) -> float {
+    let width = max(abs(beta), 0.0001)
+    let x = thetaH / width
+    return exp(-0.5 * x * x) / (2.50662827463 * width)
+}
+
+// Circular azimuthal lobe centered at shift.
+fn mlHairMarschnerAzimuthal(phi: float, shift: float, beta: float) -> float {
+    let width = max(abs(beta), 0.0001)
+    return exp(-2.0 * (1.0 - cos(phi - shift)) / (width * width))
+}
+
+// Weighted R, TT and TRT Marschner-like lobes. Angles are radians and beta
+// controls each lobe's longitudinal width; shift rotates the azimuthal family.
+fn mlHairMarschner(thetaH: float, phi: float, betaR: float, betaTT: float, betaTRT: float, shift: float) -> float {
+    let r = mlHairMarschnerLongitudinal(thetaH, betaR) * mlHairMarschnerAzimuthal(phi, shift, betaR)
+    let tt = mlHairMarschnerLongitudinal(thetaH, betaTT) * mlHairMarschnerAzimuthal(phi, shift + 1.57079632679, betaTT)
+    let trt = mlHairMarschnerLongitudinal(thetaH, betaTRT) * mlHairMarschnerAzimuthal(phi, shift + 3.14159265359, betaTRT)
+    return r + tt + trt
+}

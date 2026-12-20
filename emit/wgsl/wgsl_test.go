@@ -33,6 +33,29 @@ func TestEmitReturnsErrorInsteadOfPanickingForUnwiredIRNode(t *testing.T) {
 	}
 }
 
+func TestEmitOptInCapabilitiesAndDescriptorIndexing(t *testing.T) {
+	mod := ir.DirectionalDiffuse()
+	baseline, err := Emit(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod.Capabilities = ir.CapabilityF16 | ir.CapabilitySubgroups
+	mod.ResourceArrays = []ir.ResourceArray{{Name: "images", Kind: ir.ResourceTexture2D, Count: 4, Binding: 7, DescriptorIndexing: true}}
+	src, err := Emit(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(src, "enable f16;\nenable subgroups;\nenable chromium_experimental_binding_array;\n") {
+		t.Fatalf("missing opted-in WGSL feature directives:\n%s", src)
+	}
+	if !strings.Contains(src, "@group(0) @binding(7) var images : binding_array<texture_2d<f32>, 4>;") {
+		t.Fatalf("missing descriptor array declaration:\n%s", src)
+	}
+	if strings.Contains(baseline, "enable ") || strings.Contains(baseline, "binding_array") {
+		t.Fatal("default emission unexpectedly contains capability declarations")
+	}
+}
+
 func TestEmitDirectionalDiffuse(t *testing.T) {
 	src, err := Emit(ir.DirectionalDiffuse())
 	if err != nil {

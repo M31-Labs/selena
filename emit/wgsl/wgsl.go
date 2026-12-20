@@ -17,7 +17,7 @@ var prismDialect = dialect.WGSL{}
 // (ir.EmitError, raised by ir.Print or emit/internal's shared statement
 // emitter — see their doc comments) into this function's normal error return.
 func Emit(m ir.Module) (string, error) {
-	return internal.Recover(func() (string, error) {
+	src, err := internal.Recover(func() (string, error) {
 		switch m.Kind {
 		case ir.KindPoints:
 			return emitPoints(m)
@@ -33,6 +33,68 @@ func Emit(m ir.Module) (string, error) {
 			return emitMesh(m)
 		}
 	})
+	if err != nil {
+		return "", err
+	}
+	return withCapabilityPrelude(m, src), nil
+}
+
+// withCapabilityPrelude emits opt-in WGSL extensions. With no capabilities or
+// descriptor-indexed resources it returns an empty prefix, preserving legacy
+// generated source byte-for-byte.
+func withCapabilityPrelude(m ir.Module, src string) string {
+	var b strings.Builder
+	if m.Capabilities.Has(ir.CapabilityF16) {
+		b.WriteString("enable f16;\n")
+	}
+	if m.Capabilities.Has(ir.CapabilitySubgroups) {
+		b.WriteString("enable subgroups;\n")
+	}
+	if m.Capabilities.Has(ir.CapabilityRayQueries) {
+		b.WriteString("enable chromium_experimental_ray_tracing;\n")
+	}
+	if m.Capabilities.Has(ir.CapabilityMeshStages) {
+		b.WriteString("enable chromium_experimental_mesh_shader;\n")
+	}
+	needsBindingArray := false
+	for _, resource := range m.ResourceArrays {
+		if resource.DescriptorIndexing {
+			needsBindingArray = true
+			break
+		}
+	}
+	if needsBindingArray {
+		b.WriteString("enable chromium_experimental_binding_array;\n")
+	}
+	for _, resource := range m.ResourceArrays {
+		if resource.Count <= 0 {
+			continue
+		}
+		addressSpace, typ := wgslResourceArrayType(resource.Kind)
+		if resource.DescriptorIndexing {
+			fmt.Fprintf(&b, "@group(0) @binding(%d) var%s %s : binding_array<%s, %d>;\n", resource.Binding, addressSpace, resource.Name, typ, resource.Count)
+			continue
+		}
+		for i := 0; i < resource.Count; i++ {
+			fmt.Fprintf(&b, "@group(0) @binding(%d) var%s %s%d : %s;\n", resource.Binding+i, addressSpace, resource.Name, i, typ)
+		}
+	}
+	if b.Len() == 0 {
+		return src
+	}
+	b.WriteString(src)
+	return b.String()
+}
+
+func wgslResourceArrayType(kind ir.ResourceKind) (addressSpace, typ string) {
+	switch kind {
+	case ir.ResourceTextureCube:
+		return "", "texture_cube<f32>"
+	case ir.ResourceStorageBuffer:
+		return "<storage, read>", "array<u32>"
+	default:
+		return "", "texture_2d<f32>"
+	}
 }
 
 // FeedbackWorkgroupSize controls the number of invocations in each feedback

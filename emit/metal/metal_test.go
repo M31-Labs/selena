@@ -7,6 +7,33 @@ import (
 	"m31labs.dev/selena/ir"
 )
 
+func TestEmitCapabilitiesAndResourceArrayMetadata(t *testing.T) {
+	mod := ir.DirectionalDiffuse()
+	baseline, err := Emit(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod.Capabilities = ir.CapabilityF16 | ir.CapabilityRayQueries | ir.CapabilityMeshStages
+	mod.ResourceArrays = []ir.ResourceArray{{Name: "images", Kind: ir.ResourceTextureCube, Count: 4, Binding: 5, DescriptorIndexing: true}}
+	src, err := Emit(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"#define SELENA_CAPABILITY_F16 1",
+		"#define SELENA_CAPABILITY_RAY_QUERIES 1",
+		"#define SELENA_CAPABILITY_MESH_STAGES 1",
+		"// Selena resource array images: kind=texture_cube count=4 binding=5 descriptor_indexing=true",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("Metal output missing %q", want)
+		}
+	}
+	if strings.Contains(baseline, "SELENA_CAPABILITY") || strings.Contains(baseline, "Selena resource array") {
+		t.Fatal("default emission unexpectedly contains capability metadata")
+	}
+}
+
 func TestEmitDirectionalDiffuse(t *testing.T) {
 	src, err := Emit(ir.DirectionalDiffuse())
 	if err != nil {

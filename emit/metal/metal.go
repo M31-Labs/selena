@@ -17,7 +17,7 @@ var prismDialect = dialect.Metal{}
 // (ir.EmitError, raised by ir.Print or emit/internal's shared statement
 // emitter — see their doc comments) into this function's normal error return.
 func Emit(m ir.Module) (string, error) {
-	return internal.Recover(func() (string, error) {
+	src, err := internal.Recover(func() (string, error) {
 		switch m.Kind {
 		case ir.KindPoints:
 			return emitPoints(m)
@@ -33,6 +33,38 @@ func Emit(m ir.Module) (string, error) {
 			return emitMesh(m)
 		}
 	})
+	if err != nil {
+		return "", err
+	}
+	return withCapabilityPrelude(m, src), nil
+}
+
+// withCapabilityPrelude emits opt-in MSL feature markers and descriptor metadata.
+// With no capabilities or resource arrays, the generated source is unchanged.
+func withCapabilityPrelude(m ir.Module, src string) string {
+	var b strings.Builder
+	if m.Capabilities.Has(ir.CapabilityF16) {
+		b.WriteString("#define SELENA_CAPABILITY_F16 1\n")
+	}
+	if m.Capabilities.Has(ir.CapabilitySubgroups) {
+		b.WriteString("#define SELENA_CAPABILITY_SUBGROUPS 1\n")
+	}
+	if m.Capabilities.Has(ir.CapabilityRayQueries) {
+		b.WriteString("#define SELENA_CAPABILITY_RAY_QUERIES 1\n")
+	}
+	if m.Capabilities.Has(ir.CapabilityMeshStages) {
+		b.WriteString("#define SELENA_CAPABILITY_MESH_STAGES 1\n")
+	}
+	for _, resource := range m.ResourceArrays {
+		if resource.Count <= 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "// Selena resource array %s: kind=%s count=%d binding=%d descriptor_indexing=%t\n", resource.Name, resource.Kind, resource.Count, resource.Binding, resource.DescriptorIndexing)
+	}
+	if b.Len() == 0 {
+		return src
+	}
+	return b.String() + src
 }
 
 // emitFeedback emits a Metal compute kernel for a feedback-kind simulation step,

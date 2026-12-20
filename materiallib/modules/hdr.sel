@@ -1,0 +1,51 @@
+// HDR and wide-gamut display helpers. Colors are linear-light unless a
+// function name explicitly says PQ; Display-P3 conversion does not clamp gamut.
+
+// Convert linear sRGB primaries to linear Display-P3 primaries.
+fn mlLinearSRGBToDisplayP3(c: vec3) -> vec3 {
+    return vec3f(
+        dot(c, vec3f(0.82259287, 0.17753395, 0.0)),
+        dot(c, vec3f(0.03319951, 0.96678350, 0.0)),
+        dot(c, vec3f(0.01708535, 0.07239572, 0.91030148)))
+}
+
+// Convert linear Display-P3 primaries to linear sRGB primaries.
+fn mlDisplayP3ToLinearSRGB(c: vec3) -> vec3 {
+    return vec3f(
+        dot(c, vec3f(1.22474527, -0.22490437, 0.0)),
+        dot(c, vec3f(-0.04205809, 1.04208100, 0.0)),
+        dot(c, vec3f(-0.01964226, -0.07865490, 1.09853716)))
+}
+
+// Apply an extended Reinhard shoulder to scene-linear RGB. peak is display
+// headroom in reference-white units (1 means SDR white).
+fn mlEDRShoulder(color: vec3, exposure: float, peak: float) -> vec3 {
+    let headroom = max(peak, 1.0)
+    let x = max(color * exp2(exposure), vec3f(0.0, 0.0, 0.0))
+    let mapped = x * (vec3f(1.0, 1.0, 1.0) + x / (headroom * headroom)) / (vec3f(1.0, 1.0, 1.0) + x)
+    return min(mapped, vec3f(headroom, headroom, headroom))
+}
+
+// Encode absolute luminance in nits with SMPTE ST 2084 (PQ).
+fn mlPQEncodeNits(nits: float) -> float {
+    let m1 = 0.1593017578125
+    let m2 = 78.84375
+    let c1 = 0.8359375
+    let c2 = 18.8515625
+    let c3 = 18.6875
+    let l = pow(clamp(nits / 10000.0, 0.0, 1.0), m1)
+    return pow((c1 + c2 * l) / (1.0 + c3 * l), m2)
+}
+
+// Decode an SMPTE ST 2084 (PQ) signal to absolute luminance in nits.
+fn mlPQDecodeNits(signal: float) -> float {
+    let m1 = 0.1593017578125
+    let m2 = 78.84375
+    let c1 = 0.8359375
+    let c2 = 18.8515625
+    let c3 = 18.6875
+    let p = pow(clamp(signal, 0.0, 1.0), 1.0 / m2)
+    let numerator = max(p - c1, 0.0)
+    let denominator = max(c2 - c3 * p, 0.0000001)
+    return 10000.0 * pow(numerator / denominator, 1.0 / m1)
+}

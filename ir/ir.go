@@ -125,18 +125,54 @@ var SurfaceDisplaceFields = []SurfaceField{
 	{Name: "time", Type: Float},
 }
 
+// Capability is a typed feature bit supported by a shader module. Capabilities are
+// opt-in: emitters must not add target-specific declarations when no bit is set.
+type Capability uint32
+
+const (
+	CapabilityF16 Capability = 1 << iota
+	CapabilitySubgroups
+	CapabilityRayQueries
+	CapabilityMeshStages
+)
+
+// Has reports whether c includes capability want.
+func (c Capability) Has(want Capability) bool { return c&want == want }
+
+// ResourceKind identifies the element type represented by a resource array.
+type ResourceKind string
+
+const (
+	ResourceTexture2D     ResourceKind = "texture2d"
+	ResourceTextureCube   ResourceKind = "texture_cube"
+	ResourceStorageBuffer ResourceKind = "storage_buffer"
+)
+
+// ResourceArray describes a fixed-size shader resource binding array. Binding
+// and Count are host-visible descriptor metadata; DescriptorIndexing marks
+// arrays whose element is selected dynamically by shader code.
+type ResourceArray struct {
+	Name               string
+	Kind               ResourceKind
+	Count              int
+	Binding            int
+	DescriptorIndexing bool
+}
+
 // Module is a complete material shader: a declared interface (uniforms,
 // per-vertex attributes, vertex->fragment varyings, sampled textures) plus the
 // two stages.
 type Module struct {
 	FragmentOutputs []FragmentOutput // empty preserves legacy single-color emission
 	Name            string
-	Kind            Kind           // KindMesh / KindPoints / KindPost; zero == KindMesh
-	Uniforms        []Binding      // shared constants (mvp, color, light, ...)
-	ArrayUniforms   []ArrayBinding // fixed-size uniform arrays (B3.2)
-	Attributes      []Binding      // per-vertex inputs (position, normal, uv, ...)
-	Varyings        []Binding      // interpolated vertex -> fragment values
-	Textures        []Texture      // sampled textures (fragment stage)
+	Kind            Kind            // KindMesh / KindPoints / KindPost; zero == KindMesh
+	Uniforms        []Binding       // shared constants (mvp, color, light, ...)
+	ArrayUniforms   []ArrayBinding  // fixed-size uniform arrays (B3.2)
+	ResourceArrays  []ResourceArray // fixed-size resource/descriptor arrays
+	Capabilities    Capability      // opt-in target capabilities used by this module
+	Attributes      []Binding       // per-vertex inputs (position, normal, uv, ...)
+	Varyings        []Binding       // interpolated vertex -> fragment values
+	Textures        []Texture       // sampled textures (fragment stage)
 	Vertex          Stage
 	Fragment        Stage
 	Specular        *Stage // optional linear RGB companion, packed as vec4 internally

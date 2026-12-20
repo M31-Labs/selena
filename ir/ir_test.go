@@ -6,6 +6,23 @@ import (
 	"testing"
 )
 
+func TestCapabilitiesAndResourceArrayMetadata(t *testing.T) {
+	caps := CapabilityF16 | CapabilityRayQueries
+	if !caps.Has(CapabilityF16) || !caps.Has(CapabilityRayQueries) {
+		t.Fatalf("capability set %b is missing a requested flag", caps)
+	}
+	if caps.Has(CapabilitySubgroups) {
+		t.Fatal("unselected subgroup capability reported as enabled")
+	}
+	m := Module{Capabilities: caps, ResourceArrays: []ResourceArray{{
+		Name: "images", Kind: ResourceTexture2D, Count: 8, Binding: 3, DescriptorIndexing: true,
+	}}}
+	resource := m.ResourceArrays[0]
+	if resource.Name != "images" || resource.Kind != ResourceTexture2D || resource.Count != 8 || resource.Binding != 3 || !resource.DescriptorIndexing {
+		t.Fatalf("resource array metadata was not preserved: %+v", resource)
+	}
+}
+
 func TestPrintUsesDialectCallSpelling(t *testing.T) {
 	got := Print(Call{Func: "mix", Args: []Expr{
 		Ref{Name: "a"},
