@@ -36,6 +36,14 @@ func TypeToGPU(t ir.Type) gputype.Type {
 		return gputype.Vec{N: 3, Elem: gputype.F32}
 	case ir.Vec4:
 		return gputype.Vec{N: 4, Elem: gputype.F32}
+	case ir.Half:
+		return gputype.F32
+	case ir.Half2:
+		return gputype.Vec{N: 2, Elem: gputype.F32}
+	case ir.Half3:
+		return gputype.Vec{N: 3, Elem: gputype.F32}
+	case ir.Half4:
+		return gputype.Vec{N: 4, Elem: gputype.F32}
 	case ir.Mat3:
 		return gputype.Mat{Cols: 3, Rows: 3, Elem: gputype.F32}
 	case ir.Mat4:
@@ -126,6 +134,12 @@ type Resolver struct {
 	// TextureNames renames IR textures in sample expressions (surface hooks
 	// sample selenaSurfaceTex<i>, which the host binds). Nil keeps the names.
 	TextureNames map[string]string
+	// SampleArrayFn renders an indexed resource-array sample. Nil means this
+	// backend does not support the operation and fails explicitly.
+	SampleArrayFn func(array, index, uv, lod string) string
+	// SubgroupOpFn renders an operation from the subgroup feature set. Nil means
+	// this backend does not support subgroup operations and fails explicitly.
+	SubgroupOpFn func(op, value, lane string) string
 }
 
 // IndexRead implements ir.IndexReader for widened uniform arrays.
@@ -172,8 +186,25 @@ func NewBare(d dialect.Dialect) Resolver {
 	return Resolver{Dialect: d}
 }
 
-// TypeName spells an ir.Type for the backend.
-func (r Resolver) TypeName(t ir.Type) string { return r.Dialect.TypeName(TypeToGPU(t)) }
+// TypeName spells an ir.Type for the backend. Half types use the backend's
+// floating-point spelling as a base and are specialized where the target has a
+// native half type (WGSL f16 and Metal half). Other dialects retain their normal
+// float spelling as a safe fallback.
+func (r Resolver) TypeName(t ir.Type) string {
+	name := r.Dialect.TypeName(TypeToGPU(t))
+	if !t.IsHalf() {
+		return name
+	}
+	switch r.Dialect.(type) {
+	case dialect.WGSL:
+		return strings.Replace(name, "f32", "f16", 1)
+	case dialect.Metal:
+		if strings.HasPrefix(name, "float") {
+			return "half" + strings.TrimPrefix(name, "float")
+		}
+	}
+	return name
+}
 
 // Call renders a builtin/function call.
 func (r Resolver) Call(name string, args []string) string {
@@ -268,6 +299,22 @@ func (r Resolver) CallTyped(name string, args []string, argTypes []ir.Type) stri
 
 // Sample renders a 2D texture sample.
 func (r Resolver) Sample(tex, uv string) string { return r.Dialect.Sample(r.tex(tex), uv) }
+
+// SampleArray renders a sample from a runtime-indexed resource array.
+func (r Resolver) SampleArray(array, index, uv, lod string) string {
+	if r.SampleArrayFn == nil {
+		panic(&ir.EmitError{Code: ir.CodeEmitUnwiredNode, Message: "backend dialect does not support resource array sampling"})
+	}
+	return r.SampleArrayFn(r.tex(array), index, uv, lod)
+}
+
+// SubgroupOp renders a subgroup operation. lane is empty for reductions.
+func (r Resolver) SubgroupOp(op, value, lane string) string {
+	if r.SubgroupOpFn == nil {
+		panic(&ir.EmitError{Code: ir.CodeEmitUnwiredNode, Message: "backend dialect does not support subgroup operations"})
+	}
+	return r.SubgroupOpFn(op, value, lane)
+}
 
 // SampleLevel renders a 2D texture sample at an explicit LOD (mip level),
 // bypassing the dialect's implicit-LOD Sample. This is a selena-only

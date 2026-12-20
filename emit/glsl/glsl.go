@@ -45,6 +45,14 @@ func Emit(m ir.Module) (vertex, fragment string, err error) {
 		}
 	})
 	if err != nil {
+		if emitErr, ok := err.(*ir.EmitError); ok {
+			switch emitErr.Message {
+			case "backend dialect does not support resource array sampling":
+				err = fmt.Errorf("GLSL ES 1.00 does not support resource array sampling: %w", err)
+			case "backend dialect does not support subgroup operations":
+				err = fmt.Errorf("GLSL ES 1.00 does not support subgroup operations: %w", err)
+			}
+		}
 		return "", "", err
 	}
 	return glslFMACompat(vertex), glslFMACompat(fragment), nil

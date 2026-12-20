@@ -110,6 +110,11 @@ func emitFeedback(m ir.Module) (string, error) {
 			return "outState[cellIndex] = " + val + "; return;"
 		},
 	}
+	setMetalCapabilityOps(&fs)
+	resourceParams, err := metalResourceArrayParams(m)
+	if err != nil {
+		return "", err
+	}
 
 	b.WriteString("kernel void computeMain(\n")
 	b.WriteString("  uint3 gid [[thread_position_in_grid]],\n")
@@ -118,6 +123,9 @@ func emitFeedback(m ir.Module) (string, error) {
 	b.WriteString("  constant GridUniforms& _grid [[buffer(2)]]")
 	if len(m.Uniforms) > 0 || len(m.ArrayUniforms) > 0 {
 		b.WriteString(",\n  constant UserUniforms& u [[buffer(3)]]")
+	}
+	for _, param := range resourceParams {
+		fmt.Fprintf(&b, ",\n  %s", param)
 	}
 	b.WriteString("\n) {\n")
 	b.WriteString("  uint cellIndex = gid.x;\n")
@@ -135,6 +143,10 @@ func emitFeedback(m ir.Module) (string, error) {
 func emitMesh(m ir.Module) (string, error) {
 	if m.VertexAuthored {
 		return emitMeshAuthored(m)
+	}
+	resourceParams, err := metalResourceArrayParams(m)
+	if err != nil {
+		return "", err
 	}
 	var b strings.Builder
 	b.WriteString("#include <metal_stdlib>\nusing namespace metal;\n\n")
@@ -159,7 +171,10 @@ func emitMesh(m ir.Module) (string, error) {
 
 	vs := qualified(m, false)
 	vs.TypedUintLiterals = ir.NeedsTypedUintLiterals(m)
-	b.WriteString("vertex VertexOut vertexMain(VertexIn in [[stage_in]], constant Uniforms& u [[buffer(0)]]) {\n  VertexOut out;\n")
+	setMetalCapabilityOps(&vs)
+	vparams := []string{"VertexIn in [[stage_in]]", "constant Uniforms& u [[buffer(0)]]"}
+	vparams = append(vparams, resourceParams...)
+	fmt.Fprintf(&b, "vertex VertexOut vertexMain(%s) {\n  VertexOut out;\n", strings.Join(vparams, ", "))
 	for _, s := range m.Vertex.Body {
 		if vs.Varyings[s.Target] {
 			fmt.Fprintf(&b, "  out.%s = %s;\n", s.Target, ir.Print(s.Value, vs))
@@ -171,6 +186,7 @@ func emitMesh(m ir.Module) (string, error) {
 
 	fs := qualified(m, true)
 	fs.TypedUintLiterals = ir.NeedsTypedUintLiterals(m)
+	setMetalCapabilityOps(&fs)
 	if m.SpecularMRT {
 		writeSpecularFragment(&b, m, fs)
 		return b.String(), nil
@@ -183,6 +199,9 @@ func emitMesh(m ir.Module) (string, error) {
 	fragSig := "fragment " + fragType + " fragmentMain(VertexOut in [[stage_in]], constant Uniforms& u [[buffer(0)]]"
 	for i, t := range m.Textures {
 		fragSig += fmt.Sprintf(", %s %s [[texture(%d)]], sampler %sSampler [[sampler(%d)]]", metalTextureType(t), t.Name, i, t.Name, i)
+	}
+	if len(resourceParams) > 0 {
+		fragSig += ", " + strings.Join(resourceParams, ", ")
 	}
 	b.WriteString(fragSig + ") {\n")
 	internal.EmitStmtList(&b, m.Fragment.Body, fs, "  ", false)
@@ -200,6 +219,10 @@ func emitMesh(m ir.Module) (string, error) {
 // buffer + a StateGrid uniform addressed by stateAt(uv). Legacy mesh materials go
 // through emitMesh and stay byte-identical.
 func emitMeshAuthored(m ir.Module) (string, error) {
+	resourceParams, err := metalResourceArrayParams(m)
+	if err != nil {
+		return "", err
+	}
 	var b strings.Builder
 	b.WriteString("#include <metal_stdlib>\nusing namespace metal;\n\n")
 
@@ -241,6 +264,7 @@ func emitMeshAuthored(m ir.Module) (string, error) {
 	vs := qualified(m, false)
 	vs.TypedUintLiterals = ir.NeedsTypedUintLiterals(m)
 	vs.StateSampleUVFn = metalStateSampleUV
+	setMetalCapabilityOps(&vs)
 	var vparams []string
 	if m.UsesVertexIndex {
 		vparams = append(vparams, "uint vertexIndex [[vertex_id]]")
@@ -263,6 +287,7 @@ func emitMeshAuthored(m ir.Module) (string, error) {
 			vparams = append(vparams, fmt.Sprintf("%s %s [[texture(%d)]]", metalTextureType(t), t.Name, i), fmt.Sprintf("sampler %sSampler [[sampler(%d)]]", t.Name, i))
 		}
 	}
+	vparams = append(vparams, resourceParams...)
 	if m.StateField != "" {
 		vparams = append(vparams, "constant StateGrid& _stateGrid [[buffer(1)]]", "const device float4* _inState [[buffer(2)]]")
 	}
@@ -274,6 +299,7 @@ func emitMeshAuthored(m ir.Module) (string, error) {
 	fs := qualified(m, true)
 	fs.TypedUintLiterals = ir.NeedsTypedUintLiterals(m)
 	fs.StateSampleUVFn = metalStateSampleUV
+	setMetalCapabilityOps(&fs)
 	if m.SpecularMRT {
 		writeSpecularFragment(&b, m, fs)
 		return b.String(), nil
@@ -286,6 +312,9 @@ func emitMeshAuthored(m ir.Module) (string, error) {
 	fragSig := "fragment " + fragType + " fragmentMain(VertexOut in [[stage_in]], constant Uniforms& u [[buffer(0)]]"
 	for i, t := range m.Textures {
 		fragSig += fmt.Sprintf(", %s %s [[texture(%d)]], sampler %sSampler [[sampler(%d)]]", metalTextureType(t), t.Name, i, t.Name, i)
+	}
+	if len(resourceParams) > 0 {
+		fragSig += ", " + strings.Join(resourceParams, ", ")
 	}
 	if m.StateField != "" {
 		fragSig += ", constant StateGrid& _stateGrid [[buffer(1)]], const device float4* _inState [[buffer(2)]]"
@@ -305,9 +334,62 @@ func metalStateSampleUV(uv string) string {
 		uv, uv)
 }
 
+func setMetalCapabilityOps(r *internal.Resolver) {
+	r.SampleArrayFn = func(array, index, uv, lod string) string {
+		call := fmt.Sprintf("%s[%s].sample(%sSampler[%s], %s", array, index, array, index, uv)
+		if lod != "" {
+			call += fmt.Sprintf(", level(%s)", lod)
+		}
+		return call + ")"
+	}
+	r.SubgroupOpFn = func(op, value, lane string) string {
+		switch op {
+		case "add":
+			return fmt.Sprintf("simd_sum(%s)", value)
+		case "min":
+			return fmt.Sprintf("simd_min(%s)", value)
+		case "max":
+			return fmt.Sprintf("simd_max(%s)", value)
+		case "broadcast":
+			return fmt.Sprintf("simd_broadcast(%s, %s)", value, lane)
+		case "shuffle":
+			return fmt.Sprintf("simd_shuffle(%s, %s)", value, lane)
+		default:
+			return value // ir.Print rejects unsupported operations before invoking this hook.
+		}
+	}
+}
+
+func metalResourceArrayParams(m ir.Module) ([]string, error) {
+	var params []string
+	for _, resource := range m.ResourceArrays {
+		if resource.Count <= 0 {
+			return nil, fmt.Errorf("Metal resource array %q must have a positive count", resource.Name)
+		}
+		var textureType string
+		switch resource.Kind {
+		case ir.ResourceTexture2D:
+			textureType = "texture2d<float>"
+		case ir.ResourceTextureCube:
+			textureType = "texturecube<float>"
+		default:
+			return nil, fmt.Errorf("Metal does not support resource array %q of kind %q", resource.Name, resource.Kind)
+		}
+		params = append(params,
+			fmt.Sprintf("array<%s, %d> %s [[texture(%d)]]", textureType, resource.Count, resource.Name, resource.Binding),
+			fmt.Sprintf("array<sampler, %d> %sSampler [[sampler(%d)]]", resource.Count, resource.Name, resource.Binding),
+		)
+	}
+	return params, nil
+}
+
 // emitPoints emits a Metal points/particle surface.
 // User uniforms are at [[buffer(1)]]; engine structs are at [[buffer(2)]].
 func emitPoints(m ir.Module) (string, error) {
+	resourceParams, err := metalResourceArrayParams(m)
+	if err != nil {
+		return "", err
+	}
 	var b strings.Builder
 	b.WriteString("#include <metal_stdlib>\nusing namespace metal;\n\n")
 
@@ -416,9 +498,13 @@ vertex PointsOut vertexMain(
 		PackedVec3:        packedVec3Uniforms(m),
 		WideArrays:        wideArrayUniforms(m),
 	}
+	setMetalCapabilityOps(&fs)
 	fragSig := "fragment float4 fragmentMain(PointsOut in [[stage_in]]"
 	if len(m.Uniforms) > 0 {
 		fragSig += ", constant UserUniforms& u [[buffer(1)]]"
+	}
+	if len(resourceParams) > 0 {
+		fragSig += ", " + strings.Join(resourceParams, ", ")
 	}
 	b.WriteString(fragSig + ") {\n")
 	internal.EmitStmtList(&b, m.Fragment.Body, fs, "  ", false)
@@ -431,6 +517,10 @@ vertex PointsOut vertexMain(
 // User uniforms at [[buffer(1)]].
 // Author textures and samplers start at index 3.
 func emitPost(m ir.Module) (string, error) {
+	resourceParams, err := metalResourceArrayParams(m)
+	if err != nil {
+		return "", err
+	}
 	var b strings.Builder
 	b.WriteString("#include <metal_stdlib>\nusing namespace metal;\n\n")
 
@@ -496,10 +586,14 @@ vertex PostOut vertexMain(uint vid [[vertex_id]]) {
 			return "float2(_sceneColorTex.get_width(), _sceneColorTex.get_height())"
 		},
 	}
+	setMetalCapabilityOps(&fs)
 
 	fragSig := "fragment float4 fragmentMain(PostOut in [[stage_in]], texture2d<float> _sceneColorTex [[texture(0)]], sampler _sceneColorSamp [[sampler(0)]], depth2d<float> _sceneDepthTex [[texture(2)]], sampler _sceneDepthSamp [[sampler(2)]]"
 	for i, t := range m.Textures {
 		fragSig += fmt.Sprintf(", %s %s [[texture(%d)]], sampler %sSampler [[sampler(%d)]]", metalTextureType(t), t.Name, 3+i, t.Name, 3+i)
+	}
+	if len(resourceParams) > 0 {
+		fragSig += ", " + strings.Join(resourceParams, ", ")
 	}
 	if len(m.Uniforms) > 0 || len(m.ArrayUniforms) > 0 {
 		fragSig += ", constant UserUniforms& u [[buffer(1)]]"
@@ -511,7 +605,7 @@ vertex PostOut vertexMain(uint vid [[vertex_id]]) {
 }
 
 // typeName spells an ir.Type in Metal, delegating to prism/dialect.
-func typeName(t ir.Type) string { return prismDialect.TypeName(internal.TypeToGPU(t)) }
+func typeName(t ir.Type) string { return internal.NewBare(prismDialect).TypeName(t) }
 
 // metalTextureType is the MSL type of a texture binding.
 func metalTextureType(t ir.Texture) string {

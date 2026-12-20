@@ -1,0 +1,64 @@
+// Material layer-stack helpers for surfaces built from already sampled layers.
+// All helpers are fetch-free: callers own texture sampling, so the documented
+// texture-fetch budget is 0 per call and stays independent of layer count.
+
+// mlLayerCoat adds a clearcoat to a base PBR surface. The renderer evaluates
+// the coat with Schlick Fresnel (dielectric F0 = 0.04) and conserves energy by
+// attenuating the base lobe by the same Fresnel term. Coat roughness is
+// attenuated as coat coverage rises, keeping a strong coat optically tighter.
+// Texel fetches: 0.
+fn mlLayerCoat(baseColor: color, baseRoughness: float, metallic: float, coatWeight: float, coatRoughness: float) -> Surface {
+    let coat = clamp(coatWeight, 0.0, 1.0)
+    let roughness = clamp(baseRoughness, 0.02, 1.0)
+    let coatR = clamp(coatRoughness, 0.02, 1.0) * (1.0 - 0.5 * coat)
+    return withClearcoat(pbr(baseColor, roughness, clamp(metallic, 0.0, 1.0)), coat, coatR)
+}
+
+// mlLayerDirtMask places dirt on downward-facing, low, or cavity surfaces.
+// cavity is a caller-provided 0..1 mask; no texture is sampled here.
+// Texel fetches: 0.
+fn mlLayerDirtMask(normal: vec3, up: vec3, height: float, heightLow: float, heightHigh: float, cavity: float, amount: float) -> float {
+    let n = length(normal) > 0.0001 ? normalize(normal) : vec3f(0.0, 1.0, 0.0)
+    let u = length(up) > 0.0001 ? normalize(up) : vec3f(0.0, 1.0, 0.0)
+    let facingUp = dot(n, u)
+    let slope = 1.0 - smoothstep(0.0, 1.0, facingUp)
+    let low = 1.0 - smoothstep(heightLow, heightHigh, height)
+    return clamp(amount, 0.0, 1.0) * low * max(slope, clamp(cavity, 0.0, 1.0))
+}
+
+// mlLayerWetness darkens neither albedo nor metalness: it lowers the base
+// roughness toward a wet finish and adds a smooth, energy-conserving water
+// clearcoat. wetness is clamped to 0..1.
+// Texel fetches: 0.
+fn mlLayerWetness(baseColor: color, baseRoughness: float, metallic: float, wetness: float) -> Surface {
+    let wet = clamp(wetness, 0.0, 1.0)
+    let dryRoughness = clamp(baseRoughness, 0.02, 1.0)
+    let wetRoughness = mix(dryRoughness, max(0.04, dryRoughness * 0.2), wet)
+    return withClearcoat(pbr(baseColor, wetRoughness, clamp(metallic, 0.0, 1.0)), wet, 0.04)
+}
+
+// mlLayerHeightBlend sharpens the coverage of layer B according to its height
+// relative to A. blend is B's requested coverage and contrast sets the edge
+// band in height units. Returns B's resolved 0..1 coverage.
+// Texel fetches: 0; both heights are supplied by the caller.
+fn mlLayerHeightBlend(heightA: float, heightB: float, blend: float, contrast: float) -> float {
+    let w = clamp(blend, 0.0, 1.0)
+    let a = heightA + 1.0 - w
+    let b = heightB + w
+    let top = max(a, b) - max(contrast, 0.0001)
+    let wa = max(a - top, 0.0)
+    let wb = max(b - top, 0.0)
+    return wb / max(wa + wb, 0.0001)
+}
+
+// mlLayerStack3 composes three prebuilt surfaces in order. The second and
+// third layer weights are height blended over the accumulated stack. Surfaces
+// and height values are inputs, so this helper performs no texture fetches.
+// Texel fetches: 0 (sampling the three layers is the caller's budget).
+fn mlLayerStack3(base: Surface, middle: Surface, top: Surface, baseHeight: float, middleHeight: float, topHeight: float, middleWeight: float, topWeight: float, contrast: float) -> Surface {
+    let middleCoverage = mlLayerHeightBlend(baseHeight, middleHeight, middleWeight, contrast)
+    let lowerStack = mixSurface(base, middle, middleCoverage)
+    let lowerHeight = mix(baseHeight, middleHeight, middleCoverage)
+    let topCoverage = mlLayerHeightBlend(lowerHeight, topHeight, topWeight, contrast)
+    return mixSurface(lowerStack, top, topCoverage)
+}

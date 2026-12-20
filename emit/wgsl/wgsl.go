@@ -43,11 +43,12 @@ func Emit(m ir.Module) (string, error) {
 // descriptor-indexed resources it returns an empty prefix, preserving legacy
 // generated source byte-for-byte.
 func withCapabilityPrelude(m ir.Module, src string) string {
+	usesF16, usesSubgroups := wgslModuleRequirements(m)
 	var b strings.Builder
-	if m.Capabilities.Has(ir.CapabilityF16) {
+	if m.Capabilities.Has(ir.CapabilityF16) || usesF16 {
 		b.WriteString("enable f16;\n")
 	}
-	if m.Capabilities.Has(ir.CapabilitySubgroups) {
+	if m.Capabilities.Has(ir.CapabilitySubgroups) || usesSubgroups {
 		b.WriteString("enable subgroups;\n")
 	}
 	if m.Capabilities.Has(ir.CapabilityRayQueries) {
@@ -84,6 +85,177 @@ func withCapabilityPrelude(m ir.Module, src string) string {
 	}
 	b.WriteString(src)
 	return b.String()
+}
+
+// wgslModuleRequirements scans the module IR for typed WGSL features that need
+// an enable directive even when the corresponding explicit capability bit was
+// not supplied.
+func wgslModuleRequirements(m ir.Module) (usesF16, usesSubgroups bool) {
+	checkType := func(t ir.Type) {
+		if t.IsHalf() {
+			usesF16 = true
+		}
+	}
+	for _, binding := range m.Uniforms {
+		checkType(binding.Type)
+	}
+	for _, binding := range m.ArrayUniforms {
+		checkType(binding.ElemType)
+	}
+	for _, binding := range m.Attributes {
+		checkType(binding.Type)
+	}
+	for _, binding := range m.InstanceAttributes {
+		checkType(binding.Type)
+	}
+	for _, binding := range m.Varyings {
+		checkType(binding.Type)
+	}
+	for _, output := range m.FragmentOutputs {
+		checkType(output.Type)
+	}
+
+	var visitExpr func(ir.Expr)
+	visitExpr = func(e ir.Expr) {
+		if e == nil {
+			return
+		}
+		visit := visitExpr
+		switch x := e.(type) {
+		case ir.Construct:
+			checkType(x.Type)
+			for _, arg := range x.Args {
+				visit(arg)
+			}
+		case ir.Call:
+			for _, typ := range x.ArgTypes {
+				checkType(typ)
+			}
+			for _, arg := range x.Args {
+				visit(arg)
+			}
+		case ir.Binary:
+			visit(x.L)
+			visit(x.R)
+		case ir.Unary:
+			visit(x.E)
+		case ir.Swizzle:
+			visit(x.E)
+		case ir.Sample:
+			visit(x.UV)
+		case ir.SampleArray:
+			visit(x.Index)
+			visit(x.UV)
+			visit(x.LOD)
+		case ir.SubgroupOp:
+			usesSubgroups = true
+			visit(x.Value)
+			visit(x.Lane)
+		case ir.SampleLevel:
+			visit(x.UV)
+			visit(x.LOD)
+		case ir.SampleDepth:
+			visit(x.UV)
+			visit(x.Layer)
+		case ir.SampleCube:
+			visit(x.Dir)
+		case ir.SampleCubeLevel:
+			visit(x.Dir)
+			visit(x.LOD)
+		case ir.SampleGrad:
+			visit(x.UV)
+			visit(x.DX)
+			visit(x.DY)
+		case ir.SceneSample:
+			visit(x.UV)
+		case ir.SceneSampleLevel:
+			visit(x.UV)
+			visit(x.LOD)
+		case ir.Conditional:
+			visit(x.Cond)
+			visit(x.Then)
+			visit(x.Alt)
+		case ir.StateSampleUV:
+			visit(x.UV)
+		case ir.Index:
+			visit(x.Arr)
+			visit(x.Idx)
+		}
+	}
+
+	var visitStatements func([]ir.Stmt)
+	visitStatements = func(stmts []ir.Stmt) {
+		for _, stmt := range stmts {
+			checkType(stmt.Type)
+			visitExpr(stmt.Value)
+			switch cf := stmt.CF.(type) {
+			case ir.AssignCF:
+				visitExpr(cf.Value)
+			case ir.IfCF:
+				visitExpr(cf.Cond)
+				visitStatements(cf.Then)
+				visitStatements(cf.Else)
+			case ir.ForCF:
+				checkType(cf.InitType)
+				visitExpr(cf.InitValue)
+				visitExpr(cf.Cond)
+				visitExpr(cf.PostValue)
+				visitStatements(cf.Body)
+			case ir.VarArrayCF:
+				checkType(cf.ElemType)
+			case ir.IndexAssignCF:
+				visitExpr(cf.Index)
+				visitExpr(cf.Value)
+			case ir.ReturnCF:
+				visitExpr(cf.Value)
+			}
+		}
+	}
+	visitStage := func(stage ir.Stage) {
+		visitStatements(stage.Body)
+		visitExpr(stage.Output)
+	}
+	visitStage(m.Vertex)
+	visitStage(m.Fragment)
+	if m.Specular != nil {
+		visitStage(*m.Specular)
+	}
+	visitExpr(m.SurfaceDisplacePos)
+	visitExpr(m.SurfaceDisplaceNorm)
+	return usesF16, usesSubgroups
+}
+
+// wgslSampleArray renders an indexed resource-array sample.
+func wgslSampleArray(array, index, uv, lod string) string {
+	if lod != "" {
+		return fmt.Sprintf("textureSampleLevel(%s[%s], %sSampler, %s, %s)", array, index, array, uv, lod)
+	}
+	return fmt.Sprintf("textureSample(%s[%s], %sSampler, %s)", array, index, array, uv)
+}
+
+// wgslSubgroupOp renders one of WGSL's subgroup collective operations.
+func wgslSubgroupOp(op, value, lane string) string {
+	switch op {
+	case "add":
+		return fmt.Sprintf("subgroupAdd(%s)", value)
+	case "min":
+		return fmt.Sprintf("subgroupMin(%s)", value)
+	case "max":
+		return fmt.Sprintf("subgroupMax(%s)", value)
+	case "broadcast":
+		return fmt.Sprintf("subgroupBroadcast(%s, %s)", value, lane)
+	case "shuffle":
+		return fmt.Sprintf("subgroupShuffle(%s, %s)", value, lane)
+	default:
+		panic(&ir.EmitError{Code: ir.CodeEmitUnwiredNode, Message: fmt.Sprintf("unsupported subgroup operation %q", op)})
+	}
+}
+
+// wgslWithCapabilityOps adds WGSL expression renderers to a resolver.
+func wgslWithCapabilityOps(r internal.Resolver) internal.Resolver {
+	r.SampleArrayFn = wgslSampleArray
+	r.SubgroupOpFn = wgslSubgroupOp
+	return r
 }
 
 func wgslResourceArrayType(kind ir.ResourceKind) (addressSpace, typ string) {
@@ -143,11 +315,13 @@ func emitFeedback(m ir.Module) (string, error) {
 		allUniforms[au.Name] = true
 	}
 	fs := internal.Resolver{
-		Dialect:    prismDialect,
-		Uniforms:   allUniforms,
-		WideArrays: wideArrayUniforms(m),
-		Fragment:   true,
-		Qualified:  true,
+		Dialect:       prismDialect,
+		Uniforms:      allUniforms,
+		WideArrays:    wideArrayUniforms(m),
+		Fragment:      true,
+		Qualified:     true,
+		SampleArrayFn: wgslSampleArray,
+		SubgroupOpFn:  wgslSubgroupOp,
 		StateSampleFn: func(dx, dy int64) string {
 			return fmt.Sprintf(
 				"inState[clamp(i32(cellIndex) + (%d) + (%d) * i32(_grid.gridWidth), 0, i32(_grid.gridLen) - 1)]",
@@ -225,7 +399,7 @@ func emitMesh(m ir.Module) (string, error) {
 	b.WriteString("};\n\n")
 
 	// Vertex stage.
-	vs := qualified(m, false)
+	vs := wgslWithCapabilityOps(qualified(m, false))
 	b.WriteString("@vertex\nfn vertexMain(in : VertexInput) -> VertexOutput {\n  var out : VertexOutput;\n")
 	for _, s := range m.Vertex.Body {
 		if vs.Varyings[s.Target] {
@@ -237,7 +411,7 @@ func emitMesh(m ir.Module) (string, error) {
 	fmt.Fprintf(&b, "  out.position = %s;\n  return out;\n}\n\n", ir.Print(m.Vertex.Output, vs))
 
 	// Fragment stage.
-	fs := qualified(m, true)
+	fs := wgslWithCapabilityOps(qualified(m, true))
 	writeMeshFragment(&b, m, fs)
 
 	return b.String(), nil
@@ -316,7 +490,7 @@ func emitMeshAuthored(m ir.Module) (string, error) {
 	b.WriteString("};\n\n")
 
 	// Vertex stage.
-	vs := qualified(m, false)
+	vs := wgslWithCapabilityOps(qualified(m, false))
 	vs.StateSampleUVFn = wgslStateSampleUV
 	var vparams []string
 	if m.UsesVertexIndex {
@@ -333,7 +507,7 @@ func emitMeshAuthored(m ir.Module) (string, error) {
 	fmt.Fprintf(&b, "  out.position = %s;\n  return out;\n}\n\n", ir.Print(m.Vertex.Output, vs))
 
 	// Fragment stage.
-	fs := qualified(m, true)
+	fs := wgslWithCapabilityOps(qualified(m, true))
 	fs.StateSampleUVFn = wgslStateSampleUV
 	writeMeshFragment(&b, m, fs)
 
@@ -574,11 +748,13 @@ const _quadPos = array<vec2<f32>, 6>(
 		"v_pointCoord": true, "v_pointSize": true,
 	}
 	fs := internal.Resolver{
-		Dialect:   prismDialect,
-		Uniforms:  internal.NameSet(m.Uniforms),
-		Varyings:  varyingSet,
-		Fragment:  true,
-		Qualified: true,
+		Dialect:       prismDialect,
+		Uniforms:      internal.NameSet(m.Uniforms),
+		Varyings:      varyingSet,
+		Fragment:      true,
+		Qualified:     true,
+		SampleArrayFn: wgslSampleArray,
+		SubgroupOpFn:  wgslSubgroupOp,
 	}
 
 	b.WriteString("@fragment fn fragmentMain(in : PointsInput) -> @location(0) vec4<f32> {\n")
@@ -666,12 +842,14 @@ const _postUVs = array<vec2<f32>, 3>(
 		uniformSet[au.Name] = true
 	}
 	fs := internal.Resolver{
-		Dialect:    prismDialect,
-		Uniforms:   uniformSet,
-		WideArrays: wideArrayUniforms(m),
-		Varyings:   varyingSet,
-		Fragment:   true,
-		Qualified:  true,
+		Dialect:       prismDialect,
+		Uniforms:      uniformSet,
+		WideArrays:    wideArrayUniforms(m),
+		Varyings:      varyingSet,
+		Fragment:      true,
+		Qualified:     true,
+		SampleArrayFn: wgslSampleArray,
+		SubgroupOpFn:  wgslSubgroupOp,
 		SceneSampleFn: func(name, uv string) string {
 			switch name {
 			case "sceneColor":

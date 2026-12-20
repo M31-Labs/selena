@@ -19,7 +19,21 @@ const (
 	Vec4  Type = "vec4"
 	Mat3  Type = "mat3"
 	Mat4  Type = "mat4"
+	Half  Type = "half"
+	Half2 Type = "half2"
+	Half3 Type = "half3"
+	Half4 Type = "half4"
 )
+
+// IsHalf reports whether t is one of the half-precision floating-point types.
+func (t Type) IsHalf() bool {
+	switch t {
+	case Half, Half2, Half3, Half4:
+		return true
+	default:
+		return false
+	}
+}
 
 // Kind identifies which surface pipeline a Module targets.
 type Kind string
@@ -471,6 +485,25 @@ type Sample struct {
 	UV      Expr
 }
 
+// SampleArray samples one element of a declared resource array. LOD is optional;
+// nil selects implicit-derivative sampling and a non-nil expression requests an
+// explicit mip level. Backends provide the resource-array access syntax.
+type SampleArray struct {
+	Array string
+	Index Expr
+	UV    Expr
+	LOD   Expr
+}
+
+// SubgroupOp is a subgroup collective or lane operation. Op is one of add, min,
+// max, broadcast, or shuffle. Lane is used by broadcast and shuffle and may be
+// nil for reductions.
+type SubgroupOp struct {
+	Op    string
+	Value Expr
+	Lane  Expr
+}
+
 // SampleLevel samples Texture at UV using an explicit LOD (mip level),
 // bypassing the implicit derivative-based LOD selection Sample uses. Each
 // backend renders it differently (see Dialect.SampleLevel); the named texture
@@ -638,6 +671,8 @@ func (Binary) isExpr()          {}
 func (Unary) isExpr()           {}
 func (Swizzle) isExpr()         {}
 func (Sample) isExpr()          {}
+func (SampleArray) isExpr()     {}
+func (SubgroupOp) isExpr()      {}
 func (SampleLevel) isExpr()     {}
 func (SampleDepth) isExpr()     {}
 func (SampleCube) isExpr()      {}
@@ -652,6 +687,24 @@ func (Conditional) isExpr()   {}
 func (StateSample) isExpr()   {}
 func (StateSampleUV) isExpr() {}
 func (CellUV) isExpr()        {}
+
+// New composite expressions keep their child traversal adjacent to their type
+// declarations; the established expression children remain in uses.go.
+func (x SampleArray) children() []Expr {
+	children := []Expr{x.Index, x.UV}
+	if x.LOD != nil {
+		children = append(children, x.LOD)
+	}
+	return children
+}
+
+func (x SubgroupOp) children() []Expr {
+	children := []Expr{x.Value}
+	if x.Lane != nil {
+		children = append(children, x.Lane)
+	}
+	return children
+}
 
 // IndexReader is an optional Dialect extension. A backend whose array storage
 // element differs from the element type (a Metal float array widened to float4
@@ -722,6 +775,18 @@ type Dialect interface {
 	// Discard renders the fragment-discard statement spelling, including its
 	// trailing semicolon: WGSL/GLSL/GLES `discard;`, Metal `discard_fragment();`.
 	Discard() string
+}
+
+// SampleArrayDialect is the optional dialect extension for dynamic resource
+// array sampling. lod is empty for implicit-derivative sampling.
+type SampleArrayDialect interface {
+	SampleArray(array, index, uv, lod string) string
+}
+
+// SubgroupOpDialect is the optional dialect extension for subgroup operations.
+// lane is empty for reductions and rendered for broadcast/shuffle.
+type SubgroupOpDialect interface {
+	SubgroupOp(op, value, lane string) string
 }
 
 // PostDialect is the optional part of Dialect that post-pass emitters
@@ -795,6 +860,35 @@ func PrintTo(b *strings.Builder, e Expr, d Dialect) {
 		b.WriteString(x.Field)
 	case Sample:
 		b.WriteString(d.Sample(x.Texture, Print(x.UV, d)))
+	case SampleArray:
+		sd, ok := d.(SampleArrayDialect)
+		if !ok {
+			emitPanic(CodeEmitUnwiredNode, "dialect does not support resource array sampling")
+		}
+		lod := ""
+		if x.LOD != nil {
+			lod = Print(x.LOD, d)
+		}
+		b.WriteString(sd.SampleArray(x.Array, Print(x.Index, d), Print(x.UV, d), lod))
+	case SubgroupOp:
+		switch x.Op {
+		case "add", "min", "max":
+		case "broadcast", "shuffle":
+			if x.Lane == nil {
+				emitPanic(CodeEmitUnwiredNode, "subgroup %s requires a lane expression", x.Op)
+			}
+		default:
+			emitPanic(CodeEmitUnwiredNode, "unsupported subgroup operation %q", x.Op)
+		}
+		sd, ok := d.(SubgroupOpDialect)
+		if !ok {
+			emitPanic(CodeEmitUnwiredNode, "dialect does not support subgroup operations")
+		}
+		lane := ""
+		if x.Lane != nil {
+			lane = Print(x.Lane, d)
+		}
+		b.WriteString(sd.SubgroupOp(x.Op, Print(x.Value, d), lane))
 	case SampleLevel:
 		b.WriteString(d.SampleLevel(x.Texture, Print(x.UV, d), Print(x.LOD, d)))
 	case Load:
