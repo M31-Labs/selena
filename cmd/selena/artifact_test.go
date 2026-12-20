@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,5 +104,74 @@ func TestArtifactDefaultTargetsWithNarrowArrays(t *testing.T) {
 	}
 	if err := run([]string{"emit", "metal", path}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestArtifactCommandDiffReporting(t *testing.T) {
+	sourcePath := examplePath(t, "tinted.sel")
+	source, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := builder.Build(source, builder.Options{Path: filepath.Base(sourcePath)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shader := &previous.Materials[0].Shaders[0]
+	switch {
+	case shader.Source != "":
+		shader.Source += "\\n// previous shader\\n"
+	case shader.Vertex != "":
+		shader.Vertex += "\\n// previous shader\\n"
+	default:
+		shader.Fragment += "\\n// previous shader\\n"
+	}
+	previousData, err := artifact.Encode(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	previousPath := filepath.Join(dir, "previous.json")
+	if err := os.WriteFile(previousPath, previousData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outputPath := filepath.Join(dir, "next.json")
+	var out bytes.Buffer
+	if err := artifactCommand([]string{"-diff", previousPath, "-diff-format", "json", "-o", outputPath, sourcePath}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var diff artifact.ArtifactDiff
+	if err := json.Unmarshal(out.Bytes(), &diff); err != nil {
+		t.Fatalf("JSON diff report %q: %v", out.String(), err)
+	}
+	if !diff.Changed {
+		t.Fatalf("expected shader diff, got %+v", diff)
+	}
+	foundShaderOnly := false
+	for _, material := range diff.Materials {
+		if material.Change == artifact.ChangeShaderOnly && len(material.ChangedShaders) != 0 {
+			foundShaderOnly = true
+		}
+	}
+	if !foundShaderOnly {
+		t.Fatalf("JSON report has no shader-only material change: %+v", diff)
+	}
+
+	out.Reset()
+	if err := artifactCommand([]string{"-diff", previousPath, "-diff-format", "text", "-o", outputPath, sourcePath}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "artifact diff: changed") || !strings.Contains(out.String(), "shader-only") {
+		t.Fatalf("text diff report %q lacks the change summary", out.String())
+	}
+
+	for _, args := range [][]string{
+		{"-diff", previousPath, "-diff-format", "yaml", sourcePath},
+		{"-diff", previousPath, "-check", sourcePath},
+		{"-diff", previousPath, "-o", "-", sourcePath},
+	} {
+		if err := artifactCommand(args, &out); err == nil {
+			t.Errorf("artifact %v succeeded", args)
+		}
 	}
 }

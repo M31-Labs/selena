@@ -1,0 +1,72 @@
+// Procedural volumetric cloud density, lighting, and atmospheric composition.
+
+// Hash a lattice point into deterministic scalar noise.
+fn mlCloudHash(point: vec3) -> float {
+    return fract(sin(dot(point, vec3f(127.1, 311.7, 74.7))) * 43758.5453)
+}
+
+// Smooth trilinear value noise used by the cloud shape and erosion octaves.
+fn mlCloudNoise(point: vec3) -> float {
+    let cell = floor(point)
+    let f = fract(point)
+    let u = f * f * (vec3f(3.0, 3.0, 3.0) - 2.0 * f)
+    let x00 = mix(mlCloudHash(cell), mlCloudHash(cell + vec3f(1.0, 0.0, 0.0)), u.x)
+    let x10 = mix(mlCloudHash(cell + vec3f(0.0, 1.0, 0.0)), mlCloudHash(cell + vec3f(1.0, 1.0, 0.0)), u.x)
+    let x01 = mix(mlCloudHash(cell + vec3f(0.0, 0.0, 1.0)), mlCloudHash(cell + vec3f(1.0, 0.0, 1.0)), u.x)
+    let x11 = mix(mlCloudHash(cell + vec3f(0.0, 1.0, 1.0)), mlCloudHash(cell + vec3f(1.0, 1.0, 1.0)), u.x)
+    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z)
+}
+
+// Shape cloud billows from three noise octaves, then erode their edges with
+// higher-frequency detail. Coverage controls the density threshold.
+fn mlCloudDensity(position: vec3, coverage: float, baseScale: float, detailScale: float) -> float {
+    let scale = max(baseScale, 0.0001)
+    let detail = max(detailScale, 0.0001)
+    let q = position * scale
+    let broad = mlCloudNoise(q)
+    let medium = mlCloudNoise(q * 2.0 + vec3f(17.0, 3.0, 11.0))
+    let fine = mlCloudNoise(q * 4.0 + vec3f(5.0, 19.0, 7.0))
+    let shape = broad * 0.5 + medium * 0.3 + fine * 0.2
+    let erosion = mlCloudNoise(position * detail + vec3f(13.0, 29.0, 2.0))
+    let threshold = 1.0 - clamp(coverage, 0.0, 1.0)
+    return clamp((shape - threshold * 0.65 - erosion * 0.18) * 3.5, 0.0, 1.0)
+}
+
+// Blend forward and backward Henyey-Greenstein lobes for cloud scattering.
+fn mlCloudDualHenyeyGreenstein(cosTheta: float, gForward: float, gBack: float, forwardWeight: float) -> float {
+    let gf = clamp(gForward, -0.99, 0.99)
+    let gb = clamp(gBack, -0.99, 0.99)
+    let c = clamp(cosTheta, -1.0, 1.0)
+    let df = max(1.0 + gf * gf - 2.0 * gf * c, 0.0001)
+    let db = max(1.0 + gb * gb - 2.0 * gb * c, 0.0001)
+    let pf = (1.0 - gf * gf) / (12.5663706144 * df * sqrt(df))
+    let pb = (1.0 - gb * gb) / (12.5663706144 * db * sqrt(db))
+    return mix(pb, pf, clamp(forwardWeight, 0.0, 1.0))
+}
+
+// Beer-Powder attenuation and powder-enhanced dual-lobe phase response.
+fn mlCloudBeerPowder(density: float, cosTheta: float, extinction: float, gForward: float, gBack: float, forwardWeight: float) -> float {
+    let tau = max(density, 0.0) * max(extinction, 0.0) / max(abs(cosTheta), 0.05)
+    let beer = exp(-tau)
+    let powder = max(1.0 - 2.0 * exp(-2.0 * tau), 0.0)
+    let phase = mlCloudDualHenyeyGreenstein(cosTheta, gForward, gBack, forwardWeight)
+    let forwardBoost = 1.0 + 0.5 * pow(max(cosTheta, 0.0), 8.0)
+    return beer * powder * phase * forwardBoost
+}
+
+// Approximate sunlight optical depth with four density samples along the sun ray.
+fn mlCloudSunTransmittance(position: vec3, sunDirection: vec3, stepLength: float, coverage: float, baseScale: float, detailScale: float, extinction: float) -> float {
+    let step = max(stepLength, 0.0)
+    let d0 = mlCloudDensity(position + sunDirection * (step * 0.5), coverage, baseScale, detailScale)
+    let d1 = mlCloudDensity(position + sunDirection * (step * 1.5), coverage, baseScale, detailScale)
+    let d2 = mlCloudDensity(position + sunDirection * (step * 2.5), coverage, baseScale, detailScale)
+    let d3 = mlCloudDensity(position + sunDirection * (step * 3.5), coverage, baseScale, detailScale)
+    let opticalDepth = (d0 + d1 + d2 + d3) * (step * 0.25) * max(extinction, 0.0)
+    return exp(-opticalDepth)
+}
+
+// Blend distant scene radiance with aerial in-scattering by view transmittance.
+fn mlCloudAerialPerspectiveBlend(color: vec3, aerialColor: vec3, viewTransmittance: float) -> vec3 {
+    let transmittance = clamp(viewTransmittance, 0.0, 1.0)
+    return color * transmittance + aerialColor * (1.0 - transmittance)
+}

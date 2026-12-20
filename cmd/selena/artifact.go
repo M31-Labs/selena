@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -15,7 +16,7 @@ import (
 	"m31labs.dev/selena/result"
 )
 
-const artifactUsage = "selena artifact [-o out.sel.json] [-targets wgsl,gles] [-materials A,B] [-modules brdf,lighting] [-specular-mrt] [-first-instance-location N] [-path label] [-check] <file.sel>"
+const artifactUsage = "selena artifact [-o out.sel.json] [-targets wgsl,gles] [-materials A,B] [-modules brdf,lighting] [-specular-mrt] [-first-instance-location N] [-path label] [-check] [-diff previous.sel.json] [-diff-format text|json] <file.sel>"
 
 // artifactCommand writes or checks a deterministic artifact file for one .sel
 // source. Without -o it writes <file.sel>.json next to the source; "-o -"
@@ -31,11 +32,19 @@ func artifactCommand(args []string, stdout io.Writer) error {
 	firstInstance := fs.Int("first-instance-location", 0, "location of the first instance attribute (default: after the vertex attributes)")
 	pathLabel := fs.String("path", "", "source path recorded in the file (default the file's base name)")
 	checkOnly := fs.Bool("check", false, "check the existing artifact instead of writing it")
+	diffPath := fs.String("diff", "", "compare against an existing artifact and report changes")
+	diffFormat := fs.String("diff-format", "text", "artifact diff format: text or json")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: %s", artifactUsage)
+	}
+	if *checkOnly && *diffPath != "" {
+		return fmt.Errorf("selena artifact -check cannot be combined with -diff")
+	}
+	if *diffPath != "" && *diffFormat != "text" && *diffFormat != "json" {
+		return fmt.Errorf("unknown artifact diff format %q (want text or json)", *diffFormat)
 	}
 	file := fs.Arg(0)
 	source, err := os.ReadFile(file)
@@ -89,18 +98,104 @@ func artifactCommand(args []string, stdout io.Writer) error {
 		return err
 	}
 	if dest == "-" {
+		if *diffPath != "" {
+			return fmt.Errorf("selena artifact -diff cannot be combined with -o -")
+		}
 		_, err := stdout.Write(data)
 		return err
 	}
-	if existing, err := os.ReadFile(dest); err == nil && bytes.Equal(existing, data) {
-		fmt.Fprintf(stdout, "artifact: %s (unchanged)\n", dest)
-		return nil
+
+	var diff artifact.ArtifactDiff
+	if *diffPath != "" {
+		previousData, err := os.ReadFile(*diffPath)
+		if err != nil {
+			return err
+		}
+		previous, err := artifact.Decode(previousData)
+		if err != nil {
+			return err
+		}
+		diff = artifact.Diff(previous, built)
 	}
-	if err := os.WriteFile(dest, data, 0o644); err != nil {
-		return err
+	if existing, err := os.ReadFile(dest); err == nil && bytes.Equal(existing, data) {
+		if *diffPath == "" {
+			fmt.Fprintf(stdout, "artifact: %s (unchanged)\n", dest)
+			return nil
+		}
+	} else {
+		if err := os.WriteFile(dest, data, 0o644); err != nil {
+			return err
+		}
+	}
+	if *diffPath != "" {
+		return writeArtifactDiff(stdout, diff, *diffFormat)
 	}
 	fmt.Fprintf(stdout, "artifact: %s (%d materials, %d bytes)\n", dest, len(built.Materials), len(data))
 	return nil
+}
+
+func writeArtifactDiff(stdout io.Writer, diff artifact.ArtifactDiff, format string) error {
+	if format == "json" {
+		encoder := json.NewEncoder(stdout)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(diff)
+	}
+	status := "unchanged"
+	if diff.Changed {
+		status = "changed"
+	}
+	if _, err := fmt.Fprintf(stdout, "artifact diff: %s\n", status); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(stdout, "targets: %s -> %s\n", diffTargetList(diff.PreviousTargets), diffTargetList(diff.NextTargets)); err != nil {
+		return err
+	}
+	if len(diff.AddedTargets) != 0 {
+		if _, err := fmt.Fprintf(stdout, "targets added: %s\n", diffTargetList(diff.AddedTargets)); err != nil {
+			return err
+		}
+	}
+	if len(diff.RemovedTargets) != 0 {
+		if _, err := fmt.Fprintf(stdout, "targets removed: %s\n", diffTargetList(diff.RemovedTargets)); err != nil {
+			return err
+		}
+	}
+	for _, material := range diff.Materials {
+		state := ""
+		if !material.Previous {
+			state = " (added)"
+		} else if !material.Next {
+			state = " (removed)"
+		}
+		if _, err := fmt.Fprintf(stdout, "material %s: %s%s\n", material.Name, material.Change, state); err != nil {
+			return err
+		}
+		for _, shader := range material.ChangedShaders {
+			previous := shader.PreviousSHA256
+			if previous == "" {
+				previous = "(absent)"
+			}
+			next := shader.NextSHA256
+			if next == "" {
+				next = "(absent)"
+			}
+			if _, err := fmt.Fprintf(stdout, "  %s shader: %s -> %s\n", shader.Target, previous, next); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func diffTargetList(targets []result.Target) string {
+	if len(targets) == 0 {
+		return "(none)"
+	}
+	names := make([]string, len(targets))
+	for i, target := range targets {
+		names[i] = string(target)
+	}
+	return strings.Join(names, ",")
 }
 
 func artifactTargets(list string) ([]result.Target, error) {

@@ -2,13 +2,14 @@ package opt
 
 import (
 	"strconv"
+	"strings"
 
 	"m31labs.dev/selena/ir"
 )
 
-// NonUniformSamplingDiagnostic identifies implicit-LOD sampling under
-// conditional control flow. It is advisory: callers decide whether to report
-// it as a warning or an error for their target environment.
+// NonUniformSamplingDiagnostic identifies implicit-LOD sampling or derivative
+// queries under potentially divergent control flow. It is advisory: callers
+// decide whether to report it as a warning or an error for their target.
 type NonUniformSamplingDiagnostic struct {
 	Stage   string
 	Path    string
@@ -16,86 +17,272 @@ type NonUniformSamplingDiagnostic struct {
 	Message string
 }
 
-// CheckNonUniformImplicitSampling finds fragment implicit-LOD samples nested
-// beneath an if. Conditions are conservatively considered potentially
-// non-uniform; loop control is intentionally not diagnosed here.
+// CheckNonUniformImplicitSampling finds fragment implicit-LOD samples and
+// derivative queries that execute under potentially divergent control flow.
+// Uniformity is propagated through local assignments, branch joins, and loops.
 func CheckNonUniformImplicitSampling(m ir.Module) []NonUniformSamplingDiagnostic {
 	var out []NonUniformSamplingDiagnostic
-	var scanExpr func(ir.Expr) bool
-	scanExpr = func(e ir.Expr) bool {
-		switch x := e.(type) {
-		case ir.Sample, ir.SampleCube, ir.SceneSample:
-			return true
-		case ir.Construct:
-			for _, a := range x.Args {
-				if scanExpr(a) {
-					return true
-				}
-			}
-		case ir.Call:
-			for _, a := range x.Args {
-				if scanExpr(a) {
-					return true
-				}
-			}
-		case ir.Binary:
-			return scanExpr(x.L) || scanExpr(x.R)
-		case ir.Unary:
-			return scanExpr(x.E)
-		case ir.Swizzle:
-			return scanExpr(x.E)
-		case ir.Conditional:
-			return scanExpr(x.Cond) || scanExpr(x.Then) || scanExpr(x.Alt)
-		case ir.SampleLevel:
-			return scanExpr(x.UV) || scanExpr(x.LOD)
-		case ir.SampleGrad:
-			return scanExpr(x.UV) || scanExpr(x.DX) || scanExpr(x.DY)
-		case ir.SampleDepth:
-			return scanExpr(x.UV) || scanExpr(x.Layer)
-		case ir.SampleCubeLevel:
-			return scanExpr(x.Dir) || scanExpr(x.LOD)
-		case ir.SceneSampleLevel:
-			return scanExpr(x.UV) || scanExpr(x.LOD)
-		case ir.StateSampleUV:
-			return scanExpr(x.UV)
-		case ir.Index:
-			return scanExpr(x.Arr) || scanExpr(x.Idx)
-		case ir.Load:
-			return scanExpr(x.X) || scanExpr(x.Y)
-		}
-		return false
+	uniformInputs := make(map[string]bool, len(m.Uniforms))
+	for _, binding := range m.Uniforms {
+		uniformInputs[binding.Name] = true
 	}
-	var walk func([]ir.Stmt, string, bool)
-	walk = func(stmts []ir.Stmt, path string, conditional bool) {
-		for i, s := range stmts {
-			p := path + "/" + strconv.Itoa(i)
-			if s.CF == nil {
-				if conditional && scanExpr(s.Value) {
-					out = append(out, NonUniformSamplingDiagnostic{Stage: "fragment", Path: p, Code: "SELW001", Message: "implicit-LOD texture sampling occurs inside potentially non-uniform control flow"})
+
+	type valueUniformity struct {
+		uniform bool
+		expr    ir.Expr
+	}
+	type state map[string]valueUniformity
+	cloneState := func(src state) state {
+		dst := make(state, len(src))
+		for name, value := range src {
+			dst[name] = value
+		}
+		return dst
+	}
+	exprUniform := func(e ir.Expr, values state) bool { return false }
+	exprUniform = func(e ir.Expr, values state) bool {
+		if e == nil {
+			return true
+		}
+		all := func(args ...ir.Expr) bool {
+			for _, arg := range args {
+				if !exprUniform(arg, values) {
+					return false
 				}
+			}
+			return true
+		}
+		switch x := e.(type) {
+		case ir.Lit, ir.IntLit, ir.UintLit, ir.SceneSize, ir.TextureSize:
+			return true
+		case ir.Ref:
+			if value, ok := values[x.Name]; ok {
+				return value.uniform
+			}
+			return uniformInputs[x.Name]
+		case ir.CellUV, ir.Sample, ir.SampleLevel, ir.SampleDepth, ir.SampleCube,
+			ir.SampleCubeLevel, ir.SampleGrad, ir.SceneSample, ir.SceneSampleLevel,
+			ir.StateSample, ir.StateSampleUV:
+			return false
+		case ir.Call:
+			name := strings.ToLower(x.Func)
+			if name == "dpdx" || name == "dpdy" || name == "dfdx" || name == "dfdy" || name == "fwidth" {
+				return false
+			}
+			if !isPureBuiltin(x.Func) {
+				return false
+			}
+			return all(x.Args...)
+		case ir.Construct:
+			return all(x.Args...)
+		case ir.Binary:
+			return all(x.L, x.R)
+		case ir.Unary:
+			return all(x.E)
+		case ir.Swizzle:
+			return all(x.E)
+		case ir.Conditional:
+			if sameExpr(x.Then, x.Alt) {
+				return exprUniform(x.Then, values)
+			}
+			return all(x.Cond, x.Then, x.Alt)
+		case ir.Index:
+			// Array/resource contents are not assumed uniform, even with a uniform index.
+			return false
+		case ir.Load:
+			return false
+		default:
+			return false
+		}
+	}
+
+	sameValue := func(a, b valueUniformity) bool {
+		if a.expr == nil || b.expr == nil {
+			return a.expr == nil && b.expr == nil
+		}
+		return sameExpr(a.expr, b.expr)
+	}
+	mergeStates := func(a, b state, controlDivergent bool, cond ir.Expr) state {
+		merged := make(state, len(a)+len(b))
+		for name := range a {
+			av, aok := a[name]
+			bv, bok := b[name]
+			if !aok || !bok {
+				merged[name] = valueUniformity{}
 				continue
 			}
-			switch cf := s.CF.(type) {
-			case ir.IfCF:
-				walk(cf.Then, p+"/then", true)
-				walk(cf.Else, p+"/else", true)
-			case ir.AssignCF:
-				if conditional && scanExpr(cf.Value) {
-					out = append(out, NonUniformSamplingDiagnostic{Stage: "fragment", Path: p, Code: "SELW001", Message: "implicit-LOD texture sampling occurs inside potentially non-uniform control flow"})
-				}
-			case ir.ReturnCF:
-				if conditional && scanExpr(cf.Value) {
-					out = append(out, NonUniformSamplingDiagnostic{Stage: "fragment", Path: p, Code: "SELW001", Message: "implicit-LOD texture sampling occurs inside potentially non-uniform control flow"})
-				}
-			case ir.ForCF:
-				walk(cf.Body, p+"/loop", conditional)
+			uniform := av.uniform && bv.uniform
+			if controlDivergent {
+				uniform = uniform && sameValue(av, bv)
+			}
+			value := valueUniformity{uniform: uniform}
+			if sameValue(av, bv) {
+				value.expr = av.expr
+			} else if !controlDivergent && uniform {
+				value.expr = ir.Conditional{Cond: cond, Then: av.expr, Alt: bv.expr}
+			}
+			merged[name] = value
+		}
+		for name := range b {
+			if _, ok := merged[name]; ok {
+				continue
+			}
+			// A declaration made on only one path is not available uniformly after
+			// the join, even when its initializer is uniform.
+			merged[name] = valueUniformity{}
+		}
+		return merged
+	}
+	checkExpr := func(e ir.Expr, divergent bool, values state) bool { return false }
+	checkExpr = func(e ir.Expr, divergent bool, values state) bool {
+		if e == nil {
+			return false
+		}
+		found := false
+		check := func(child ir.Expr, underDivergent bool) {
+			if checkExpr(child, underDivergent, values) {
+				found = true
 			}
 		}
+		switch x := e.(type) {
+		case ir.Sample:
+			found = divergent
+			check(x.UV, divergent)
+		case ir.SampleCube:
+			found = divergent
+			check(x.Dir, divergent)
+		case ir.SceneSample:
+			found = divergent
+			check(x.UV, divergent)
+		case ir.Call:
+			name := strings.ToLower(x.Func)
+			if divergent && (name == "dpdx" || name == "dpdy" || name == "dfdx" || name == "dfdy" || name == "fwidth") {
+				found = true
+			}
+			for _, arg := range x.Args {
+				check(arg, divergent)
+			}
+		case ir.Construct:
+			for _, arg := range x.Args {
+				check(arg, divergent)
+			}
+		case ir.Binary:
+			check(x.L, divergent)
+			check(x.R, divergent)
+		case ir.Unary:
+			check(x.E, divergent)
+		case ir.Swizzle:
+			check(x.E, divergent)
+		case ir.Conditional:
+			check(x.Cond, divergent)
+			branchDivergent := divergent || !exprUniform(x.Cond, values)
+			check(x.Then, branchDivergent)
+			check(x.Alt, branchDivergent)
+		case ir.SampleLevel:
+			check(x.UV, divergent)
+			check(x.LOD, divergent)
+		case ir.SampleGrad:
+			check(x.UV, divergent)
+			check(x.DX, divergent)
+			check(x.DY, divergent)
+		case ir.SampleDepth:
+			check(x.UV, divergent)
+			check(x.Layer, divergent)
+		case ir.SampleCubeLevel:
+			check(x.Dir, divergent)
+			check(x.LOD, divergent)
+		case ir.SceneSampleLevel:
+			check(x.UV, divergent)
+			check(x.LOD, divergent)
+		case ir.StateSampleUV:
+			check(x.UV, divergent)
+		case ir.Index:
+			check(x.Arr, divergent)
+			check(x.Idx, divergent)
+		case ir.Load:
+			check(x.X, divergent)
+			check(x.Y, divergent)
+		}
+		return found
 	}
-	walk(m.Fragment.Body, "fragment", false)
-	if scanExpr(m.Fragment.Output) {
-		// Output expressions execute unconditionally unless represented by an
-		// explicit IR conditional, whose branches are handled by scanExpr.
+	addDiagnostic := func(path string) {
+		out = append(out, NonUniformSamplingDiagnostic{
+			Stage: "fragment", Path: path, Code: "SELW001",
+			Message: "implicit-LOD texture sampling or a derivative query occurs inside potentially non-uniform control flow",
+		})
+	}
+
+	var walk func([]ir.Stmt, string, state, bool) state
+	walk = func(stmts []ir.Stmt, path string, values state, divergent bool) state {
+		for i, stmt := range stmts {
+			p := path + "/" + strconv.Itoa(i)
+			if stmt.CF == nil {
+				if checkExpr(stmt.Value, divergent, values) {
+					addDiagnostic(p)
+				}
+				values[stmt.Target] = valueUniformity{uniform: exprUniform(stmt.Value, values), expr: stmt.Value}
+				continue
+			}
+			switch cf := stmt.CF.(type) {
+			case ir.IfCF:
+				if checkExpr(cf.Cond, divergent, values) {
+					addDiagnostic(p)
+				}
+				branchDivergent := divergent || !exprUniform(cf.Cond, values)
+				thenValues := walk(cf.Then, p+"/then", cloneState(values), branchDivergent)
+				elseValues := walk(cf.Else, p+"/else", cloneState(values), branchDivergent)
+				values = mergeStates(thenValues, elseValues, !exprUniform(cf.Cond, values), cf.Cond)
+			case ir.AssignCF:
+				if checkExpr(cf.Value, divergent, values) {
+					addDiagnostic(p)
+				}
+				values[cf.Target] = valueUniformity{uniform: exprUniform(cf.Value, values), expr: cf.Value}
+			case ir.ReturnCF:
+				if checkExpr(cf.Value, divergent, values) {
+					addDiagnostic(p)
+				}
+			case ir.ForCF:
+				if checkExpr(cf.InitValue, divergent, values) || checkExpr(cf.Cond, divergent, values) {
+					addDiagnostic(p)
+				}
+				before := cloneState(values)
+				before[cf.InitTarget] = valueUniformity{uniform: exprUniform(cf.InitValue, before), expr: cf.InitValue}
+				loopDivergent := divergent || !exprUniform(cf.Cond, before)
+				bodyDiagnosticStart := len(out)
+				bodyValues := walk(cf.Body, p+"/loop", cloneState(before), loopDivergent)
+				if checkExpr(cf.PostValue, loopDivergent, bodyValues) {
+					addDiagnostic(p)
+				}
+				after := cloneState(bodyValues)
+				after[cf.PostTarget] = valueUniformity{uniform: exprUniform(cf.PostValue, bodyValues) && !loopDivergent, expr: cf.PostValue}
+				if !loopDivergent && !exprUniform(cf.Cond, after) {
+					// A value made divergent by the body can make later loop iterations
+					// diverge even when the initial condition was uniform.
+					loopDivergent = true
+					out = out[:bodyDiagnosticStart]
+					bodyValues = walk(cf.Body, p+"/loop", cloneState(before), true)
+					if checkExpr(cf.PostValue, true, bodyValues) {
+						addDiagnostic(p)
+					}
+					after = cloneState(bodyValues)
+					after[cf.PostTarget] = valueUniformity{expr: cf.PostValue}
+				}
+				values = mergeStates(before, after, loopDivergent, cf.Cond)
+			case ir.IndexAssignCF:
+				if checkExpr(cf.Index, divergent, values) || checkExpr(cf.Value, divergent, values) {
+					addDiagnostic(p)
+				}
+			default:
+				// The remaining control-flow nodes (array declarations, discard,
+				// break, and continue) do not evaluate expressions.
+			}
+		}
+		return values
+	}
+
+	finalState := walk(m.Fragment.Body, "fragment", make(state), false)
+	if checkExpr(m.Fragment.Output, false, finalState) {
+		addDiagnostic("fragment/output")
 	}
 	return out
 }

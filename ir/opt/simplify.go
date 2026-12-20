@@ -364,10 +364,138 @@ func simpFloatTypeDepth(e ir.Expr, defs map[string]ir.Expr, varTypes map[string]
 	}
 }
 
+// simpMatrixComponents extracts a fully literal matrix or vector constructor.
+// Matrix and vector literals are deliberately evaluated as floating-point
+// expressions below instead of applying identities to unknown values: even a
+// zero matrix times NaN is NaN, and eliminating zero terms can change signed
+// zero. The returned matrix lanes use the IR's column-major constructor order.
+func simpMatrixComponents(e ir.Expr, matrix bool) ([]float64, int, bool) {
+	ctor, ok := e.(ir.Construct)
+	if !ok {
+		return nil, 0, false
+	}
+	width := 0
+	if matrix {
+		switch ctor.Type {
+		case ir.Mat3:
+			width = 3
+		case ir.Mat4:
+			width = 4
+		default:
+			return nil, 0, false
+		}
+	} else {
+		var valid bool
+		width, valid = simpTypeWidth(ctor.Type)
+		if !valid || width < 2 {
+			return nil, 0, false
+		}
+	}
+	count := width
+	if matrix {
+		count *= width
+	}
+	lanes := make([]float64, count)
+	if len(ctor.Args) == 1 {
+		value, ok := simpFiniteLit(ctor.Args[0])
+		if !ok {
+			return nil, 0, false
+		}
+		if matrix {
+			for i := 0; i < width; i++ {
+				lanes[i*width+i] = value
+			}
+		} else {
+			for i := range lanes {
+				lanes[i] = value
+			}
+		}
+		return lanes, width, true
+	}
+	if len(ctor.Args) != count {
+		return nil, 0, false
+	}
+	for i, arg := range ctor.Args {
+		value, ok := simpFiniteLit(arg)
+		if !ok {
+			return nil, 0, false
+		}
+		lanes[i] = value
+	}
+	return lanes, width, true
+}
+
+// simpMatrixProduct evaluates a matrix-vector or matrix-matrix product only
+// when both operands are known finite literals and pure. This retains NaN and
+// signed-zero behavior instead of replacing algebraic identities blindly.
+func simpMatrixProduct(l, r ir.Expr) (ir.Expr, bool) {
+	if exprEffect(l) != effectPure || exprEffect(r) != effectPure {
+		return nil, false
+	}
+	left, n, leftMatrix := simpMatrixComponents(l, true)
+	if !leftMatrix {
+		return nil, false
+	}
+	if rightVector, width, ok := simpMatrixComponents(r, false); ok && width == n {
+		result := make([]ir.Expr, n)
+		for row := 0; row < n; row++ {
+			sum := left[row] * rightVector[0]
+			if !simpIsFinite(sum) {
+				return nil, false
+			}
+			for col := 1; col < n; col++ {
+				product := left[col*n+row] * rightVector[col]
+				sum += product
+				if !simpIsFinite(sum) {
+					return nil, false
+				}
+			}
+			result[row] = ir.Lit{Value: sum}
+		}
+		vecType, ok := simpVecType(n)
+		if !ok {
+			return nil, false
+		}
+		return ir.Construct{Type: vecType, Args: result}, true
+	}
+	right, width, rightMatrix := simpMatrixComponents(r, true)
+	if !rightMatrix || width != n {
+		return nil, false
+	}
+	result := make([]ir.Expr, n*n)
+	for col := 0; col < n; col++ {
+		for row := 0; row < n; row++ {
+			sum := left[row] * right[col*n]
+			if !simpIsFinite(sum) {
+				return nil, false
+			}
+			for k := 1; k < n; k++ {
+				product := left[k*n+row] * right[col*n+k]
+				sum += product
+				if !simpIsFinite(sum) {
+					return nil, false
+				}
+			}
+			result[col*n+row] = ir.Lit{Value: sum}
+		}
+	}
+	matType := ir.Mat3
+	if n == 4 {
+		matType = ir.Mat4
+	}
+	return ir.Construct{Type: matType, Args: result}, true
+}
+
 // simpBinary folds constant arithmetic and applies identities that preserve
 // NaN and signed zero. Multiplication by 0 and x-x are deliberately never
 // rewritten: they turn NaN into 0 and lose signed zero.
 func simpBinary(op string, l, r ir.Expr) ir.Expr {
+	if op == "*" {
+		if folded, ok := simpMatrixProduct(l, r); ok {
+			return folded
+		}
+	}
+
 	if op == "&&" || op == "||" {
 		lv, lok := constantBool(l)
 		rv, rok := constantBool(r)

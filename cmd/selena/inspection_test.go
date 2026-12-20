@@ -28,6 +28,15 @@ func TestGraphPrintsJSON(t *testing.T) {
 			Fragment struct {
 				Output string `json:"output"`
 			} `json:"fragment"`
+			Cost struct {
+				UniformBindings int `json:"uniform_bindings"`
+				Vertex          struct {
+					EstimatedPeakLiveValues int `json:"estimated_peak_live_values"`
+				} `json:"vertex"`
+				Fragment struct {
+					EstimatedPeakLiveValues int `json:"estimated_peak_live_values"`
+				} `json:"fragment"`
+			} `json:"cost"`
 		} `json:"ir"`
 	}
 	if err := json.Unmarshal([]byte(output), &payload); err != nil {
@@ -38,6 +47,9 @@ func TestGraphPrintsJSON(t *testing.T) {
 	}
 	if payload.Counts.Artifacts != 4 || payload.Counts.Uniforms == 0 || payload.IR.Name == "" || payload.IR.Fragment.Output == "" {
 		t.Fatalf("graph missing compiler structure: %+v", payload)
+	}
+	if payload.IR.Cost.UniformBindings == 0 || payload.IR.Cost.Vertex.EstimatedPeakLiveValues == 0 || payload.IR.Cost.Fragment.EstimatedPeakLiveValues == 0 {
+		t.Fatalf("graph missing static cost report: %+v", payload.IR.Cost)
 	}
 }
 

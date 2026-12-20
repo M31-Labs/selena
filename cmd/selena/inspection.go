@@ -54,13 +54,14 @@ type hirSnapshot struct {
 }
 
 type irSnapshot struct {
-	Name       string    `json:"name"`
-	Uniforms   []binding `json:"uniforms,omitempty"`
-	Attributes []binding `json:"attributes,omitempty"`
-	Varyings   []binding `json:"varyings,omitempty"`
-	Textures   []string  `json:"textures,omitempty"`
-	Vertex     stageInfo `json:"vertex"`
-	Fragment   stageInfo `json:"fragment"`
+	Name       string        `json:"name"`
+	Uniforms   []binding     `json:"uniforms,omitempty"`
+	Attributes []binding     `json:"attributes,omitempty"`
+	Varyings   []binding     `json:"varyings,omitempty"`
+	Textures   []string      `json:"textures,omitempty"`
+	Cost       ir.CostReport `json:"cost"`
+	Vertex     stageInfo     `json:"vertex"`
+	Fragment   stageInfo     `json:"fragment"`
 }
 
 type binding struct {
@@ -143,6 +144,7 @@ func newGraphReport(prog resolvedProgram, res selena.Result) graphReport {
 func snapshotIR(mod ir.Module) irSnapshot {
 	out := irSnapshot{
 		Name:     mod.Name,
+		Cost:     ir.AnalyzeCost(mod),
 		Vertex:   stageInfo{Statements: len(mod.Vertex.Body), Output: fmt.Sprintf("%T", mod.Vertex.Output)},
 		Fragment: stageInfo{Statements: len(mod.Fragment.Body), Output: fmt.Sprintf("%T", mod.Fragment.Output)},
 	}
