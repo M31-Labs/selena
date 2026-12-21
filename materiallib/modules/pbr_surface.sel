@@ -1,0 +1,64 @@
+// Small, composable wrappers around Selena's typed Surface operations. Values
+// are linear and remain in the host's ordinary PBR surface pipeline.
+
+fn mlPBRSurfaceDefault(albedo: color, roughness: float, metallic: float) -> Surface {
+    return pbr(albedo, roughness, metallic)
+}
+
+fn mlPBRApplyClearcoat(surface: Surface, amount: float, roughness: float) -> Surface {
+    return withClearcoat(surface, amount, roughness)
+}
+
+fn mlPBRApplyIridescence(surface: Surface, amount: float, ior: float, thicknessNm: float) -> Surface {
+    return withIridescence(surface, amount, ior, thicknessNm)
+}
+
+fn mlPBRApplyTransmission(surface: Surface, amount: float) -> Surface {
+    return withTransmission(surface, amount)
+}
+
+fn mlPBRApplySheen(surface: Surface, amount: float) -> Surface {
+    return withSheen(surface, amount)
+}
+
+fn mlPBRApplyAnisotropy(surface: Surface, strength: float, rotation: float) -> Surface {
+    return withAnisotropy(surface, strength, rotation)
+}
+
+// Apply a world-space displacement in vertex(). The caller should evaluate the
+// same expression for current and previous time if its renderer tracks motion
+// vectors; the generated modifier's MotionVectorsRequired flag identifies that
+// dependency when it is time- or uniform-driven.
+fn mlPBRApplyDisplaceMotion(position: vec3, displacement: vec3) -> vec3 {
+    return position + displacement
+}
+
+// Surface replacement functions use the existing builtins. This forces all
+// helpers through the same typing and lowering path as hand-written materials.
+fn mlPBRApplyDispersion(surface: Surface, amount: float) -> Surface {
+    return withDispersion(surface, amount)
+}
+
+fn mlPBRApplySheenColor(surface: Surface, color: vec3, roughness: float) -> Surface {
+    return withSheenRoughness(withSheenColor(surface, color), roughness)
+}
+
+fn mlPBRApplyEmissive(surface: Surface, emissive: vec3) -> Surface {
+    return withEmissive(surface, emissive)
+}
+
+fn mlPBRApplyNormal(surface: Surface, normal: vec3) -> Surface {
+    return withNormal(surface, normal)
+}
+
+fn mlPBRApplyAlbedo(surface: Surface, albedo: color) -> Surface {
+    return withBaseColor(surface, albedo)
+}
+
+fn mlPBRApplyRoughness(surface: Surface, roughness: float) -> Surface {
+    return withRoughness(surface, roughness)
+}
+
+fn mlPBRApplyMetallic(surface: Surface, metallic: float) -> Surface {
+    return withMetallic(surface, metallic)
+}

@@ -1,0 +1,96 @@
+// Three-dimensional signed-distance primitives and soft ray-march helpers.
+// Primitive distances are negative inside and positive outside.
+
+fn mlSDFSphere(p: vec3, radius: float) -> float {
+    return length(p) - max(radius, 0.0)
+}
+
+fn mlSDFBox(p: vec3, halfExtent: vec3) -> float {
+    let q = abs(p) - max(halfExtent, vec3f(0.0, 0.0, 0.0))
+    return length(max(q, vec3f(0.0, 0.0, 0.0))) + min(max(q.x, max(q.y, q.z)), 0.0)
+}
+
+fn mlSDFRoundBox(p: vec3, halfExtent: vec3, radius: float) -> float {
+    let r = clamp(radius, 0.0, min(halfExtent.x, min(halfExtent.y, halfExtent.z)))
+    return mlSDFBox(p, halfExtent - vec3f(r, r, r)) - r
+}
+
+// t.x is the major radius; t.y is the tube radius.
+fn mlSDFTorus(p: vec3, t: vec2) -> float {
+    let q = vec2f(length(vec2f(p.x, p.z)) - max(t.x, 0.0), p.y)
+    return length(q) - max(t.y, 0.0)
+}
+
+fn mlSDFCapsule(p: vec3, a: vec3, b: vec3, radius: float) -> float {
+    let ab = b - a
+    let h = clamp(dot(p - a, ab) / max(dot(ab, ab), 0.000001), 0.0, 1.0)
+    return length(p - a - ab * h) - max(radius, 0.0)
+}
+
+fn mlSDFSmoothUnion(a: float, b: float, radius: float) -> float {
+    let k = max(radius, 0.000001)
+    let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+    return mix(b, a, h) - k * h * (1.0 - h)
+}
+
+fn mlSDFSmoothSubtract(a: float, b: float, radius: float) -> float {
+    let k = max(radius, 0.000001)
+    let other = -b
+    let h = clamp(0.5 + 0.5 * (a - other) / k, 0.0, 1.0)
+    return mix(other, a, h) + k * h * (1.0 - h)
+}
+
+fn mlSDFSmoothIntersect(a: float, b: float, radius: float) -> float {
+    let k = max(radius, 0.000001)
+    let h = clamp(0.5 + 0.5 * (a - b) / k, 0.0, 1.0)
+    return mix(b, a, h) + k * h * (1.0 - h)
+}
+
+// Twist around the y axis by amount radians per coordinate unit.
+fn mlSDFTwist(p: vec3, amount: float) -> vec3 {
+    let angle = amount * p.y
+    let c = cos(angle)
+    let s = sin(angle)
+    return vec3f(c * p.x - s * p.z, p.y, s * p.x + c * p.z)
+}
+
+// Bend the x/y plane around z; amount controls radians per x unit.
+fn mlSDFBend(p: vec3, amount: float) -> vec3 {
+    let angle = amount * p.x
+    let c = cos(angle)
+    let s = sin(angle)
+    return vec3f(c * p.x - s * p.y, s * p.x + c * p.y, p.z)
+}
+
+fn mlSDFRepeat(p: vec3, period: vec3) -> vec3 {
+    let c = max(abs(period), vec3f(0.000001, 0.000001, 0.000001))
+    return vec3f(mod(p.x, c.x), mod(p.y, c.y), mod(p.z, c.z)) - c * 0.5
+}
+
+// limit is the maximum repeat index from the origin on each axis.
+fn mlSDFRepeatLimited(p: vec3, period: vec3, limit: vec3) -> vec3 {
+    let c = max(abs(period), vec3f(0.000001, 0.000001, 0.000001))
+    let count = max(limit, vec3f(0.0, 0.0, 0.0))
+    let index = clamp(floor(p / c + vec3f(0.5, 0.5, 0.5)), -count, count)
+    return p - c * index
+}
+
+// Estimate ambient occlusion from four already-evaluated positive probe
+// distances along the surface normal, from near to far.
+fn mlSDFAmbientOcclusion(d0: float, d1: float, d2: float, d3: float, bias: float, strength: float) -> float {
+    let occ0 = max(bias - d0, 0.0)
+    let occ1 = max(bias * 2.0 - d1, 0.0) * 0.5
+    let occ2 = max(bias * 3.0 - d2, 0.0) * 0.25
+    let occ3 = max(bias * 4.0 - d3, 0.0) * 0.125
+    return clamp(1.0 - max(strength, 0.0) * (occ0 + occ1 + occ2 + occ3), 0.0, 1.0)
+}
+
+// Soft-min penumbra estimate for four successive signed-distance ray samples.
+fn mlSDFSoftShadow(d0: float, d1: float, d2: float, d3: float, softness: float) -> float {
+    let k = max(softness, 0.0)
+    let a = k * d0
+    let b = k * d1 * 0.5
+    let c = k * d2 * 0.333333333333
+    let d = k * d3 * 0.25
+    return clamp(min(min(a, b), min(c, d)), 0.0, 1.0)
+}

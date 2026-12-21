@@ -1,0 +1,45 @@
+// Asset-free procedural environment radiance approximations. direction is the
+// already reflected world-space lookup direction; roughness broadens lobes.
+
+fn mlStudioLobe(direction: vec3, axis: vec3, roughness: float, sharpness: float) -> float {
+    let d = normalize(direction)
+    let a = normalize(axis)
+    let exponent = mix(max(sharpness, 1.0), 2.0, clamp(roughness, 0.0, 1.0))
+    return pow(max(dot(d, a), 0.0), exponent)
+}
+
+// Neutral gray studio with a broad key, fill and overhead softbox.
+fn mlStudioSoftboxEnv(direction: vec3, roughness: float) -> vec3 {
+    let key = mlStudioLobe(direction, vec3f(-0.55, 0.72, 0.42), roughness, 48.0)
+    let fill = mlStudioLobe(direction, vec3f(0.62, 0.12, 0.76), roughness, 18.0)
+    let top = mlStudioLobe(direction, vec3f(0.0, 0.98, -0.15), roughness, 30.0)
+    return vec3f(0.16, 0.17, 0.19) + vec3f(1.0, 0.88, 0.72) * (key * 3.2) + vec3f(0.48, 0.63, 1.0) * (fill * 1.4) + vec3f(0.9, 0.94, 1.0) * (top * 2.0)
+}
+
+// Sunset gradient with a low solar disc and warm horizon transition.
+fn mlSunsetDomeEnv(direction: vec3, roughness: float) -> vec3 {
+    let d = normalize(direction)
+    let horizon = smoothstep(-0.28, 0.42, d.y)
+    let sky = mix(vec3f(0.9, 0.22, 0.12), vec3f(0.12, 0.24, 0.58), horizon)
+    let glow = exp(-abs(d.y + 0.08) * 9.0)
+    let sunAxis = normalize(vec3f(0.35, 0.12, 0.93))
+    let sun = mlStudioLobe(d, sunAxis, roughness, 240.0)
+    return sky + vec3f(1.0, 0.34, 0.08) * (glow * 1.4) + vec3f(1.0, 0.72, 0.35) * (sun * 8.0)
+}
+
+// Dark ambient dome with cyan and magenta neon panel reflections.
+fn mlCyberNeonEnv(direction: vec3, roughness: float) -> vec3 {
+    let cyan = mlStudioLobe(direction, vec3f(-0.82, 0.2, 0.54), roughness, 70.0)
+    let magenta = mlStudioLobe(direction, vec3f(0.72, 0.28, -0.63), roughness, 54.0)
+    let violet = mlStudioLobe(direction, vec3f(0.05, 0.94, 0.34), roughness, 26.0)
+    return vec3f(0.012, 0.018, 0.055) + vec3f(0.04, 0.78, 1.0) * (cyan * 4.2) + vec3f(1.0, 0.025, 0.42) * (magenta * 3.8) + vec3f(0.31, 0.12, 1.0) * (violet * 1.5)
+}
+
+// Warm gallery bounce and soft rectangular ceiling/wall panels.
+fn mlGalleryRoomEnv(direction: vec3, roughness: float) -> vec3 {
+    let ceiling = mlStudioLobe(direction, vec3f(0.0, 0.94, 0.12), roughness, 40.0)
+    let leftPanel = mlStudioLobe(direction, vec3f(-0.91, 0.08, 0.22), roughness, 24.0)
+    let rightPanel = mlStudioLobe(direction, vec3f(0.86, 0.15, -0.28), roughness, 24.0)
+    let floorBounce = max(-normalize(direction).y, 0.0)
+    return vec3f(0.19, 0.17, 0.14) + vec3f(1.0, 0.87, 0.68) * (ceiling * 2.8) + vec3f(0.95, 0.97, 1.0) * (leftPanel * 1.6) + vec3f(1.0, 0.55, 0.31) * (rightPanel * 1.4) + vec3f(0.25, 0.21, 0.17) * floorBounce
+}

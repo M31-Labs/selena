@@ -1,0 +1,160 @@
+// 3D procedural detail helpers. Keep coordinate domains near the origin for
+// stable fragment precision; feature hashes are deterministic and asset-free.
+
+fn mlNGHash31(p: vec3) -> float {
+    return fract(sin(dot(p, vec3f(127.1, 311.7, 74.7))) * 43758.5453)
+}
+
+fn mlNGSimplexGradient(cell: vec3) -> vec3 {
+    let z = 1.0 - 2.0 * mlNGHash31(cell)
+    let angle = 6.28318530718 * mlNGHash31(cell + vec3f(17.0, 59.0, 113.0))
+    let radius = sqrt(max(1.0 - z * z, 0.0))
+    return vec3f(radius * cos(angle), radius * sin(angle), z)
+}
+
+fn mlNGSimplexCorner(offset: vec3, gradient: vec3) -> float {
+    let kernel = max(0.6 - dot(offset, offset), 0.0)
+    let kernel2 = kernel * kernel
+    return kernel2 * kernel2 * dot(gradient, offset)
+}
+
+// Three-dimensional simplex gradient noise in approximately [-1, 1].
+fn mlSimplex3D(p: vec3) -> float {
+    let skew = (p.x + p.y + p.z) * 0.333333333333
+    let cell = floor(p + vec3f(skew, skew, skew))
+    let unskew = (cell.x + cell.y + cell.z) * 0.166666666667
+    let x0 = p - cell + vec3f(unskew, unskew, unskew)
+    let i1 = vec3f(
+        (x0.x > x0.y && x0.x > x0.z) ? 1.0 : 0.0,
+        (x0.y > x0.x && x0.y > x0.z) ? 1.0 : 0.0,
+        (x0.z > x0.x && x0.z > x0.y) ? 1.0 : 0.0)
+    let i2 = vec3f(
+        (x0.x > x0.y || x0.x > x0.z) ? 1.0 : 0.0,
+        (x0.y > x0.x || x0.y > x0.z) ? 1.0 : 0.0,
+        (x0.z > x0.x || x0.z > x0.y) ? 1.0 : 0.0)
+    let x1 = x0 - i1 + vec3f(0.166666666667, 0.166666666667, 0.166666666667)
+    let x2 = x0 - i2 + vec3f(0.333333333333, 0.333333333333, 0.333333333333)
+    let x3 = x0 - vec3f(0.5, 0.5, 0.5)
+    let g0 = mlNGSimplexGradient(cell)
+    let g1 = mlNGSimplexGradient(cell + i1)
+    let g2 = mlNGSimplexGradient(cell + i2)
+    let g3 = mlNGSimplexGradient(cell + vec3f(1.0, 1.0, 1.0))
+    return 32.0 * (mlNGSimplexCorner(x0, g0) + mlNGSimplexCorner(x1, g1) + mlNGSimplexCorner(x2, g2) + mlNGSimplexCorner(x3, g3))
+}
+
+fn mlNGPotential3D(p: vec3) -> vec3 {
+    return vec3f(
+        mlSimplex3D(p + vec3f(13.1, 7.7, 3.3)),
+        mlSimplex3D(p + vec3f(5.2, 19.1, 11.7)),
+        mlSimplex3D(p + vec3f(17.4, 2.8, 23.6)))
+}
+
+// Finite-difference curl of a deterministic vector potential. The returned
+// field is divergence-free up to the central-difference truncation error.
+fn mlCurlNoise3D(p: vec3) -> vec3 {
+    let e = 0.05
+    let ex = vec3f(e, 0.0, 0.0)
+    let ey = vec3f(0.0, e, 0.0)
+    let ez = vec3f(0.0, 0.0, e)
+    let dx = (mlNGPotential3D(p + ex) - mlNGPotential3D(p - ex)) / (2.0 * e)
+    let dy = (mlNGPotential3D(p + ey) - mlNGPotential3D(p - ey)) / (2.0 * e)
+    let dz = (mlNGPotential3D(p + ez) - mlNGPotential3D(p - ez)) / (2.0 * e)
+    return vec3f(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x)
+}
+
+fn mlNGFeatureDistanceSq(p: vec3, offset: vec3) -> float {
+    let cell = floor(p) + offset
+    let jitter = vec3f(
+        mlNGHash31(cell),
+        mlNGHash31(cell + vec3f(37.0, 101.0, 53.0)),
+        mlNGHash31(cell + vec3f(83.0, 29.0, 151.0)))
+    let delta = fract(p) - offset - jitter
+    return dot(delta, delta)
+}
+
+fn mlNGPushDistance(best: vec2, distanceSq: float) -> vec2 {
+    let first = min(best.x, distanceSq)
+    let second = distanceSq < best.x ? best.x : min(best.y, distanceSq)
+    return vec2f(first, second)
+}
+
+// Returns the nearest and second-nearest distances to jittered 3D cell sites.
+fn mlVoronoi3D(p: vec3) -> vec2 {
+    let seed = vec2f(1000000.0, 1000000.0)
+    let b00 = mlNGPushDistance(seed, mlNGFeatureDistanceSq(p, vec3f(-1.0, -1.0, -1.0)))
+    let b01 = mlNGPushDistance(b00, mlNGFeatureDistanceSq(p, vec3f(-1.0, -1.0, 0.0)))
+    let b02 = mlNGPushDistance(b01, mlNGFeatureDistanceSq(p, vec3f(-1.0, -1.0, 1.0)))
+    let b03 = mlNGPushDistance(b02, mlNGFeatureDistanceSq(p, vec3f(-1.0, 0.0, -1.0)))
+    let b04 = mlNGPushDistance(b03, mlNGFeatureDistanceSq(p, vec3f(-1.0, 0.0, 0.0)))
+    let b05 = mlNGPushDistance(b04, mlNGFeatureDistanceSq(p, vec3f(-1.0, 0.0, 1.0)))
+    let b06 = mlNGPushDistance(b05, mlNGFeatureDistanceSq(p, vec3f(-1.0, 1.0, -1.0)))
+    let b07 = mlNGPushDistance(b06, mlNGFeatureDistanceSq(p, vec3f(-1.0, 1.0, 0.0)))
+    let b08 = mlNGPushDistance(b07, mlNGFeatureDistanceSq(p, vec3f(-1.0, 1.0, 1.0)))
+    let b09 = mlNGPushDistance(b08, mlNGFeatureDistanceSq(p, vec3f(0.0, -1.0, -1.0)))
+    let b10 = mlNGPushDistance(b09, mlNGFeatureDistanceSq(p, vec3f(0.0, -1.0, 0.0)))
+    let b11 = mlNGPushDistance(b10, mlNGFeatureDistanceSq(p, vec3f(0.0, -1.0, 1.0)))
+    let b12 = mlNGPushDistance(b11, mlNGFeatureDistanceSq(p, vec3f(0.0, 0.0, -1.0)))
+    let b13 = mlNGPushDistance(b12, mlNGFeatureDistanceSq(p, vec3f(0.0, 0.0, 0.0)))
+    let b14 = mlNGPushDistance(b13, mlNGFeatureDistanceSq(p, vec3f(0.0, 0.0, 1.0)))
+    let b15 = mlNGPushDistance(b14, mlNGFeatureDistanceSq(p, vec3f(0.0, 1.0, -1.0)))
+    let b16 = mlNGPushDistance(b15, mlNGFeatureDistanceSq(p, vec3f(0.0, 1.0, 0.0)))
+    let b17 = mlNGPushDistance(b16, mlNGFeatureDistanceSq(p, vec3f(0.0, 1.0, 1.0)))
+    let b18 = mlNGPushDistance(b17, mlNGFeatureDistanceSq(p, vec3f(1.0, -1.0, -1.0)))
+    let b19 = mlNGPushDistance(b18, mlNGFeatureDistanceSq(p, vec3f(1.0, -1.0, 0.0)))
+    let b20 = mlNGPushDistance(b19, mlNGFeatureDistanceSq(p, vec3f(1.0, -1.0, 1.0)))
+    let b21 = mlNGPushDistance(b20, mlNGFeatureDistanceSq(p, vec3f(1.0, 0.0, -1.0)))
+    let b22 = mlNGPushDistance(b21, mlNGFeatureDistanceSq(p, vec3f(1.0, 0.0, 0.0)))
+    let b23 = mlNGPushDistance(b22, mlNGFeatureDistanceSq(p, vec3f(1.0, 0.0, 1.0)))
+    let b24 = mlNGPushDistance(b23, mlNGFeatureDistanceSq(p, vec3f(1.0, 1.0, -1.0)))
+    let b25 = mlNGPushDistance(b24, mlNGFeatureDistanceSq(p, vec3f(1.0, 1.0, 0.0)))
+    let best = mlNGPushDistance(b25, mlNGFeatureDistanceSq(p, vec3f(1.0, 1.0, 1.0)))
+    return vec2f(sqrt(max(best.x, 0.0)), sqrt(max(best.y, 0.0)))
+}
+
+// Approximate nearest cell-border proximity, zero at Voronoi boundaries.
+fn mlVoronoiEdge(p: vec3) -> float {
+    let cells = mlVoronoi3D(p)
+    return max(cells.y - cells.x, 0.0)
+}
+
+fn mlNGFBm3(p: vec3) -> float {
+    let a = mlSimplex3D(p)
+    let b = mlSimplex3D(p * 2.0 + vec3f(7.1, 3.7, 11.3))
+    let c = mlSimplex3D(p * 4.0 + vec3f(2.4, 13.1, 5.8))
+    let d = mlSimplex3D(p * 8.0 + vec3f(17.2, 4.6, 9.1))
+    return (0.5 * a + 0.25 * b + 0.125 * c + 0.0625 * d) / 0.9375
+}
+
+// Two nested vector warps followed by a four-octave simplex fBm evaluation.
+fn mlDomainWarpFBM(p: vec3, strength: float) -> float {
+    let warpA = vec3f(
+        mlSimplex3D(p + vec3f(5.2, 1.3, 7.1)),
+        mlSimplex3D(p + vec3f(-3.7, 2.9, 11.4)),
+        mlSimplex3D(p + vec3f(8.3, -4.2, 2.8)))
+    let q = p + warpA * strength
+    let warpB = vec3f(
+        mlSimplex3D(q + vec3f(1.7, 9.2, -3.4)),
+        mlSimplex3D(q + vec3f(8.3, 2.8, 5.6)),
+        mlSimplex3D(q + vec3f(-6.1, 4.4, 12.7)))
+    return mlNGFBm3(q + warpB * (strength * 0.5))
+}
+
+// Animated, sharply concentrated caustic-like highlights from warped waves.
+fn mlProceduralCaustics(p: vec3, time: float) -> float {
+    let q = p * 2.0 + vec3f(time * 0.13, time * 0.07, -time * 0.11)
+    let warp = mlDomainWarpFBM(q, 0.35)
+    let wave = 1.0 - abs(sin((q.x + q.z) * 3.14159265359 + warp * 8.0))
+    return pow(clamp(wave, 0.0, 1.0), 8.0)
+}
+
+// Construct a tangent-space normal from four neighboring scalar height taps.
+fn mlNormalFromHeightTap(leftHeight: float, rightHeight: float, downHeight: float, upHeight: float, texelSize: vec2, strength: float) -> vec3 {
+    let dx = (rightHeight - leftHeight) / max(abs(texelSize.x) * 2.0, 0.000001)
+    let dy = (upHeight - downHeight) / max(abs(texelSize.y) * 2.0, 0.000001)
+    return normalize(vec3f(-dx * strength, -dy * strength, 1.0))
+}
+
+// Blend a displaced normal perturbation back toward its geometric normal.
+fn mlPerturbDisplacedNormal(geometricNormal: vec3, displacedNormal: vec3, strength: float) -> vec3 {
+    return normalize(mix(normalize(geometricNormal), normalize(displacedNormal), clamp(strength, 0.0, 1.0)))
+}

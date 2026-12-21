@@ -1,0 +1,50 @@
+// Small stylized shading functions for fragment-space material looks.
+
+fn mlToonShade(normal: vec3, lightDirection: vec3, baseColor: vec3, bands: float) -> vec3 {
+    let n = normalize(normal)
+    let l = normalize(lightDirection)
+    let count = max(floor(bands), 1.0)
+    let diffuse = max(dot(n, l), 0.0)
+    let stepped = floor(diffuse * count) / count
+    return baseColor * stepped
+}
+
+fn mlHologramShade(uv: vec2, time: float, normal: vec3, viewDirection: vec3, baseColor: vec3) -> vec3 {
+    let scan = 0.5 + 0.5 * sin((uv.y + time * 0.08) * 628.318530718)
+    let fresnel = pow(1.0 - clamp(dot(normalize(normal), normalize(viewDirection)), 0.0, 1.0), 3.0)
+    let bands = 0.65 + 0.35 * scan
+    let cyan = vec3f(0.18, 0.85, 1.0)
+    let tint = mix(baseColor, cyan, clamp(0.3 + fresnel * 0.7, 0.0, 1.0))
+    return tint * bands + cyan * (fresnel * 0.35)
+}
+
+fn mlHalftoneShade(uv: vec2, color: vec3, scale: float, angle: float) -> vec3 {
+    let c = cos(angle)
+    let s = sin(angle)
+    let rotated = vec2f(c * uv.x - s * uv.y, s * uv.x + c * uv.y) * max(abs(scale), 0.0001)
+    let local = fract(rotated) - vec2f(0.5, 0.5)
+    let threshold = clamp(1.0 - dot(local, local) * 4.0, 0.0, 1.0)
+    let luminance = dot(color, vec3f(0.2126, 0.7152, 0.0722))
+    let radius = mix(0.08, 0.49, 1.0 - luminance)
+    let edge = max(fwidth(length(local)), 0.0001)
+    let ink = 1.0 - smoothstep(radius - edge, radius + edge, length(local))
+    return mix(color * 0.18, color, ink * threshold + (1.0 - threshold) * 0.25)
+}
+
+fn mlHatchShade(uv: vec2, color: vec3, illumination: float, scale: float) -> vec3 {
+    let p = uv * max(abs(scale), 0.0001)
+    let first = abs(fract((p.x + p.y) * 0.70710678118) - 0.5)
+    let second = abs(fract((p.x - p.y) * 0.70710678118) - 0.5)
+    let shade = 1.0 - clamp(illumination, 0.0, 1.0)
+    let thresholdA = mix(0.04, 0.34, shade)
+    let thresholdB = mix(0.02, 0.28, shade)
+    let lineA = 1.0 - smoothstep(thresholdA, thresholdA + max(fwidth(first), 0.0001), first)
+    let lineB = 1.0 - smoothstep(thresholdB, thresholdB + max(fwidth(second), 0.0001), second)
+    return color * (1.0 - 0.55 * max(lineA, lineB))
+}
+
+fn mlPainterlyContrast(color: vec3, contrast: float, saturation: float) -> vec3 {
+    let contrasted = (color - vec3f(0.5, 0.5, 0.5)) * max(contrast, 0.0) + vec3f(0.5, 0.5, 0.5)
+    let luminance = dot(contrasted, vec3f(0.2126, 0.7152, 0.0722))
+    return mix(vec3f(luminance, luminance, luminance), contrasted, max(saturation, 0.0))
+}
