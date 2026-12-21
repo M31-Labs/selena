@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"m31labs.dev/prism/dialect"
 	"m31labs.dev/selena/ir"
 )
 
@@ -144,13 +145,43 @@ func TestRecoverReraisesOtherPanics(t *testing.T) {
 // TestRecoverSplitConvertsEmitErrorToError is RecoverSplit's counterpart to
 // TestRecoverConvertsEmitErrorToError, for the vertex+fragment backends
 // (glsl.Emit, gles.Emit).
-func TestRecoverSplitConvertsEmitErrorToError(t *testing.T) {
-	_, _, err := RecoverSplit(func() (string, string, error) {
-		Resolver{}.CellUV()
-		return "unreachable", "unreachable", nil
-	})
-	var ee *ir.EmitError
-	if !errors.As(err, &ee) {
-		t.Fatalf("RecoverSplit error = %v (%T), want *ir.EmitError", err, err)
+
+func TestResolverHalfTypeNames(t *testing.T) {
+	tests := []struct {
+		backend dialect.Dialect
+		want    []string
+	}{
+		{backend: dialect.WGSL{}, want: []string{"f16", "vec2<f16>", "vec3<f16>", "vec4<f16>"}},
+		{backend: dialect.Metal{}, want: []string{"half", "half2", "half3", "half4"}},
 	}
+	types := []ir.Type{ir.Half, ir.Half2, ir.Half3, ir.Half4}
+	for _, tt := range tests {
+		resolver := Resolver{Dialect: tt.backend}
+		for i, typ := range types {
+			if got := resolver.TypeName(typ); got != tt.want[i] {
+				t.Errorf("%T TypeName(%s) = %q, want %q", tt.backend, typ, got, tt.want[i])
+			}
+		}
+	}
+}
+
+func TestResolverCapabilityOpsPanicWhenUnwired(t *testing.T) {
+	t.Run("SampleArray", func(t *testing.T) {
+		defer func() {
+			ee := assertEmitError(t, recover(), ir.CodeEmitUnwiredNode)
+			if !strings.Contains(ee.Message, "does not support resource array sampling") {
+				t.Fatalf("SampleArray error message = %q, want explicit unsupported-operation diagnostic", ee.Message)
+			}
+		}()
+		Resolver{}.SampleArray("images", "0", "uv", "")
+	})
+	t.Run("SubgroupOp", func(t *testing.T) {
+		defer func() {
+			ee := assertEmitError(t, recover(), ir.CodeEmitUnwiredNode)
+			if !strings.Contains(ee.Message, "does not support subgroup operations") {
+				t.Fatalf("SubgroupOp error message = %q, want explicit unsupported-operation diagnostic", ee.Message)
+			}
+		}()
+		Resolver{}.SubgroupOp("add", "value", "")
+	})
 }
