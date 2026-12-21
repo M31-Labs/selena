@@ -206,6 +206,48 @@ func optimizeStage(st ir.Stage, baseTypes map[string]ir.Type, extraLiveNames ...
 	}
 	st.Body = dceStmts(body, live)
 	st.Output = outExpr
+	protected := make(map[string]bool, len(extraLiveNames)+len(topEnv.alias))
+	for _, name := range extraLiveNames {
+		if name != "" {
+			protected[name] = true
+		}
+	}
+	for _, name := range topEnv.alias {
+		if name != "" {
+			protected[name] = true
+		}
+	}
+	st, _ = optimizeRegPressure(st, baseTypes, protected)
+
+	// The pressure pass can introduce aliases while factoring sibling branch
+	// expressions. Run the ordinary forward simplifier and DCE once more so
+	// those aliases do not inflate emitted shader source.
+	cleanupEnv := newOptEnv()
+	for name, typ := range baseTypes {
+		cleanupEnv.varTypes[name] = typ
+	}
+	optCollectStageNames(st, cleanupEnv.usedNames)
+	cleanupBody := optimizeBlock(st.Body, cleanupEnv)
+	cleanupOutput := optSimplifyAt(st.Output, cleanupEnv)
+	cleanupLive := make(map[string]bool, len(cleanupBody)+len(extraLiveNames))
+	markRefs(cleanupOutput, cleanupLive)
+	for _, name := range extraLiveNames {
+		if name != "" {
+			cleanupLive[name] = true
+		}
+	}
+	st.Body = dceStmts(cleanupBody, cleanupLive)
+	st.Output = cleanupOutput
+	for name, target := range topEnv.alias {
+		if ref, ok := rewriteAliases(ir.Ref{Name: target}, cleanupEnv.alias).(ir.Ref); ok {
+			topEnv.alias[name] = ref.Name
+		}
+	}
+	for name, target := range cleanupEnv.alias {
+		if _, exists := topEnv.alias[name]; !exists {
+			topEnv.alias[name] = target
+		}
+	}
 	return st, topEnv.alias
 }
 

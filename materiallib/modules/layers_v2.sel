@@ -1,0 +1,70 @@
+// Reusable next-generation surface layer masks and compositors. These helpers
+// take already sampled values and surfaces; they never perform texture reads.
+
+// mlLayerV2HeightMask resolves layer coverage from a pair of heights. softness
+// controls the transition width in height units; blend is the requested
+// coverage before the height comparison.
+fn mlLayerV2HeightMask(heightA: float, heightB: float, blend: float, softness: float) -> float {
+    let width = max(softness, 0.0001)
+    let coverage = clamp(blend, 0.0, 1.0)
+    let relativeHeight = heightB - heightA + (coverage - 0.5) * width * 2.0
+    return smoothstep(-width, width, relativeHeight)
+}
+
+// mlLayerV2EdgeWear emphasizes convex curvature on sloped surfaces. normal and
+// up are safely normalized; amount and softness are clamped/floored so the
+// helper remains stable for degenerate inputs.
+fn mlLayerV2EdgeWear(normal: vec3, up: vec3, curvature: float, amount: float, softness: float) -> float {
+    let n = length(normal) > 0.0001 ? normalize(normal) : vec3f(0.0, 1.0, 0.0)
+    let u = length(up) > 0.0001 ? normalize(up) : vec3f(0.0, 1.0, 0.0)
+    let width = max(softness, 0.0001)
+    let convex = smoothstep(-width, width, curvature)
+    let slope = 1.0 - abs(dot(n, u))
+    return clamp(amount, 0.0, 1.0) * convex * smoothstep(0.0, 1.0, slope)
+}
+
+// mlLayerV2WetPuddle darkens puddled areas slightly, smooths the base
+// roughness, then applies a dielectric water coat. withClearcoat performs the
+// renderer's energy-conserving coat attenuation.
+fn mlLayerV2WetPuddle(baseColor: color, baseRoughness: float, metallic: float, puddle: float) -> Surface {
+    let wet = clamp(puddle, 0.0, 1.0)
+    let dryRoughness = clamp(baseRoughness, 0.02, 1.0)
+    let wetRoughness = mix(dryRoughness, max(0.04, dryRoughness * 0.2), wet)
+    let darkenedColor = baseColor * (1.0 - 0.12 * wet)
+    let body = pbr(darkenedColor, wetRoughness, clamp(metallic, 0.0, 1.0))
+    return withClearcoat(body, wet, 0.04)
+}
+
+// mlLayerV2Accumulation returns an environmental dust/moss/frost coverage
+// mask. Up-facing, low, and cavity regions accumulate material; noise modulates
+// the result without coupling this fetch-free helper to a texture source.
+fn mlLayerV2Accumulation(normal: vec3, up: vec3, height: float, heightLow: float, heightHigh: float, cavity: float, noise: float, amount: float, softness: float) -> float {
+    let n = length(normal) > 0.0001 ? normalize(normal) : vec3f(0.0, 1.0, 0.0)
+    let u = length(up) > 0.0001 ? normalize(up) : vec3f(0.0, 1.0, 0.0)
+    let width = max(softness, 0.0001)
+    let upper = max(heightHigh, heightLow + 0.0001)
+    let lowRegion = 1.0 - smoothstep(heightLow - width, upper + width, height)
+    let upward = smoothstep(-width, width, dot(n, u))
+    let protected = max(upward, clamp(cavity, 0.0, 1.0))
+    let breakup = mix(0.75, 1.25, clamp(noise, 0.0, 1.0))
+    return clamp(amount, 0.0, 1.0) * lowRegion * protected * breakup
+}
+
+// mlLayerV2Clearcoat overlays a dielectric clearcoat. The built-in
+// withClearcoat operation attenuates the underlying lobe by coat Fresnel,
+// preserving energy rather than simply adding a second unbounded highlight.
+fn mlLayerV2Clearcoat(base: Surface, amount: float, roughness: float) -> Surface {
+    let coat = clamp(amount, 0.0, 1.0)
+    let coatRoughness = clamp(roughness, 0.02, 1.0)
+    return withClearcoat(base, coat, coatRoughness)
+}
+
+// mlLayerV2Compose4 combines prebuilt base, edge-wear, accumulation, and wet
+// surfaces in that order. The final clearcoat is applied after wetness and is
+// energy conserving. Surface sampling is owned by the caller.
+fn mlLayerV2Compose4(base: Surface, edgeWear: Surface, accumulation: Surface, wet: Surface, edgeMask: float, accumulationMask: float, wetMask: float, clearcoat: float, clearcoatRoughness: float) -> Surface {
+    let edgeStack = mixSurface(base, edgeWear, clamp(edgeMask, 0.0, 1.0))
+    let environmentStack = mixSurface(edgeStack, accumulation, clamp(accumulationMask, 0.0, 1.0))
+    let wetStack = mixSurface(environmentStack, wet, clamp(wetMask, 0.0, 1.0))
+    return mlLayerV2Clearcoat(wetStack, clearcoat, clearcoatRoughness)
+}

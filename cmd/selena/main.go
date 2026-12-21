@@ -8,6 +8,7 @@
 //	selena shaders [--target wgsl|glsl|metal|gles] [--out dir] [--validate] <file.sel> [material]
 //	selena compile --bundle dir [--validate-shaders] <file.sel> [material]
 //	selena artifact [-o out] [-targets t,...] [-materials A,...] [-modules m,...] [-specular-mrt] [-check] <file.sel>
+//	selena bindgen [-pkg name] [-type Name] [-material Mat] [-o out.go] <file.sel>
 //	selena demo  <out.html> [material]
 //	selena lsp                                  # language server on stdin/stdout
 //
@@ -47,6 +48,8 @@ usage:
                   [-modules brdf,lighting] [-specular-mrt] [-check] <file.sel>
                                     write (or -check) the deterministic build
                                     artifact: layout + shaders + source hash
+  selena bindgen [-pkg name] [-type Name] [-material Mat] [-o out.go] <file.sel>
+                                     generate typed, zero-reflection uniform bindings
   selena doctor                     print local compiler/runtime facts
   selena lsp                        run the language server on stdin/stdout
                                     (diagnostics, hover, completion, definition)
@@ -150,6 +153,8 @@ func run(args []string) error {
 		return shaders(args[1:], modules)
 	case "compile":
 		return compileBundle(args[1:], modules)
+	case "bindgen":
+		return bindgenCommand(args[1:], os.Stdout)
 	case "artifact":
 		return artifactCommand(args[1:], os.Stdout)
 	case "doctor":
