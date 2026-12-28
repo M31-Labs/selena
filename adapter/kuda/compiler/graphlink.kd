@@ -5,6 +5,9 @@ import (
     std.crypto
 )
 
+// The low bits carry the render target format, if present.
+const graphComputeFlag: u8 = 4
+
 // Snapshot the graph with the shader stages. Shader files are hashed in
 // sorted order, but pipeline IDs and alias resolution depend on import order.
 func stageGraph(src: str, app: str, identity: &mut crypto.Sha256State) -> bool uses /fs:rw, /io/stderr:wo {
@@ -60,11 +63,9 @@ func graphPath(mut dest: []mut u8, mut tmp: []mut u8, app: str, file: str, artif
     return joined(dest, dir, artifact)
 }
 
-func matchGraphPass(g: &mut Graph, index: usize, signature: []u8, app: str, reader: str, owner: str) -> bool uses /fs:rw {
-    if !checkGraphShader(g, index, signature) {
-        return false
-    }
-    if owner == reader {
+func graphUniformMatch(g: &mut Graph, index: usize, signature: []u8, app: str, reader: str, owner: str) -> bool uses /fs:rw {
+    let compute = g.passes[index].kind == "compute"
+    if owner == reader && !compute {
         return true
     }
     var tmp: [4096]u8
@@ -74,7 +75,11 @@ func matchGraphPass(g: &mut Graph, index: usize, signature: []u8, app: str, read
         return graphPassError(g, "missing uniform block owner", index)
     }
     defer fs.munmap(parent.val)
-    if !shaderUniformPrefix(parent.val, signature) {
+    if compute {
+        if !computeUniformPrefix(parent.val, signature) {
+            return graphPassError(g, "incompatible compute uniform block (expected the same field names, types, counts and offsets)", index)
+        }
+    } else if !shaderUniformPrefix(parent.val, signature) {
         return graphPassError(g, "incompatible uniform block (expected the same field names, types, counts and offsets)", index)
     }
     return true
@@ -91,22 +96,34 @@ func graphSamplers(g: &Graph) -> usize {
     return n
 }
 
+func graphGroups(g: &Graph) -> usize {
+    var groups: usize
+    for i in 0..g.passCount {
+        groups += g.passes[i].materialCount
+    }
+    return groups
+}
+
 func graphSlots(g: &Graph) -> usize {
-    var total = g.programCount * 2 + g.passCount + g.uniformCount + g.targetCount * 2 + graphSamplers(g)
+    var total = g.programCount * 2 + graphGroups(g) + g.uniformCount + g.bufferCount + g.targetCount * 2 + graphSamplers(g)
     if g.usesMesh {
         total += 2
     }
     return total
 }
 
-// Each shader program contributes its WGSL, one bind group, and one
+// Each shader program contributes its WGSL, a group per material, and one
 // 32-byte bulk record per attachment. The writer aligns each to 16 bytes.
 func graphPayload(app: str, file: str, p: &GraphPass, first: bool) -> usize uses /fs:ro {
     var pathBuf: [4096]u8
     var tmp: [4096]u8
     var code: usize
     if first {
-        let data = fs.mmap_ro(graphPath(pathBuf[..], tmp[..], app, file, "render.wgsl"))
+        var module = "render.wgsl"
+        if p.kind == "compute" {
+            module = "compute.wgsl"
+        }
+        let data = fs.mmap_ro(graphPath(pathBuf[..], tmp[..], app, file, module))
         if data.err != 0 {
             return 0
         }
@@ -123,14 +140,15 @@ func graphPayload(app: str, file: str, p: &GraphPass, first: bool) -> usize uses
     if p.depth != 0 {
         records += 1
     }
-    return code + bindingRound(count * 24, 16) + 32 * records
+    return code + p.materialCount * bindingRound(count * 24, 16) + 32 * records
 }
 
 func graphCommands(g: &Graph, first: bool) -> usize {
     var budget: kgpu.RenderBudget
     if first {
         budget.programs = g.programCount as u16
-        budget.extraGroups = (g.passCount - g.programCount) as u16
+        budget.extraGroups = (graphGroups(g) - g.programCount) as u16
+        budget.buffers = g.bufferCount as u16
         budget.uniforms = g.uniformCount as u16
         budget.targets = g.targetCount as u16
         budget.samplers = graphSamplers(g) as u16
@@ -138,7 +156,13 @@ func graphCommands(g: &Graph, first: bool) -> usize {
     for i in 0..g.passCount {
         let p = g.passes[i]
         if first || !p.once {
-            if p.indexed {
+            if p.kind == "compute" {
+                budget.compute += 1
+            } else if p.indirectCount != 0 {
+                budget.indirectPasses += 1
+                budget.indirectDraws += p.indirectCount as u16
+                budget.materialSwitches += (p.materialCount - 1) as u16
+            } else if p.indexed {
                 budget.indexed += 1
             } else {
                 budget.fullscreen += 1
@@ -154,17 +178,24 @@ func validateGraph(g: &mut Graph, imports: []ShaderImport, mut formats: []mut u8
     for i in 0..g.passCount {
         let p = g.passes[i]
         let shader = graphImport(imports, p.shader)
+        for j in 0..p.materialCount {
+            uniforms[p.materials[j]] = true
+        }
+        if p.kind == "compute" {
+            formats[shader] = formats[shader] | graphComputeFlag
+            continue
+        }
         // One Plan / Format entry is shared by all uses of an import.
         var format: u8 = 1
         if p.colorCount > 0 && p.colors[0] != 0 {
             format = 3
         }
         let target = imports[shader].target
-        if (formats[shader] != 0 && formats[shader] != format) || (target != "" && (format != 3 || target != "rgba16float")) {
+        let prior = formats[shader] & 3
+        if (prior != 0 && prior != format) || (target != "" && (format != 3 || target != "rgba16float")) {
             return graphPassError(g, "conflicting target formats for one shader import", i)
         }
-        formats[shader] = format
-        uniforms[p.uniformIndex] = true
+        formats[shader] = formats[shader] | format
         if g.passes[i].indexed {
             g.usesMesh = true
         }
@@ -231,6 +262,9 @@ func graphSummary(g: &Graph) uses /io/stderr:wo {
     eprintln("{} passes on the first frame, {} on later frames (* runs once)", g.passCount, g.passCount - g.onceCount)
     eprintln("{} command bytes on the first frame, {} on later frames before uploads", g.firstCommands, g.nextCommands)
     eprintln("{} targets in {} allocations, {} bytes at {} x {}", logical, g.targetCount, g.targetBytes, g.maxSide, g.maxSide)
+    if g.bufferCount > 0 {
+        eprintln("{} buffers, {} bytes, {} total bytes with targets", g.bufferCount, g.bufferBytes, g.bufferBytes + g.targetBytes)
+    }
 }
 
 func linkGraph(app: str, pkgName: str, imports: []ShaderImport, mut formats: []mut u8, stock: bool, check: bool, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
@@ -241,7 +275,7 @@ func linkGraph(app: str, pkgName: str, imports: []ShaderImport, mut formats: []m
     }
     defer fs.munmap(file.val)
     var scratch: [32768]u8
-    var programs: [64]usize
+    var programs: [128]usize
     var g: Graph
     if !parseGraph(str.from_bytes(file.val), &mut g) {
         return false
@@ -250,8 +284,7 @@ func linkGraph(app: str, pkgName: str, imports: []ShaderImport, mut formats: []m
     for i in 0..g.passCount {
         let p = g.passes[i]
         let shader = graphImport(imports, p.shader)
-        let owner = graphImport(imports, g.uniforms[p.uniformIndex].shader)
-        if shader == imports.len || owner == imports.len {
+        if shader == imports.len {
             graphPassError(&mut g, "expected imported shader alias for pass and uniform block", i)
             break
         }
@@ -271,17 +304,34 @@ func linkGraph(app: str, pkgName: str, imports: []ShaderImport, mut formats: []m
             graphPassError(&mut g, "shader signature exceeds 32 KiB", i)
             break
         }
-        if !matchGraphPass(&mut g, i, scratch[0..n], app, imports[shader].file, imports[owner].file) {
+        if !checkGraphShader(&mut g, i, scratch[0..n]) {
             break
+        }
+        for j in 0..p.materialCount {
+            let owner = graphImport(imports, g.uniforms[p.materials[j]].shader)
+            if owner == imports.len {
+                graphPassError(&mut g, "expected imported shader alias for pass and uniform block", i)
+                break
+            }
+            if !graphUniformMatch(&mut g, i, scratch[0..n], app, imports[shader].file, imports[owner].file) {
+                break
+            }
+        }
+        if g.problem != "" {
+            break
+        }
+        var program = shader
+        if p.kind == "compute" {
+            program += 64
         }
         // KGPU requires one shader record for each artifact ID. Later
         // uses keep their own group and share the first pass's pipeline.
-        if programs[shader] == 0 {
-            programs[shader] = i + 1
+        if programs[program] == 0 {
+            programs[program] = i + 1
             g.programCount += 1
         }
-        g.passes[i].pipeline = programs[shader] - 1
-        let bytes = graphPayload(app, imports[shader].file, &g.passes[i], programs[shader] == i + 1)
+        g.passes[i].pipeline = programs[program] - 1
+        let bytes = graphPayload(app, imports[shader].file, &g.passes[i], programs[program] == i + 1)
         if bytes == 0 {
             return false
         }
@@ -292,10 +342,17 @@ func linkGraph(app: str, pkgName: str, imports: []ShaderImport, mut formats: []m
         if g.commandLimit != 0 && g.firstCommands > g.commandLimit {
             eprintln("need {} command bytes, budget {} bytes", g.firstCommands, g.commandLimit)
         }
-        if g.budget != 0 && g.targetBytes > g.budget {
-            eprintln("need {} bytes at side {}, budget {} bytes", g.targetBytes, g.maxSide, g.budget)
+        if g.budget != 0 && g.targetBytes + g.bufferBytes > g.budget {
+            eprintln("need {} bytes at side {}, budget {} bytes", g.targetBytes + g.bufferBytes, g.maxSide, g.budget)
         }
         return false
+    }
+    // Reserve a full write of each upload array even when it exceeds
+    // the producer's initial scratch capacity. GPU outputs never cross it.
+    for i in 0..g.bufferCount {
+        if g.buffers[i].upload {
+            *capacity += 24 + bindingRound(g.buffers[i].bytes, 16)
+        }
     }
     *capacity += bindingRound(96 + g.firstCommands, 16) + g.bulkBytes
     if check {

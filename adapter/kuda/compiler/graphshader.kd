@@ -17,10 +17,19 @@ struct GraphSignature {
     count: usize,
     uniformBytes: usize,
     layout: []u8,
+    dispatches: usize,
+    kernel: str,
+    buffers: [8]Buffer,
+    bindings: usize,
+    computeBytes: usize,
+    computeLayout: []u8,
 }
 
 func graphVertices(s: &Shader) -> str {
-    if s.dispatches != 0 || s.instanceCount != 0 {
+    if s.instanceCount != 0 {
+        if s.custom && !s.mesh && s.instanceCount == 1 && s.instances[0].ty == "vec4" && s.stride == 16 {
+            return "instances"
+        }
         return "unsupported"
     }
     if s.mesh {
@@ -55,9 +64,81 @@ func graphColors(s: &Shader) -> u8 {
     return colors as u8
 }
 
+// The first 112 bytes of a render uniform are always mvp and normalMatrix.
+// A compute kernel that never reads them can skip both with reserved[7].
+func computeHeader(s: &Shader) -> usize {
+    let block = s.computeUniform
+    if block.count == 0 || block.count > block.fields.len || s.buffers[0].minimum > 16384 {
+        return 0
+    }
+    let first = block.fields[0]
+    var skip: usize
+    if first.id == "reserved" && first.ty == "vec4" && first.array && first.count == 7 {
+        skip = 1
+    } else if first.id == "mvp" && first.ty == "mat4" && !first.array && block.count > 1 {
+        let normal = block.fields[1]
+        if normal.id == "normalMatrix" && normal.ty == "mat3" && !normal.array && normal.offset == 64 {
+            skip = 2
+        }
+    }
+    if skip == 0 || first.offset != 0 || block.count - skip > 32 {
+        return 0
+    }
+    for i in skip..block.count {
+        let f = block.fields[i]
+        if !builtinFloating(f.ty) && f.ty != "mat3" && f.ty != "mat4" {
+            return 0
+        }
+        // WGSL's natural array stride must already be 16 bytes.
+        if f.array && (f.count == 0 || f.count > 1024 || (f.ty != "vec3" && f.ty != "vec4")) {
+            return 0
+        }
+    }
+    return skip
+}
+
+func graphMember(w: &mut wire.ByteWriter, id: str, ty: str, offset: usize, count: usize) {
+    wire.WriteBytes(w, id.bytes())
+    wire.WriteBytes(w, ty.bytes())
+    wire.WriteU16LE(w, offset as u16)
+    wire.WriteU16LE(w, count as u16)
+}
+
+func graphComputeSignature(w: &mut wire.ByteWriter, s: &Shader) {
+    wire.WriteU8(w, s.dispatches as u8)
+    if s.dispatches != 1 {
+        return
+    }
+    wire.WriteBytes(w, s.kernels[0].bytes())
+    wire.WriteU8(w, s.bindings as u8)
+    for i in 0..s.bindings {
+        let b = s.buffers[i]
+        wire.WriteBytes(w, b.id.bytes())
+        wire.WriteBytes(w, b.kind.bytes())
+        wire.WriteBytes(w, canonical(b.ty).bytes())
+        if b.array {
+            wire.WriteU32LE(w, b.count as u32)
+        } else {
+            // Distinguish scalars from runtime-sized arrays (count 0).
+            wire.WriteU32LE(w, 0xffffffff)
+        }
+    }
+    let skip = computeHeader(s)
+    if skip == 0 {
+        wire.WriteU16LE(w, 0)
+        return
+    }
+    wire.WriteU16LE(w, s.buffers[0].minimum as u16)
+    wire.WriteU8(w, (s.computeUniform.count - skip) as u8)
+    for i in skip..s.computeUniform.count {
+        let f = s.computeUniform.fields[i]
+        graphMember(w, f.id, f.ty, f.offset, f.count)
+    }
+}
+
 func graphSignature(mut dst: []mut u8, s: &Shader) -> usize {
     var w = wire.NewByteWriter(dst)
-    wire.WriteU32LE(&mut w, 0x3147534b)
+    wire.WriteU32LE(&mut w, 0x3247534b)
     wire.WriteBytes(&mut w, s.kind.bytes())
     wire.WriteBytes(&mut w, graphVertices(s).bytes())
     wire.WriteBytes(&mut w, targetBlend(s).bytes())
@@ -76,11 +157,9 @@ func graphSignature(mut dst: []mut u8, s: &Shader) -> usize {
     wire.WriteU8(&mut w, s.paramCount as u8)
     for i in 0..s.paramCount {
         let f = s.params[i]
-        wire.WriteBytes(&mut w, f.id.bytes())
-        wire.WriteBytes(&mut w, f.ty.bytes())
-        wire.WriteU16LE(&mut w, f.offset as u16)
-        wire.WriteU16LE(&mut w, f.count as u16)
+        graphMember(&mut w, f.id, f.ty, f.offset, f.count)
     }
+    graphComputeSignature(&mut w, s)
     if w.err != wire.CursorError.Ok {
         return 0
     }
@@ -93,8 +172,25 @@ func writeGraphShader(dir: str, s: &Shader) -> bool uses /fs:rw, /io/stderr:wo {
     return n > 0 && emit(dir, "graph.bin", buf[0..n])
 }
 
+func readGraphMembers(r: &mut wire.ByteReader, size: usize) -> bool {
+    let count = wire.ReadU8(r) as usize
+    if size < 112 || size > 16384 || size % 16 != 0 || count > 32 {
+        return false
+    }
+    for i in 0..count {
+        let id = wire.ReadBytes(r)
+        let ty = wire.ReadBytes(r)
+        let offset = wire.ReadU16LE(r) as usize
+        let length = wire.ReadU16LE(r)
+        if id.len == 0 || ty.len == 0 || offset < 112 || offset >= size || length > 1024 {
+            return false
+        }
+    }
+    return r.err == wire.CursorError.Ok
+}
+
 func decodeGraphSignature(sig: &mut GraphSignature, r: &mut wire.ByteReader) -> bool {
-    if wire.ReadU32LE(r) != 0x3147534b {
+    if wire.ReadU32LE(r) != 0x3247534b {
         return false
     }
     sig.kind = str.from_bytes(wire.ReadBytes(r))
@@ -112,21 +208,37 @@ func decodeGraphSignature(sig: &mut GraphSignature, r: &mut wire.ByteReader) -> 
         sig.textures[i].format = str.from_bytes(wire.ReadBytes(r))
     }
     sig.uniformBytes = wire.ReadU16LE(r) as usize
-    let count = wire.ReadU8(r) as usize
-    if sig.uniformBytes < 112 || sig.uniformBytes > 16384 || sig.uniformBytes % 16 != 0 || count > 32 {
+    let start = r.pos + 1
+    if !readGraphMembers(r, sig.uniformBytes) {
         return false
     }
-    let start = r.pos
-    for i in 0..count {
-        let id = wire.ReadBytes(r)
-        let ty = wire.ReadBytes(r)
-        let offset = wire.ReadU16LE(r) as usize
-        let length = wire.ReadU16LE(r)
-        if id.len == 0 || ty.len == 0 || offset < 112 || offset >= sig.uniformBytes || length > 1024 {
+    sig.layout = r.data[start..r.pos]
+    sig.dispatches = wire.ReadU8(r) as usize
+    if sig.dispatches == 1 {
+        sig.kernel = str.from_bytes(wire.ReadBytes(r))
+        sig.bindings = wire.ReadU8(r) as usize
+        if sig.bindings > sig.buffers.len {
             return false
         }
+        for i in 0..sig.bindings {
+            sig.buffers[i].id = str.from_bytes(wire.ReadBytes(r))
+            sig.buffers[i].kind = str.from_bytes(wire.ReadBytes(r))
+            sig.buffers[i].ty = str.from_bytes(wire.ReadBytes(r))
+            let count = wire.ReadU32LE(r)
+            if count != 0xffffffff {
+                sig.buffers[i].array = true
+                sig.buffers[i].count = count as usize
+            }
+        }
+        sig.computeBytes = wire.ReadU16LE(r) as usize
+        if sig.computeBytes != 0 {
+            let fields = r.pos + 1
+            if !readGraphMembers(r, sig.computeBytes) {
+                return false
+            }
+            sig.computeLayout = r.data[fields..r.pos]
+        }
     }
-    sig.layout = r.data[start..r.pos]
     return r.err == wire.CursorError.Ok && r.pos == r.data.len
 }
 
@@ -144,6 +256,15 @@ func shaderUniformPrefix(parent: []u8, reader: []u8) -> bool {
     return b.uniformBytes <= a.uniformBytes && b.layout.len <= a.layout.len && text.Equal(a.layout[0..b.layout.len], b.layout)
 }
 
+func computeUniformPrefix(parent: []u8, reader: []u8) -> bool {
+    var a: GraphSignature
+    var b: GraphSignature
+    if !readGraphSignature(&mut a, parent) || !readGraphSignature(&mut b, reader) {
+        return false
+    }
+    return b.computeBytes != 0 && b.computeBytes <= a.uniformBytes && b.computeLayout.len <= a.layout.len && text.Equal(a.layout[0..b.computeLayout.len], b.computeLayout)
+}
+
 func graphTexture(tex: &Field, format: str) -> bool {
     if tex.ty == "textureDepth2d" {
         return format == "depth32float" && tex.format == ""
@@ -152,6 +273,47 @@ func graphTexture(tex: &Field, format: str) -> bool {
         return false
     }
     return tex.format == "" || tex.format == format
+}
+
+func checkComputeShader(g: &mut Graph, index: usize, sig: &GraphSignature) -> bool {
+    var p = g.passes[index]
+    if sig.dispatches != 1 || sig.kernel != p.kernel || sig.kind == "feedback" {
+        return graphPassError(g, "matching compute kernel in a combined shader", index)
+    }
+    let frame = sig.buffers[0]
+    if frame.kind != "uniform" || frame.array || frame.id != p.uniformField || sig.computeBytes == 0 {
+        return graphPassError(g, "binding zero uniform with transform matrices or reserved: [7]vec4", index)
+    }
+    if sig.bindings != p.inputCount + 1 {
+        return graphPassError(g, "one input per storage buffer", index)
+    }
+    var used: [8]bool
+    for i in 1..sig.bindings {
+        let b = sig.buffers[i]
+        if !b.array || (b.kind != "storage" && b.kind != "read-only-storage") {
+            return graphPassError(g, "storage arrays after the compute uniform", index)
+        }
+        var j: usize
+        while j < p.inputCount && p.inputs[j].field != b.id {
+            j += 1
+        }
+        if j == p.inputCount || used[j] {
+            return graphPassError(g, "distinct matching storage field names", index)
+        }
+        used[j] = true
+        let id = p.inputs[j].resource
+        if id >= g.bufferCount {
+            return graphPassError(g, "declared graph buffer", index)
+        }
+        let source = g.buffers[id]
+        if source.ty != b.ty || source.count == 0 || (b.count != 0 && b.count != source.count) {
+            return graphPassError(g, "storage array with matching element type and count", index)
+        }
+        p.inputs[j].slot = i
+        p.inputs[j].writable = b.kind == "storage"
+    }
+    g.passes[index] = p
+    return true
 }
 
 func checkGraphShader(g: &mut Graph, index: usize, signature: []u8) -> bool {
@@ -163,6 +325,12 @@ func checkGraphShader(g: &mut Graph, index: usize, signature: []u8) -> bool {
     if !readGraphSignature(&mut sig, signature) {
         return graphPassError(g, "valid staged shader signature", index)
     }
+    if sig.dispatches > 1 || (sig.dispatches == 1 && (sig.kernel.len == 0 || sig.kernel.len > 63 || sig.bindings == 0)) {
+        return graphPassError(g, "one bound compute kernel with a name of up to 63 bytes", index)
+    }
+    if p.kind == "compute" {
+        return checkComputeShader(g, index, &sig)
+    }
     if p.kind == "post" {
         if sig.kind != "post" || sig.vertices != "fullscreen" {
             return graphPassError(g, "fullscreen post shader", index)
@@ -170,8 +338,12 @@ func checkGraphShader(g: &mut Graph, index: usize, signature: []u8) -> bool {
     } else if p.kind != "render" || (sig.kind != "screen" && sig.kind != "mesh") {
         return graphPassError(g, "screen or mesh render shader", index)
     }
-    if sig.vertices != "indexed" && sig.vertices != "fullscreen" {
-        return graphPassError(g, "indexed mesh or fullscreen shader without compute or instances", index)
+    if p.indirectCount != 0 {
+        if sig.vertices != "instances" || sig.depth != "off" {
+            return graphPassError(g, "one vec4 instance stream and depth off for indirect draws", index)
+        }
+    } else if sig.vertices != "indexed" && sig.vertices != "fullscreen" {
+        return graphPassError(g, "indexed mesh or fullscreen shader for direct draws", index)
     }
     p.indexed = sig.vertices == "indexed"
     if sig.blend != "opaque" {
@@ -278,12 +450,108 @@ func graphUniformChecks() -> bool {
 func graphShaderCase(g: &Graph, s: &Shader, expected: bool) -> bool {
     var buf: [1024]u8
     let n = graphSignature(buf[..], s)
-    var stage = Graph.{ passCount: 1, resources: g.resources, resourceCount: g.resourceCount }
+    var stage = Graph.{ passCount: 1, resources: g.resources, resourceCount: g.resourceCount, buffers: g.buffers, bufferCount: g.bufferCount }
     stage.passes[0] = g.passes[0]
     if n == 0 || checkGraphShader(&mut stage, 0, buf[0..n]) != expected {
         return false
     }
     return (stage.problem == "") == expected && (!expected || stage.passes[0].indexed == s.mesh)
+}
+
+func graphComputeChecks() -> bool {
+    var p: Parser
+    p.src = """
+        {
+            struct Frame { reserved: [7]vec4; sun: vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read rows: [8]vec4;
+            @group(0) @binding(2) storage read_write instances: []vec4;
+            @workgroup(8) kernel classify(gid: global_invocation_id) {}
+        }
+        """
+    var wgsl: [1024]u8
+    var out = Code.{ data: wgsl[..] }
+    advance(&mut p)
+    if !computeBlock(&mut p, &mut out) {
+        return false
+    }
+    var s = p.shader
+    s.kind = "mesh"
+    s.custom = true
+    s.instanceCount = 1
+    s.instances[0].ty = "vec4"
+    s.stride = 16
+    s.uniformBytes = 112
+    var sig: [512]u8
+    let n = graphSignature(sig[..], &s)
+    var light = Shader.{ kind: "mesh", uniformBytes: 128, paramCount: 1 }
+    light.params[0] = Field.{ id: "sun", ty: "vec4", offset: 112 }
+    var owner: [512]u8
+    let m = graphSignature(owner[..], &light)
+    if !computeUniformPrefix(owner[0..m], sig[0..n]) || computeUniformPrefix(sig[0..n], sig[0..n]) {
+        return false
+    }
+    var g = Graph.{ passCount: 1, bufferCount: 2, resourceCount: 1 }
+    g.resources[0].format = "surface"
+    g.buffers[0] = GraphBuffer.{ ty: "vec4", count: 8, bytes: 128 }
+    g.buffers[1] = GraphBuffer.{ ty: "vec4", count: 16, bytes: 256 }
+    g.passes[0] = GraphPass.{ kind: "compute", kernel: "classify", uniformField: "frame", inputCount: 2 }
+    g.passes[0].inputs[0] = GraphInput.{ field: "instances", resource: 1 }
+    g.passes[0].inputs[1] = GraphInput.{ field: "rows", resource: 0 }
+    if !checkGraphShader(&mut g, 0, sig[0..n]) {
+        return false
+    }
+    let stage = g.passes[0]
+    if stage.inputs[0].slot != 2 || !stage.inputs[0].writable || stage.inputs[1].slot != 1 || stage.inputs[1].writable {
+        return false
+    }
+    g.buffers[0].count = 9
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.buffers[0].count = 8
+    g.buffers[1].count = 0
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.buffers[1].count = 1
+    g.buffers[1].ty = "vec4u"
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.buffers[1].ty = "vec4"
+    g.passes[0].inputs[0].field = "wrong"
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.passes[0].inputs[0].field = "instances"
+    g.passes[0].kernel = "wrong"
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.passes[0].kernel = "classify"
+    s.computeUniform.fields[0].count = 6
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    s.computeUniform.count = 3
+    s.computeUniform.fields[2] = s.computeUniform.fields[1]
+    s.computeUniform.fields[0] = ComputeMember.{ id: "mvp", ty: "mat4" }
+    s.computeUniform.fields[1] = ComputeMember.{ id: "normalMatrix", ty: "mat3", offset: 64 }
+    if !graphShaderCase(&g, &s, true) {
+        return false
+    }
+    g.passes[0] = GraphPass.{ kind: "render", indirectCount: 2, colorCount: 1 }
+    if !graphShaderCase(&g, &s, true) {
+        return false
+    }
+    g.passes[0].indirectCount = 0
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.passes[0].indirectCount = 2
+    s.instances[0].ty = "vec3"
+    return graphShaderCase(&g, &s, false)
 }
 
 func graphShaderChecks() -> bool {
@@ -383,5 +651,5 @@ func graphShaderChecks() -> bool {
     }
     s.textures[7].ty = "texture2d"
     g.passes[0].inputs[7].resource = 1
-    return graphShaderCase(&g, &s, false) && graphUniformChecks()
+    return graphShaderCase(&g, &s, false) && graphUniformChecks() && graphComputeChecks()
 }

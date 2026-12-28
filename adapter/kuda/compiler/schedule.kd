@@ -6,6 +6,8 @@ pkg selena_compiler
 struct GraphDependencies {
     clear: [64]usize,
     layer: [64]usize,
+    bufferWriter: [64]usize,
+    bufferReads: u64,
     needs: [64]u64,
 }
 
@@ -32,6 +34,15 @@ func graphResourceError(g: &mut Graph, reason: str, index: usize) -> bool {
     return false
 }
 
+func graphBufferError(g: &mut Graph, reason: str, index: usize) -> bool {
+    if g.problem != "" {
+        return false
+    }
+    graphError(g, reason, "")
+    g.culprit = g.buffers[index].id
+    return false
+}
+
 func graphSizeError(g: &mut Graph, reason: str) -> bool {
     if g.problem != "" {
         return false
@@ -47,17 +58,59 @@ func sameExtent(a: GraphResource, b: GraphResource) -> bool {
     return a.width == b.width && a.height == b.height
 }
 
+func computeWriters(g: &mut Graph, deps: &mut GraphDependencies, i: usize) -> bool {
+    let p = g.passes[i]
+    if p.colorCount != 0 || p.depth != 0 || p.load || p.hasClear || p.indirectCount != 0 || p.indexed {
+        return graphPassError(g, "compute pass cannot have attachments or draws", i)
+    }
+    for axis in 0..3 {
+        if p.dispatch[axis] == 0 || p.dispatch[axis] > 65535 {
+            return graphPassError(g, "dispatch dimensions must be in 1..65535", i)
+        }
+    }
+    var bound: u64
+    var writes = false
+    for j in 0..p.inputCount {
+        let id = p.inputs[j].resource
+        if id >= g.bufferCount {
+            return graphPassError(g, "unknown compute buffer", i)
+        }
+        let bit = 1u64 << (id as u64)
+        if (bound & bit) != 0 {
+            return graphBufferError(g, "compute pass binds a buffer more than once", id)
+        }
+        bound = bound | bit
+        if p.inputs[j].writable {
+            if g.buffers[id].upload {
+                return graphBufferError(g, "uploaded buffer is read-only", id)
+            }
+            if deps.bufferWriter[id] != 0 {
+                return graphBufferError(g, "multiple storage buffer writers", id)
+            }
+            deps.bufferWriter[id] = i + 1
+            writes = true
+        }
+    }
+    return writes || graphPassError(g, "compute pass requires a writable output", i)
+}
+
 func graphWriters(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
     for i in 0..g.passCount {
         let p = g.passes[i]
         if p.colorCount > p.colors.len || p.inputCount > p.inputs.len || p.depth >= g.resourceCount {
             return graphPassError(g, "invalid pass attachment or input count", i)
         }
-        if p.colorCount == 0 && (p.depth == 0 || p.load) {
-            return graphPassError(g, "expected a color attachment or a depth clear", i)
-        }
         if p.once {
             g.onceCount += 1
+        }
+        if p.kind == "compute" {
+            if !computeWriters(g, deps, i) {
+                return false
+            }
+            continue
+        }
+        if p.colorCount == 0 && (p.depth == 0 || p.load) {
+            return graphPassError(g, "expected a color attachment or a depth clear", i)
         }
         for j in 0..p.colorCount {
             let id = p.colors[j]
@@ -100,6 +153,46 @@ func graphWriters(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
     return true
 }
 
+// A read in a kernel and a read by the draw engine observe the same writer.
+// An upload is ready before any pass and never has a graph writer.
+func bufferEdge(g: &mut Graph, deps: &mut GraphDependencies, i: usize, id: usize) -> bool {
+    deps.bufferReads = deps.bufferReads | (1u64 << (id as u64))
+    if g.buffers[id].upload {
+        return true
+    }
+    let writer = deps.bufferWriter[id]
+    if writer == 0 {
+        return graphBufferError(g, "storage buffer has no writer", id)
+    }
+    if g.passes[i].once && !g.passes[writer - 1].once {
+        return graphPassError(g, "once pass reads a per-frame buffer", i)
+    }
+    deps.needs[i] = deps.needs[i] | passBit(writer - 1)
+    return true
+}
+
+func indirectEdges(g: &mut Graph, deps: &mut GraphDependencies, i: usize) -> bool {
+    let p = g.passes[i]
+    let batches = p.indirectCount
+    if batches == 0 || batches > 16 || (p.materialCount != 1 && p.materialCount != batches) {
+        return graphPassError(g, "expected 1..16 indirect batches with one material or one per batch", i)
+    }
+    if p.instances >= g.bufferCount || p.arguments >= g.bufferCount {
+        return graphPassError(g, "unknown indirect draw buffer", i)
+    }
+    let instances = g.buffers[p.instances]
+    let arguments = g.buffers[p.arguments]
+    if instances.upload || instances.ty != "vec4" || instances.count % batches != 0 {
+        return graphBufferError(g, "indirect instances require equal batches of computed vec4 values", p.instances)
+    }
+    if arguments.upload || arguments.ty != "u32" || arguments.count != batches * 4 {
+        return graphBufferError(g, "indirect arguments require four computed u32 values per batch", p.arguments)
+    }
+    g.buffers[p.instances].instance = true
+    g.buffers[p.arguments].indirect = true
+    return bufferEdge(g, deps, i, p.instances) && bufferEdge(g, deps, i, p.arguments)
+}
+
 func graphEdges(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
     for id in 0..g.resourceCount {
         let r = g.resources[id]
@@ -120,6 +213,17 @@ func graphEdges(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
     }
     for i in 0..g.passCount {
         let p = g.passes[i]
+        if p.kind == "compute" {
+            for j in 0..p.inputCount {
+                if !p.inputs[j].writable && !bufferEdge(g, deps, i, p.inputs[j].resource) {
+                    return false
+                }
+            }
+            continue
+        }
+        if p.indirectCount != 0 && !indirectEdges(g, deps, i) {
+            return false
+        }
         for j in 0..p.inputCount {
             let id = p.inputs[j].resource
             if id == 0 || id >= g.resourceCount {
@@ -140,6 +244,11 @@ func graphEdges(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
             }
             deps.needs[i] = deps.needs[i] | passBit(writer - 1)
             g.resources[id].sampled = true
+        }
+    }
+    for id in 0..g.bufferCount {
+        if (deps.bufferReads & (1u64 << (id as u64))) == 0 {
+            return graphBufferError(g, "buffer has no consumer", id)
         }
     }
     return true
@@ -178,6 +287,9 @@ func allocateGraph(g: &mut Graph, deps: &GraphDependencies) -> bool {
     var last: [64]usize
     for at in 0..g.passCount {
         let p = g.passes[g.order[at]]
+        if p.kind == "compute" {
+            continue
+        }
         for j in 0..p.inputCount {
             last[p.inputs[j].resource] = at
         }
@@ -237,6 +349,9 @@ func allocateGraph(g: &mut Graph, deps: &GraphDependencies) -> bool {
     if g.budget != 0 && g.targetBytes > g.budget {
         return graphSizeError(g, "physical targets exceed the memory budget")
     }
+    if g.budget != 0 && g.bufferBytes > g.budget - g.targetBytes {
+        return graphSizeError(g, "physical targets and buffers exceed the memory budget")
+    }
     return true
 }
 
@@ -244,12 +359,22 @@ func scheduleGraph(g: &mut Graph) -> bool {
     if g.problem != "" {
         return false
     }
-    if g.resourceCount == 0 || g.resourceCount > g.resources.len || g.passCount == 0 || g.passCount > g.passes.len || g.maxSide == 0 || g.maxSide > 2048 {
+    if g.resourceCount == 0 || g.resourceCount > g.resources.len || g.bufferCount > g.buffers.len || g.passCount == 0 || g.passCount > g.passes.len || g.maxSide == 0 || g.maxSide > 2048 {
         return graphSizeError(g, "invalid graph size or surface limit")
     }
     g.targetCount = 0
     g.onceCount = 0
     g.targetBytes = 0
+    g.bufferBytes = 0
+    for i in 0..g.bufferCount {
+        let b = g.buffers[i]
+        if b.count == 0 || b.bytes == 0 || b.bytes > 16777216 {
+            return graphBufferError(g, "expected a nonempty buffer of at most 16 MiB", i)
+        }
+        g.bufferBytes += b.bytes
+        g.buffers[i].instance = false
+        g.buffers[i].indirect = false
+    }
     for i in 0..g.resourceCount {
         let r = g.resources[i]
         if i == 0 {
@@ -412,8 +537,119 @@ func layeredChecks() -> bool {
     return scheduleRejected(&mut g)
 }
 
+// Try both writer orders. The draw is declared first and must wait for
+// the later writer whether it produces instances or arguments.
+func bufferChecks() -> bool {
+    var g = Graph.{ id: "batches", passCount: 4, resourceCount: 2, bufferCount: 3, maxSide: 8, budget: 800 }
+    g.resources[0] = GraphResource.{ id: "surface", format: "surface" }
+    g.resources[1] = GraphResource.{ id: "color", format: "rgba16float" }
+    g.buffers[0] = GraphBuffer.{ id: "objects", ty: "vec4", count: 8, bytes: 128, upload: true }
+    g.buffers[1] = GraphBuffer.{ id: "instances", ty: "vec4", count: 8, bytes: 128 }
+    g.buffers[2] = GraphBuffer.{ id: "arguments", ty: "u32", count: 8, bytes: 32 }
+    g.passes[0] = GraphPass.{ id: "present", colorCount: 1, inputCount: 1 }
+    g.passes[0].inputs[0].resource = 1
+    g.passes[1] = GraphPass.{ id: "draw", colorCount: 1, instances: 1, arguments: 2, indirectCount: 2, materialCount: 2 }
+    g.passes[1].colors[0] = 1
+    for i in 2..4 {
+        g.passes[i] = GraphPass.{ id: "compute", kind: "compute", inputCount: 2 }
+        g.passes[i].dispatch = [65535usize, 1usize, 1usize]
+        g.passes[i].inputs[1] = GraphInput.{ resource: 4 - i, writable: true }
+    }
+    if !scheduleGraph(&mut g) || g.order[0] != 2 || g.order[1] != 3 || g.order[2] != 1 || g.order[3] != 0 {
+        return false
+    }
+    if g.bufferBytes != 288 || g.targetBytes != 512 || !g.buffers[1].instance || !g.buffers[2].indirect || g.buffers[0].instance || g.buffers[1].indirect {
+        return false
+    }
+    g.budget = 799
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.budget = 800
+    g.passes[1].materialCount = 1
+    g.passes[2].inputs[0].resource = 1
+    if !scheduleGraph(&mut g) || g.order[0] != 3 || g.order[1] != 2 {
+        return false
+    }
+    // Add a back-edge without losing the consumer of the original upload.
+    g.passes[3].inputCount = 3
+    g.passes[3].inputs[2].resource = 2
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[3].inputCount = 2
+    g.passes[2].once = true
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[3].once = true
+    if !scheduleGraph(&mut g) || g.onceCount != 2 {
+        return false
+    }
+    g.passes[1].once = true
+    g.passes[2].once = false
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[1].once = false
+    g.passes[2].dispatch[1] = 0
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[2].dispatch[1] = 65536
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[2].dispatch[1] = 1
+    g.buffers[0].upload = false
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.buffers[0].upload = true
+    g.passes[2].inputs[0].resource = 2
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[2].inputs[0].resource = 0
+    g.passes[2].inputs[0].writable = true
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[2].inputs[0].resource = 1
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[2].inputs[0].writable = false
+    g.passes[2].inputs[1].writable = false
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[2].inputs[1].writable = true
+    g.passes[1].materialCount = 3
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[1].materialCount = 1
+    g.buffers[2].count = 7
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.buffers[2].count = 8
+    g.buffers[1].count = 7
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.buffers[1].count = 8
+    g.passes[1].indirectCount = 0
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[1].indirectCount = 2
+    return scheduleGraph(&mut g)
+}
+
 func scheduleChecks() -> bool {
-    if !aliasChecks() || !layeredChecks() {
+    if !aliasChecks() || !layeredChecks() || !bufferChecks() {
         return false
     }
     // The last pass bit is the sign bit of a signed 64-bit integer.

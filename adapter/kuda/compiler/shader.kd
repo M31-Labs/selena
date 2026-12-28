@@ -10,10 +10,26 @@ struct Buffer {
     minimum: usize,
 }
 
+// A graph uniform can expose the two transform matrices and up to
+// 32 named parameters. Other compute structs still compile normally.
+struct ComputeMember {
+    id: str,
+    ty: str,
+    offset: usize,
+    count: usize,
+    array: bool,
+}
+
+struct ComputeUniform {
+    fields: [34]ComputeMember,
+    count: usize,
+}
+
 struct Shader {
     metal: bool,
     buffers: [8]Buffer,
     bindings: usize,
+    computeUniform: ComputeUniform,
     kernels: [16]str,
     widths: [16]usize,
     dispatches: usize,

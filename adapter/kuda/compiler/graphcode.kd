@@ -14,22 +14,51 @@ func graphNumber(out: &mut Code, before: str, index: usize, after: str) {
     put(out, after)
 }
 
+// The first group sits beside its pipeline. Reused pipelines and
+// additional materials each reserve a separate persistent group.
+func graphGroupName(out: &mut Code, index: usize, k: usize) {
+    graphNumber(out, "u_group", index, "")
+    if k != 0 {
+        graphNumber(out, "_", k, "")
+    }
+}
+
+func graphSuffix(out: &mut Code, p: &GraphPass) {
+    if p.kind == "compute" {
+        put(out, "Compute")
+    }
+}
+
 func graphTypes(out: &mut Code, g: &Graph) -> bool {
     graphText(out, "\nconst ", g.id, "TargetBytes: usize = ")
     number(out, g.targetBytes)
+    if g.bufferCount != 0 {
+        graphText(out, "\nconst ", g.id, "BufferBytes: usize = ")
+        number(out, g.bufferBytes)
+    }
     graphText(out, "\nconst ", g.id, "MaxSide: u32 = ")
     number(out, g.maxSide)
     graphText(out, "\n\nstruct ", g.id, " {\n")
     for i in 0..g.passCount {
+        for k in 1..g.passes[i].materialCount {
+            put(out, "    ")
+            graphGroupName(out, i, k)
+            put(out, ": u32,\n")
+        }
         if g.passes[i].pipeline != i {
             graphNumber(out, "    u_group", i, ": u32,\n")
             continue
         }
         graphText(out, "    ", g.passes[i].id, ": ")
-        graphText(out, "", g.passes[i].shader, ".Pipeline,\n")
+        graphText(out, "", g.passes[i].shader, ".")
+        graphSuffix(out, &g.passes[i])
+        put(out, "Pipeline,\n")
     }
     for i in 0..g.uniformCount {
         graphText(out, "    ", g.uniforms[i].id, ": u32,\n")
+    }
+    for i in 0..g.bufferCount {
+        graphText(out, "    ", g.buffers[i].id, ": u32,\n")
     }
     if g.usesMesh {
         put(out, "    vertices: u32,\n    indices: u32,\n")
@@ -70,15 +99,25 @@ func graphAllocation(out: &mut Code, g: &Graph) {
     graphNumber(out, "\n    if slots.used > ", 255 - graphSlots(g), " { return s; }\n")
     for i in 0..g.passCount {
         let p = g.passes[i]
+        for k in 1..p.materialCount {
+            put(out, "    s.")
+            graphGroupName(out, i, k)
+            put(out, " = gpu.Reserve(slots, 1)\n")
+        }
         if p.pipeline != i {
             graphNumber(out, "    s.u_group", i, " = gpu.Reserve(slots, 1)\n")
             continue
         }
         graphText(out, "    s.", p.id, " = ")
-        graphText(out, "", p.shader, ".Allocate(slots)\n")
+        graphText(out, "", p.shader, ".Allocate")
+        graphSuffix(out, &p)
+        put(out, "(slots)\n")
     }
     for i in 0..g.uniformCount {
         graphText(out, "    s.", g.uniforms[i].id, " = gpu.Reserve(slots, 1)\n")
+    }
+    for i in 0..g.bufferCount {
+        graphText(out, "    s.", g.buffers[i].id, " = gpu.Reserve(slots, 1)\n")
     }
     if g.usesMesh {
         put(out, "    s.vertices = gpu.Reserve(slots, 1)\n    s.indices = gpu.Reserve(slots, 1)\n")
@@ -131,6 +170,57 @@ func graphTargets(out: &mut Code, g: &Graph) {
     }
 }
 
+func graphRenderInputs(out: &mut Code, g: &Graph, p: &GraphPass, material: usize) {
+    graphNumber(out, "uniforms: block", material, "")
+    for j in 0..p.inputCount {
+        let edge = p.inputs[j]
+        let r = g.resources[edge.resource]
+        put(out, ", ")
+        fieldName(out, graphField(p, j, false))
+        if r.external {
+            graphText(out, ": inputs.", r.id, "")
+        } else {
+            graphNumber(out, ": view", r.physical, "")
+        }
+        if edge.sampler != 0 {
+            put(out, ", ")
+            fieldName(out, graphField(p, j, true))
+            if r.repeat {
+                put(out, ": repeating")
+            } else {
+                put(out, ": clamped")
+            }
+        }
+    }
+}
+
+func graphBind(out: &mut Code, g: &Graph, i: usize, k: usize) {
+    let p = g.passes[i]
+    let create = p.pipeline == i && k == 0
+    graphText(out, "    if !", p.shader, ".")
+    if create {
+        put(out, "Create")
+    } else {
+        put(out, "Bind")
+    }
+    graphSuffix(out, &p)
+    put(out, "(out, s.")
+    if !create {
+        graphGroupName(out, i, k)
+        put(out, ", s.")
+    }
+    graphText(out, g.passes[p.pipeline].id, ", ", p.shader)
+    put(out, ".")
+    graphSuffix(out, &p)
+    put(out, "BindGroup.{ ")
+    if p.kind == "compute" {
+        graphComputeInputs(out, g, &p)
+    } else {
+        graphRenderInputs(out, g, &p, p.materials[k])
+    }
+    put(out, " }) { return false; }\n")
+}
+
 func graphCreate(out: &mut Code, g: &Graph, external: bool) {
     graphText(out, "\nfunc Create", g.id, "(mut out: []mut u8, s: &")
     graphText(out, "", g.id, ", side: u32")
@@ -146,38 +236,12 @@ func graphCreate(out: &mut Code, g: &Graph, external: bool) {
         graphText(out, u.id, ", ", u.shader)
         put(out, ".UniformBytes)\n")
     }
+    graphStorage(out, g)
     graphTargets(out, g)
     for i in 0..g.passCount {
-        let p = g.passes[i]
-        if p.pipeline == i {
-            graphText(out, "    if !", p.shader, ".Create(out, s.")
-        } else {
-            graphText(out, "    if !", p.shader, ".Bind(out, s.u_group")
-            graphNumber(out, "", i, ", s.")
+        for k in 0..g.passes[i].materialCount {
+            graphBind(out, g, i, k)
         }
-        graphText(out, g.passes[p.pipeline].id, ", ", p.shader)
-        graphNumber(out, ".BindGroup.{ uniforms: block", p.uniformIndex, "")
-        for j in 0..p.inputCount {
-            let edge = p.inputs[j]
-            let r = g.resources[edge.resource]
-            put(out, ", ")
-            fieldName(out, graphField(&p, j, false))
-            if r.external {
-                graphText(out, ": inputs.", r.id, "")
-            } else {
-                graphNumber(out, ": view", r.physical, "")
-            }
-            if edge.sampler != 0 {
-                put(out, ", ")
-                fieldName(out, graphField(&p, j, true))
-                if r.repeat {
-                    put(out, ": repeating")
-                } else {
-                    put(out, ": clamped")
-                }
-            }
-        }
-        put(out, " }) { return false; }\n")
     }
     put(out, "    return true\n}\n")
 }
@@ -208,10 +272,24 @@ func graphView(out: &mut Code, g: &Graph, id: usize) {
     }
 }
 
+func graphUseProgram(out: &mut Code, g: &Graph, index: usize) {
+    let p = g.passes[index]
+    if p.pipeline == index {
+        graphText(out, "    gpu.GpuUseProgram(out, s.", p.id, ".handle)\n")
+    } else {
+        graphText(out, "    gpu.GpuOpSetPipeline(out, s.", g.passes[p.pipeline].id, ".handle)\n")
+        graphNumber(out, "    gpu.GpuOpSetBindGroup(out, 0, s.u_group", index, ", 0, 0)\n")
+    }
+}
+
 func graphDrawPass(out: &mut Code, g: &Graph, i: usize) {
     let index = g.order[i]
     let p = g.passes[index]
-    if p.pipeline == index && !p.indexed && p.colorCount == 1 && p.depth == 0 && !p.load && !p.hasClear {
+    if p.kind == "compute" {
+        graphDispatch(out, g, index)
+        return
+    }
+    if p.pipeline == index && p.indirectCount == 0 && !p.indexed && p.colorCount == 1 && p.depth == 0 && !p.load && !p.hasClear {
         put(out, "    gpu.GpuFullscreen(out, pass, ")
         graphView(out, g, p.colors[0])
         graphText(out, ", s.", p.id, ".handle)\n")
@@ -272,13 +350,11 @@ func graphDrawPass(out: &mut Code, g: &Graph, i: usize) {
     } else {
         graphNumber(out, ", depth", i, "")
     }
-    if p.pipeline == index {
-        graphText(out, ", 1)\n    gpu.GpuUseProgram(out, s.", p.id, ".handle)\n")
-    } else {
-        graphText(out, ", 1)\n    gpu.GpuOpSetPipeline(out, s.", g.passes[p.pipeline].id, ".handle)\n")
-        graphNumber(out, "    gpu.GpuOpSetBindGroup(out, 0, s.u_group", index, ", 0, 0)\n")
-    }
-    if p.indexed {
+    put(out, ", 1)\n")
+    graphUseProgram(out, g, index)
+    if p.indirectCount != 0 {
+        graphBatches(out, g, index)
+    } else if p.indexed {
         put(out, "    if !gpu.GpuBindMesh(out, s.vertices, s.indices, mesh) { return 0; }\n")
         put(out, "    gpu.GpuOpDrawIndexed(out, mesh.indexCount, 1, 0, 0, 0)\n")
     } else {
@@ -319,13 +395,40 @@ func emitGraph(app: str, pkgName: str, g: &Graph, stock: bool) -> bool uses /fs:
         put(&mut out, "std.scene3d")
     }
     put(&mut out, " as gpu\n")
+    var uploads = false
+    var floats = false
+    for i in 0..g.bufferCount {
+        if g.buffers[i].upload {
+            uploads = true
+            if graphUploadScalar(g.buffers[i].ty) == "f32" {
+                floats = true
+            }
+        }
+    }
+    if uploads {
+        put(&mut out, "    std.wire as u_wire\n")
+    }
+    if floats {
+        put(&mut out, "    std.math as u_math\n")
+    }
     for i in 0..g.passCount {
-        if g.passes[i].pipeline == i {
+        var first = true
+        for j in 0..i {
+            if g.passes[j].shader == g.passes[i].shader {
+                first = false
+            }
+        }
+        if first {
             graphText(&mut out, "    ", g.passes[i].shader, "\n")
         }
     }
     put(&mut out, ")\n")
     let external = graphTypes(&mut out, g)
+    for i in 0..g.bufferCount {
+        if g.buffers[i].upload {
+            graphUpload(&mut out, g, g.buffers[i])
+        }
+    }
     graphAllocation(&mut out, g)
     graphCreate(&mut out, g, external)
     graphBegin(&mut out, g)

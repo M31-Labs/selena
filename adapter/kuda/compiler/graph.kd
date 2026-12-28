@@ -12,18 +12,37 @@ struct GraphResource {
     physical: usize,
 }
 
+struct GraphBuffer {
+    id: str,
+    ty: str,
+    count: usize,
+    bytes: usize,
+    upload: bool,
+    instance: bool,
+    indirect: bool,
+}
+
 struct GraphInput {
     field: str,
     resource: usize,
     slot: usize,
     sampler: usize,
+    writable: bool,
 }
 
 struct GraphPass {
     id: str,
     shader: str,
     kind: str,
+    kernel: str,
+    uniformField: str,
     uniformIndex: usize,
+    dispatch: [3]usize,
+    indirectCount: usize,
+    instances: usize,
+    arguments: usize,
+    materials: [16]usize,
+    materialCount: usize,
     pipeline: usize,
     inputs: [8]GraphInput,
     inputCount: usize,
@@ -48,6 +67,9 @@ struct Graph {
     uniformCount: usize,
     resources: [64]GraphResource,
     resourceCount: usize,
+    buffers: [64]GraphBuffer,
+    bufferCount: usize,
+    bufferBytes: usize,
     passes: [64]GraphPass,
     passCount: usize,
     programCount: usize,
@@ -142,6 +164,12 @@ func graphName(p: &mut Parser, g: &Graph) -> str {
             return ""
         }
     }
+    for i in 0..g.bufferCount {
+        if g.buffers[i].id == id {
+            diagnose(p, "distinct graph names")
+            return ""
+        }
+    }
     for i in 0..g.uniformCount {
         if g.uniforms[i].id == id {
             diagnose(p, "distinct graph names")
@@ -155,6 +183,68 @@ func graphName(p: &mut Parser, g: &Graph) -> str {
         }
     }
     return id
+}
+
+// Uploads are written by the producer. Storage is written by one compute
+// pass. Derive the usage flags later from all consumers of the buffer.
+func graphBuffer(p: &mut Parser, g: &mut Graph) -> bool {
+    if g.bufferCount == g.buffers.len {
+        return diagnose(p, "up to 64 graph buffers")
+    }
+    let id = graphName(p, g)
+    if id == "" || !need(p, ":") {
+        return false
+    }
+    let upload = take(p, "upload")
+    if upload && (id == "inputs" || id == "targetBytes" || id == "bufferBytes" || id == "maxSide" || id == "firstCommands" || id == "frameCommands") {
+        return diagnose(p, "an upload name distinct from the generated graph types and constants")
+    }
+    if !upload && !need(p, "storage") {
+        return false
+    }
+    if !need(p, "(") {
+        return false
+    }
+    let ty = canonical(name(p))
+    if ty != "float" && ty != "u32" && ty != "i32" && ty != "vec2" && ty != "vec2i" && ty != "vec2u" && ty != "vec4" && ty != "vec4i" && ty != "vec4u" {
+        return diagnose(p, "a scalar, vec2 or vec4 buffer element")
+    }
+    if !need(p, ",") {
+        return false
+    }
+    let count = size(p)
+    if count == 0 || !need(p, ")") {
+        return diagnose(p, "a positive buffer element count")
+    }
+    let field = Buffer.{ ty: ty, array: true, count: count }
+    var layouts: [1]BindingLayout
+    let bytes = bufferLayout(layouts[0..0], field).bytes
+    if bytes == 0 || bytes > 16777216 {
+        return diagnose(p, "buffer size in 1..16 MiB")
+    }
+    g.buffers[g.bufferCount] = GraphBuffer.{ id: id, ty: ty, count: count, bytes: bytes, upload: upload }
+    g.bufferCount += 1
+    return true
+}
+
+func graphBufferRef(p: &mut Parser, g: &Graph) -> usize {
+    let id = name(p)
+    for i in 0..g.bufferCount {
+        if g.buffers[i].id == id {
+            return i
+        }
+    }
+    diagnose(p, "a declared buffer")
+    return 0
+}
+
+func graphUniformIndex(g: &Graph, id: str) -> usize {
+    for i in 0..g.uniformCount {
+        if g.uniforms[i].id == id {
+            return i
+        }
+    }
+    return g.uniformCount
 }
 
 func graphResource(p: &mut Parser, g: &mut Graph, external: bool) -> bool {
@@ -235,94 +325,155 @@ func graphPass(p: &mut Parser, g: &mut Graph) -> bool {
     var stage = GraphPass.{ id: id }
     stage.once = take(p, "once")
     stage.kind = name(p)
-    if stage.kind != "render" && stage.kind != "post" {
-        return diagnose(p, "render or post")
+    let compute = stage.kind == "compute"
+    if !compute && stage.kind != "render" && stage.kind != "post" {
+        return diagnose(p, "compute, render or post")
     }
     stage.shader = name(p)
+    if compute {
+        if !need(p, ".") {
+            return false
+        }
+        stage.kernel = name(p)
+    }
     if !need(p, "(") {
         return false
     }
-    // Uniform block first, then a named edge for every shader texture.
-    stage.uniformIndex = g.uniformCount
-    for i in 0..g.uniformCount {
-        if g.uniforms[i].id == p.tok {
-            stage.uniformIndex = i
-        }
-    }
-    if stage.uniformIndex == g.uniformCount {
-        return diagnose(p, "a declared uniform block")
-    }
-    advance(p)
-    while take(p, ",") {
-        if stage.inputCount == stage.inputs.len {
-            return diagnose(p, "at most eight texture inputs")
-        }
-        let field = name(p)
+    if compute {
+        stage.uniformField = name(p)
         if !need(p, ":") {
             return false
         }
+    }
+    stage.uniformIndex = graphUniformIndex(g, name(p))
+    if stage.uniformIndex == g.uniformCount {
+        return diagnose(p, "a declared uniform block")
+    }
+    stage.materials[0] = stage.uniformIndex
+    stage.materialCount = 1
+    while take(p, ",") {
+        let field = name(p)
+        // Additional positional blocks switch materials between batches.
+        // Texture and storage inputs always name the destination slot.
+        if !compute && p.tok != ":" && stage.inputCount == 0 {
+            let index = graphUniformIndex(g, field)
+            if index == g.uniformCount || stage.materialCount == stage.materials.len {
+                return diagnose(p, "up to 16 declared material blocks before texture inputs")
+            }
+            stage.materials[stage.materialCount] = index
+            stage.materialCount += 1
+            continue
+        }
+        if !need(p, ":") {
+            return false
+        }
+        if stage.inputCount == stage.inputs.len {
+            return diagnose(p, "at most eight pass inputs")
+        }
         for i in 0..stage.inputCount {
             if stage.inputs[i].field == field {
-                return diagnose(p, "a single source per shader texture")
+                return diagnose(p, "a single source per shader input")
             }
         }
-        let resource = graphRef(p, g)
+        var resource: usize
+        if compute {
+            resource = graphBufferRef(p, g)
+        } else {
+            resource = graphRef(p, g)
+        }
         stage.inputs[stage.inputCount] = GraphInput.{ field: field, resource: resource }
         stage.inputCount += 1
     }
-    if !need(p, ")") || !need(p, "->") {
+    if !need(p, ")") {
         return false
     }
-    if p.tok == "color" || p.tok == "load" {
-        stage.load = p.tok == "load"
-        advance(p)
-        if !need(p, "(") {
+    if compute {
+        if !need(p, "dispatch") || !need(p, "(") {
             return false
         }
-        while true {
-            if stage.colorCount == stage.colors.len {
-                return diagnose(p, "up to four color targets")
-            }
-            stage.colors[stage.colorCount] = graphRef(p, g)
-            stage.colorCount += 1
-            if !take(p, ",") {
-                break
-            }
-        }
-        if !need(p, ")") {
-            return false
-        }
-    }
-    if stage.colorCount == 0 || take(p, ",") {
-        if !need(p, "depth") || !need(p, "(") {
-            return false
-        }
-        stage.depth = graphRef(p, g)
-        if stage.depth == 0 || !need(p, ")") {
-            return diagnose(p, "a depth texture")
-        }
-    }
-    if take(p, "clear") {
-        if stage.colorCount == 0 || stage.load {
-            return diagnose(p, "clear only on color attachments")
-        }
-        if !need(p, "(") {
-            return false
-        }
-        for i in 0..4 {
+        for i in 0..3 {
             if i != 0 && !need(p, ",") {
                 return false
             }
-            let v = scalarDefault(p, 9, 0)
-            if p.problem != "" || v < 0 || v > 65504 || (v > 1 && (stage.colors[0] == 0 || i == 3)) {
-                return diagnose(p, "finite clear color in range for this attachment")
-            }
-            stage.clear[i] = v
+            stage.dispatch[i] = size(p)
         }
-        if !need(p, ")") {
+        if p.problem != "" || !need(p, ")") {
             return false
         }
-        stage.hasClear = true
+    } else {
+        if take(p, "indirect") {
+            if stage.kind != "render" || !need(p, "(") {
+                return diagnose(p, "indirect draws on a render pass")
+            }
+            stage.instances = graphBufferRef(p, g)
+            if !need(p, ",") {
+                return false
+            }
+            stage.arguments = graphBufferRef(p, g)
+            if !need(p, ",") {
+                return false
+            }
+            stage.indirectCount = size(p)
+            if stage.indirectCount == 0 || stage.indirectCount > 16 || !need(p, ")") {
+                return diagnose(p, "1..16 indirect draws")
+            }
+        } else if stage.materialCount != 1 {
+            return diagnose(p, "indirect draws for multiple materials")
+        }
+        if !need(p, "->") {
+            return false
+        }
+        if p.tok == "color" || p.tok == "load" {
+            stage.load = p.tok == "load"
+            advance(p)
+            if !need(p, "(") {
+                return false
+            }
+            while true {
+                if stage.colorCount == stage.colors.len {
+                    return diagnose(p, "up to four color targets")
+                }
+                stage.colors[stage.colorCount] = graphRef(p, g)
+                stage.colorCount += 1
+                if !take(p, ",") {
+                    break
+                }
+            }
+            if !need(p, ")") {
+                return false
+            }
+        }
+        if stage.colorCount == 0 || take(p, ",") {
+            if !need(p, "depth") || !need(p, "(") {
+                return false
+            }
+            stage.depth = graphRef(p, g)
+            if stage.depth == 0 || !need(p, ")") {
+                return diagnose(p, "a depth texture")
+            }
+        }
+        if take(p, "clear") {
+            if stage.colorCount == 0 || stage.load {
+                return diagnose(p, "clear only on color attachments")
+            }
+            if !need(p, "(") {
+                return false
+            }
+            for i in 0..4 {
+                if i != 0 && !need(p, ",") {
+                    return false
+                }
+                let v = scalarDefault(p, 9, 0)
+                if p.problem != "" || v < 0 || v > 65504 || (v > 1 && (stage.colors[0] == 0 || i == 3)) {
+                    return diagnose(p, "finite clear color in range for this attachment")
+                }
+                stage.clear[i] = v
+            }
+            if !need(p, ")") {
+                return false
+            }
+            stage.hasClear = true
+        }
     }
     g.passes[g.passCount] = stage
     g.passCount += 1
@@ -369,6 +520,10 @@ func graphBlock(p: &mut Parser, g: &mut Graph) -> bool {
             if !graphUniform(p, g) {
                 return false
             }
+        } else if take(p, "buffer") {
+            if !graphBuffer(p, g) {
+                return false
+            }
         } else if take(p, "resource") {
             if !graphResource(p, g, false) {
                 return false
@@ -382,7 +537,7 @@ func graphBlock(p: &mut Parser, g: &mut Graph) -> bool {
                 return false
             }
         } else {
-            return diagnose(p, "uniform, resource, external, pass or }")
+            return diagnose(p, "uniform, buffer, resource, external, pass or }")
         }
         if p.problem != "" {
             return false

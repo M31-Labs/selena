@@ -48,7 +48,7 @@ func standaloneAPI(dir: str, s: &Shader) -> bool uses /fs:rw, /io/stderr:wo {
     return folder != "" && fs.mkdir_all(folder).err == 0 && shaderAPI(folder, s, false)
 }
 
-func shaderPipeline(out: &mut Code, compute: bool, both: bool) {
+func shaderPipeline(out: &mut Code, compute: bool, both: bool, artifact: usize) {
     var file = "render"
     var suffix = ""
     var op = "GpuResPipeline"
@@ -79,7 +79,9 @@ func shaderPipeline(out: &mut Code, compute: bool, both: bool) {
     put(out, suffix)
     put(out, "Pipeline, group: ")
     put(out, suffix)
-    put(out, "BindGroup) -> bool {\n    if pipe.handle <= 1 { return false; }\n    gpu.GpuResShader(b, pipe.handle - 1, Id, ")
+    put(out, "BindGroup) -> bool {\n    if pipe.handle <= 1 { return false; }\n    gpu.GpuResShader(b, pipe.handle - 1, ")
+    number(out, artifact)
+    put(out, ", ")
     put(out, suffix)
     put(out, "WGSL())\n    gpu.")
     put(out, op)
@@ -90,7 +92,7 @@ func shaderPipeline(out: &mut Code, compute: bool, both: bool) {
 
 // Each import becomes a real Kuda dependency. Its type identity includes
 // the package, even for two shaders whose fields happen to be identical.
-func shaderPackage(app: str, item: &ShaderImport, id: usize, stock: bool) -> bool uses /fs:rw, /io/stderr:wo {
+func shaderPackage(app: str, item: &ShaderImport, id: usize, computeId: usize, stock: bool) -> bool uses /fs:rw, /io/stderr:wo {
     var a: [4096]u8
     var b: [4096]u8
     let dir = joined(a[..], app, str.slice(item.file, 0, item.file.len - 4))
@@ -139,10 +141,10 @@ func shaderPackage(app: str, item: &ShaderImport, id: usize, stock: bool) -> boo
     put(&mut out, "\nfunc Plan() -> []u8 { return @embed_bytes(\"plan.json\"); }\n")
     put(&mut out, str.from_bytes(body.val))
     if render {
-        shaderPipeline(&mut out, false, compute)
+        shaderPipeline(&mut out, false, compute, id)
     }
     if compute {
-        shaderPipeline(&mut out, true, render)
+        shaderPipeline(&mut out, true, render, computeId)
     }
     return out.n < buf.len && emit(dir, "bindings.kd", buf[0..out.n])
 }
@@ -207,11 +209,24 @@ func shaderImports(root: str, app: str, pkgName: str, check: bool, initial: usiz
     if count == 0 {
         return true
     }
+    // The two stages of a combined import share a pipeline descriptor.
+    // Each distinct WGSL module still needs its own KGPU artifact ID.
+    var artifacts = count
     for i in 0..count {
-        if formats[i] == 3 {
+        let format = formats[i] & 3
+        var computeId = i + 1
+        if format != 0 && (formats[i] & graphComputeFlag) != 0 {
+            artifacts += 1
+            if artifacts > 64 {
+                eprintln("expected at most 64 shader artifacts")
+                return false
+            }
+            computeId = artifacts
+        }
+        if format == 3 {
             imports[i].target = "rgba16float"
         }
-        if !shaderPackage(app, &imports[i], i + 1, stock) {
+        if !shaderPackage(app, &imports[i], i + 1, computeId, stock) {
             return false
         }
     }

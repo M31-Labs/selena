@@ -1,0 +1,132 @@
+pkg selena_compiler
+
+// Only producer-owned buffers expose a typed upload path. The element
+// types admitted by graphBuffer have no trailing WGSL array padding.
+func graphUploadName(out: &mut Code, g: &Graph, b: GraphBuffer) {
+    put(out, g.id)
+    uniformID(out, b.id, true)
+}
+
+func graphUploadScalar(ty: str) -> str {
+    if ty == "u32" || ty == "vec2u" || ty == "vec4u" {
+        return "u32"
+    }
+    if ty == "i32" || ty == "vec2i" || ty == "vec4i" {
+        return "i32"
+    }
+    return "f32"
+}
+
+func graphUpload(out: &mut Code, g: &Graph, b: GraphBuffer) {
+    let stride = b.bytes / b.count
+    let lanes = stride / 4
+    let scalar = graphUploadScalar(b.ty)
+    put(out, "\nstruct ")
+    graphUploadName(out, g, b)
+    graphNumber(out, " {\n    bytes: [", b.bytes, "]u8,\n}\n\nfunc Set")
+    graphUploadName(out, g, b)
+    put(out, "(dst: &mut ")
+    graphUploadName(out, g, b)
+    put(out, ", index: usize, value: ")
+    if lanes > 1 {
+        graphNumber(out, "[", lanes, "]")
+    }
+    graphText(out, "", scalar, ") -> bool {\n")
+    graphNumber(out, "    if index >= ", b.count, " { return false; }\n")
+    // Reject the entire value before writing any of its lanes.
+    if scalar == "f32" {
+        if lanes == 1 {
+            put(out, "    if !u_math.IsFiniteF32(value) { return false; }\n")
+        } else {
+            graphNumber(out, "    for i in 0..", lanes, " { if !u_math.IsFiniteF32(value[i]) { return false; } }\n")
+        }
+    }
+    graphNumber(out, "    var w = u_wire.NewByteWriter(dst.bytes[(index * ", stride, ")..])\n")
+    if lanes > 1 {
+        graphNumber(out, "    for i in 0..", lanes, " {\n    ")
+    }
+    if scalar == "f32" {
+        put(out, "    u_wire.WriteF32LE")
+    } else if scalar == "i32" {
+        put(out, "    u_wire.WriteI32LE")
+    } else {
+        put(out, "    u_wire.WriteU32LE")
+    }
+    if lanes > 1 {
+        put(out, "(&mut w, value[i])\n    }\n")
+    } else {
+        put(out, "(&mut w, value)\n")
+    }
+    put(out, "    return true\n}\n\nfunc Upload")
+    graphUploadName(out, g, b)
+    graphText(out, "(mut out: []mut u8, s: &", g.id, ", data: &")
+    graphUploadName(out, g, b)
+    graphText(out, ") {\n    gpu.GpuOpWriteBuffer(out, s.", b.id, ", 0, data.bytes[..])\n}\n")
+}
+
+func graphStorage(out: &mut Code, g: &Graph) {
+    for i in 0..g.bufferCount {
+        let b = g.buffers[i]
+        // Storage buffers are persistent. Allow copies into CPU uploads
+        // and readback from the two indirect draw inputs for trace checks.
+        var usage: usize = 128
+        if b.upload {
+            usage += 8
+        } else if b.instance {
+            usage += 32 + 4
+        } else if b.indirect {
+            usage += 256 + 4
+        }
+        graphText(out, "    gpu.GpuResBuffer(out, s.", b.id, ", ")
+        number(out, b.bytes)
+        graphNumber(out, ", ", usage, ")\n")
+    }
+}
+
+func graphComputeInputs(out: &mut Code, g: &Graph, p: &GraphPass) {
+    fieldName(out, GroupField.{ id: p.uniformField })
+    graphNumber(out, ": block", p.uniformIndex, "")
+    for j in 0..p.inputCount {
+        let edge = p.inputs[j]
+        let b = g.buffers[edge.resource]
+        put(out, ", ")
+        fieldName(out, GroupField.{ id: edge.field, slot: edge.slot })
+        put(out, ": gpu.")
+        if !edge.writable {
+            put(out, "ReadOnly")
+        }
+        graphText(out, "StorageBuffer.{ handle: s.", b.id, ", size: ")
+        graphNumber(out, "", b.bytes, " }")
+    }
+}
+
+func graphDispatch(out: &mut Code, g: &Graph, index: usize) {
+    let p = g.passes[index]
+    put(out, "    gpu.GpuOpBeginComputePass(out, pass)\n")
+    graphUseProgram(out, g, index)
+    put(out, "    gpu.GpuOpDispatch(out")
+    for axis in 0..3 {
+        graphNumber(out, ", ", p.dispatch[axis], "")
+    }
+    put(out, ")\n    gpu.GpuOpEndPass(out)\n")
+}
+
+// Each batch binds its own range, keeping firstInstance zero on hosts
+// without the indirect-first-instance feature.
+func graphBatches(out: &mut Code, g: &Graph, index: usize) {
+    let p = g.passes[index]
+    let poses = g.buffers[p.instances]
+    let stride = poses.bytes / p.indirectCount
+    for k in 0..p.indirectCount {
+        if k != 0 && p.materialCount > 1 {
+            put(out, "    gpu.GpuOpSetBindGroup(out, 0, s.")
+            graphGroupName(out, index, k)
+            put(out, ", 0, 0)\n")
+        }
+        graphText(out, "    gpu.GpuOpSetVertexBuffer(out, 0, s.", poses.id, ", ")
+        number(out, k * stride)
+        graphNumber(out, ", ", stride, ")\n")
+        graphText(out, "    gpu.GpuOpDrawIndirect(out, s.", g.buffers[p.arguments].id, ", ")
+        graphNumber(out, "", k * 16, ")\n")
+    }
+}
