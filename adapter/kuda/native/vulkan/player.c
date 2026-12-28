@@ -10,11 +10,11 @@
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "player.c:%d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "%s returned %d\n", #x, r_); exit(1); } } while (0)
 
-enum { MAX_TARGETS = 4, MAX_BINDINGS = 16, MAX_SLOTS = 256, MAX_COMMANDS = 65536 };
+enum { MAX_TARGETS = 4, MAX_ATTACHMENTS = MAX_TARGETS + 1, MAX_BINDINGS = 16, MAX_SLOTS = 256, MAX_COMMANDS = 65536 };
 enum { BUFFER = 16, SHADER, PIPELINE, GROUP, VIEW, TEXTURE, SAMPLER, SURFACE = 24 };
 
 typedef struct {
-    uint32_t id, flags, stride, format, targets, computeBindings, renderBindings, reserved;
+    uint32_t id, flags, stride, format, targets, computeBindings, renderBindings, depth;
     char entry[64];
 } PipelineInfo;
 _Static_assert(sizeof(PipelineInfo) == 96, "pipeline table layout");
@@ -32,6 +32,7 @@ typedef struct {
     VkImageView view;
     VkImageLayout layout;
     VkImageUsageFlags usage;
+    VkImageSubresourceRange range;
     VkFormat format;
     VkExtent2D size;
 } Image;
@@ -66,8 +67,8 @@ typedef struct Pass {
     VkRenderPass handle;
     VkFramebuffer framebuffer;
     VkExtent2D size;
-    Image *targets[MAX_TARGETS];
-    uint32_t count;
+    Image *targets[MAX_ATTACHMENTS];
+    uint32_t colors, count;
     struct Pass *next;
 } Pass;
 
@@ -83,9 +84,28 @@ static PipelineInfo table[65];
 static Image surface;
 static uint32_t surfaceId;
 static Buffer pixels, counts;
-static const VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-static void init(void) {
+static void reportDevice(uint32_t index, VkPhysicalDevice physical, const VkPhysicalDeviceProperties *props) {
+    uint32_t api = props->apiVersion;
+    // driverVersion is vendor-specific. Keep its raw bits instead of
+    // interpreting them as Vulkan major/minor/patch numbers.
+    printf("Vulkan device %u: %s, API %u.%u.%u, driver 0x%08x, vendor/device %04x:%04x\n",
+           index, props->deviceName, VK_VERSION_MAJOR(api), VK_VERSION_MINOR(api), VK_VERSION_PATCH(api),
+           props->driverVersion, props->vendorID, props->deviceID);
+#if defined(VK_VERSION_1_2)
+    if (api >= VK_API_VERSION_1_2) {
+        VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 details = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
+        vkGetPhysicalDeviceProperties2(physical, &details);
+        printf("Vulkan driver: %s %s\n", driver.driverName, driver.driverInfo);
+    }
+#else
+    (void)physical;
+#endif
+    fflush(stdout);
+}
+
+static void init(uint32_t requested) {
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
     VkInstanceCreateInfo create = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VK(vkCreateInstance(&create, NULL, &instance));
@@ -96,6 +116,7 @@ static void init(void) {
     REQUIRE(devices);
     VK(vkEnumeratePhysicalDevices(instance, &n, devices));
     for (uint32_t i = 0; i < n && !physical; ++i) {
+        if (requested != UINT32_MAX && requested != i) continue;
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(devices[i], &props);
         if (props.apiVersion < VK_API_VERSION_1_1) continue;
@@ -109,18 +130,23 @@ static void init(void) {
             if ((families[family].queueFlags & needed) == needed) {
                 physical = devices[i];
                 limits = props.limits;
-                printf("Vulkan device: %s\n", props.deviceName);
+                reportDevice(i, physical, &props);
                 break;
             }
         }
         free(families);
     }
     free(devices);
-    REQUIRE(physical);
+    if (!physical) {
+        if (requested == UINT32_MAX) fprintf(stderr, "No compatible Vulkan 1.1 graphics and compute device\n");
+        else fprintf(stderr, "Vulkan device %u is unavailable or incompatible (%u enumerated)\n", requested, n);
+        exit(1);
+    }
     vkGetPhysicalDeviceMemoryProperties(physical, &memoryTypes);
     VkPhysicalDeviceFeatures available;
     vkGetPhysicalDeviceFeatures(physical, &available);
-    VkPhysicalDeviceFeatures features = {.drawIndirectFirstInstance = available.drawIndirectFirstInstance};
+    VkPhysicalDeviceFeatures features = {.drawIndirectFirstInstance = available.drawIndirectFirstInstance,
+        .robustBufferAccess = available.robustBufferAccess};
     float priority = 1;
     VkDeviceQueueCreateInfo queues = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
@@ -168,6 +194,7 @@ static VkBufferUsageFlags bufferUsage(uint32_t usage) {
     VkBufferUsageFlags flags = 0;
     if (usage & 4) flags |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (usage & 8) flags |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (usage & 16) flags |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     if (usage & 32) flags |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     if (usage & 64) flags |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     if (usage & 128) flags |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -185,6 +212,7 @@ static VkFormat format(uint32_t id) {
     switch (id) {
     case 0: return VK_FORMAT_R8G8B8A8_UNORM;
     case 3: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case 7: return VK_FORMAT_D32_SFLOAT;
     case 10: return VK_FORMAT_R32G32B32A32_SFLOAT;
     default: fprintf(stderr, "Unsupported texture format %u\n", id); exit(1);
     }
@@ -192,7 +220,8 @@ static VkFormat format(uint32_t id) {
 
 static Image makeImage(uint32_t width, uint32_t height, VkFormat fmt, VkImageUsageFlags usage) {
     REQUIRE(width && width <= 2048 && height && height <= 2048);
-    Image img = {.format = fmt, .size = {width, height}, .usage = usage};
+    VkImageAspectFlags aspect = fmt == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    Image img = {.format = fmt, .size = {width, height}, .usage = usage, .range = {aspect, 0, 1, 0, 1}};
     VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
         .format = fmt, .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .usage = usage};
@@ -201,9 +230,10 @@ static Image makeImage(uint32_t width, uint32_t height, VkFormat fmt, VkImageUsa
     vkGetImageMemoryRequirements(device, img.handle, &req);
     img.memory = allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     VK(vkBindImageMemory(device, img.handle, img.memory, 0));
-    if (!(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))) return img;
+    if (!(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT))) return img;
     VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = img.handle, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt, .subresourceRange = colorRange};
+        .image = img.handle, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt, .subresourceRange = img.range};
     VK(vkCreateImageView(device, &view, NULL, &img.view));
     return img;
 }
@@ -214,11 +244,16 @@ static void freeImage(Image img) {
     vkFreeMemory(device, img.memory, NULL);
 }
 
-// Even a repeated color-attachment layout needs ordering for LOAD passes.
+static VkImageLayout sampledLayout(const Image *img) {
+    return img->format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                               : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+// A repeated attachment layout still needs ordering for LOAD passes.
 static void transition(Image *img, VkImageLayout next) {
     VkAccessFlags access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .image = img->handle, .subresourceRange = colorRange, .oldLayout = img->layout, .newLayout = next,
+        .image = img->handle, .subresourceRange = img->range, .oldLayout = img->layout, .newLayout = next,
         .srcAccessMask = img->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : access, .dstAccessMask = access,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -310,8 +345,9 @@ static Group makeGroup(Pipeline *p, uint32_t n, const uint32_t *entries) {
             }
             buffer = (VkDescriptorBufferInfo){b->handle, item[3], item[4]};
         } else if (item[1] == 4) {
-            image.imageView = get(id, VIEW)->view->view;
-            image.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            Image *img = get(id, VIEW)->view;
+            image.imageView = img->view;
+            image.imageLayout = sampledLayout(img);
         } else {
             image.sampler = get(id, SAMPLER)->sampler;
         }
@@ -358,14 +394,19 @@ static void createResource(uint32_t op, const uint32_t *w, const uint32_t *frame
         REQUIRE(res->view->format == format(w[3]));
         break;
     case TEXTURE: {
-        VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkFormat fmt = format(w[4]);
+        int depth = fmt == VK_FORMAT_D32_SFLOAT;
+        VkImageUsageFlags usage = depth ? 0 : VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         if (w[5] & 4) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-        if (w[5] & 16) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        res->image = makeImage(w[1], w[2], format(w[4]), usage);
+        if (w[5] & 16) usage |= depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        res->image = makeImage(w[1], w[2], fmt, usage);
+        // The first depth pass supplies its own clear value. Color textures
+        // can also be initialized by a partial buffer-to-image copy.
+        if (depth) break;
         VkClearColorValue zero = {.float32 = {0}};
         transition(&res->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        vkCmdClearColorImage(cmd, res->image.handle, res->image.layout, &zero, 1, &colorRange);
-        if (w[5] & 4) transition(&res->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vkCmdClearColorImage(cmd, res->image.handle, res->image.layout, &zero, 1, &res->image.range);
+        if (w[5] & 4) transition(&res->image, sampledLayout(&res->image));
         break;
     }
     case SAMPLER: {
@@ -385,25 +426,36 @@ static void createResource(uint32_t op, const uint32_t *w, const uint32_t *frame
 }
 
 static Pass *beginPass(const uint32_t *frame, const uint32_t *w, Pass *previous) {
-    REQUIRE(w[1] && w[1] <= MAX_TARGETS && !w[3] && w[4] == 1);
+    REQUIRE((w[1] || w[3]) && w[1] <= MAX_TARGETS && w[4] == 1);
     Pass *pass = calloc(1, sizeof(*pass));
     REQUIRE(pass);
     pass->next = previous;
-    pass->count = w[1];
-    const uint32_t *colors = bulk(frame, w[2], 32*pass->count);
-    VkImageView views[MAX_TARGETS];
-    VkClearValue clear[MAX_TARGETS];
-    VkAttachmentDescription attachments[MAX_TARGETS];
-    VkAttachmentReference refs[MAX_TARGETS];
+    pass->colors = w[1];
+    pass->count = pass->colors + (w[3] != 0);
+    const uint32_t *colors = pass->colors ? bulk(frame, w[2], 32*pass->colors) : NULL;
+    VkImageView views[MAX_ATTACHMENTS];
+    VkClearValue clear[MAX_ATTACHMENTS] = {0};
+    VkAttachmentDescription attachments[MAX_ATTACHMENTS];
+    VkAttachmentReference refs[MAX_ATTACHMENTS];
+    // The optional depth attachment follows all color attachments. For a
+    // shadow pass it occupies framebuffer slot zero, with no color views.
     for (uint32_t i = 0; i < pass->count; ++i) {
-        const uint32_t *a = colors + 8*i;
+        int depth = i == pass->colors;
+        const uint32_t *a = depth ? bulk(frame, w[3], 32) : colors + 8*i;
         Image *img = a[0] == surfaceId ? &surface : get(a[0], VIEW)->view;
         if (!i) pass->size = img->size;
         REQUIRE(pass->size.width == img->size.width && pass->size.height == img->size.height);
+        REQUIRE(depth == (img->format == VK_FORMAT_D32_SFLOAT));
         pass->targets[i] = img;
         views[i] = img->view;
-        transition(img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        memcpy(clear[i].color.float32, a + 4, 16);
+        if (depth) {
+            REQUIRE(a[1] == 1);
+            transition(img, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            memcpy(&clear[i].depthStencil.depth, a + 4, sizeof(float));
+        } else {
+            transition(img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            memcpy(clear[i].color.float32, a + 4, 16);
+        }
         attachments[i] = (VkAttachmentDescription){.format = img->format, .samples = VK_SAMPLE_COUNT_1_BIT,
             .loadOp = a[2] ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
             .storeOp = a[3] ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
@@ -412,7 +464,8 @@ static Pass *beginPass(const uint32_t *frame, const uint32_t *w, Pass *previous)
         refs[i] = (VkAttachmentReference){i, img->layout};
     }
     VkSubpassDescription subpass = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-        .colorAttachmentCount = pass->count, .pColorAttachments = refs};
+        .colorAttachmentCount = pass->colors, .pColorAttachments = pass->colors ? refs : NULL,
+        .pDepthStencilAttachment = w[3] ? &refs[pass->colors] : NULL};
     VkRenderPassCreateInfo info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
         .attachmentCount = pass->count, .pAttachments = attachments, .subpassCount = 1, .pSubpasses = &subpass};
     VK(vkCreateRenderPass(device, &info, NULL, &pass->handle));
@@ -438,11 +491,17 @@ static void graphics(Pipeline *p, const Pass *pass) {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
          .module = p->shader, .pName = "fragmentMain"},
     };
-    VkVertexInputBindingDescription binding = {.stride = p->info->stride, .inputRate = VK_VERTEX_INPUT_RATE_INSTANCE};
-    VkVertexInputAttributeDescription attribute = {.format = VK_FORMAT_R32G32B32A32_SFLOAT};
+    int mesh = p->info->stride == 32;
+    VkVertexInputBindingDescription binding = {.stride = p->info->stride,
+        .inputRate = mesh ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE};
+    VkVertexInputAttributeDescription attributes[] = {
+        {.location = 0, .format = mesh ? VK_FORMAT_R32G32B32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT},
+        {.location = 1, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12},
+        {.location = 2, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 24},
+    };
     VkPipelineVertexInputStateCreateInfo input = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         .vertexBindingDescriptionCount = binding.stride != 0, .pVertexBindingDescriptions = &binding,
-        .vertexAttributeDescriptionCount = binding.stride != 0, .pVertexAttributeDescriptions = &attribute};
+        .vertexAttributeDescriptionCount = mesh ? 3 : binding.stride != 0, .pVertexAttributeDescriptions = attributes};
     VkPipelineInputAssemblyStateCreateInfo assembly = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
     VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -454,22 +513,27 @@ static void graphics(Pipeline *p, const Pass *pass) {
         .lineWidth = 1};
     VkPipelineMultisampleStateCreateInfo samples = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineDepthStencilStateCreateInfo depth = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = (p->info->depth & 1) != 0, .depthWriteEnable = (p->info->depth & 2) != 0,
+        .depthCompareOp = VK_COMPARE_OP_LESS, .maxDepthBounds = 1.0f};
     VkPipelineColorBlendAttachmentState targets[MAX_TARGETS] = {0};
-    for (uint32_t i = 0; i < pass->count; ++i) targets[i].colorWriteMask = 15;
+    for (uint32_t i = 0; i < pass->colors; ++i) targets[i].colorWriteMask = 15;
     VkPipelineColorBlendStateCreateInfo blend = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = pass->count, .pAttachments = targets};
+        .attachmentCount = pass->colors, .pAttachments = pass->colors ? targets : NULL};
     VkGraphicsPipelineCreateInfo info = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .stageCount = 2, .pStages = stages, .pVertexInputState = &input, .pInputAssemblyState = &assembly,
         .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &samples,
-        .pColorBlendState = &blend, .pDynamicState = &dynamic, .layout = p->layout, .renderPass = pass->handle};
+        .pDepthStencilState = &depth, .pColorBlendState = &blend, .pDynamicState = &dynamic,
+        .layout = p->layout, .renderPass = pass->handle};
     VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, NULL, &p->handle));
 }
 
 static void bindPipeline(Pipeline *p, const Pass *pass) {
     REQUIRE(p->layout);
     if (pass) {
-        REQUIRE(p->point == VK_PIPELINE_BIND_POINT_GRAPHICS && pass->count == p->info->targets);
-        for (uint32_t i = 0; i < pass->count; ++i) REQUIRE(pass->targets[i]->format == format(p->info->format));
+        REQUIRE(p->point == VK_PIPELINE_BIND_POINT_GRAPHICS && pass->colors == p->info->targets);
+        REQUIRE((pass->count > pass->colors) == ((p->info->depth & 1) != 0));
+        for (uint32_t i = 0; i < pass->colors; ++i) REQUIRE(pass->targets[i]->format == format(p->info->format));
         if (!p->handle) graphics(p, pass);
     } else {
         REQUIRE(p->point == VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -493,7 +557,7 @@ static void copyTexture(const uint32_t *w) {
         .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
         .imageExtent = {w[3], w[4], 1}};
     vkCmdCopyBufferToImage(cmd, b->handle, img->handle, img->layout, 1, &copy);
-    if (img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) transition(img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) transition(img, sampledLayout(img));
 }
 
 static void dispatch(const uint32_t *w) {
@@ -516,16 +580,15 @@ static void endRender(Pass *pass, uint32_t first, uint32_t end) {
     vkCmdEndRenderPass(cmd);
     for (uint32_t i = 0; i < pass->count; ++i) {
         Image *img = pass->targets[i];
-        if (img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) transition(img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) transition(img, sampledLayout(img));
     }
     for (uint32_t i = first; i < end; ++i) {
         VkBufferCopy copy = {.srcOffset = draws[i].offset + 4, .dstOffset = i*4, .size = 4};
         vkCmdCopyBuffer(cmd, draws[i].buffer, counts.handle, 1, &copy);
     }
-    if (first != end) {
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
-    }
+    // Finish reads of vertex, index and indirect data before compute reuses it.
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
 }
 
 static void submit(void) {
@@ -604,10 +667,27 @@ static void replay(const uint32_t *frame, FILE *indirect) {
         case 36:
             vkCmdDraw(cmd, w[0], w[1], w[2], w[3]);
             break;
-        case 43: {
+        case 41: {
             Buffer *b = &get(w[0], BUFFER)->buffer;
-            REQUIRE(drawCount < MAX_COMMANDS && w[1] <= b->size && sizeof(VkDrawIndirectCommand) <= b->size - w[1]);
-            vkCmdDrawIndirect(cmd, b->handle, w[1], 1, sizeof(VkDrawIndirectCommand));
+            uint32_t bytes = w[1] ? 4 : 2;
+            REQUIRE(w[1] <= 1 && w[2] % bytes == 0 && w[3] % bytes == 0);
+            REQUIRE(w[2] < b->size && w[3] <= b->size - w[2]);
+            vkCmdBindIndexBuffer(cmd, b->handle, w[2], w[1] ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+            break;
+        }
+        case 42: {
+            int32_t base;
+            memcpy(&base, &w[3], sizeof(base));
+            vkCmdDrawIndexed(cmd, w[0], w[1], w[2], base, w[4]);
+            break;
+        }
+        case 43: case 44: {
+            Buffer *b = &get(w[0], BUFFER)->buffer;
+            uint32_t bytes = op == 43 ? sizeof(VkDrawIndirectCommand) : sizeof(VkDrawIndexedIndirectCommand);
+            REQUIRE(drawCount < MAX_COMMANDS && w[1] <= b->size && bytes <= b->size - w[1]);
+            if (op == 43) vkCmdDrawIndirect(cmd, b->handle, w[1], 1, bytes);
+            else vkCmdDrawIndexedIndirect(cmd, b->handle, w[1], 1, bytes);
+            // Both argument structures put instanceCount in their second word.
             draws[drawCount++] = (Indirect){b->handle, w[1]};
             break;
         }
@@ -672,10 +752,20 @@ static void writePixels(const char *name) {
 
 int main(int argc, char **argv) {
     const uint32_t endian = 1;
-    REQUIRE(*(const uint8_t *)&endian && argc == 2);
+    REQUIRE(*(const uint8_t *)&endian);
+    if (argc != 2 && argc != 3) {
+        fprintf(stderr, "usage: player SIDE [DEVICE-INDEX]\n");
+        return 2;
+    }
     char *end;
     unsigned long side = strtoul(argv[1], &end, 10);
     REQUIRE(!*end && side > 0 && side <= 2048);
+    uint32_t requested = UINT32_MAX;
+    if (argc == 3) {
+        unsigned long index = strtoul(argv[2], &end, 10);
+        REQUIRE(argv[2][0] >= '0' && argv[2][0] <= '9' && !*end && index < UINT32_MAX);
+        requested = (uint32_t)index;
+    }
     FILE *specs = fopen("pipelines.bin", "rb");
     REQUIRE(specs);
     size_t n = fread(table + 1, 1, 64*sizeof(PipelineInfo), specs);
@@ -685,9 +775,10 @@ int main(int argc, char **argv) {
         REQUIRE(table[i].id == i && memchr(table[i].entry, 0, sizeof(table[i].entry)));
     }
     FILE *frames = fopen("frames.bin", "rb");
+    REQUIRE(frames);
+    init(requested);
     FILE *indirect = fopen("indirect.bin", "wb");
-    REQUIRE(frames && indirect);
-    init();
+    REQUIRE(indirect);
     surface = makeImage(side, side, format(0), VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     pixels = makeBuffer(side*side*4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     counts = makeBuffer(MAX_COMMANDS*4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);

@@ -1,0 +1,94 @@
+pkg check_validate
+
+import validate
+
+// Solstice stores one static mesh and draws it from both cameras.
+// Exercise alternate index formats on the first frame only.
+func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
+    var index: usize
+    var upload: usize
+    var binding: usize
+    var draw: usize
+    var light: usize
+    var camera: usize
+    var shadow: usize
+    let end = 96 + (get(b.as_bytes(), 36) as usize)
+    var p: usize = 96
+    while p < end {
+        let op = get(b.as_bytes(), p)
+        if op == 16 && (get(b.as_bytes(), p + 16) & 16) != 0 {
+            index = p
+        } else if op == 48 && index != 0 && get(b.as_bytes(), index + 8) == get(b.as_bytes(), p + 8) {
+            upload = get(b.as_bytes(), p + 16) as usize
+        } else if op == 41 && binding == 0 {
+            binding = p
+        } else if op == 42 && draw == 0 {
+            draw = p
+        } else if op == 21 && get(b.as_bytes(), p + 24) == 7 && get(b.as_bytes(), p + 28) == 20 {
+            light = p
+        } else if op == 32 && get(b.as_bytes(), p + 20) != 0 {
+            if get(b.as_bytes(), p + 12) == 0 {
+                shadow = get(b.as_bytes(), p + 20) as usize
+            } else {
+                camera = get(b.as_bytes(), p + 20) as usize
+            }
+        }
+        p += get(b.as_bytes(), p + 4) as usize
+    }
+    if shadow == 0 {
+        return true
+    }
+    if light == 0 || camera == 0 || index == 0 || upload == 0 || binding == 0 || draw == 0 {
+        return false
+    }
+    if validate.Validate(b.as_bytes(), table, 255) != 0 {
+        return false
+    }
+    if !reject(b, table, 0, light + 28, 16) || !reject(b, table, 0, shadow + 12, 1) || !reject(b, table, 0, upload, 0xffffffff) {
+        return false
+    }
+    // Match extents first so that the rejected mutation is a true alias
+    // between the camera depth write and the sampled shadow map.
+    put(b, light + 12, 256)
+    put(b, light + 16, 256)
+    refresh(b, 0)
+    let view = get(b.as_bytes(), shadow)
+    if validate.Validate(b.as_bytes(), table, 256) != 1 || !reject(b, table, 0, camera, view) {
+        return false
+    }
+    // uint32 indices 1,2,3 with baseVertex -1 reference vertices 0,1,2.
+    put(b, binding + 12, 1)
+    put(b, binding + 20, 12)
+    put(b, draw + 8, 3)
+    put(b, draw + 16, 0)
+    put(b, draw + 20, 0xffffffff)
+    for i in 0..3 {
+        put(b, upload + i * 4, (i as u32) + 1)
+    }
+    refresh(b, 0)
+    if validate.Validate(b.as_bytes(), table, 256) != 1 || !reject(b, table, 0, draw + 20, 0xfffffffe) || !reject(b, table, 0, draw + 16, 1) {
+        return false
+    }
+    // Replace one 32-byte direct draw with two indexed indirect draws.
+    // The last legal argument record occupies 20 bytes, not 16.
+    let usage = get(b.as_bytes(), index + 16)
+    let handle = get(b.as_bytes(), index + 8)
+    let size = get(b.as_bytes(), index + 12)
+    let commands = get(b.as_bytes(), 28)
+    let record = upload + (size as usize) - 20
+    let args = [3u32, 1, 0, 0, 0]
+    for i in 0..5 {
+        put(b, record + i * 4, args[i])
+    }
+    put(b, 28, commands + 1)
+    put(b, index + 16, usage | 256)
+    for i in 0..2 {
+        let q = draw + i * 16
+        put(b, q, 44)
+        put(b, q + 4, 16)
+        put(b, q + 8, handle)
+        put(b, q + 12, size - 20)
+    }
+    refresh(b, 0)
+    return validate.Validate(b.as_bytes(), table, 256) == 1 && reject(b, table, 0, index + 16, usage) && reject(b, table, 0, draw + 12, size - 16) && reject(b, table, 0, record + 8, 1)
+}

@@ -58,6 +58,28 @@ func descriptorBindings(stage: []u8) -> u32 {
     return descriptorCount(groups[1..(groups.len - 1)])
 }
 
+// A Vulkan layout may be inferred from the stride only for these two
+// exact Selena profiles. Reject custom attributes with the same byte size.
+func streamStride(buffers: []u8) -> u32 {
+    if text.Equal(buffers, b"[]") {
+        return 0
+    }
+    if descriptorCount(buffers) != 1 {
+        return 0xffffffff
+    }
+    let buffer = buffers[1..(buffers.len - 1)]
+    let stride = descriptorField(buffer, b"arrayStride")
+    let mode = descriptorField(buffer, b"stepMode")
+    let attrs = descriptorField(buffer, b"attributes")
+    if text.Equal(stride, b"16") && text.Equal(mode, b"\"instance\"") && text.Equal(attrs, b"[{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x4\"}]") {
+        return 16
+    }
+    if text.Equal(stride, b"32") && text.Equal(mode, b"\"vertex\"") && text.Equal(attrs, b"[{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x3\"},{\"shaderLocation\":1,\"offset\":12,\"format\":\"float32x3\"},{\"shaderLocation\":2,\"offset\":24,\"format\":\"float32x2\"}]") {
+        return 32
+    }
+    return 0xffffffff
+}
+
 // Each row contains eight u32 fields and a 64-byte compute entry point.
 // Keep the two namespaces separate. A plan can have both stages.
 func descriptorRow(mut row: []mut u8, id: u32, data: []u8) -> bool {
@@ -66,6 +88,7 @@ func descriptorRow(mut row: []mut u8, id: u32, data: []u8) -> bool {
     var flags: u32 = 0
     var stride: u32 = 0
     var colors: u32 = 0
+    var depth: u32 = 0
     let format = Format(id)
     for i in 0..row.len {
         row[i] = 0
@@ -85,21 +108,30 @@ func descriptorRow(mut row: []mut u8, id: u32, data: []u8) -> bool {
         flags = 1
     }
     if render.len > 0 {
-        if !text.Equal(descriptorField(render, b"blend"), b"\"opaque\"") || !text.Equal(descriptorField(render, b"depthTest"), b"false") || !text.Equal(descriptorField(render, b"depthWrite"), b"false") || descriptorBindings(render) == 0 {
+        if !text.Equal(descriptorField(render, b"blend"), b"\"opaque\"") || descriptorBindings(render) == 0 {
             return false
         }
-        let buffers = descriptorField(render, b"buffers")
-        if !text.Equal(buffers, b"[]") {
-            if descriptorCount(buffers) != 1 || text.IndexOfSub(buffers, b"\"arrayStride\":16,\"stepMode\":\"instance\"") < 0 || text.IndexOfSub(buffers, b"\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x4\"") < 0 {
-                return false
-            }
-            stride = 16
+        let test = descriptorField(render, b"depthTest")
+        let write = descriptorField(render, b"depthWrite")
+        if text.Equal(test, b"true") {
+            depth = 1
+        } else if !text.Equal(test, b"false") {
+            return false
+        }
+        if depth == 1 && text.Equal(write, b"true") {
+            depth = 3
+        } else if !text.Equal(write, b"false") {
+            return false
+        }
+        stride = streamStride(descriptorField(render, b"buffers"))
+        if stride == 0xffffffff {
+            return false
         }
         let outputs = descriptorField(render, b"outputs")
         colors = 1
         if outputs.len != 0 {
             colors = descriptorCount(outputs)
-            if colors == 0 || colors > 4 {
+            if colors > 4 || (colors == 0 && (depth != 3 || format != 0 || !text.Equal(outputs, b"[]"))) {
                 return false
             }
             var pos: usize = 1
@@ -126,7 +158,7 @@ func descriptorRow(mut row: []mut u8, id: u32, data: []u8) -> bool {
     wire.WriteU32LE(&mut writer, colors)
     wire.WriteU32LE(&mut writer, descriptorBindings(compute))
     wire.WriteU32LE(&mut writer, descriptorBindings(render))
-    return wire.WriteU32LE(&mut writer, 0)
+    return wire.WriteU32LE(&mut writer, depth)
 }
 
 func recordFrames(packets: []u8) -> bool uses /fs:rw, /io/stderr:wo {

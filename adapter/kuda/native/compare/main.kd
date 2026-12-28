@@ -1,0 +1,94 @@
+// Compare two native replays of one recording, including cross-driver runs.
+pkg compare
+
+import (
+    std.path
+    std.text
+    std.wire
+)
+
+func file(mut buf: []mut u8, dir: str, name: str) -> str {
+    let n = path.Join(dir.bytes(), name.bytes(), buf)
+    return str.from_bytes(buf[0..n])
+}
+
+// Match the WebGPU readback tolerances. Alpha and indirect counts are exact.
+func pixels(name: str, a: []u8, b: []u8, side: usize) -> bool uses /io/stdout:wo {
+    if side == 0 || side > 2048 || a.len != side * side * 4 || a.len != b.len {
+        return false
+    }
+    var sum: usize
+    var peak: usize
+    var outliers: usize
+    for i in 0..a.len {
+        let x = a[i] as usize
+        let y = b[i] as usize
+        if x == y {
+            continue
+        }
+        if i % 4 == 3 {
+            return false
+        }
+        var delta: usize
+        if x > y {
+            delta = x - y
+        } else {
+            delta = y - x
+        }
+        sum += delta
+        if delta > peak {
+            peak = delta
+        }
+        if delta > 8 {
+            outliers += 1
+        }
+    }
+    let channels = side * side * 3
+    println("{} mean absolute RGB error {} thousandths of a level, peak {}, {} of {} channels differ by more than 8", name, (sum * 1000 + channels / 2) / channels, peak, outliers, channels)
+    return sum * 4 <= channels && outliers * 1000 <= channels
+}
+
+func compare(left: str, right: str, name: str, side: &mut usize, image: bool) -> bool uses /fs:ro, /io/stdout:wo {
+    var buf: [4096]u8
+    let a = fs.mmap_ro(file(buf[..], left, name))
+    if a.err != 0 {
+        return false
+    }
+    defer fs.munmap(a.val)
+    let b = fs.mmap_ro(file(buf[..], right, name))
+    if b.err != 0 {
+        return false
+    }
+    defer fs.munmap(b.val)
+    if image {
+        return pixels(name, a.val, b.val, *side)
+    }
+    if !text.Equal(a.val, b.val) || (a.val.len == 0 && name != "indirect.bin") {
+        return false
+    }
+    if name == "inputs.bin" {
+        if a.val.len % 12 != 0 || a.val.len > 12 * 256 {
+            return false
+        }
+        var reader = wire.NewByteReader(a.val)
+        *side = wire.ReadU32LE(&mut reader) as usize
+    }
+    return true
+}
+
+func main() -> i32 uses /env:ro, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 3 {
+        eprintln("usage: kuda run adapter/kuda/native/compare -- REFERENCE REPLAY")
+        return 2
+    }
+    let names = ["inputs.bin", "frames.bin", "pipelines.bin", "indirect.bin", "first.rgba", "last.rgba"]
+    var side: usize
+    for i in 0..names.len {
+        if !compare(os.argv(1), os.argv(2), names[i], &mut side, i >= 4) {
+            eprintln("missing or mismatched {}", names[i])
+            return 1
+        }
+    }
+    println("KGPU commands, indirect counts and both readbacks passed")
+    return 0
+}

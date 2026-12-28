@@ -3,45 +3,85 @@ pkg validate
 struct Pass {
     pipe: usize,
     group: usize,
-    images: [4]usize,
+    images: [5]usize,
+    index: usize,
+    indexOffset: u32,
+    indexSize: u32,
+    indexWidth: u32,
     kind: u32,
-    vertices: u32,
+    vertexBytes: u32,
     count: u32,
     format: u32,
-    store: [4]bool,
+    store: [5]bool,
+    depth: bool,
     executed: bool,
 }
 
 func attachments(s: &Stream, f: &mut Frame, b: []u8, w: []u32) -> bool {
-    if w[1] == 0 || w[1] > 4 || w[3] != 0 || w[4] != 1 || !claim(f, b, w[2], w[1] * 32) {
+    if w[1] > 4 || w[4] != 1 {
+        return false
+    }
+    if w[1] == 0 {
+        if w[2] != 0 || w[3] == 0 {
+            return false
+        }
+    } else if !claim(f, b, w[2], w[1] * 32) {
         return false
     }
     f.pass.count = w[1]
+    var total = w[1] as usize
+    if w[3] != 0 {
+        if !claim(f, b, w[3], 32) {
+            return false
+        }
+        f.pass.depth = true
+        total += 1
+    }
     var width: u32
     var height: u32
-    for i in 0..(w[1] as usize) {
-        let p = (w[2] as usize) + i * 32
+    for i in 0..total {
+        let depth = i == (w[1] as usize)
+        var p = (w[2] as usize) + i * 32
+        if depth {
+            p = w[3] as usize
+        }
         let id = word(b, p)
         let load = word(b, p + 8)
         let store = word(b, p + 12)
-        if word(b, p + 4) != 0 || load > 1 || store > 1 {
+        if load > 1 || store > 1 {
             return false
         }
-        for j in 0..4 {
-            if (word(b, p + 16 + j * 4) & 0x7f800000) == 0x7f800000 {
+        if depth {
+            // Depth only, no stencil or read-only flags. IEEE-754 [0,1].
+            let clear = word(b, p + 16)
+            if word(b, p + 4) != 1 || (clear > 0x3f800000 && clear != 0x80000000) || !zero(b[(p + 20)..(p + 32)]) {
                 return false
+            }
+        } else {
+            if word(b, p + 4) != 0 {
+                return false
+            }
+            for j in 0..4 {
+                if (word(b, p + 16 + j * 4) & 0x7f800000) == 0x7f800000 {
+                    return false
+                }
             }
         }
         if id == f.surface && id != 0 {
-            if w[1] != 1 || store != 0 || (load == 1 && !f.presented) {
+            if depth || w[1] != 1 || store != 0 || (load == 1 && !f.presented) {
                 return false
             }
             f.presented = true
+            width = s.side
+            height = s.side
         } else {
             let view = lookup(s, id, 20)
             let image = s.slots[view].texture
             let target = s.slots[image]
-            if image == 0 || target.format != 3 || (target.usage & 16) == 0 || (load == 1 && !target.initialized) {
+            if image == 0 || (target.usage & 16) == 0 || (load == 1 && !target.initialized) {
+                return false
+            }
+            if (depth && target.format != 7) || (!depth && target.format != 3) {
                 return false
             }
             if i != 0 && (target.width != width || target.height != height) {
@@ -54,7 +94,9 @@ func attachments(s: &Stream, f: &mut Frame, b: []u8, w: []u32) -> bool {
             }
             f.pass.images[i] = image
             f.pass.store[i] = store == 0
-            f.pass.format = target.format
+            if !depth {
+                f.pass.format = target.format
+            }
             width = target.width
             height = target.height
         }
@@ -78,7 +120,7 @@ func bind(s: &Stream, pass: &mut Pass, w: []u32) -> bool {
         if !s.slots[image].initialized {
             return false
         }
-        for j in 0..(pass.count as usize) {
+        for j in 0..pass.images.len {
             if image == pass.images[j] {
                 return false
             }
@@ -109,10 +151,76 @@ func copyTexture(s: &mut Stream, w: []u32) -> bool {
     return true
 }
 
-func command(s: &mut Stream, f: &mut Frame, b: []u8, op: u32, w: []u32) -> bool {
+// Resolve immutable mesh indices against the original upload. Offsets
+// in a draw refer to the selected subrange, including signed baseVertex.
+func indexed(s: &Stream, pass: &Pass, frames: []u8, stride: u32, w: []u32) -> bool {
+    if pass.index == 0 || w[0] == 0 || w[1] == 0 || w[4] > 0xffffffff - w[1] {
+        return false
+    }
+    let capacity = pass.indexSize / pass.indexWidth
+    if w[2] > capacity || w[0] > capacity - w[2] {
+        return false
+    }
+    if stride != 32 {
+        return stride == 0 || w[4] + w[1] <= pass.vertexBytes / stride
+    }
+    let buffer = s.slots[pass.index]
+    let offset = pass.indexOffset + w[2] * pass.indexWidth
+    let bytes = w[0] * pass.indexWidth
+    if offset < buffer.uploadOffset || offset + bytes > buffer.uploadOffset + buffer.uploadSize {
+        return false
+    }
+    let start = buffer.upload + ((offset - buffer.uploadOffset) as usize)
+    let base = (w[3] as i32) as i64
+    let vertices = (pass.vertexBytes / stride) as i64
+    for i in 0..(w[0] as usize) {
+        let p = start + i * (pass.indexWidth as usize)
+        var index = (frames[p] as u32) | ((frames[p + 1] as u32) << 8)
+        if pass.indexWidth == 4 {
+            index = word(frames, p)
+        }
+        let vertex = (index as i64) + base
+        if vertex < 0 || vertex >= vertices {
+            return false
+        }
+    }
+    return true
+}
+
+func indexedIndirect(s: &Stream, pass: &Pass, frames: []u8, stride: u32, w: []u32) -> bool {
+    if pass.index == 0 || !rangeOK(s, w[0], 256, w[1], 20) {
+        return false
+    }
+    let args = s.slots[lookup(s, w[0], 16)]
+    // Storage buffers may contain GPU-generated counts after dispatch.
+    if (args.usage & 128) != 0 {
+        return true
+    }
+    if w[1] < args.uploadOffset || w[1] + 20 > args.uploadOffset + args.uploadSize {
+        return false
+    }
+    let start = args.upload + ((w[1] - args.uploadOffset) as usize)
+    var draw: [5]u32
+    for i in 0..5 {
+        draw[i] = word(frames, start + i * 4)
+    }
+    return draw[0] == 0 || draw[1] == 0 || indexed(s, pass, frames, stride, draw[..])
+}
+
+func command(s: &mut Stream, f: &mut Frame, frames: []u8, op: u32, w: []u32) -> bool {
+    let b = frames[s.frameBase..]
     let active = f.pass.kind
     if op == 48 {
-        return f.passes == 0 && rangeOK(s, w[0], 8, w[1], w[3]) && claim(f, b, w[2], w[3])
+        if f.passes != 0 || !rangeOK(s, w[0], 8, w[1], w[3]) || !claim(f, b, w[2], w[3]) {
+            return false
+        }
+        let i = lookup(s, w[0], 16)
+        if (s.slots[i].usage & (16 | 256)) != 0 {
+            s.slots[i].upload = s.frameBase + (w[2] as usize)
+            s.slots[i].uploadOffset = w[1]
+            s.slots[i].uploadSize = w[3]
+        }
+        return true
     }
     if op == 50 {
         return active == 0 && copyTexture(s, w)
@@ -132,7 +240,7 @@ func command(s: &mut Stream, f: &mut Frame, b: []u8, op: u32, w: []u32) -> bool 
         if !f.pass.executed {
             return false
         }
-        for i in 0..(f.pass.count as usize) {
+        for i in 0..f.pass.images.len {
             let image = f.pass.images[i]
             if image != 0 {
                 s.slots[image].initialized = f.pass.store[i]
@@ -147,11 +255,25 @@ func command(s: &mut Stream, f: &mut Frame, b: []u8, op: u32, w: []u32) -> bool 
             return false
         }
         let d = s.table[s.slots[i].descriptor]
-        if active == 32 && (d.format != f.pass.format || d.targets != f.pass.count) {
+        if active == 32 && (d.format != f.pass.format || d.targets != f.pass.count || (d.depth != 0) != f.pass.depth) {
             return false
         }
         f.pass.pipe = i
         f.pass.group = 0
+        return true
+    }
+    if op == 41 {
+        if active != 32 || w[1] > 1 {
+            return false
+        }
+        let width = 2u32 + w[1] * 2
+        if !alignedRange(s, w[0], 16, w[2], w[3], width) {
+            return false
+        }
+        f.pass.index = lookup(s, w[0], 16)
+        f.pass.indexOffset = w[2]
+        f.pass.indexSize = w[3]
+        f.pass.indexWidth = width
         return true
     }
     if f.pass.pipe == 0 {
@@ -165,7 +287,7 @@ func command(s: &mut Stream, f: &mut Frame, b: []u8, op: u32, w: []u32) -> bool 
         if active != 32 || w[0] != 0 || stride == 0 || !rangeOK(s, w[1], 32, w[2], w[3]) || w[3] % stride != 0 {
             return false
         }
-        f.pass.vertices = w[3] / stride
+        f.pass.vertexBytes = w[3]
         return true
     }
     if f.pass.group == 0 {
@@ -175,8 +297,14 @@ func command(s: &mut Stream, f: &mut Frame, b: []u8, op: u32, w: []u32) -> bool 
     if active == 38 {
         return op == 39 && w[0] > 0 && w[0] <= 65535 && w[1] > 0 && w[1] <= 65535 && w[2] > 0 && w[2] <= 65535
     }
-    if stride != 0 && f.pass.vertices == 0 {
+    if stride != 0 && (f.pass.vertexBytes == 0 || f.pass.vertexBytes % stride != 0) {
         return false
+    }
+    if op == 42 {
+        return indexed(s, &f.pass, frames, stride, w)
+    }
+    if op == 44 {
+        return indexedIndirect(s, &f.pass, frames, stride, w)
     }
     if op == 43 {
         // GPU-generated counts become available only during execution.
@@ -185,5 +313,8 @@ func command(s: &mut Stream, f: &mut Frame, b: []u8, op: u32, w: []u32) -> bool 
     if op != 36 || w[0] == 0 || w[1] == 0 || w[2] > 0xffffffff - w[0] || w[3] > 0xffffffff - w[1] {
         return false
     }
-    return stride == 0 || w[3] + w[1] <= f.pass.vertices
+    if stride == 32 {
+        return w[2] + w[0] <= f.pass.vertexBytes / stride
+    }
+    return stride == 0 || w[3] + w[1] <= f.pass.vertexBytes / stride
 }

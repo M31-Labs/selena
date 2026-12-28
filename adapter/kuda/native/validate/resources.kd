@@ -9,6 +9,7 @@ struct Descriptor {
     targets: u32,
     computeBindings: u32,
     renderBindings: u32,
+    depth: u32,
 }
 
 struct Slot {
@@ -16,6 +17,9 @@ struct Slot {
     samples: [16]usize,
     texture: usize,
     descriptor: usize,
+    upload: usize,
+    uploadOffset: u32,
+    uploadSize: u32,
     handle: u32,
     kind: u32,
     size: u32,
@@ -28,6 +32,8 @@ struct Slot {
 }
 
 struct Stream {
+    side: u32,
+    frameBase: usize,
     table: [65]Descriptor,
     slots: [256]Slot,
     artifacts: [65]bool,
@@ -52,8 +58,8 @@ func descriptors(s: &mut Stream, rows: []u8) -> bool {
     }
     for i in 0..(rows.len / 96) {
         let row = rows[(i * 96)..(i * 96 + 96)]
-        let d = Descriptor.{ flags: word(row, 4), stride: word(row, 8), format: word(row, 12), targets: word(row, 16), computeBindings: word(row, 20), renderBindings: word(row, 24) }
-        if word(row, 0) as usize != i + 1 || d.flags == 0 || d.flags > 3 || word(row, 28) != 0 {
+        let d = Descriptor.{ flags: word(row, 4), stride: word(row, 8), format: word(row, 12), targets: word(row, 16), computeBindings: word(row, 20), renderBindings: word(row, 24), depth: word(row, 28) }
+        if word(row, 0) as usize != i + 1 || d.flags == 0 || d.flags > 3 || (d.depth != 0 && d.depth != 1 && d.depth != 3) {
             return false
         }
         if (d.flags & 1) != 0 {
@@ -64,13 +70,17 @@ func descriptors(s: &mut Stream, rows: []u8) -> bool {
             return false
         }
         if (d.flags & 2) != 0 {
-            if d.renderBindings == 0 || d.renderBindings > 16 || d.targets == 0 || d.targets > 4 {
+            if d.renderBindings == 0 || d.renderBindings > 16 || d.targets > 4 || (d.stride != 0 && d.stride != 16 && d.stride != 32) {
                 return false
             }
-            if (d.stride != 0 && d.stride != 16) || (d.format != 0 && d.format != 3) || (d.flags == 2 && d.format == 0 && d.targets != 1) {
+            if d.targets == 0 {
+                if d.depth == 0 || d.format != 0 {
+                    return false
+                }
+            } else if (d.format != 0 && d.format != 3) || (d.flags == 2 && d.format == 0 && d.targets != 1) {
                 return false
             }
-        } else if d.renderBindings != 0 || d.targets != 0 || d.stride != 0 || d.format != 0 {
+        } else if d.renderBindings != 0 || d.targets != 0 || d.stride != 0 || d.format != 0 || d.depth != 0 {
             return false
         }
         s.table[i + 1] = d
@@ -88,9 +98,13 @@ func lookup(s: &Stream, handle: u32, kind: u32) -> usize {
     return i
 }
 
-func rangeOK(s: &Stream, handle: u32, usage: u32, offset: u32, size: u32) -> bool {
+func alignedRange(s: &Stream, handle: u32, usage: u32, offset: u32, size: u32, alignment: u32) -> bool {
     let i = lookup(s, handle, 16)
-    return i != 0 && (s.slots[i].usage & usage) != 0 && offset % 4 == 0 && size % 4 == 0 && size != 0 && offset <= s.slots[i].size && size <= s.slots[i].size - offset
+    return i != 0 && (s.slots[i].usage & usage) != 0 && offset % alignment == 0 && size % alignment == 0 && size != 0 && offset <= s.slots[i].size && size <= s.slots[i].size - offset
+}
+
+func rangeOK(s: &Stream, handle: u32, usage: u32, offset: u32, size: u32) -> bool {
+    return alignedRange(s, handle, usage, offset, size, 4)
 }
 
 func binding(s: &Stream, group: &mut Slot, item: []u8) -> bool {
@@ -174,8 +188,8 @@ func declare(s: &mut Stream, f: &mut Frame, b: []u8, id: u32, op: u32, w: []u32)
     if op == 16 {
         r.size = w[1]
         r.usage = w[2]
-        // COPY_SRC, COPY_DST, VERTEX, UNIFORM, STORAGE and INDIRECT.
-        if r.size == 0 || r.size % 4 != 0 || r.size > 16777216 || r.usage == 0 || (r.usage & 492) != r.usage {
+        // COPY_SRC, COPY_DST, INDEX, VERTEX, UNIFORM, STORAGE and INDIRECT.
+        if r.size == 0 || r.size % 4 != 0 || r.size > 16777216 || r.usage == 0 || (r.usage & 508) != r.usage {
             return false
         }
     } else if op == 17 {
@@ -218,7 +232,11 @@ func declare(s: &mut Stream, f: &mut Frame, b: []u8, id: u32, op: u32, w: []u32)
         if r.width == 0 || r.height == 0 || r.width > 2048 || r.height > 2048 || w[3] != 1 || w[6] != 1 || w[7] != 1 {
             return false
         }
-        if (r.format != 3 && r.format != 10) || r.usage == 0 || (r.usage & 22) != r.usage {
+        if r.format == 7 {
+            if r.usage != 16 && r.usage != 20 {
+                return false
+            }
+        } else if (r.format != 3 && r.format != 10) || r.usage == 0 || (r.usage & 22) != r.usage {
             return false
         }
     } else if op == 22 {

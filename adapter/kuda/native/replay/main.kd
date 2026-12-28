@@ -12,6 +12,10 @@ func join(mut buf: []mut u8, dir: str, name: str) -> str {
 }
 
 func run(args: []str) -> bool uses /proc:exec, /io/stderr:wo {
+    return invoke(args, false)
+}
+
+func invoke(args: []str, showDevice: bool) -> bool uses /proc:exec, /io/stderr:wo {
     var log: [16384]u8
     var n: usize = 0
     let status = proc.run("/usr/bin/env", args, b"", log[..], &mut n, 120000)
@@ -19,6 +23,9 @@ func run(args: []str) -> bool uses /proc:exec, /io/stderr:wo {
         eprintln("{} {} failed (status {}, errno {})", args[0], args[1], status.val, status.err)
         eprint(str.from_bytes(log[0..n]))
         return false
+    }
+    if showDevice {
+        eprint(str.from_bytes(log[0..n]))
     }
     return true
 }
@@ -172,7 +179,21 @@ func modules(trace: str, frames: []u8, count: usize) -> bool uses /fs:rw, /proc:
     return base == frames.len
 }
 
-func replay(work: str, trace: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo, /env:ro {
+// The executable and all trace files stay in a private directory in WSL.
+// The Windows loader runs the PE executable directly through WSL interop.
+// Expose only the Vulkan headers to Zig, never Linux libc or a Linux ICD.
+func windowsPlayer(work: str, output: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let loader = "/mnt/c/Windows/System32/vulkan-1.dll"
+    if !fs.exists(loader) {
+        eprintln("Windows Vulkan loader not found at {}", loader)
+        return false
+    }
+    let headers = ["ln", "-s", "/usr/include/vulkan", "/usr/include/vk_video", work]
+    let compile = ["zig", "cc", "-target", "x86_64-windows-gnu", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", work, "adapter/kuda/native/vulkan/player.c", loader, "-o", output]
+    return run(headers[..]) && run(compile[..])
+}
+
+func replay(work: str, trace: str, windows: bool, device: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo, /env:ro {
     var a: [4096]u8
     var b: [4096]u8
     var c: [4096]u8
@@ -204,10 +225,27 @@ func replay(work: str, trace: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:w
         eprintln("shader compilation failed or input count differs from trace")
         return false
     }
-    let player = join(d[..], work, "player")
-    let compile = [os.env("CC").unwrap_or("cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "adapter/kuda/native/vulkan/player.c", "-lvulkan", "-o", player]
-    let execute = ["-C", trace, player, size]
-    if !run(compile[..]) || !run(execute[..]) {
+    var name = "player"
+    if windows {
+        name = "player.exe"
+    }
+    let player = join(d[..], work, name)
+    if windows {
+        if !windowsPlayer(work, player) {
+            return false
+        }
+    } else {
+        let compile = [os.env("CC").unwrap_or("cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "adapter/kuda/native/vulkan/player.c", "-lvulkan", "-o", player]
+        if !run(compile[..]) {
+            return false
+        }
+    }
+    let execute = ["-C", trace, player, size, device]
+    var nargs: usize = 4
+    if device != "" {
+        nargs = 5
+    }
+    if !invoke(execute[0..nargs], true) {
         return false
     }
     if !exportFrame(trace, true, side) || !exportFrame(trace, false, side) {
@@ -218,25 +256,48 @@ func replay(work: str, trace: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:w
 }
 
 func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
-    let argc = os.argc()
-    let recorded = argc > 1 && os.argv(1) == "--trace"
-    if argc < 3 || argc > 4 || (recorded && argc != 4) {
-        eprintln("usage: kuda run adapter/kuda/native/replay -- tide|lantern|PROJECT NEW-DIR [--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR")
+    var start: usize = 1
+    var windows = false
+    var device = ""
+    if os.argc() > 1 && (os.argv(1) == "--windows" || str.starts_with(os.argv(1), "--windows=")) {
+        windows = true
+        start = 2
+        let option = os.argv(1)
+        if option.len > 9 {
+            if option.len == 10 || option.len > 13 {
+                eprintln("expected a Windows device index from 0 to 999")
+                return 2
+            }
+            device = str.slice(option, 10, option.len)
+            for i in 0..device.len {
+                if device[i] < 48 || device[i] > 57 {
+                    eprintln("expected a numeric Windows device index")
+                    return 2
+                }
+            }
+        }
+    }
+    let argc = os.argc() - start
+    let recorded = argc > 0 && os.argv(start) == "--trace"
+    if argc < 2 || argc > 3 || (recorded && argc != 3) {
+        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] tide|lantern|solstice|PROJECT NEW-DIR [--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR")
         return 2
     }
-    let source = os.argv(1)
+    let source = os.argv(start)
     var project = source
     if source == "tide" {
         project = "examples/kuda/tideglass"
     } else if source == "lantern" {
         project = "examples/kuda/lantern"
+    } else if source == "solstice" {
+        project = "examples/kuda/solstice"
     }
-    var output = os.argv(2)
+    var output = os.argv(start + 1)
     var input = ""
     if recorded {
-        output = os.argv(3)
-    } else if argc == 4 {
-        input = os.argv(3)
+        output = os.argv(start + 2)
+    } else if argc == 3 {
+        input = os.argv(start + 2)
     }
     if output == "" || output.len > 4000 || fs.exists(output) || str.starts_with(output, "-") {
         eprintln("choose a fresh output directory")
@@ -252,13 +313,13 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
     let trace = join(buf[..], work, "trace")
     let kuda = os.env("KUDA").unwrap_or("kuda")
     if recorded {
-        if !importTrace(os.argv(2), trace) {
+        if !importTrace(os.argv(start + 1), trace) {
             return 1
         }
     } else if !record(work, kuda, project, trace, input) {
         return 1
     }
-    if !replay(work, trace) {
+    if !replay(work, trace, windows, device) {
         return 1
     }
     let parent = str.from_bytes(path.Dirname(output.bytes()))

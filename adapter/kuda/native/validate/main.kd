@@ -31,16 +31,16 @@ func words(op: u32) -> usize {
     if op == 24 || op == 33 || op == 38 {
         return 1
     }
-    if op == 43 {
+    if op == 43 || op == 44 {
         return 2
     }
     if op == 16 || op == 39 {
         return 3
     }
-    if op == 17 || op == 18 || op == 34 || op == 35 || op == 36 || op == 48 {
+    if op == 17 || op == 18 || op == 34 || op == 35 || op == 36 || op == 41 || op == 48 {
         return 4
     }
-    if op == 19 || op == 32 || op == 50 {
+    if op == 19 || op == 32 || op == 42 || op == 50 {
         return 5
     }
     if op == 20 || op == 21 {
@@ -91,7 +91,8 @@ struct Location {
     opcode: u32,
 }
 
-func frame(s: &mut Stream, b: []u8, id: u32, location: &mut Location) -> bool {
+func frame(s: &mut Stream, frames: []u8, id: u32, location: &mut Location) -> bool {
+    let b = frames[s.frameBase..]
     if word(b, 0) != 0x5550474b || word(b, 4) != 0x00600002 || word(b, 12) != 1 || word(b, 16) != id || word(b, 20) != 0 || word(b, 24) != 1 || word(b, 32) != 96 || word(b, 60) != 0 || word(b, 56) != checksum(b) {
         return false
     }
@@ -128,7 +129,7 @@ func frame(s: &mut Stream, b: []u8, id: u32, location: &mut Location) -> bool {
         } else if op == 40 {
             ok = p + size == end && f.pass.kind == 0 && f.presented
         } else {
-            ok = p + size < end && command(s, &mut f, b, op, w[..])
+            ok = p + size < end && command(s, &mut f, frames, op, w[..])
         }
         if !ok {
             return false
@@ -159,6 +160,7 @@ func inspect(frames: []u8, pipelines: []u8, side: u32, location: &mut Location) 
     if side == 0 || side > 2048 || !descriptors(&mut s, pipelines) {
         return 0
     }
+    s.side = side
     var at: usize
     var id: u32
     while at < frames.len {
@@ -173,7 +175,8 @@ func inspect(frames: []u8, pipelines: []u8, side: u32, location: &mut Location) 
             return 0
         }
         id += 1
-        if !text.Equal(frames[64..96], frames[(at + 64)..(at + 96)]) || !frame(&mut s, frames[at..(at + size)], id, location) {
+        s.frameBase = at
+        if !text.Equal(frames[64..96], frames[(at + 64)..(at + 96)]) || !frame(&mut s, frames[0..(at + size)], id, location) {
             return 0
         }
         at += size

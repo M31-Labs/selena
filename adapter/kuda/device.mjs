@@ -192,7 +192,11 @@ function streamDescriptors({memory, plan, gpu_plan, gpu_format}, surface) {
     if (render) {
       const format = gpu_plan ? formats[gpu_format(id)] : surface;
       if (!format) throw new Error("Unknown KGPU target format");
-      gpuPipelines[id] = (d,module) => renderDescriptor(d,render,module,{format});
+      // Stream projects bind depth32float to both the light and camera passes.
+      // Single-plan producers retain the SDK's depth24plus default.
+      gpuPipelines[id] = (d,module) => renderDescriptor(d,render,module,{
+        format, depthFormat:gpu_plan ? "depth32float" : "depth24plus",
+      });
     }
     if (compute) {
       if (gpu_plan && compute.kernels.length !== 1) throw new Error("Expected one kernel per KGPU descriptor");
@@ -268,4 +272,72 @@ export async function createPointerStream(player, device, format, size, url) {
     },
     close:stream.destroy,
   };
+}
+
+// The browser forwards input to the Kuda producer. Rendering, animation
+// and camera state live on the other side of the 12-byte packet.
+export async function previewPointerScene(createScene, canvas, pause, orbit, report) {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw new Error("This scene needs a browser with WebGPU enabled.");
+  const device = await adapter.requestDevice();
+  const context = canvas.getContext("webgpu");
+  if (!context) { device.destroy(); throw new Error("WebGPU canvas unavailable."); }
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  context.configure({device,format});
+  const model = await createScene(device,format,canvas.width);
+  let position, request, stopped = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function stop(error) {
+    cancelAnimationFrame(request);
+    pause.disabled = orbit.disabled = true;
+    canvas.onpointerdown = canvas.onpointermove = canvas.onkeydown = null;
+    report(error);
+  }
+  function update() {
+    cancelAnimationFrame(request);
+    pause.textContent = stopped ? "Play" : "Pause";
+    orbit.disabled = !position;
+    draw();
+  }
+  function draw() {
+    try {
+      model.draw(context.getCurrentTexture().createView(), ...position ?? []);
+      if (!stopped) request = requestAnimationFrame(draw);
+    } catch (error) { stop(error); }
+  }
+  const unit = n => Math.min(1, Math.max(0, n));
+  function move(x,y) {
+    position = [unit(x),unit(y)];
+    orbit.disabled = false;
+    if (stopped) draw();
+  }
+  canvas.onpointerdown = e => {
+    canvas.setPointerCapture(e.pointerId);
+    canvas.onpointermove(e);
+  };
+  canvas.onpointermove = e => {
+    if (!canvas.hasPointerCapture(e.pointerId)) return;
+    const r = canvas.getBoundingClientRect();
+    move((e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height);
+  };
+  canvas.onkeydown = e => {
+    const [x,y] = position ?? [0.5,0.5];
+    const step = e.shiftKey ? 0.15 : 0.04;
+    if (e.key === "ArrowLeft") move(x-step,y);
+    else if (e.key === "ArrowRight") move(x+step,y);
+    else if (e.key === "ArrowUp") move(x,y-step);
+    else if (e.key === "ArrowDown") move(x,y+step);
+    else if (e.key === "Escape") { position = undefined; update(); }
+    else return;
+    e.preventDefault();
+  };
+  pause.onclick = () => { stopped = !stopped; update(); };
+  orbit.onclick = () => { position = undefined; update(); };
+  device.lost.then(info => {
+    if (info.reason !== "destroyed") stop(new Error("WebGPU device lost. Reload the page to reconnect."));
+  });
+  window.addEventListener("pagehide", e => {
+    if (!e.persisted) { cancelAnimationFrame(request); model.close(); device.destroy(); }
+  });
+  pause.disabled = false;
+  update();
 }

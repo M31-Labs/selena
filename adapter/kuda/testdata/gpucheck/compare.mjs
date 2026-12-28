@@ -51,7 +51,7 @@ export async function compare(device, web, trace=web) {
       replay(packet) {
         const bad = packet.findIndex((b,i)=>b!==frames[pos+i]);
         if (bad >= 0) throw new Error("Native KGPU mismatch at frame "+count+", byte "+bad);
-        draws = decodeKGPU(packet).records.filter(r=>r.op===43);
+        draws = decodeKGPU(packet).records.filter(r=>r.op===43 || r.op===44);
         pos += packet.length;
         ++count;
         return gpu ? gpu.replay(packet) : packet.length;

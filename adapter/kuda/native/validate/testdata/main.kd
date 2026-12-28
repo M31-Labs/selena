@@ -18,14 +18,18 @@ func put(mut b: []mut u8, p: usize, value: u32) {
     }
 }
 
-func reject(mut data: []mut u8, table: []u8, frame: usize, pos: usize, value: u32) -> bool uses /io/stderr:wo {
-    let old = get(data.as_bytes(), pos)
-    let crc = get(data.as_bytes(), frame + 56)
+func refresh(mut data: []mut u8, frame: usize) {
     let n = get(data.as_bytes(), frame + 8) as usize
-    put(data, pos, value)
     put(data, frame + 56, 0)
     let changed = crypto.Crc32cBytes(data[frame..(frame + n)].as_bytes())
     put(data, frame + 56, changed)
+}
+
+func reject(mut data: []mut u8, table: []u8, frame: usize, pos: usize, value: u32) -> bool uses /io/stderr:wo {
+    let old = get(data.as_bytes(), pos)
+    let crc = get(data.as_bytes(), frame + 56)
+    put(data, pos, value)
+    refresh(data, frame)
     let failed = validate.Validate(data.as_bytes(), table, 256) == 0
     put(data, pos, old)
     put(data, frame + 56, crc)
@@ -50,6 +54,19 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
             return false
         }
         put(table[..], at * 4, get(lines, at * 4))
+    }
+    for i in 0..(lines.len / 96) {
+        let at = i * 96 + 28
+        if get(lines, at) == 0 {
+            continue
+        }
+        for flag in 0..3 {
+            put(table[..], at, flag as u32)
+            if (validate.Validate(frames, table[0..lines.len].as_bytes(), 256) != 0) != (flag == 1) {
+                return false
+            }
+        }
+        put(table[..], at, get(lines, at))
     }
     let n = get(frames, 8) as usize
     var total = n
@@ -111,7 +128,15 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
             if !reject(b, lines, 0, p + 16, 256) || !reject(b, lines, 0, p + 16, 0xffffff00) || !reject(b, lines, 0, p + 24, 0) {
                 return false
             }
-        } else if op == 43 {
+        } else if op == 41 {
+            if !reject(b, lines, 0, p + 12, 2) || !reject(b, lines, 0, p + 16, 1) || !reject(b, lines, 0, p + 20, 0xffffffff) {
+                return false
+            }
+        } else if op == 42 {
+            if !reject(b, lines, 0, p + 8, 0xffffffff) || !reject(b, lines, 0, p + 16, 0xffffffff) || !reject(b, lines, 0, p + 20, 0x80000000) {
+                return false
+            }
+        } else if op == 43 || op == 44 {
             if !reject(b, lines, 0, p + 12, 2) || !reject(b, lines, 0, p + 12, 0xfffffffc) {
                 return false
             }
@@ -131,10 +156,19 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
             if !reject(b, lines, 0, p + 8, 0) {
                 return false
             }
+            if op == 32 && get(frames, p + 20) != 0 {
+                let depth = get(frames, p + 20) as usize
+                if !reject(b, lines, 0, p + 20, 0) || !reject(b, lines, 0, depth + 4, 3) || !reject(b, lines, 0, depth + 16, 0x3f800001) {
+                    return false
+                }
+                if !reject(b, lines, 0, depth + 8, 2) || !reject(b, lines, 0, depth + 12, 2) || !reject(b, lines, 0, depth + 20, 1) {
+                    return false
+                }
+            }
         }
         p += get(frames, p + 4) as usize
     }
-    return validate.Validate(b.as_bytes(), lines, 256) != 0
+    return validate.Validate(b.as_bytes(), lines, 256) != 0 && checkMesh(b[0..n], lines)
 }
 
 func main() -> i32 uses /env:ro, /fs:ro, /io/stdout:wo, /io/stderr:wo {

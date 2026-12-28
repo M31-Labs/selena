@@ -35,3 +35,6 @@
 /adapter/kuda/native/validate/.kuda/
 /adapter/kuda/native/validate/testdata/.kuda/
 /adapter/kuda/native/lanterncheck/.kuda/
+/adapter/kuda/native/compare/.kuda/
+/adapter/kuda/native/solsticecheck/.kuda/
+/examples/kuda/solstice/.kuda/
