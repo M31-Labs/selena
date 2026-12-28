@@ -38,9 +38,11 @@ struct Sphere {
     y: f32,
     z: f32,
     radius: f32,
+    detailRadius: f32,
 }
 
 struct Capture {
+    side: u32,
     lightBlock: u32,
     cameraBlock: u32,
     vertices: u32,
@@ -55,12 +57,15 @@ struct Capture {
     groups: [6]u32,
     fleet: u32,
     bounds: u32,
-    indexTotal: u32,
+    levels: u32,
     outputs: [256]u32,
     batches: [2]Batch,
     boundsOffset: usize,
+    indexCounts: [3]u32,
+    fullThreshold: f32,
+    mediumThreshold: f32,
     spheres: [64]Sphere,
-    expected: [34]u32,
+    expected: [102]u32,
     counts: usize,
     previous: [64]u8,
 }
@@ -72,7 +77,7 @@ struct Uploads {
     eye: usize,
     fleet: usize,
     bounds: usize,
-    indexTotal: usize,
+    levels: usize,
     staging: [2]u32,
     copies: u32,
 }
@@ -82,8 +87,8 @@ struct Uploads {
 func image(c: &mut Capture, b: []u8, p: usize) -> bool {
     let formats = [7u32, 3u32, 3u32, 7u32, 8u32, 1u32]
     let usages = [20u32, 20u32, 20u32, 16u32, 6u32, 6u32]
-    let widths = [1024u32, 256u32, 256u32, 256u32, 256u32, 256u32]
-    let heights = [1024u32, 768u32, 256u32, 256u32, 256u32, 256u32]
+    let widths = [1024u32, 256u32, c.side, c.side, 256u32, 256u32]
+    let heights = [1024u32, 768u32, c.side, c.side, 256u32, 256u32]
     for i in 0..6 {
         if word(b, p + 24) == formats[i] && word(b, p + 28) == usages[i] && word(b, p + 12) == widths[i] && word(b, p + 16) == heights[i] && c.images[i] == 0 {
             c.images[i] = word(b, p + 8)
@@ -120,16 +125,16 @@ func classifier(c: &mut Capture, b: []u8, at: usize, handle: u32) -> bool {
     if c.batches[view].group != 0 || !entry(b, at, 0, 1, block) || word(b, at + 16) != size {
         return false
     }
-    let sources = [c.fleet, c.bounds, c.indexTotal]
-    let sizes = [1024u32, 16u32, 4u32]
+    let sources = [c.fleet, c.bounds, c.levels]
+    let sizes = [1024u32, 32u32, 12u32]
     for i in 0..3 {
         let pos = at + (i + 1) * 24
         if !entry(b, pos, (i + 1) as u32, 2, sources[i]) || word(b, pos + 16) != sizes[i] {
             return false
         }
     }
-    let instances = output(c, b, at, 4, 1024, 164)
-    let arguments = output(c, b, at, 5, 20, 388)
+    let instances = output(c, b, at, 4, 3 * 1024, 164)
+    let arguments = output(c, b, at, 5, 3 * 20, 388)
     let other = c.batches[1 - view]
     if instances == 0 || arguments == 0 || instances == other.instances || arguments == other.arguments {
         return false
@@ -198,11 +203,11 @@ func resource(c: &mut Capture, b: []u8, p: usize, op: u32) -> bool {
             c.indices = h
         } else if usage == 136 && size == 1024 && c.fleet == 0 {
             c.fleet = h
-        } else if usage == 136 && size == 16 && c.bounds == 0 {
+        } else if usage == 136 && size == 32 && c.bounds == 0 {
             c.bounds = h
-        } else if usage == 136 && size == 4 && c.indexTotal == 0 {
-            c.indexTotal = h
-        } else if (usage == 164 && size == 1024) || (usage == 388 && size == 20) {
+        } else if usage == 136 && size == 12 && c.levels == 0 {
+            c.levels = h
+        } else if (usage == 164 && size == 3 * 1024) || (usage == 388 && size == 3 * 20) {
             c.outputs[(h & 65535) as usize] = usage
         } else {
             return usage == 12 && size == 262144
@@ -279,10 +284,10 @@ func upload(c: &mut Capture, u: &mut Uploads, b: []u8, p: usize, cold: bool) -> 
         u.light = data
     } else if handle == c.fleet && u.fleet == 0 && size == 1024 {
         u.fleet = data
-    } else if handle == c.bounds && u.bounds == 0 && size == 16 {
+    } else if handle == c.bounds && u.bounds == 0 && size == 32 {
         u.bounds = data
-    } else if handle == c.indexTotal && u.indexTotal == 0 && size == 4 {
-        u.indexTotal = data
+    } else if handle == c.levels && u.levels == 0 && size == 12 {
+        u.levels = data
     } else if handle == c.vertices && c.vertexBytes == 0 && size % 32 == 0 {
         c.vertexBytes = size
     } else if handle == c.indices && c.indexBytes == 0 && size % 12 == 0 {
@@ -312,12 +317,38 @@ func validSphere(s: Sphere) -> bool {
 }
 
 func fleet(c: &mut Capture, u: &Uploads, b: []u8) -> bool {
-    if u.fleet == 0 || u.bounds == 0 || u.indexTotal == 0 || word(b, u.indexTotal) != c.indexBytes / 4 {
+    if u.fleet == 0 || u.bounds == 0 || u.levels == 0 || c.vertexBytes != 4241 * 32 {
+        return false
+    }
+    // The original triangle list starts at index zero. All three ranges
+    // address the same vertex stream, checked by validate.Check.
+    var total: u32
+    for i in 0..3 {
+        let count = word(b, u.levels + 4 * i)
+        if count == 0 || count % 3 != 0 || (i == 0 && count != 13512) || (i > 0 && count >= c.indexCounts[i - 1]) {
+            return false
+        }
+        c.indexCounts[i] = count
+        total += count
+    }
+    if total * 4 != c.indexBytes {
         return false
     }
     c.boundsOffset = u.bounds
     let model = sphere(b, u.bounds)
     if !validSphere(model) || model.radius == 0 {
+        return false
+    }
+    // Culling and detail use independent radii. The all-visible control
+    // changes only the first radius. The full-detail control zeros both cutoffs.
+    var detail = wire.NewByteReader(b[(u.bounds + 16)..(u.bounds + 32)])
+    let radius = wire.ReadF32LE(&mut detail)
+    c.fullThreshold = wire.ReadF32LE(&mut detail)
+    c.mediumThreshold = wire.ReadF32LE(&mut detail)
+    if wire.ReadU32LE(&mut detail) != 0 || !numeric.IsFiniteF32(radius) || radius <= 0 || !numeric.IsFiniteF32(c.fullThreshold) || !numeric.IsFiniteF32(c.mediumThreshold) {
+        return false
+    }
+    if (c.fullThreshold != 0 || c.mediumThreshold != 0) && (c.fullThreshold <= c.mediumThreshold || c.mediumThreshold <= 0) {
         return false
     }
     var active = false
@@ -330,8 +361,8 @@ func fleet(c: &mut Capture, u: &Uploads, b: []u8) -> bool {
         if scale == 0 {
             continue
         }
-        let s = Sphere.{ x: row.x + model.x * scale, y: row.y + model.y * scale, z: row.z + model.z * scale, radius: model.radius * scale }
-        if !validSphere(s) || s.radius == 0 {
+        let s = Sphere.{ x: row.x + model.x * scale, y: row.y + model.y * scale, z: row.z + model.z * scale, radius: model.radius * scale, detailRadius: radius * scale }
+        if !validSphere(s) || s.radius == 0 || !numeric.IsFiniteF32(s.detailRadius) || s.detailRadius == 0 {
             return false
         }
         c.spheres[i] = s
@@ -380,17 +411,29 @@ func project(c: &mut Capture, b: []u8, at: usize) -> bool {
             }
         }
     }
-    if c.counts >= c.expected.len {
+    let height = math.sqrt(matrix[1] * matrix[1] + matrix[5] * matrix[5] + matrix[9] * matrix[9])
+    if c.counts + 3 > c.expected.len || !numeric.IsFiniteF32(height) || height == 0 {
         return false
     }
-    var visible: u32
     for i in 0..c.spheres.len {
-        if c.spheres[i].radius > 0 && !outside[i] {
-            visible += 1
+        let s = c.spheres[i]
+        if s.radius == 0 || outside[i] {
+            continue
         }
+        let w = matrix[3] * s.x + matrix[7] * s.y + matrix[11] * s.z + matrix[15]
+        let diameter = s.detailRadius * height / math.max(w, 0.0001f32)
+        if !numeric.IsFiniteF32(w) || !numeric.IsFiniteF32(diameter) {
+            return false
+        }
+        var tier: usize
+        if diameter < c.mediumThreshold {
+            tier = 2
+        } else if diameter < c.fullThreshold {
+            tier = 1
+        }
+        c.expected[c.counts + tier] += 1
     }
-    c.expected[c.counts] = visible
-    c.counts += 1
+    c.counts += 3
     return true
 }
 
@@ -537,13 +580,14 @@ func frame(c: &mut Capture, b: []u8, cold: bool) -> bool {
             }
             bound = true
         } else if op == 35 {
-            if (stage != 1 && stage != 2) || word(b, p + 16) != 0 {
+            if stage != 1 && stage != 2 {
                 return false
             }
             let slot = word(b, p + 8)
-            if slot == 0 && !vertex && word(b, p + 12) == c.vertices && word(b, p + 20) == c.vertexBytes {
+            let offset = word(b, p + 16)
+            if slot == 0 && !vertex && word(b, p + 12) == c.vertices && offset == 0 && word(b, p + 20) == c.vertexBytes {
                 vertex = true
-            } else if slot == 1 && !instances && word(b, p + 12) == batch.instances && word(b, p + 20) == 1024 {
+            } else if slot == 1 && !instances && draws < 3 && word(b, p + 12) == batch.instances && offset == (draws as u32) * 1024 && word(b, p + 20) == 1024 {
                 instances = true
             } else {
                 return false
@@ -564,12 +608,17 @@ func frame(c: &mut Capture, b: []u8, cold: bool) -> bool {
             }
             draws += 1
         } else if op == 44 {
-            if !bound || !vertex || !instances || !index || word(b, p + 8) != batch.arguments || word(b, p + 12) != 0 {
+            if !bound || !vertex || !instances || !index || word(b, p + 8) != batch.arguments || word(b, p + 12) != (draws as u32) * 20 {
                 return false
             }
+            instances = false
             draws += 1
         } else if op == 37 {
-            if draws != 1 {
+            var expected: usize = 1
+            if stage == 1 || stage == 2 {
+                expected = 3
+            }
+            if draws != expected {
                 return false
             }
         } else if op >= 32 && op != 40 {
@@ -642,21 +691,96 @@ func load(path: str, mut data: []mut u8) -> usize uses /fs:ro {
     return at
 }
 
+// The first projection is the static shadow map. The other 33 each
+// contribute one frame of camera triangles at the three detail levels.
+func checkCounts(c: &Capture, counts: []u8, all: bool, full: bool) -> bool uses /io/stderr:wo, /io/stdout:wo {
+    if c.counts != 102 || counts.len != 408 {
+        eprintln("Expected 3 shadow and 99 camera draw counts in indirect.bin")
+        return false
+    }
+    if (c.fullThreshold == 0) != full {
+        eprintln("Only the --full control uses zero detail thresholds")
+        return false
+    }
+    var light: u32
+    var fewest: u32 = 64
+    var most: u32
+    var camera: [3]u32
+    for i in 0..34 {
+        var visible: u32
+        for tier in 0..3 {
+            let j = 3 * i + tier
+            let actual = word(counts, 4 * j)
+            if actual != c.expected[j] {
+                eprintln("Meridian projection {} tier {} expected {} instances, read {}", i, tier, c.expected[j], actual)
+                return false
+            }
+            visible += actual
+            if i != 0 {
+                camera[tier] += actual
+            }
+        }
+        if i == 0 {
+            light = visible
+        } else {
+            if visible < fewest {
+                fewest = visible
+            }
+            if visible > most {
+                most = visible
+            }
+        }
+    }
+    if all {
+        if light != 64 || fewest != 64 || most != 64 {
+            eprintln("The control must draw all 64 ships for the light and every camera view")
+            return false
+        }
+    } else if light == 0 || light >= 64 || fewest == 0 || fewest == most || most >= 64 {
+        eprintln("Expected a culled shadow list and varying camera counts below 64")
+        return false
+    }
+    var submitted: u32
+    var reference: u32
+    for tier in 0..3 {
+        if !full && !all && c.side == 256 && camera[tier] == 0 {
+            eprintln("No visible camera instances at detail level {}", tier)
+            return false
+        }
+        submitted += camera[tier] * (c.indexCounts[tier] / 3)
+        reference += camera[tier] * (c.indexCounts[0] / 3)
+    }
+    println("All 102 indirect counts match CPU projection (light {}, camera {} to {})", light, fewest, most)
+    println("Camera instances across 33 frames, near {}, medium {}, far {}", camera[0], camera[1], camera[2])
+    println("Camera triangles submitted {}, visible at full detail {}", submitted, reference)
+    return true
+}
+
 func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     let all = os.argc() == 3 && os.argv(2) == "--all"
+    let full = (os.argc() == 3 || os.argc() == 4) && os.argv(2) == "--full"
     let control = os.argc() == 4 && os.argv(2) == "--control"
-    if os.argc() != 2 && !all && !control {
-        eprintln("usage: kuda run --target=native adapter/kuda/native/meridiancheck -- DIR [--control EMPTY-TRACE-DIR | --all]")
+    let detail = os.argc() == 4 && os.argv(2) == "--detail"
+    let larger = os.argc() == 4 && os.argv(2) == "--larger"
+    if os.argc() != 2 && !all && !control && !full && !detail && !larger {
+        eprintln("usage: kuda run --target=native adapter/kuda/native/meridiancheck -- DIR [--control EMPTY-TRACE-DIR | --all | --detail EMPTY-TRACE-DIR | --full [LOD-DIR] | --larger BASE-DIR]")
         return 2
     }
     let dir = os.argv(1)
     var buf: [4096]u8
-    // Keep each file in its own bounded slice. Both color readbacks
-    // must cover the full 256 x 256 image.
+    var capture: Capture
+    capture.side = 256
+    if larger {
+        capture.side = largerSide(os.argv(3), dir)
+        if capture.side == 0 {
+            eprintln("Expected the same 33 input packets with a larger render size")
+            return 1
+        }
+    }
     var frames: [2097152]u8
     var pipes: [480]u8
     let n = load(file(buf[..], dir, "frames.bin"), frames[..])
-    if n == 0 || load(file(buf[..], dir, "pipelines.bin"), pipes[..]) != pipes.len || validate.Check(frames[0..n], pipes[..], 256) != 33 {
+    if n == 0 || load(file(buf[..], dir, "pipelines.bin"), pipes[..]) != pipes.len || validate.Check(frames[0..n], pipes[..], capture.side) != 33 {
         return 1
     }
     // Only the two mesh stages fetch instances. The hull also owns the
@@ -671,7 +795,6 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     if word(pipes[..], 96 + 20) != 6 {
         return 1
     }
-    var capture: Capture
     var start: usize
     for tick in 0..33 {
         let end = start + (word(frames[..], start + 8) as usize)
@@ -681,34 +804,19 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
         }
         start = end
     }
-    var counts: [136]u8
-    if capture.counts != 34 || load(file(buf[..], dir, "indirect.bin"), counts[..]) != counts.len {
-        eprintln("Expected one shadow and 33 camera draw counts in indirect.bin")
+    var counts: [408]u8
+    let size = load(file(buf[..], dir, "indirect.bin"), counts[..])
+    if !checkCounts(&capture, counts[0..size], all, full) {
         return 1
     }
-    var fewest: u32 = 64
-    var most: u32
-    for i in 0..capture.counts {
-        let actual = word(counts[..], i * 4)
-        if actual != capture.expected[i] {
-            eprintln("Meridian draw {} expected {} instances, read {}", i + 1, capture.expected[i], actual)
+    // The resolution experiment compares the resulting detail choices.
+    // Compare pixels only between captures of the same size.
+    if larger {
+        if !promoted(os.argv(3), &capture) {
+            eprintln("Expected higher detail at the same visibility")
             return 1
         }
-        if i != 0 && actual < fewest {
-            fewest = actual
-        }
-        if i != 0 && actual > most {
-            most = actual
-        }
-    }
-    if all {
-        if capture.expected[0] != 64 || fewest != 64 || most != 64 {
-            eprintln("The control must draw all 64 ships for the light and every camera view")
-            return 1
-        }
-    } else if capture.expected[0] == 0 || capture.expected[0] >= 64 || fewest == 0 || fewest == most || most >= 64 {
-        eprintln("Expected a culled shadow list and varying camera counts below 64")
-        return 1
+        return 0
     }
     var first: [262144]u8
     var last: [262144]u8
@@ -716,11 +824,14 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
         eprintln("Expected two opaque, distinct 256 x 256 Meridian readbacks")
         return 1
     }
-    if control && !writeControl(dir, os.argv(3), frames[0..n], pipes[..], capture.boundsOffset) {
+    if full && os.argc() == 4 && !quality(os.argv(3), &capture, first[..], last[..], frames[0..first.len]) {
+        eprintln("The LOD replay differs from its full-detail control")
+        return 1
+    }
+    if (control || detail) && !writeControl(dir, os.argv(3), frames[0..n], pipes[..], capture.boundsOffset, detail) {
         eprintln("Could not write the control trace to an empty directory")
         return 1
     }
-    println("All 34 indirect counts match CPU projection (light {}, camera {} to {})", capture.expected[0], fewest, most)
-    println("Static shadows and HDR lighting, {} vertices and {} triangles per ship, 8 materials in one draw and 80 camera bytes per update", capture.vertexBytes / 32, capture.indexBytes / 12)
+    println("Static shadows and HDR lighting, {} vertices, 8 materials and 80 camera bytes per update", capture.vertexBytes / 32)
     return 0
 }

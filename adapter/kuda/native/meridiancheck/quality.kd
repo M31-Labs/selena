@@ -1,0 +1,126 @@
+pkg meridiancheck
+
+// Compare the LOD replay against a full-detail run on the same driver.
+// Sky dominates the image, so check the foreground hull independently.
+func compareDetail(name: str, lod: []u8, full: []u8) -> bool uses /io/stdout:wo {
+    if lod.len != 256 * 256 * 4 || full.len != lod.len {
+        return false
+    }
+    var sum: usize
+    var changed: usize
+    var center: usize
+    var large: usize
+    for i in 0..65536 {
+        let p = i * 4
+        if lod[p + 3] != 255 || full[p + 3] != 255 {
+            return false
+        }
+        var peak: usize
+        for j in 0..3 {
+            let a = lod[p + j] as usize
+            let b = full[p + j] as usize
+            var delta: usize
+            if a > b {
+                delta = a - b
+            } else {
+                delta = b - a
+            }
+            sum += delta
+            if delta > peak {
+                peak = delta
+            }
+        }
+        if peak > 0 {
+            changed += 1
+            let x = i % 256
+            let y = i / 256
+            if x >= 80 && x < 176 && y >= 92 && y < 148 {
+                center += 1
+            }
+        }
+        if peak > 32 {
+            large += 1
+        }
+    }
+    let channels = 65536 * 3
+    println("{} mean RGB error {} thousandths of a level, {} changed pixels, {} over 32, {} changed on the central hull", name, (sum * 1000 + channels / 2) / channels, changed, large, center)
+    // Some distant details must change. Limit mean error to 0.25/255
+    // and separately cap pixels with any channel off by more than 32.
+    return changed != 0 && center == 0 && sum * 4 <= channels && large * 400 <= 65536
+}
+
+// Ensure the full-detail control sees the same number of ships per view.
+// Otherwise a lost or additional ship could hide behind a low image error.
+func quality(dir: str, full: &Capture, first: []u8, last: []u8, mut scratch: []mut u8) -> bool uses /fs:ro, /io/stdout:wo {
+    var path: [4096]u8
+    var counts: [408]u8
+    if load(file(path[..], dir, "indirect.bin"), counts[..]) != counts.len {
+        return false
+    }
+    var lower: u32
+    for i in 0..34 {
+        let near = word(counts[..], i * 12)
+        let middle = word(counts[..], i * 12 + 4)
+        let far = word(counts[..], i * 12 + 8)
+        if near > 64 || middle > 64 || far > 64 || near + middle + far != full.expected[i * 3] {
+            return false
+        }
+        if i != 0 {
+            lower += middle + far
+        }
+    }
+    if lower == 0 || load(file(path[..], dir, "first.rgba"), scratch) != first.len || !compareDetail("first.rgba", scratch.as_bytes(), first) {
+        return false
+    }
+    return load(file(path[..], dir, "last.rgba"), scratch) == last.len && compareDetail("last.rgba", scratch.as_bytes(), last)
+}
+
+func largerSide(base: str, dir: str) -> u32 uses /fs:ro {
+    var path: [4096]u8
+    var before: [396]u8
+    var after: [396]u8
+    if load(file(path[..], base, "inputs.bin"), before[..]) != before.len || load(file(path[..], dir, "inputs.bin"), after[..]) != after.len {
+        return 0
+    }
+    let side = word(after[..], 0)
+    if side <= 256 || side > 2048 {
+        return 0
+    }
+    for i in 0..33 {
+        let off = i * 12
+        if word(before[..], off) != 256 || word(after[..], off) != side || word(before[..], off + 4) != word(after[..], off + 4) || word(before[..], off + 8) != word(after[..], off + 8) {
+            return 0
+        }
+    }
+    return side
+}
+
+// Compare cumulative counts at both thresholds. Enlarging the image
+// cannot move a visible ship to a coarser tier or change the frustum.
+func promoted(base: str, c: &Capture) -> bool uses /fs:ro, /io/stdout:wo {
+    var path: [4096]u8
+    var counts: [408]u8
+    if load(file(path[..], base, "indirect.bin"), counts[..]) != counts.len {
+        return false
+    }
+    var finer: u32
+    for view in 1..34 {
+        var before: u32
+        var after: u32
+        for tier in 0..3 {
+            let j = 3 * view + tier
+            let n = word(counts[..], j * 4)
+            if n > 64 {
+                return false
+            }
+            before += n
+            after += c.expected[j]
+            if after < before || (tier == 2 && before != after) {
+                return false
+            }
+            finer += after - before
+        }
+    }
+    println("The {}px camera crossed {} detail thresholds with unchanged visible counts", c.side, finer)
+    return finer > 0
+}

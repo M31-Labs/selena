@@ -91,6 +91,7 @@ jobs:
           kuda run adapter/kuda/testdata/targets -- "$PWD/bin/selena" "$RUNNER_TEMP/targets"
           kuda api std.scene3d.GpuOpDrawIndirect
           kuda api std.scene3d.GpuOpDrawIndexedIndirect
+          kuda api std.scene3d.GpuUploadMeshLOD
           kuda api std.scene3d.GpuOpCopyBufferToTexture
           kuda run adapter/kuda/testdata/lighting
           kuda run serve.kd -- opal check
@@ -115,6 +116,8 @@ jobs:
             kuda selena "--$lang" --compute examples/kuda/meridian/hull.sel > "$RUNNER_TEMP/fleet.$lang"
             cmp "$RUNNER_TEMP/hull/compute.$lang" "$RUNNER_TEMP/fleet.$lang"
           done
+          kuda run --target=native --no-cache examples/kuda/meridian/model
+          git diff --exit-code -- examples/kuda/meridian/{levels.bin,scene.gltf,scene.bin,livery.png,finish.png}
           kuda selena --gltf examples/kuda/meridian/scene.gltf "$RUNNER_TEMP/airship.ksm"
           bin/selena --gltf examples/kuda/meridian/scene.gltf "$RUNNER_TEMP/standalone.ksm"
           cmp "$RUNNER_TEMP/airship.ksm" "$RUNNER_TEMP/standalone.ksm"
@@ -190,6 +193,16 @@ jobs:
             echo "The visibility check accepted a fleet with culling disabled."
             exit 1
           fi
+          detail="$RUNNER_TEMP/detail-trace"
+          fine="$RUNNER_TEMP/detail-full"
+          canvas="$RUNNER_TEMP/detail-canvas"
+          mkdir "$detail"
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$fleet" --detail "$detail"
+          kuda run adapter/kuda/native/replay -- --trace "$detail" "$fine"
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$fine" --full "$fleet"
+          kuda run adapter/kuda/native/replay -- meridian "$canvas" --size=896
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$canvas" --larger "$fleet"
+          node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/meridian" "$canvas"
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

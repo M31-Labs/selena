@@ -16,12 +16,20 @@ const tau: f32 = 6.28318530718f32
 
 // One full-size exhibit and three rings of distant airships. The GPU
 // keeps the candidate list and selects a different subset for each view.
-func formation(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh) -> bool {
+func formation(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh, side: u32, data: []u8, extra: []u8) -> bool {
     var fleet: MeridianFleet
     var bounds: MeridianBounds
-    var total: MeridianIndexTotal
+    var levels: MeridianLevels
+    for i in 0..3 {
+        let count = gpu.MeshLODCount(data, extra, 3, i as u32)
+        if count == 0 || !SetMeridianLevels(&mut levels, i, count) { return false; }
+    }
+    // Convert pixel thresholds once per surface. Cap them on thumbnails
+    // so the exhibit and its stand stay at full resolution.
+    let fine = math.min(0.50f32, 160.0f32 / (side as f32))
+    let medium = math.min(0.095f32, 56.0f32 / (side as f32))
     if !SetMeridianBounds(&mut bounds, 0, [mesh.centerX, mesh.centerY, mesh.centerZ, mesh.radius]) ||
-        !SetMeridianIndexTotal(&mut total, 0, mesh.indexCount) ||
+        !SetMeridianBounds(&mut bounds, 1, [mesh.radius, fine, medium, 0.0f32]) ||
         !SetMeridianFleet(&mut fleet, 0, [0.0f32, 0.0f32, 0.0f32, 1.0f32]) {
         return false
     }
@@ -41,13 +49,13 @@ func formation(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh) -> bool {
     }
     UploadMeridianFleet(out, s, &fleet)
     UploadMeridianBounds(out, s, &bounds)
-    UploadMeridianIndexTotal(out, s, &total)
+    UploadMeridianLevels(out, s, &levels)
     return true
 }
 
 // Textures and material data come from the embedded model. The graph
 // owns the targets, shared uniform buffers, samplers and pipeline layouts.
-func resources(mut out: []mut u8, s: &Meridian, slots: &mut gpu.ResourceSlots, side: u32, data: []u8) -> bool {
+func resources(mut out: []mut u8, s: &Meridian, slots: &mut gpu.ResourceSlots, side: u32, data: []u8, extra: []u8) -> bool {
     var materialsData: hull.UniformBlock
     let table = materialsData.bytes[0..hull.MaterialsBytes]
     let batch = gpu.WriteMeshBatch(table[..], data)
@@ -65,7 +73,9 @@ func resources(mut out: []mut u8, s: &Meridian, slots: &mut gpu.ResourceSlots, s
     }
     if !CreateMeridian(out, s, side, inputs) { return false; }
     gpu.GpuOpWriteBuffer(out, s.camera, hull.MaterialsOffset as u32, table[..].as_bytes())
-    return gpu.GpuUploadMesh(out, s.vertices, s.indices, data)
+    // Stage 19,212 u32 indices once. All three draws share the uploads.
+    var order: [81920]u8
+    return gpu.GpuUploadMeshLOD(out, s.vertices, s.indices, data, extra, 3, order[..])
 }
 
 func camera(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh, tick: u32, x: f32, y: f32) -> bool {
@@ -132,7 +142,8 @@ func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
         return 0
     }
     let data = @embed_bytes("scene.ksm")
-    let mesh = gpu.ReadMesh(data)
+    let extra = @embed_bytes("levels.bin")
+    let mesh = gpu.ReadMeshLOD(data, extra, 3)
     if mesh.partCount != 8 {
         return 0
     }
@@ -146,7 +157,7 @@ func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
     var slots: gpu.ResourceSlots
     let s = AllocateMeridian(&mut slots)
     if tick == 0 {
-        if !resources(out, &s, &mut slots, side, data) || !formation(out, &s, mesh) {
+        if !resources(out, &s, &mut slots, side, data, extra) || !formation(out, &s, mesh, side, data, extra) {
             return 0
         }
     }

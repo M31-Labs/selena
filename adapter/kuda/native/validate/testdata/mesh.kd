@@ -43,8 +43,8 @@ func cachedFleet(mut b: []mut u8, table: []u8, next: usize) -> bool {
     return ok
 }
 
-// The fleet classifier writes one instance stream and one 20-byte record
-// for each camera. Locate the storage entries by handle, not allocation order.
+// Each detail level gets a pose range and a 20-byte draw record.
+// Locate the storage entries by handle, independent of allocation order.
 func writable(b: []u8, handle: u32, draw: usize) -> usize {
     var p: usize = 96
     while p < draw {
@@ -78,12 +78,14 @@ func checkFleet(mut b: []mut u8, table: []u8, vertices: usize, instances: usize,
     }
     // A read-only binding, or a write range missing the last word, does
     // not produce the entire slice even when the allocation is large enough.
-    let bytes = get(b.as_bytes(), instances + 20)
-    if !reject(b, table, 0, poses + 4, 2) || !reject(b, table, 0, poses + 16, bytes - 4) || !reject(b, table, 0, args + 4, 2) || !reject(b, table, 0, args + 16, 16) {
+    let end = get(b.as_bytes(), instances + 16) + get(b.as_bytes(), instances + 20)
+    let offset = get(b.as_bytes(), draw + 12)
+    if !reject(b, table, 0, poses + 4, 2) || !reject(b, table, 0, poses + 16, end - 4) || !reject(b, table, 0, args + 4, 2) || !reject(b, table, 0, args + 16, offset + 16) {
         return false
     }
     // DrawIndirect has the same command size but only consumes four words.
-    return reject(b, table, 0, draw, 43) && reject(b, table, 0, draw + 12, 4)
+    let short = get(b.as_bytes(), args + 16) - 16
+    return reject(b, table, 0, draw, 43) && reject(b, table, 0, draw + 12, short)
 }
 
 // Solstice and Meridian draw one static mesh from both cameras.
@@ -118,6 +120,8 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
             draw = p
         } else if op == 38 || op == 37 {
             compute = op == 38
+            vertices = 0
+            instances = 0
         } else if op == 34 && compute {
             if firstGroup == 0 {
                 firstGroup = p + 12
@@ -136,7 +140,7 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
             }
             indirect = p
             capacity = get(b.as_bytes(), instances + 20) / 16
-            vertices = 0
+            // Slot 0 stays bound for every level in this pass.
             instances = 0
         } else if op == 21 && get(b.as_bytes(), p + 24) == 7 && get(b.as_bytes(), p + 28) == 20 {
             light = p

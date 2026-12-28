@@ -7,10 +7,10 @@ compute {
     }
     @group(0) @binding(0) uniform frame: Frame;
     @group(0) @binding(1) storage read fleet: [64]vec4;
-    @group(0) @binding(2) storage read bounds: [1]vec4;
-    @group(0) @binding(3) storage read indexTotal: [1]u32;
-    @group(0) @binding(4) storage read_write instances: [64]vec4;
-    @group(0) @binding(5) storage read_write args: [5]u32;
+    @group(0) @binding(2) storage read bounds: [2]vec4;
+    @group(0) @binding(3) storage read levels: [3]u32;
+    @group(0) @binding(4) storage read_write instances: [192]vec4;
+    @group(0) @binding(5) storage read_write args: [15]u32;
 
     @workgroup(64) kernel classify(gid: global_invocation_id) {
         shared ranks: [64]u32;
@@ -33,11 +33,17 @@ compute {
             dot(t, center) >= -radius * length(t.xyz) &&
             dot(n, center) >= -radius * length(n.xyz) &&
             dot(f, center) >= -radius * length(f.xyz) {
+            // Diameter as a fraction of viewport height. Orthographic w
+            // is one. A sphere crossing the eye needs the finest level.
+            let detail = bounds[1];
+            let diameter = detail.x * pose.w * length(rows[1].xyz) / max(dot(rows[3], center), 0.0001);
             keep = 1u;
+            if diameter < detail.y { keep = 256u; }
+            if diameter < detail.z { keep = 65536u; }
         }
 
-        // Compact in source order without atomics. The final lane publishes
-        // all five words of the indexed draw, even for an empty frustum.
+        // Three packed counters share a single prefix scan. With 64 lanes
+        // no byte can carry into its neighbour. Keep source order per level.
         ranks[i] = keep;
         barrier;
         for (var k: u32 = 1u; k < 64u; k = k * 2u) {
@@ -47,13 +53,30 @@ compute {
             ranks[i] = ranks[i] + add;
             barrier;
         }
-        if keep == 1u { instances[ranks[i] - 1u] = pose; }
+        let fine = ranks[i] & 255u;
+        let medium = (ranks[i] >> 8u) & 255u;
+        let coarse = ranks[i] >> 16u;
+        if keep == 1u { instances[fine - 1u] = pose; }
+        if keep == 256u { instances[64u + medium - 1u] = pose; }
+        if keep == 65536u { instances[128u + coarse - 1u] = pose; }
         if i == 63u {
-            args[0] = indexTotal[0];
-            args[1] = ranks[i];
+            // Publish complete indexed draws even when a batch is empty.
+            // Slot 1 binds each pose range, so firstInstance stays zero.
+            args[0] = levels[0];
+            args[1] = fine;
             args[2] = 0u;
             args[3] = 0u;
             args[4] = 0u;
+            args[5] = levels[1];
+            args[6] = medium;
+            args[7] = levels[0];
+            args[8] = 0u;
+            args[9] = 0u;
+            args[10] = levels[2];
+            args[11] = coarse;
+            args[12] = levels[0] + levels[1];
+            args[13] = 0u;
+            args[14] = 0u;
         }
     }
 }
