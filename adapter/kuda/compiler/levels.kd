@@ -13,9 +13,10 @@ struct LevelSource {
     levels: u32,
     start: usize,
     end: usize,
+    meshlets: MeshletSource,
 }
 
-func levelCount(token: str) -> u32 {
+func levelNumber(token: str) -> u32 {
     if token.len == 0 || token.len > 2 || token[0] == 48 {
         return 0
     }
@@ -26,6 +27,11 @@ func levelCount(token: str) -> u32 {
         }
         n = n * 10 + (token[i] - 48) as u32
     }
+    return n
+}
+
+func levelCount(token: str) -> u32 {
+    let n = levelNumber(token)
     if n < 2 || n > 16 {
         return 0
     }
@@ -42,6 +48,12 @@ func levelSource(src: str, request: &mut LevelSource) -> bool {
         }
         let start = p.start
         shaderToken(&mut p)
+        if p.token == "meshlets" {
+            if !meshletSource(&mut p, start, &mut request.meshlets) {
+                return false
+            }
+            continue
+        }
         if p.token == "mesh_lod" {
             if request.embedded || request.levels != 0 {
                 return false
@@ -80,18 +92,46 @@ func levelSource(src: str, request: &mut LevelSource) -> bool {
             request.embedded = true
         }
     }
-    return true
+    let n = request.meshlets.levels
+    if n == 0 {
+        return true
+    }
+    if request.embedded {
+        return n >= 2
+    }
+    return n == (request.levels as usize) || (request.levels == 0 && n == 1)
+}
+
+// The two requests may occur in either order in the producer. Their
+// offsets refer to the original text, including any comments and quotes.
+func rewriteProducer(src: str, request: &LevelSource, out: &mut Code) {
+    let m = &request.meshlets
+    var at: usize
+    if m.levels != 0 && m.start < request.start {
+        put(out, str.slice(src, at, m.start))
+        put(out, "@embed_bytes(\"meshlets.bin\")")
+        at = m.end
+    }
+    if request.levels != 0 {
+        put(out, str.slice(src, at, request.start))
+        put(out, "@embed_bytes(\"levels.bin\")")
+        at = request.end
+    }
+    if m.levels != 0 && m.start >= at {
+        put(out, str.slice(src, at, m.start))
+        put(out, "@embed_bytes(\"meshlets.bin\")")
+        at = m.end
+    }
+    put(out, str.slice(src, at, src.len))
 }
 
 func stageProducer(app: str, src: str, request: &LevelSource) -> bool uses /fs:rw, /io/stderr:wo {
-    if request.levels == 0 {
+    if request.levels == 0 && request.meshlets.levels == 0 {
         return emit(app, "main.kd", src.bytes())
     }
     var code: [131072]u8
     var out = Code.{ data: code[..] }
-    put(&mut out, str.slice(src, 0, request.start))
-    put(&mut out, "@embed_bytes(\"levels.bin\")")
-    put(&mut out, str.slice(src, request.end, src.len))
+    rewriteProducer(src, request, &mut out)
     if out.n >= code.len {
         eprintln("main.kd exceeds the 128 KiB stream producer limit")
         return false
@@ -132,7 +172,7 @@ func levelIndices(extra: []u8, vertices: u32, full: u32) -> bool {
     return false
 }
 
-func storeLevels(app: str, model: []u8, extra: []u8, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
+func storeLevels(app: str, model: []u8, extra: []u8, request: &LevelSource, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
     var r = wire.NewByteReader(model[4..12])
     let vertices = wire.ReadU32LE(&mut r)
     let full = wire.ReadU32LE(&mut r)
@@ -143,7 +183,7 @@ func storeLevels(app: str, model: []u8, extra: []u8, identity: &mut crypto.Sha25
     *capacity += extra.len
     crypto.Sha256Update(identity, b"selena.levels.v1\n")
     crypto.Sha256Update(identity, extra)
-    return emit(app, "levels.bin", extra)
+    return emit(app, "levels.bin", extra) && stageMeshlets(app, model, extra, &request.meshlets, identity, capacity)
 }
 
 // This compiler-only scratch never enters the producer or the GPU stream.
@@ -152,7 +192,10 @@ var generatedLevels: [16777216]u8
 func stageLevels(src: str, app: str, model: []u8, request: &LevelSource, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
     if request.levels != 0 {
         let n = simplifyLevels(model, request.levels, generatedLevels[..])
-        return n != 0 && storeLevels(app, model, generatedLevels[0..n], identity, capacity)
+        return n != 0 && storeLevels(app, model, generatedLevels[0..n], request, identity, capacity)
+    }
+    if !request.embedded {
+        return stageMeshlets(app, model, b"", &request.meshlets, identity, capacity)
     }
     var pathBuf: [4096]u8
     let data = fs.mmap_ro(joined(pathBuf[..], src, "levels.bin"))
@@ -161,7 +204,7 @@ func stageLevels(src: str, app: str, model: []u8, request: &LevelSource, identit
         return false
     }
     defer fs.munmap(data.val)
-    return storeLevels(app, model, data.val, identity, capacity)
+    return storeLevels(app, model, data.val, request, identity, capacity)
 }
 
 // Export exactly the same index ranges as @mesh_lod, for offline inspection

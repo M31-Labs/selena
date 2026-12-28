@@ -1,0 +1,268 @@
+pkg selena_compiler
+
+import (
+    std.crypto
+    std.math
+    std.wire
+)
+
+// @meshlets(a, b, ...) partitions each LOD into the requested number of
+// contiguous triangle ranges. Every range owns one indexed indirect draw.
+struct MeshletSource {
+    start: usize,
+    end: usize,
+    levels: usize,
+    groups: [16]usize,
+}
+
+func meshletSource(p: &mut ShaderCursor, start: usize, m: &mut MeshletSource) -> bool {
+    shaderToken(p)
+    if m.levels != 0 || p.token != "(" {
+        return false
+    }
+    var total: usize
+    while m.levels < m.groups.len {
+        shaderToken(p)
+        let count = levelNumber(p.token) as usize
+        total += count
+        if count == 0 || total > 64 {
+            return false
+        }
+        m.groups[m.levels] = count
+        m.levels += 1
+        shaderToken(p)
+        if p.token == ")" {
+            m.start = start
+            m.end = p.at
+            return true
+        }
+        if p.token != "," {
+            return false
+        }
+    }
+    return false
+}
+
+// First vec4: bounding sphere in local space. Compute the actual radius
+// about the rounded f32 center in f64 and pad outward for shader math.
+// Second vec4: first index, index count, LOD, U tile classification.
+// 0 means every u < 1, 1 means every u >= 1 and 2 means both occur.
+func meshletRecord(vertices: []u8, indices: []u8, first: usize, level: usize, w: &mut wire.ByteWriter) -> bool {
+    var lo: LodPoint
+    var hi: LodPoint
+    var upper: usize
+    let count = indices.len / 4
+    for i in 0..count {
+        let index = lodWord(indices, 4 * i) as usize
+        if index >= vertices.len / 32 {
+            return false
+        }
+        var r = wire.NewByteReader(vertices[(index * 32)..])
+        let p = lodPoint(&mut r)
+        r.pos = 24
+        let u = wire.ReadF32LE(&mut r)
+        if !math.IsFiniteF64(lodDot(p, p)) || !math.IsFiniteF32(u) {
+            return false
+        }
+        if u >= 1 {
+            upper += 1
+        }
+        if i == 0 {
+            lo = p
+            hi = p
+        } else {
+            lo.x = math.min(lo.x, p.x)
+            lo.y = math.min(lo.y, p.y)
+            lo.z = math.min(lo.z, p.z)
+            hi.x = math.max(hi.x, p.x)
+            hi.y = math.max(hi.y, p.y)
+            hi.z = math.max(hi.z, p.z)
+        }
+    }
+    let x = ((lo.x + hi.x) * 0.5) as f32
+    let y = ((lo.y + hi.y) * 0.5) as f32
+    let z = ((lo.z + hi.z) * 0.5) as f32
+    let center = LodPoint.{ x: x as f64, y: y as f64, z: z as f64 }
+    var radius2: f64
+    for i in 0..count {
+        let index = lodWord(indices, 4 * i) as usize
+        var r = wire.NewByteReader(vertices[(index * 32)..])
+        let delta = lodSub(lodPoint(&mut r), center)
+        radius2 = math.max(radius2, lodDot(delta, delta))
+    }
+    let radius = (sqrt(radius2) * 1.000008 + 0.00000001) as f32
+    if !math.IsFiniteF32(radius) || radius <= 0 {
+        return false
+    }
+    var tile: f32
+    if upper == count {
+        tile = 1
+    } else if upper != 0 {
+        tile = 2
+    }
+    let fields = [x, y, z, radius, first as f32, count as f32, level as f32, tile]
+    for i in 0..fields.len {
+        if !wire.WriteF32LE(w, fields[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Use the same original and extra index streams as GpuUploadMeshLOD.
+// The 16 MiB buffer limit keeps first and count exactly representable
+// as floats. A range never crosses an LOD or splits a triangle.
+func buildMeshlets(model: []u8, extra: []u8, groups: []usize, mut out: []mut u8) -> usize {
+    if model.len < 32 || groups.len == 0 || groups.len > 16 {
+        return 0
+    }
+    let magic = lodWord(model, 0)
+    let v = lodWord(model, 4) as usize
+    let full = lodWord(model, 8) as usize
+    let parts = lodWord(model, 12) as usize
+    if (magic != 0x314d534b && magic != 0x324d534b) || v < 3 || v > 524288 || full > 4194304 || parts == 0 || parts > 1024 {
+        return 0
+    }
+    let vb = 32 + 64 * parts
+    let ib = vb + 32 * v
+    var at = (groups.len - 1) * 4
+    if ib + full * 4 > model.len || at > extra.len {
+        return 0
+    }
+    let vertices = model[vb..ib]
+    var w = wire.NewByteWriter(out)
+    var first: usize
+    var limit: usize = 4194305
+    for level in 0..groups.len {
+        var data = model[ib..(ib + full * 4)]
+        if level > 0 {
+            let n = lodWord(extra, (level - 1) * 4) as usize
+            if n > 4194304 - first || n * 4 > extra.len - at {
+                return 0
+            }
+            data = extra[at..(at + n * 4)]
+            at += n * 4
+        }
+        let count = data.len / 4
+        let triangles = count / 3
+        let batches = groups[level]
+        if count >= limit || count % 3 != 0 || batches == 0 || batches > triangles || batches > 64 - w.pos / 32 {
+            return 0
+        }
+        var begin: usize
+        for i in 0..batches {
+            let end = (i + 1) * triangles / batches * 3
+            if !meshletRecord(vertices, data[(begin * 4)..(end * 4)], first + begin, level, &mut w) {
+                return 0
+            }
+            begin = end
+        }
+        first += count
+        limit = count
+    }
+    if at != extra.len {
+        return 0
+    }
+    return w.pos
+}
+
+func stageMeshlets(app: str, model: []u8, extra: []u8, m: &MeshletSource, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
+    if m.levels == 0 {
+        return true
+    }
+    var records: [2048]u8
+    let n = buildMeshlets(model, extra, m.groups[0..m.levels], records[..])
+    if n == 0 {
+        eprintln("@meshlets requires one count per mesh level and at least one triangle per meshlet")
+        return false
+    }
+    *capacity += n
+    crypto.Sha256Update(identity, b"selena.meshlets.v1\n")
+    crypto.Sha256Update(identity, records[0..n])
+    return emit(app, "meshlets.bin", records[0..n])
+}
+
+func meshletChecks() -> bool {
+    let src = ["@meshlets(36, 18, 10) @mesh_lod(3)", "@mesh_lod(2) @meshlets(1,1)", "@meshlets(64) /* @meshlets(0) */", "@embed_bytes(\"levels.bin\") @meshlets(2,1)"]
+    let want = ["@embed_bytes(\"meshlets.bin\") @embed_bytes(\"levels.bin\")", "@embed_bytes(\"levels.bin\") @embed_bytes(\"meshlets.bin\")", "@embed_bytes(\"meshlets.bin\") /* @meshlets(0) */", "@embed_bytes(\"levels.bin\") @embed_bytes(\"meshlets.bin\")"]
+    for i in 0..src.len {
+        var request: LevelSource
+        var buffer: [256]u8
+        var out = Code.{ data: buffer[..] }
+        if !levelSource(src[i], &mut request) {
+            return false
+        }
+        rewriteProducer(src[i], &request, &mut out)
+        if str.from_bytes(buffer[0..out.n]) != want[i] {
+            return false
+        }
+    }
+    let invalid = ["@meshlets()", "@meshlets(0)", "@meshlets(01)", "@meshlets(2u)", "@meshlets(65)", "@meshlets(64,1) @mesh_lod(2)", "@meshlets(1", "@meshlets(1,)", "@meshlets(1) @meshlets(2)", "@meshlets(2,1)", "@mesh_lod(3) @meshlets(2,1)"]
+    for i in 0..invalid.len {
+        var bad: LevelSource
+        if levelSource(invalid[i], &mut bad) {
+            return false
+        }
+    }
+    var data: [1200]u8
+    lodFixture(data[..])
+    let model = data[..].as_bytes()
+    var extra: [44]u8
+    var w = wire.NewByteWriter(extra[..])
+    let words = [6u32, 3, 0, 3, 9, 1, 2, 5, 0, 1, 4]
+    for i in 0..words.len {
+        wire.WriteU32LE(&mut w, words[i])
+    }
+    let levels = extra[..].as_bytes()
+    let groups = [3usize, 2, 1]
+    var a: [192]u8
+    var b: [192]u8
+    if buildMeshlets(model, levels, groups[..], a[..]) != a.len || buildMeshlets(model, levels, groups[..], b[..]) != a.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    // Uneven cuts on the first grid, then individual triangle groups
+    // wholly below, wholly above and straddling the u = 1 boundary.
+    let starts = [0usize, 15, 30, 48, 51, 54, 57]
+    let tiers = [0usize, 0, 0, 1, 1, 2]
+    let tiles = [0usize, 1, 2]
+    var r = wire.NewByteReader(a[..].as_bytes())
+    for i in 0..6 {
+        let center = lodPoint(&mut r)
+        let radius = wire.ReadF32LE(&mut r) as f64
+        let start = wire.ReadF32LE(&mut r)
+        let count = wire.ReadF32LE(&mut r)
+        let tier = wire.ReadF32LE(&mut r)
+        let tile = wire.ReadF32LE(&mut r)
+        if start != starts[i] as f32 || count != (starts[i + 1] - starts[i]) as f32 || tier != tiers[i] as f32 || (i >= 3 && tile != tiles[i - 3] as f32) {
+            return false
+        }
+        for j in starts[i]..starts[i + 1] {
+            var index: u32
+            if j < 48 {
+                index = lodWord(model, 736 + 4 * j)
+            } else {
+                index = words[j - 48 + 2]
+            }
+            var p = wire.NewByteReader(model[(160 + 32 * (index as usize))..])
+            let delta = lodSub(lodPoint(&mut p), center)
+            if !(lodDot(delta, delta) < radius * radius) {
+                return false
+            }
+        }
+    }
+    let excessive = [17usize]
+    if buildMeshlets(model, b"", groups[0..1], b[..]) != 96 || buildMeshlets(model, b"", excessive[..], b[..]) != 0 || buildMeshlets(model, levels, groups[..], b[0..191]) != 0 || buildMeshlets(model[0..927], levels, groups[..], b[..]) != 0 || buildMeshlets(model, levels, groups[0..2], b[..]) != 0 {
+        return false
+    }
+    extra[8] = 18
+    if buildMeshlets(model, levels, groups[..], b[..]) != 0 {
+        return false
+    }
+    data[736] = 18
+    return buildMeshlets(model, b"", groups[0..1], b[..]) == 0
+}

@@ -138,8 +138,8 @@ func streamModel(exe: str, src: str, app: str, levels: &LevelSource, identity: &
         }
         model = binary
     } else if !fs.exists(model) {
-        if levels.embedded || levels.levels != 0 {
-            eprintln("mesh levels require scene.gltf or scene.glb")
+        if levels.embedded || levels.levels != 0 || levels.meshlets.levels != 0 {
+            eprintln("mesh levels and meshlets require scene.gltf or scene.glb")
             return false
         }
         return true
@@ -158,10 +158,7 @@ func streamModel(exe: str, src: str, app: str, levels: &LevelSource, identity: &
     var header = wire.NewByteReader(data.val[12..16])
     *capacity += data.val.len + (wire.ReadU32LE(&mut header) as usize) * 512
     crypto.Sha256Update(identity, data.val)
-    if levels.embedded || levels.levels != 0 {
-        return stageLevels(src, app, data.val, levels, identity, capacity)
-    }
-    return true
+    return stageLevels(src, app, data.val, levels, identity, capacity)
 }
 
 func streamShaders(exe: str, src: str, app: str, levels: &LevelSource, capacity: &mut usize) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
@@ -321,7 +318,7 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     }
     var request: LevelSource
     if !levelSource(lexer.src, &mut request) {
-        eprintln("use one @mesh_lod(2..16) or embed authored levels.bin in main.kd")
+        eprintln("use one @mesh_lod(2..16) or embed authored levels.bin, and at most one @meshlets(...) with one positive count per level and at most 64 total")
         return false
     }
     if !stageProducer(app, lexer.src, &request) {
