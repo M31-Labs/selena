@@ -216,12 +216,26 @@ static VkDeviceMemory allocate(VkMemoryRequirements req, VkMemoryPropertyFlags f
 static Buffer makeBuffer(uint32_t size, VkBufferUsageFlags usage) {
     REQUIRE(size && size <= 16u * 1024 * 1024);
     Buffer b = {.size = size};
+    // Kuda omits COPY_DST for GPU-owned storage. Keep those writes in
+    // device memory, including the intervening reads of the depth pyramid.
+    const int resident = (usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) && !(usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if (resident) usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT; // initial zero fill only
     VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage};
     VK(vkCreateBuffer(device, &info, NULL, &b.handle));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(device, b.handle, &req);
-    b.memory = allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    b.memory = allocate(req, resident ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT :
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     VK(vkBindBufferMemory(device, b.handle, b.memory, 0));
+    if (resident) {
+        vkCmdFillBuffer(cmd, b.handle, 0, size, 0);
+        VkMemoryBarrier ready = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 1, &ready, 0, NULL, 0, NULL);
+        return b;
+    }
     void *mapped;
     VK(vkMapMemory(device, b.memory, 0, size, 0, &mapped));
     b.mapped = mapped;
@@ -242,7 +256,7 @@ static VkBufferUsageFlags bufferUsage(uint32_t usage) {
 }
 
 static void freeBuffer(Buffer b) {
-    vkUnmapMemory(device, b.memory);
+    if (b.mapped) vkUnmapMemory(device, b.memory);
     vkDestroyBuffer(device, b.handle, NULL);
     vkFreeMemory(device, b.memory, NULL);
 }
@@ -694,7 +708,7 @@ static void replay(const uint32_t *frame, FILE *indirect) {
             break;
         case 48: {
             Buffer *b = &get(w[0], BUFFER)->buffer;
-            REQUIRE(w[1] <= b->size && w[3] <= b->size - w[1]);
+            REQUIRE(b->mapped && w[1] <= b->size && w[3] <= b->size - w[1]);
             memcpy(b->mapped + w[1], bulk(frame, w[2], w[3]), w[3]);
             break;
         }
