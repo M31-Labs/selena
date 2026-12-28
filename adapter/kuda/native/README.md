@@ -122,6 +122,36 @@ kuda run adapter/kuda/native/replay -- --trace dist/edge-trace dist/edge
 kuda run --target=native adapter/kuda/native/meridiancheck -- dist/edge --guards
 ```
 
+## Check meshlet culling
+
+Use `fleet` for the [1,024-ship scene](../../../docs/kuda.md#cull-meshlets-across-a-large-fleet)
+with authored detail levels. Use `fleet-auto` to generate the two lower
+levels from the model. Both presets build the project privately.
+
+```sh
+bin/kuda run adapter/kuda/native/replay -- --timing fleet dist/fleet-sweep --sweep
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/fleet-sweep --sweep
+mkdir dist/fleet-trace
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/fleet-sweep --control dist/fleet-trace
+bin/kuda run adapter/kuda/native/replay -- --timing --trace dist/fleet-trace dist/fleet-control
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/fleet-control --compare dist/fleet-sweep
+```
+
+The [Kuda checker](meshletcheck/main.kd) verifies the upload against the
+actual indexed vertices and checks 48 shadow draws plus 64 camera draws
+for each of 33 frames. It predicts exact shadow counts and exact camera
+counts when the depth passes are off. With depth active it checks
+conservative count bounds. The sweep must stop and resume the prepass,
+then return to the starting view. At 256 pixels it must also cross an
+LOD boundary.
+
+The control negates the first meshlet radius to turn off the meshlet
+tests. It keeps the same ship classifier, fades, prepass schedule,
+compaction and draw layout. The comparison checks every draw count,
+requires a reduction in submitted instances and triangles, and requires
+byte-identical first and last RGBA images. Run both replays on the same
+device. For Windows, add `--windows` before `--timing` in both.
+
 ## Measure GPU time and calibrate occlusion
 
 Use the integrated Kuda compiler from the repository root. These commands
@@ -144,10 +174,18 @@ presentation and browser overhead. Use it to compare GPU work on the
 same device. If timing is unavailable the replay still renders and
 reports the reason.
 
-`--tune` measures Meridian with zero, one, two and three occluders, then
+`--tune` accepts `meridian`, `fleet` and `fleet-auto`. For example, to
+calibrate the automatically simplified fleet on a moving camera, run
+
+```sh
+bin/kuda run adapter/kuda/native/replay -- --windows --tune fleet-auto dist/fleet-profile --sweep=896
+bin/kuda run dist/fleet-profile/scene/scene.sel
+```
+
+Kuda measures the scene with zero, one, two and three occluders, then
 repeats the four runs in reverse order. Zero skips both depth passes.
 Each run uses the same 33 camera packets. The [Kuda tuner](replay/tune.kd)
-checks the forced draw counts against the CPU reference and compares
+checks the forced count on every frame, runs the relevant scene checker and compares
 the input, pipeline table and both endpoint images with the zero control.
 It needs 32 valid warm device timings per run. Try `--sweep` or
 `--sweep=896` in place of `--size=896` to calibrate the moving camera.

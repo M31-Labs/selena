@@ -283,6 +283,37 @@ jobs:
             echo "The depth check accepted controls from different camera traces."
             exit 1
           fi
+          # A standalone compute shader compacts meshlets across sixteen
+          # workgroups. Exercise both sources of LOD indices and a matched
+          # control that skips only the per-meshlet rejection tests.
+          kuda selena --wgsl --compute examples/kuda/meridian/meshlets.sel > "$RUNNER_TEMP/meshlets.wgsl"
+          naga "$RUNNER_TEMP/meshlets.wgsl" "$RUNNER_TEMP/meshlets.spv"
+          spirv-val --target-env vulkan1.1 "$RUNNER_TEMP/meshlets.spv"
+          kuda build --target=native -o "$RUNNER_TEMP/meshletcheck" adapter/kuda/native/meshletcheck
+          for preset in fleet fleet-auto; do
+            project="$RUNNER_TEMP/project-$preset"
+            capture="$RUNNER_TEMP/meshlets-$preset"
+            options=()
+            if [ "$preset" = fleet-auto ]; then options+=(--auto); fi
+            kuda run examples/kuda/meridian/fleet -- "$project" "${options[@]}"
+            kuda build "$project/scene.sel" -o "$RUNNER_TEMP/gpu/$preset"
+            kuda run adapter/kuda/native/replay -- "$preset" "$capture" --sweep
+            "$RUNNER_TEMP/meshletcheck" "$capture" --sweep
+            node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/$preset" "$capture"
+            mkdir "$capture-trace"
+            "$RUNNER_TEMP/meshletcheck" "$capture" --control "$capture-trace"
+            kuda run adapter/kuda/native/replay -- --trace "$capture-trace" "$capture-control"
+            "$RUNNER_TEMP/meshletcheck" "$capture-control" --compare "$capture"
+          done
+          if "$RUNNER_TEMP/meshletcheck" "$capture-control" --compare "$RUNNER_TEMP/meshlets-fleet"; then
+            echo "The meshlet checker accepted a different source mesh."
+            exit 1
+          fi
+          if [ -s "$sweep/timing.bin" ]; then
+            kuda run adapter/kuda/native/replay -- --tune fleet "$RUNNER_TEMP/fleet-profile" --sweep
+            kuda build "$RUNNER_TEMP/fleet-profile/scene/scene.sel" -o "$RUNNER_TEMP/tuned-fleet"
+            node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/tuned-fleet" "$RUNNER_TEMP/fleet-profile/adaptive"
+          fi
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

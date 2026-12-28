@@ -130,7 +130,14 @@ the render stage. A request for a missing stage fails.
 ```sh
 bin/kuda selena --wgsl examples/kuda/meridian/hull.sel
 bin/kuda selena --metal --compute examples/kuda/cull.sel
+bin/kuda selena --wgsl --compute examples/kuda/meridian/meshlets.sel
 ```
+
+The last file contains only a `compute` block. A standalone compute
+shader declares its own bindings and can omit the uniform buffer.
+In a render graph, a compute pass uses a single kernel and its slot-zero
+uniform must match a prefix of the selected graph uniform. The fleet
+binds the same camera block to the ship and meshlet classifiers.
 
 These commands use Kuda's direct native backend. With stock Kuda you
 can run the same compiler from source or build it once for reuse.
@@ -612,9 +619,10 @@ radii or adding batches.
   two equal ranges. For Lantern each range needs four `u32` values
   in `draws` for vertex count, instance count, first vertex and first
   instance. Lantern writes zero for first instance because each draw
-  binds its own range. Use 1–16 batches with a single `vec4` instance
-  attribute, opaque blending and depth off. Supply one uniform block
-  for all batches, as in `shadows`, or one per batch, as in `surfaces`.
+  binds its own range. Supply one shared uniform block for up to 64
+  batches, as in `shadows`, or one per batch for up to 16 batches, as in
+  `surfaces`. Lantern uses a single `vec4` instance attribute, opaque
+  blending and depth off.
 
 ### Upload orbit data from Kuda
 
@@ -716,6 +724,70 @@ each ship. If any selected occluder is outside the frustum or lacks a
 solid, full-detail color draw, the classifier keeps all frustum survivors.
 The [Vulkan calibrator](../adapter/kuda/native/README.md#measure-gpu-time-and-calibrate-occlusion)
 can lower the maximum count for a particular device and camera path.
+
+### Cull meshlets across a large fleet
+
+Run the [fleet generator](../examples/kuda/meridian/fleet/main.kd) from
+the checkout. The generated project includes the same glTF model,
+textures, camera and lighting as Meridian.
+
+```sh
+bin/kuda run examples/kuda/meridian/fleet -- dist/fleet
+bin/kuda check dist/fleet/scene.sel
+bin/kuda run dist/fleet/scene.sel
+```
+
+Use `--auto` after the output directory for [automatic mesh levels](#generate-mesh-levels-at-build-time).
+For either source the producer requests 36 near, 18 medium and 10 far
+meshlets. Upload the resulting table once.
+
+```kuda
+let clusters = @meshlets(36, 18, 10)
+if clusters.len != 128 * 16 { return false; }
+gpu.GpuOpWriteBuffer(out, s.clusters, 0, clusters)
+```
+
+Supply one positive count for each level, including the original mesh.
+The sum may reach 64. A level must have at least one triangle per group.
+The compiler divides each level into contiguous, nonempty triangle ranges
+in the existing index order. It preserves the vertex IDs used for
+material lookup. Each range occupies two consecutive `vec4` rows.
+
+| Row | XYZ | W |
+|---|---|---|
+| `2 * i` | Local bounding sphere center | Radius padded outward |
+| `2 * i + 1` | First index in the combined buffer, index count, zero-based level | UV tile class |
+
+The class is zero when all U coordinates are below one, one when all
+are at least one, and two for a mix. Meridian collapses stand vertices
+in the second tile onto the local origin for scaled ships. It can skip
+an entire stand meshlet and expands mixed bounds to include the origin.
+
+The [fleet graph](../examples/kuda/meridian/fleet/graph.sel) first runs
+16 workgroups of 64 ships. Each writes three ordered ranges of compacted
+poses and their counts. The cached light consumes these 48 draws directly.
+The first camera group can test whole ships against the three carriers
+it owns. Other groups defer depth tests until all carrier states are ready.
+
+```selena
+pass cullPieces = compute meshlets.cullClusters(frame: camera, fleet: visible,
+    history: viewHistory, clusters: clusters, instances: pieces, args: clusterDraw,
+    pyramid: pyramid or noDepth, sourceArgs: shipDraw) dispatch(64, 1, 1)
+```
+
+One workgroup per meshlet reads only its detail level, including the
+signed fade tags. It clips each sphere against the frustum. With depth
+enabled, it chooses the finest pyramid level whose cell width covers
+the padded box's longer side. The four corners then cover every touched
+cell. Boxes wider than 32 pixels and near-plane intersections survive
+the depth test. A zero occluder count binds the one-float fallback.
+
+The shader preserves pose order within each meshlet and writes all five
+indexed arguments, even for empty draws. Each draw has room for 1,024
+poses, so the instance buffer occupies 1 MiB. At 2,048 pixels per side
+the graph budgets 58,668,212 bytes for targets and buffers. Camera
+updates still upload 80 bytes. Use the [paired replay](../adapter/kuda/native/README.md#check-meshlet-culling)
+to compare against the same groups with meshlet rejection disabled.
 
 ### Generate mesh levels at build time
 
@@ -1499,7 +1571,8 @@ uses the same entry commands to check, preview or build the whole scene.
 | `kuda shader -web -o out scene.sel` | Write the package, WASM and browser modules |
 | `kuda shader -scene -web -o out scene.sel` | Build a runnable Scene3D app for a compatible pose and tint material |
 
-Select one material per package. A compute block may precede the materials.
+Select one material per render package. A compute block may precede the
+materials or stand alone in a compute package.
 Choose a new output directory for each build. The Kuda package contains
 `kuda.toml`, `pipeline.kd`, shader sources and `plan.json`. Keep these
 files together when compiling. For browser deployments, ship the generated

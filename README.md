@@ -60,6 +60,26 @@ bin/kuda selena --wgsl --compute examples/kuda/meridian/occluder.sel
 bin/kuda selena --wgsl --compute examples/kuda/meridian/hull.sel
 ```
 
+### Fly through a fleet of 1,024 ships
+
+Generate the larger scene in a fresh directory and open its preview.
+
+```sh
+bin/kuda run examples/kuda/meridian/fleet -- dist/fleet
+bin/kuda run dist/fleet/scene.sel
+```
+
+Kuda divides the three detail levels into 64 [meshlets](docs/kuda.md#cull-meshlets-across-a-large-fleet).
+Each meshlet covers a range of triangles with its own bounding sphere.
+The GPU can skip a hidden part of a hull while drawing the rest. The
+[compute shader](examples/kuda/meridian/meshlets.sel) writes the surviving
+poses directly into the indexed indirect draw buffers.
+
+Append `--auto` to the first command to generate the lower detail levels
+from the glTF mesh. Use [native replay](adapter/kuda/native/README.md#check-meshlet-culling)
+to compare the rendered pixels, count saved triangles and calibrate
+the depth passes for your GPU.
+
 ## Try Solstice
 
 ```sh
