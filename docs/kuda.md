@@ -81,31 +81,40 @@ rejects a graph that already exceeds the limit. The generated frame
 function checks it again with the application's upload counts. The
 96-byte header and bulk data occupy separate space.
 
-Meridian needs 2,656 command bytes on frame zero. Two texture uploads,
-one mesh and seven buffer writes bring it to 3,240 bytes. Later frames need
-816 command bytes plus 48 for the two writes. The writes carry 80 bytes
-of camera data. The full update occupies 1,200 bytes including the header,
-alignment and attachment data. At 2,048 pixels per side, four physical
-targets and eleven buffers use 57,499,308 bytes of the 64 MiB budget.
+Meridian has two schedules. Frame zero adds two texture uploads, one
+mesh and seven buffer writes. Later frames add two writes carrying 80
+bytes of camera data.
+
+| Occluders | Passes on first / later frames | Command bytes before uploads | Command bytes with uploads | Total bytes per later frame |
+|---|---:|---:|---:|---:|
+| 1 to 3 | 9 / 6 | 2,712 / 840 | 3,296 / 888 | 1,232 |
+| 0 | 7 / 4 | 2,440 / 568 | 3,024 / 616 | 928 |
+
+The total includes the header, alignment and attachment data. Both
+schedules allocate the same resources at startup. At 2,048 pixels per
+side, four physical targets and eleven buffers use 57,499,308 bytes of
+the 64 MiB budget.
 
 ### Use the generated Kuda functions
 
-1. Call `BeginMeridian(out, tick, side, uploads)` with a `gpu.RenderBudget`
+1. Call `BeginMeridian(out, tick, side, uploads, occluders)` with a `gpu.RenderBudget`
    containing just the application's `writes`, `meshes` and `textures`.
 2. Call `AllocateMeridian(&mut slots)` with the same starting cursor on
    every frame. On frame zero, upload the external textures, pass their
    views in `MeridianInputs` to `CreateMeridian`, then upload the mesh,
-   poses, bounding sphere, detail thresholds, index counts and the light's
-   zero depth extent.
+   poses, bounding sphere, detail thresholds and index counts. Upload
+   one zero to the fallback buffer `noDepth`.
 3. Pack and write the uniforms that changed. Call
-   `DrawMeridian(out, &scene, tick, mesh, side)` to run the schedule and submit
-   the frame. A zero result signals failure. Start again at frame zero
-   with fresh resources after a resize.
+   `DrawMeridian(out, &scene, tick, mesh, side, occluders)` to run the
+   schedule and submit the frame. A zero result signals failure. Start
+   again at frame zero with fresh resources after a resize.
 
 The compiler omits the input argument for graphs without external
 textures and the mesh argument for graphs without indexed draws. Only
-graphs that use `tiles(n)` take the last `side` argument on `Draw`. Use
-the same side as `Begin` and `Create`.
+graphs that use `tiles(n)` take a `side` argument on `Draw`. Use the same
+side as `Begin` and `Create`. Graphs using `when(name)` take one final
+`u32` count on both `Begin` and `Draw`. Pass the same count to both calls
+within a frame.
 A graph supports up to 64 passes, 63 textures and 64 buffers. Combine
 compute, opaque render and post passes with up to four color attachments
 per render pass, one shared indexed mesh and
@@ -646,23 +655,36 @@ writes.
 
 ### Cull hidden meshes with hierarchical Z
 
-Draw an opaque occluder with the current camera, reduce its depth, then
-read the result in the kernel that writes the indirect draws. Here is the
-depth portion of [Meridian’s graph](../examples/kuda/meridian/scene.sel).
+Draw the opaque occluders with the current camera, reduce their combined
+depth, then read the result in the kernel that writes the indirect draws.
+[Meridian’s graph](../examples/kuda/meridian/scene.sel) can skip both passes
+when the ships spread out.
 
 ```selena
 resource occlusion: textureDepth2d(size)
+buffer fleet: upload(vec4, 64)
+buffer noDepth: upload(float, 1)
 buffer pyramid: storage(float, 348161)
 
-pass silhouette = render occluder(camera) indexed(13512) -> depth(occlusion)
-pass buildDepth = compute occluder.reduce(frame: camera, occlusionMap: occlusion,
+pass silhouette = when(occluders) render occluder(camera) indexed(13512, fleet, 3) -> depth(occlusion)
+pass buildDepth = when(occluders) compute occluder.reduce(frame: camera, occlusionMap: occlusion,
     pyramid: pyramid) dispatch(tiles(32), tiles(32), 1)
 ```
 
-`indexed(13512)` draws the first 4,504 triangles in the combined index
-buffer. The reduced levels follow them. Use a positive multiple of three
-on a direct mesh draw. The generated draw function checks the index
-count against the bound mesh.
+`indexed(13512, fleet, 3)` draws the first 4,504 triangles once for each
+selected pose, starting at row zero of `fleet`. The mesh occupies slot 0
+and the instance rows occupy slot 1. The last argument sets the maximum
+instance count. Both generated functions reject a count above three.
+Use `indexed(13512)` for a single uninstanced mesh. The index count must
+be a positive multiple of three and fit the bound mesh.
+
+`when(occluders)` uses one shared count for all conditional passes. It
+works on per-frame compute passes and direct, depth-only render passes.
+At zero, the graph skips those passes. A compute pass that always runs
+can read their output through a fallback such as
+`pyramid: pyramid or noDepth`. Upload a zero to `noDepth` at setup.
+The alternate bind group supplies it in place of the previous frame’s
+pyramid. The cached sun pass always reads this zero.
 
 In a compute block, declare
 `@group(0) @binding(1) textureDepth2d occlusionMap;`.
@@ -675,8 +697,8 @@ The [reduction kernel](../examples/kuda/meridian/occluder.sel) uses 64
 lanes per 32 × 32 tile. Each lane takes the maximum of 16 depth samples.
 Shared memory combines those values into 8, 16 and 32 pixel blocks.
 The four levels use fixed pitches for a maximum side of 2,048. The first
-float stores the actual side. Once reduction finishes, the graph reuses
-the depth texture for the main draw.
+float stores `side + 4096 * occluders`. Once reduction finishes, the
+graph reuses the depth texture for the main draw.
 
 The [classifier](../examples/kuda/meridian/hull.sel) bounds each sphere
 in screen space and pads the rectangle by half a pixel. It starts at
@@ -685,11 +707,15 @@ ship only when the nearest possible ship depth exceeds the farthest
 depth of every covering block by more than 0.0001. A clear pixel has
 depth 1. A sphere crossing the near plane stays visible.
 
-Meridian uses only the stationary, full-detail airship as an occluder.
-Moving it or blending its mesh disables rejection. The cached sun pass
-reads a single zero in place of the pyramid. Camera occlusion never
-changes the shadow map. The [replay comparison](../adapter/kuda/native/README.md#check-hierarchical-z)
-separates saved color geometry from the cost of drawing the occluder.
+The [Kuda producer](../examples/kuda/meridian/main.kd) estimates overlap
+for the central ship and two flanking carriers from the camera direction.
+It weighs the expected index savings against the cost of the depth draw
+and the number of pixels to reduce. It favors the previous count near a
+cutoff and skips the prepass on sudden camera moves. The GPU still tests
+each ship. If any selected occluder is outside the frustum or lacks a
+solid, full-detail color draw, the classifier keeps all frustum survivors.
+The [Vulkan calibrator](../adapter/kuda/native/README.md#measure-gpu-time-and-calibrate-occlusion)
+can lower the maximum count for a particular device and camera path.
 
 ### Generate mesh levels at build time
 
@@ -770,7 +796,7 @@ buffer viewHistory: history(u32, 64)
 
 pass cullView = compute hull.classify(frame: camera, fleet: fleet,
     bounds: bounds, levels: levels, instances: visible, args: shipDraw,
-    history: viewHistory, pyramid: pyramid) dispatch(1, 1, 1)
+    history: viewHistory, pyramid: pyramid or noDepth) dispatch(1, 1, 1)
 pass ship = render hull(camera, atlas: atlas, paintMap: paint,
                         finishMap: finish, skyMap: probe)
     indirect(visible, shipDraw, 3) -> load(color), depth(depth)
@@ -790,9 +816,11 @@ row's XYZ vector and the viewport height, then dividing by clip-space
 | Far | Under 56 px | 494 | 1,482 | 17,730 |
 
 On smaller targets Kuda caps the cutoffs at 50% and 9.5% of the viewport
-height. A single prefix scan uses one byte per level to count up to 64
-poses each. It preserves source order within each level. The light pass
-reuses the kernel with a separate matrix and output buffers.
+height. The two flanking carriers keep their full mesh in the camera
+view even when occlusion is off. A single prefix scan uses one byte per
+level to count up to 64 poses each. It preserves source order within each
+level. The light pass reuses the kernel with a separate matrix and output
+buffers.
 
 Each batch binds a 64-pose range and consumes five `u32` words. Write the
 index count, instance count, first index, signed base vertex bits and
@@ -813,8 +841,9 @@ each cutoff prevents small camera movements from repeatedly switching
 the mesh.
 
 The classifier stores the destination level and fade step in a single
-`u32` per ship. The camera sets `eye.w` to zero at startup and one on
-subsequent frames. A ship outside the frustum clears its history. When
+`u32` per ship. The camera packs `2 * occluders + warm` into `eye.w`,
+where `warm` is zero at startup and one on later frames.
+A ship outside the frustum clears its history. When
 it reappears, the classifier selects the appropriate level immediately.
 Ships inside the frustum advance their fades even when the depth test
 skips their draws. The static light uses an independent buffer and only

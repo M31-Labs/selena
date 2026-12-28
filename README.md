@@ -31,15 +31,20 @@ For an imported model, write `let extra = @mesh_lod(3)` in the Kuda
 producer to [generate two smaller meshes at build time](docs/kuda.md#generate-mesh-levels-at-build-time).
 Meridian keeps its hand-authored levels by default.
 
-Orbit past the hull to reveal the low-flying escorts. Each frame the GPU
-builds a [depth pyramid](docs/kuda.md#cull-hidden-meshes-with-hierarchical-z)
-from the central airship. Ships fully behind it skip the color draws while
-their fades keep advancing. The GPU writes the three indirect counts
+Orbit past the central airship and its two flanking carriers to reveal
+three flights of escorts. Kuda estimates how much the ships overlap in
+the current view. It can skip the depth passes or draw up to three
+occluders in one call. The GPU builds a
+[depth pyramid](docs/kuda.md#cull-hidden-meshes-with-hierarchical-z),
+advances the fades of hidden ships and writes the three indirect counts
 without sending visibility back to the CPU.
 
 The [render graph](examples/kuda/meridian/scene.sel) selects shadow casters
 from the sun’s viewpoint once and keeps the shadow map and HDR sky.
 Each later frame uploads only 80 bytes of camera data.
+Use [Vulkan GPU timings](adapter/kuda/native/README.md#measure-gpu-time-and-calibrate-occlusion)
+to find out whether skipping color draws saves time on your device and
+build a copy of Meridian with a measured limit on occluders.
 
 Check the [graph](docs/kuda.md#compile-a-render-graph), shader bindings
 and memory budget without opening a browser or a GPU device.

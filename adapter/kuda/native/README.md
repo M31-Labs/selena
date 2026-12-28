@@ -50,7 +50,8 @@ uploads and cached passes, and requires two distinct opaque images.
 
 The camera triangle total counts both color submissions for each blending
 ship. The full-detail reference counts each visible ship once.
-Each updated frame occupies 1,200 bytes including 80 bytes of camera data.
+After setup, each frame occupies 1,232 bytes with depth reduction or
+928 bytes without it. Both schedules upload 80 bytes of camera data.
 
 To check for missing pixels, use the default `dist/airship` capture above
 and run both replays on the same device. Give `--control` an empty
@@ -73,8 +74,9 @@ cmp dist/airship/last.rgba dist/full/last.rgba
 Use a matched replay to measure the color draws saved by
 [hierarchical Z](../../../docs/kuda.md#cull-hidden-meshes-with-hierarchical-z).
 With `--no-hiz`, the classifier still tests the frustum, selects detail
-levels and advances fades. It ignores the depth result. Use a fresh
-trace directory and the same Vulkan device for both runs.
+levels and advances fades. It ignores the depth result. Both runs
+schedule the same depth passes. Use a fresh trace directory and the
+same Vulkan device for both runs.
 
 ```sh
 mkdir dist/frustum-trace
@@ -91,10 +93,24 @@ requires identical first and last RGBA images. It also checks that the
 input packets, pipelines and frame commands match apart from the control
 flag and checksum.
 
-Read the savings as color-pass geometry. Both runs draw the 4,504-triangle
-occluder on every frame and build the pyramid. That costs 148,632 depth
-triangles across 33 frames. With few hidden ships or very coarse meshes
-the prepass can cost more triangles than it saves.
+Read the savings as color-pass geometry. Each selected occluder adds
+4,504 depth triangles. With the default camera, Meridian draws three
+occluders on 31 frames and skips the prepass on two. That costs 418,872
+depth triangles. Use the [calibrator](#measure-gpu-time-and-calibrate-occlusion)
+to measure whether the savings pay for the depth draw and reduction.
+
+Use `--sweep` to move away from the convoy and return to the same view.
+The check requires the prepass to stop and resume, a flanking carrier
+to hide ships and at least one hidden ship to reappear. It reports how
+many additional ships each occluder hid, in fleet order. For a fixed
+count capture, `--prefix 0` through `--prefix 3` check that every frame
+used the requested number of poses from the start of the fleet.
+Use `--cap N` to allow any count up to and including N.
+
+```sh
+kuda run adapter/kuda/native/replay -- --timing meridian dist/sweep --sweep
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/sweep --sweep
+```
 
 To test a sphere that intersects both the near plane and the right edge,
 move the final escort with `--guards`. Its first draw must survive.
@@ -105,6 +121,49 @@ kuda run --target=native adapter/kuda/native/meridiancheck -- dist/airship --gua
 kuda run adapter/kuda/native/replay -- --trace dist/edge-trace dist/edge
 kuda run --target=native adapter/kuda/native/meridiancheck -- dist/edge --guards
 ```
+
+## Measure GPU time and calibrate occlusion
+
+Use the integrated Kuda compiler from the repository root. These commands
+run on a [Windows GPU from WSL](#run-on-a-windows-gpu-from-wsl). Omit
+`--windows` for Linux Vulkan. Choose new output directories.
+
+```sh
+bin/kuda run adapter/kuda/native/replay -- --windows --timing meridian dist/timed --sweep=896
+bin/kuda run adapter/kuda/native/replay -- --windows --tune meridian dist/profile --size=896
+bin/kuda run dist/profile/scene/scene.sel
+```
+
+`--timing` works with any project or `--trace` capture. Kuda converts
+Vulkan timestamp ticks to nanoseconds with the device's counter width
+and period. It reports the first frame separately, then the median and
+95th percentile of warm frames and of passes grouped by stage and pipeline
+descriptor. The frame span includes barriers and the replay's indirect
+count copies. It ends before image readback. It excludes CPU recording,
+presentation and browser overhead. Use it to compare GPU work on the
+same device. If timing is unavailable the replay still renders and
+reports the reason.
+
+`--tune` measures Meridian with zero, one, two and three occluders, then
+repeats the four runs in reverse order. Zero skips both depth passes.
+Each run uses the same 33 camera packets. The [Kuda tuner](replay/tune.kd)
+checks the forced draw counts against the CPU reference and compares
+the input, pipeline table and both endpoint images with the zero control.
+It needs 32 valid warm device timings per run. Try `--sweep` or
+`--sweep=896` in place of `--size=896` to calibrate the moving camera.
+
+A count qualifies if its median beats zero by at least 3% and its 95th
+percentile rises by at most 5% in **both** rounds. The lowest combined
+median wins, with ties going to the smaller count. If no count qualifies,
+the cap is zero. A ninth replay checks the adaptive build's endpoints,
+all indirect counts and the chosen cap on every frame.
+The output contains all nine captures and a runnable `scene/` copy.
+The source project stays unchanged.
+
+The measured cap limits the [live Kuda policy](../../../examples/kuda/meridian/main.kd)
+in that copy. The policy estimates overlap and mesh cost on each frame.
+It needs no GPU readback and also runs on WebGPU. Timings come from the
+Vulkan device and camera path you measured. Recalibrate when those change.
 
 ## Check detail and image quality
 
@@ -140,8 +199,8 @@ whole frustum and for ships drawn at both sizes.
 ## Check detail transitions
 
 Use `--orbit` to drive a 33-frame camera drag with normal pointer packets.
-The check requires a visible ship to blend between levels and a hidden
-ship to reappear. Use the same input packets for native Vulkan and the
+This path bypasses the depth passes and requires a visible ship to blend
+between levels. Use the same input packets for native Vulkan and the
 WebAssembly producer.
 
 ```sh
@@ -240,6 +299,8 @@ window or presentation loop.
 | `N.wgsl`, `N.spv` | Submitted shader and translated module for artifact N |
 | `first.rgba`, `last.rgba` | Raw RGBA8 bytes in top-to-bottom order |
 | `indirect.bin` | One little-endian `u32` instance count per indirect draw, in frame and draw order |
+| `timestamps.bin` | With timing enabled, raw KTS1 queue metadata, query status and frame and pass ticks |
+| `timing.bin` | When timing succeeds, one little-endian `u64` frame span in nanoseconds per input, including the cold frame |
 
 The native profile supports one resource epoch, one bind group per
 pipeline, up to 16 bindings per group and one compute kernel per
