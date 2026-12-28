@@ -1,27 +1,102 @@
 pkg selena_compiler
 
 import (
+    gltf
     std.crypto
     std.wire
 )
 
-// Only stage a model's optional levels when the producer embeds them.
-// Reuse the import scanner to skip comments and quoted code samples.
-func embedsLevels(src: str) -> bool {
+// A stream can either import artist-authored indices or ask the compiler
+// to build them from the same packed mesh that will reach the GPU.
+struct LevelSource {
+    embedded: bool,
+    levels: u32,
+    start: usize,
+    end: usize,
+}
+
+func levelCount(token: str) -> u32 {
+    if token.len == 0 || token.len > 2 || token[0] == 48 {
+        return 0
+    }
+    var n: u32
+    for i in 0..token.len {
+        if !digit(token[i]) {
+            return 0
+        }
+        n = n * 10 + (token[i] - 48) as u32
+    }
+    if n < 2 || n > 16 {
+        return 0
+    }
+    return n
+}
+
+// Keep quoted examples and comments opaque, as in shader discovery.
+func levelSource(src: str, request: &mut LevelSource) -> bool {
     var p = ShaderCursor.{ src: src }
     while p.at < src.len {
         shaderToken(&mut p)
-        if p.token != "@" { continue; }
+        if p.token != "@" {
+            continue
+        }
+        let start = p.start
         shaderToken(&mut p)
-        if p.token != "embed_bytes" { continue; }
+        if p.token == "mesh_lod" {
+            if request.embedded || request.levels != 0 {
+                return false
+            }
+            shaderToken(&mut p)
+            if p.token != "(" {
+                return false
+            }
+            shaderToken(&mut p)
+            let levels = levelCount(p.token)
+            shaderToken(&mut p)
+            if levels == 0 || p.token != ")" {
+                return false
+            }
+            request.levels = levels
+            request.start = start
+            request.end = p.at
+            continue
+        }
+        if p.token != "embed_bytes" {
+            continue
+        }
         shaderToken(&mut p)
-        if p.token != "(" { continue; }
+        if p.token != "(" {
+            continue
+        }
         shaderToken(&mut p)
-        if shaderLiteral(p.token) != "levels.bin" { continue; }
+        if shaderLiteral(p.token) != "levels.bin" {
+            continue
+        }
         shaderToken(&mut p)
-        if p.token == ")" { return true; }
+        if p.token == ")" {
+            if request.levels != 0 {
+                return false
+            }
+            request.embedded = true
+        }
     }
-    return false
+    return true
+}
+
+func stageProducer(app: str, src: str, request: &LevelSource) -> bool uses /fs:rw, /io/stderr:wo {
+    if request.levels == 0 {
+        return emit(app, "main.kd", src.bytes())
+    }
+    var code: [131072]u8
+    var out = Code.{ data: code[..] }
+    put(&mut out, str.slice(src, 0, request.start))
+    put(&mut out, "@embed_bytes(\"levels.bin\")")
+    put(&mut out, str.slice(src, request.end, src.len))
+    if out.n >= code.len {
+        eprintln("main.kd exceeds the 128 KiB stream producer limit")
+        return false
+    }
+    return emit(app, "main.kd", code[0..out.n])
 }
 
 // Each additional index count adds one header word and that many indices.
@@ -42,10 +117,14 @@ func levelIndices(extra: []u8, vertices: u32, full: u32) -> bool {
         count += n
         limit = n
         let words = i + (count as usize)
-        if words > extra.len / 4 { return false; }
+        if words > extra.len / 4 {
+            return false
+        }
         if words == extra.len / 4 {
             for j in 0..(count as usize) {
-                if wire.ReadU32LE(&mut r) >= vertices { return false; }
+                if wire.ReadU32LE(&mut r) >= vertices {
+                    return false
+                }
             }
             return true
         }
@@ -53,7 +132,28 @@ func levelIndices(extra: []u8, vertices: u32, full: u32) -> bool {
     return false
 }
 
-func stageLevels(src: str, app: str, model: []u8, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
+func storeLevels(app: str, model: []u8, extra: []u8, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
+    var r = wire.NewByteReader(model[4..12])
+    let vertices = wire.ReadU32LE(&mut r)
+    let full = wire.ReadU32LE(&mut r)
+    if !levelIndices(extra, vertices, full) {
+        eprintln("levels.bin requires decreasing triangle index counts and in-range vertex indices")
+        return false
+    }
+    *capacity += extra.len
+    crypto.Sha256Update(identity, b"selena.levels.v1\n")
+    crypto.Sha256Update(identity, extra)
+    return emit(app, "levels.bin", extra)
+}
+
+// This compiler-only scratch never enters the producer or the GPU stream.
+var generatedLevels: [16777216]u8
+
+func stageLevels(src: str, app: str, model: []u8, request: &LevelSource, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
+    if request.levels != 0 {
+        let n = simplifyLevels(model, request.levels, generatedLevels[..])
+        return n != 0 && storeLevels(app, model, generatedLevels[0..n], identity, capacity)
+    }
     var pathBuf: [4096]u8
     let data = fs.mmap_ro(joined(pathBuf[..], src, "levels.bin"))
     if data.err != 0 {
@@ -61,17 +161,30 @@ func stageLevels(src: str, app: str, model: []u8, identity: &mut crypto.Sha256St
         return false
     }
     defer fs.munmap(data.val)
-    var r = wire.NewByteReader(model[4..12])
-    let vertices = wire.ReadU32LE(&mut r)
-    let full = wire.ReadU32LE(&mut r)
-    if !levelIndices(data.val, vertices, full) {
-        eprintln("levels.bin requires decreasing triangle index counts and in-range vertex indices")
+    return storeLevels(app, model, data.val, identity, capacity)
+}
+
+// Export exactly the same index ranges as @mesh_lod, for offline inspection
+// or to start an authored set. Only the importer can supply the packed mesh.
+func exportLevels(input: str, levels: u32, output: str) -> bool uses /fs:rw, /io/stderr:wo {
+    if output == "" || fs.exists(output) {
+        eprintln("choose a new output file: {}", output)
         return false
     }
-    *capacity += data.val.len
-    crypto.Sha256Update(identity, b"selena.levels.v1\n")
-    crypto.Sha256Update(identity, data.val)
-    return emit(app, "levels.bin", data.val)
+    let model = gltf.Pack(input)
+    if model.len == 0 {
+        return false
+    }
+    let n = simplifyLevels(model, levels, generatedLevels[..])
+    if n == 0 {
+        return false
+    }
+    let saved = fs.write_file(output, generatedLevels[0..n].as_bytes())
+    if saved.err != 0 || saved.val != n {
+        eprintln("cannot write {}", output)
+        return false
+    }
+    return true
 }
 
 func levelChecks() -> bool {
@@ -79,16 +192,29 @@ func levelChecks() -> bool {
         // @embed_bytes("levels.bin")
         let base = @embed_bytes("scene.ksm")
         """
-    if embedsLevels(src) || !embedsLevels("let lod = @embed_bytes ( \"levels.bin\" )") {
+    var plain: LevelSource
+    var authored: LevelSource
+    var generated: LevelSource
+    let example = "let levels = @mesh_lod ( 3 ) // @mesh_lod(12)"
+    if !levelSource(src, &mut plain) || plain.embedded || plain.levels != 0 || !levelSource("let lod = @embed_bytes ( \"levels.bin\" )", &mut authored) || !authored.embedded {
         return false
+    }
+    if !levelSource(example, &mut generated) || generated.levels != 3 || str.slice(example, generated.start, generated.end) != "@mesh_lod ( 3 )" {
+        return false
+    }
+    let invalid = ["@mesh_lod()", "@mesh_lod(1)", "@mesh_lod(17)", "@mesh_lod(03)", "@mesh_lod(2u)", "@mesh_lod(3", "@mesh_lod(3) @mesh_lod(2)", "@mesh_lod(2) @embed_bytes(\"levels.bin\")", "@embed_bytes(\"levels.bin\") @mesh_lod(2)"]
+    for i in 0..invalid.len {
+        var bad: LevelSource
+        if levelSource(invalid[i], &mut bad) {
+            return false
+        }
     }
     var extra: [44]u8
     var w = wire.NewByteWriter(extra[..])
     let words = [6u32, 3, 0, 2, 1, 1, 2, 3, 0, 2, 3]
-    for i in 0..words.len { wire.WriteU32LE(&mut w, words[i]); }
+    for i in 0..words.len {
+        wire.WriteU32LE(&mut w, words[i])
+    }
     let data = extra[..].as_bytes()
-    return levelIndices(data, 4, 12) && levelIndices(data[4..20], 4, 6) &&
-        !levelIndices(data, 3, 12) && !levelIndices(data, 4, 6) &&
-        !levelIndices(data, 4, 4194303) && !levelIndices(data[0..40], 4, 12) &&
-        !levelIndices(data[0..43], 4, 12)
+    return levelIndices(data, 4, 12) && levelIndices(data[4..20], 4, 6) && !levelIndices(data, 3, 12) && !levelIndices(data, 4, 6) && !levelIndices(data, 4, 4194303) && !levelIndices(data[0..40], 4, 12) && !levelIndices(data[0..43], 4, 12)
 }

@@ -1,0 +1,811 @@
+pkg selena_compiler
+
+import (
+    std.math
+    std.wire
+)
+
+// Collapse onto existing vertices so every level uses the original KSM
+// positions, normals, UVs and material ranges. Build a progressive sequence
+// once and replay prefixes to generate the requested index buffers.
+struct LodPoint {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+struct LodVertex {
+    p: LodPoint,
+    normal: LodPoint,
+    u: f64,
+    v: f64,
+    cost: f64,
+    part: u32,
+    head: u32,
+    degree: u32,
+    mark: u32,
+    target: u32,
+    drop: u32,
+    position: u32,
+    pinned: bool,
+    blocked: bool,
+}
+
+struct LodStep {
+    source: u32,
+    target: u32,
+    remaining: u32,
+}
+
+// Compiler scratch is reused between imports. Only referenced pages are
+// touched. The capacities match the importer's 16 MiB GPU buffer limits.
+var lodVertices: [524288]LodVertex
+
+var lodIndices: [4194304]u32
+
+var lodNext: [4194304]u32
+
+var lodOrder: [1398101]u32
+
+var lodSteps: [524288]LodStep
+
+func lodSub(a: LodPoint, b: LodPoint) -> LodPoint {
+    return LodPoint.{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+func lodDot(a: LodPoint, b: LodPoint) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+func lodCross(a: LodPoint, b: LodPoint) -> LodPoint {
+    return LodPoint.{ x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+func lodWord(data: []u8, at: usize) -> u32 {
+    var r = wire.NewByteReader(data[at..])
+    return wire.ReadU32LE(&mut r)
+}
+
+func lodPoint(r: &mut wire.ByteReader) -> LodPoint {
+    let x = wire.ReadF32LE(r) as f64
+    let y = wire.ReadF32LE(r) as f64
+    let z = wire.ReadF32LE(r) as f64
+    return LodPoint.{ x: x, y: y, z: z }
+}
+
+// Canonical unordered triangle key. Compare positions, even across UV
+// seams where equal positions have different indices. IDs fit in 19 bits.
+func lodKey(i: usize) -> u64 {
+    var a = lodVertices[lodIndices[i * 3] as usize].position
+    var b = lodVertices[lodIndices[i * 3 + 1] as usize].position
+    var c = lodVertices[lodIndices[i * 3 + 2] as usize].position
+    if a > b {
+        let t = a
+        a = b
+        b = t
+    }
+    if b > c {
+        let t = b
+        b = c
+        c = t
+    }
+    if a > b {
+        let t = a
+        a = b
+        b = t
+    }
+    return ((a as u64) << 38) | ((b as u64) << 19) | (c as u64)
+}
+
+func lodUnique(faces: usize) -> bool {
+    for i in 0..faces {
+        lodOrder[i] = i as u32
+    }
+    lodSort(faces, lodFace)
+    for i in 1..faces {
+        if lodKey(lodOrder[i - 1] as usize) == lodKey(lodOrder[i] as usize) {
+            return false
+        }
+    }
+    return true
+}
+
+// Heap sort keeps the work bounded even for many identical coordinates
+// or equal collapse costs. Ties always use the original vertex number.
+const lodPosition: u32 = 0
+
+const lodFace: u32 = 1
+
+const lodError: u32 = 2
+
+func lodLess(i: usize, j: usize, mode: u32) -> bool {
+    let a = lodOrder[i] as usize
+    let b = lodOrder[j] as usize
+    if mode == lodFace {
+        return lodKey(a) < lodKey(b)
+    }
+    if mode == lodPosition {
+        let p = lodVertices[a].p
+        let q = lodVertices[b].p
+        if p.x != q.x {
+            return p.x < q.x
+        }
+        if p.y != q.y {
+            return p.y < q.y
+        }
+        if p.z != q.z {
+            return p.z < q.z
+        }
+    } else if lodVertices[a].cost != lodVertices[b].cost {
+        return lodVertices[a].cost < lodVertices[b].cost
+    }
+    return a < b
+}
+
+func lodSort(count: usize, mode: u32) {
+    var root = count / 2
+    var end = count
+    while end > 1 {
+        if root > 0 {
+            root -= 1
+        } else {
+            end -= 1
+            let last = lodOrder[end]
+            lodOrder[end] = lodOrder[0]
+            lodOrder[0] = last
+        }
+        var i = root
+        while i * 2 + 1 < end {
+            var child = i * 2 + 1
+            if child + 1 < end && lodLess(child, child + 1, mode) {
+                child += 1
+            }
+            if !lodLess(i, child, mode) {
+                break
+            }
+            let swap = lodOrder[child]
+            lodOrder[child] = lodOrder[i]
+            lodOrder[i] = swap
+            i = child
+        }
+    }
+}
+
+func lodRead(data: []u8, vertices: usize, indices: usize, parts: usize) -> bool {
+    let magic = lodWord(data, 0)
+    if magic != 0x314d534b && magic != 0x324d534b {
+        return false
+    }
+    if vertices < 3 || vertices > lodVertices.len || indices < 3 || indices > lodIndices.len || indices % 3 != 0 || parts == 0 || parts > 1024 {
+        return false
+    }
+    let start = 32 + 64 * parts
+    let order = start + 32 * vertices
+    let end = order + indices * 4
+    if end > data.len || (magic == 0x314d534b && data.len != end) || (magic == 0x324d534b && data.len == end) {
+        return false
+    }
+    var r = wire.NewByteReader(data[start..end])
+    for i in 0..vertices {
+        var v: LodVertex
+        v.position = i as u32
+        v.p = lodPoint(&mut r)
+        v.normal = lodPoint(&mut r)
+        v.u = wire.ReadF32LE(&mut r) as f64
+        v.v = wire.ReadF32LE(&mut r) as f64
+        if !math.IsFiniteF64(lodDot(v.p, v.p)) || !math.IsFiniteF64(lodDot(v.normal, v.normal)) || lodDot(v.normal, v.normal) == 0 || !math.IsFiniteF64(v.u) || !math.IsFiniteF64(v.v) {
+            return false
+        }
+        lodVertices[i] = v
+        lodOrder[i] = i as u32
+    }
+    // Coincident positions often mark UV splits, hard normals or material
+    // boundaries. Keep both sides fixed, including the endpoints of a seam.
+    lodSort(vertices, lodPosition)
+    for i in 1..vertices {
+        let a = lodOrder[i - 1] as usize
+        let b = lodOrder[i] as usize
+        let d = lodSub(lodVertices[a].p, lodVertices[b].p)
+        if lodDot(d, d) == 0 {
+            lodVertices[a].pinned = true
+            lodVertices[b].pinned = true
+            lodVertices[b].position = lodVertices[a].position
+        }
+    }
+    var first: usize
+    var base: usize
+    for i in 0..parts {
+        let at = 32 + 64 * i
+        let count = lodWord(data, at + 4) as usize
+        if (lodWord(data, at) as usize) != first || count == 0 || count % 3 != 0 || count > indices - first {
+            return false
+        }
+        var limit = vertices
+        if magic == 0x324d534b {
+            let span = lodWord(data, at + 44) as usize
+            if (lodWord(data, at + 40) as usize) != base || span < 3 || span > vertices - base {
+                return false
+            }
+            limit = base + span
+        }
+        for j in first..(first + count) {
+            let index = wire.ReadU32LE(&mut r)
+            let k = index as usize
+            if k < base || k >= limit {
+                return false
+            }
+            if lodVertices[k].part != 0 && lodVertices[k].part != (i + 1) as u32 {
+                lodVertices[k].pinned = true
+            }
+            lodVertices[k].part = (i + 1) as u32
+            lodIndices[j] = index
+        }
+        if magic == 0x324d534b {
+            base = limit
+        }
+        first += count
+    }
+    if first != indices || (magic == 0x324d534b && base != vertices) {
+        return false
+    }
+    for i in 0..(indices / 3) {
+        let a = lodVertices[lodIndices[i * 3] as usize].p
+        let b = lodVertices[lodIndices[i * 3 + 1] as usize].p
+        let c = lodVertices[lodIndices[i * 3 + 2] as usize].p
+        let n = lodCross(lodSub(b, a), lodSub(c, a))
+        if lodDot(n, n) == 0 {
+            return false
+        }
+    }
+    return lodUnique(indices / 3)
+}
+
+// The corner list for vertex v links the occurrences of v in the current
+// triangle array. Corner references are one-based so zero ends a list.
+func lodAdjacency(vertices: usize, count: usize) {
+    for i in 0..vertices {
+        lodVertices[i].head = 0
+        lodVertices[i].degree = 0
+        lodVertices[i].mark = 0
+        lodVertices[i].blocked = false
+        lodVertices[i].target = i as u32
+    }
+    for i in 0..count {
+        let v = lodIndices[i] as usize
+        lodNext[i] = lodVertices[v].head
+        lodVertices[v].head = (i + 1) as u32
+        lodVertices[v].degree += 1
+    }
+}
+
+func lodCorner(i: usize, lane: usize) -> usize {
+    return lodIndices[i - i % 3 + (i + lane) % 3] as usize
+}
+
+// Only collapse consistently wound manifold fans. A closed fan repeats
+// its first neighbor at the end. Open fans have two distinct endpoints.
+struct LodRing {
+    v: [33]usize,
+    count: usize,
+    open: bool,
+}
+
+func lodFan(src: usize, ring: &mut LodRing) -> bool {
+    let n = lodVertices[src].degree as usize
+    if n < 2 || n > 32 {
+        return false
+    }
+    var a: [32]usize
+    var b: [32]usize
+    var cursor = lodVertices[src].head
+    for i in 0..n {
+        let p = (cursor - 1) as usize
+        a[i] = lodCorner(p, 1)
+        b[i] = lodCorner(p, 2)
+        cursor = lodNext[p]
+    }
+    var first = a[0]
+    var open = false
+    for i in 0..n {
+        var seen = false
+        for j in 0..n {
+            if i != j && (a[i] == a[j] || b[i] == b[j]) {
+                return false
+            }
+            if a[i] == b[j] {
+                seen = true
+            }
+        }
+        if !seen {
+            if open {
+                return false
+            }
+            first = a[i]
+            open = true
+        }
+    }
+    ring.count = n
+    ring.open = open
+    ring.v[0] = first
+    for i in 0..n {
+        let v = ring.v[i]
+        if lodVertices[v].mark == (src + 1) as u32 {
+            return false
+        }
+        lodVertices[v].mark = (src + 1) as u32
+        var found = false
+        for j in 0..n {
+            if a[j] == v {
+                ring.v[i + 1] = b[j]
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    if !open {
+        return n >= 3 && ring.v[n] == first
+    }
+    lodVertices[ring.v[n]].mark = (src + 1) as u32
+    // Preserve sharp border corners. A boundary may only contract along
+    // one of its two edges and never across the opening.
+    let p = lodVertices[src].p
+    let u = lodSub(lodVertices[first].p, p)
+    let v = lodSub(lodVertices[ring.v[n]].p, p)
+    let d = lodDot(u, v)
+    return d < 0 && d * d > 0.16 * lodDot(u, u) * lodDot(v, v)
+}
+
+// The two endpoints may share only the neighbors opposite their edge.
+// A face joining both opposite vertices would duplicate a triangle after
+// contraction (the tetrahedron case).
+func lodLink(src: usize, dst: usize, left: usize, right: usize) -> bool {
+    if lodVertices[dst].degree > 32 {
+        return false
+    }
+    var cursor = lodVertices[dst].head
+    while cursor != 0 {
+        let p = (cursor - 1) as usize
+        cursor = lodNext[p]
+        let x = lodCorner(p, 1)
+        let y = lodCorner(p, 2)
+        if x == src || y == src {
+            continue
+        }
+        let a = lodVertices[x].mark == (src + 1) as u32
+        let b = lodVertices[y].mark == (src + 1) as u32
+        if a && b {
+            return false
+        }
+        if a && x != left && x != right {
+            return false
+        }
+        if b && y != left && y != right {
+            return false
+        }
+    }
+    return true
+}
+
+// Sum squared distances to the incident planes, with a short-edge
+// preference on planar patches. Normals and UV stretch break near ties.
+func lodCost(src: usize, ring: &LodRing, j: usize) -> f64 {
+    let dst = ring.v[j]
+    let p = lodVertices[src].p
+    let q = lodVertices[dst].p
+    let delta = lodSub(q, p)
+    let normal = lodDot(lodVertices[src].normal, lodVertices[dst].normal)
+    if normal <= 0 {
+        return -1
+    }
+    var left = src
+    var right = src
+    if j > 0 {
+        left = ring.v[j - 1]
+    } else if !ring.open {
+        left = ring.v[ring.count - 1]
+    }
+    if j < ring.count {
+        right = ring.v[j + 1]
+    }
+    if !lodLink(src, dst, left, right) {
+        return -1
+    }
+    let du = lodVertices[src].u - lodVertices[dst].u
+    let dv = lodVertices[src].v - lodVertices[dst].v
+    var cost = lodDot(delta, delta) * (0.001 + 0.05 * (1.0 - normal) + du * du + dv * dv)
+    for k in 0..ring.count {
+        let x = ring.v[k]
+        let y = ring.v[k + 1]
+        if x == dst || y == dst {
+            continue
+        }
+        let a = lodVertices[x].p
+        let b = lodVertices[y].p
+        let n = lodCross(lodSub(a, p), lodSub(b, p))
+        let reduced = lodCross(lodSub(a, q), lodSub(b, q))
+        let facing = lodDot(n, reduced)
+        let area = lodDot(n, n)
+        if facing <= 0 || facing * facing < 0.25 * area * lodDot(reduced, reduced) {
+            return -1
+        }
+        let sign = lodDot(n, lodVertices[src].normal)
+        if sign * lodDot(reduced, lodVertices[dst].normal) <= 0 || sign * lodDot(reduced, lodVertices[x].normal) <= 0 || sign * lodDot(reduced, lodVertices[y].normal) <= 0 {
+            return -1
+        }
+        let distance = lodDot(delta, n)
+        cost += distance * distance / area
+    }
+    return cost
+}
+
+func lodCandidate(src: usize) -> bool {
+    var ring: LodRing
+    if lodVertices[src].pinned || !lodFan(src, &mut ring) {
+        return false
+    }
+    var best: f64 = -1
+    var target: usize
+    for j in 0..(ring.count + 1) {
+        if ring.open {
+            if j != 0 && j != ring.count {
+                continue
+            }
+        } else if j == ring.count {
+            break
+        }
+        let cost = lodCost(src, &ring, j)
+        if cost >= 0 && (best < 0 || cost < best) {
+            best = cost
+            target = ring.v[j]
+        }
+    }
+    if best < 0 {
+        return false
+    }
+    lodVertices[src].cost = best
+    lodVertices[src].target = target as u32
+    lodVertices[src].drop = 2
+    if ring.open {
+        lodVertices[src].drop = 1
+    }
+    return true
+}
+
+// Pick independent contractions in increasing error order. Touching a
+// neighbor of a previous source would invalidate that source's fan test.
+func lodBatch(vertices: usize, faces: usize, start: usize) -> usize {
+    lodAdjacency(vertices, faces * 3)
+    var count: usize
+    for i in 0..vertices {
+        if lodCandidate(i) {
+            lodOrder[count] = i as u32
+            count += 1
+        }
+    }
+    lodSort(count, lodError)
+    var end = start
+    var remaining = faces as u32
+    for i in 0..count {
+        let src = lodOrder[i] as usize
+        let dst = lodVertices[src].target as usize
+        if lodVertices[src].blocked || lodVertices[dst].blocked {
+            continue
+        }
+        lodVertices[src].blocked = true
+        var cursor = lodVertices[src].head
+        while cursor != 0 {
+            let p = (cursor - 1) as usize
+            cursor = lodNext[p]
+            lodVertices[lodCorner(p, 1)].blocked = true
+            lodVertices[lodCorner(p, 2)].blocked = true
+        }
+        remaining -= lodVertices[src].drop
+        lodSteps[end] = LodStep.{ source: src as u32, target: dst as u32, remaining: remaining }
+        end += 1
+    }
+    return end
+}
+
+func lodMap(vertices: usize, start: usize, end: usize) {
+    for i in 0..vertices {
+        lodOrder[i] = i as u32
+    }
+    // Reverse traversal resolves an entire chain in one lookup per step.
+    var i = end
+    while i > start {
+        i -= 1
+        let step = lodSteps[i]
+        lodOrder[step.source as usize] = lodOrder[step.target as usize]
+    }
+}
+
+func lodCompact(faces: usize) -> usize {
+    var n: usize
+    for i in 0..faces {
+        let a = lodOrder[lodIndices[3 * i] as usize]
+        let b = lodOrder[lodIndices[3 * i + 1] as usize]
+        let c = lodOrder[lodIndices[3 * i + 2] as usize]
+        if a == b || b == c || c == a {
+            continue
+        }
+        lodIndices[n] = a
+        lodIndices[n + 1] = b
+        lodIndices[n + 2] = c
+        n += 3
+    }
+    return n / 3
+}
+
+// Replay from the original order, preserving part order and winding.
+func lodEmit(original: []u8, w: &mut wire.ByteWriter, expected: usize) -> bool {
+    let start = w.pos
+    var r = wire.NewByteReader(original)
+    for i in 0..(original.len / 12) {
+        let a = lodOrder[wire.ReadU32LE(&mut r) as usize]
+        let b = lodOrder[wire.ReadU32LE(&mut r) as usize]
+        let c = lodOrder[wire.ReadU32LE(&mut r) as usize]
+        if a == b || b == c || c == a {
+            continue
+        }
+        let at = (w.pos - start) / 4
+        lodIndices[at] = a
+        lodIndices[at + 1] = b
+        lodIndices[at + 2] = c
+        if !wire.WriteU32LE(w, a) || !wire.WriteU32LE(w, b) || !wire.WriteU32LE(w, c) {
+            return false
+        }
+    }
+    return w.pos - start == expected * 12 && lodUnique(expected)
+}
+
+// Prefer a factor of one half. If seams prevent that, find a common
+// ratio for the entire sequence so adjacent levels remain distinct.
+func lodRatio(full: usize, minimum: usize, levels: usize) -> usize {
+    var lo: usize = 512
+    var hi: usize = 1024
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        var faces = full
+        for i in 0..levels {
+            faces = faces * mid / 1024
+        }
+        if faces < minimum {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+struct LodResult {
+    size: usize,
+    problem: str,
+}
+
+func lodBuild(model: []u8, levels: u32, mut out: []mut u8) -> LodResult {
+    if model.len < 32 || levels < 2 || levels > 16 {
+        return LodResult.{ problem: "automatic mesh reduction requires a packed mesh and 2 to 16 levels" }
+    }
+    let vertices = lodWord(model, 4) as usize
+    let indices = lodWord(model, 8) as usize
+    let parts = lodWord(model, 12) as usize
+    if !lodRead(model, vertices, indices, parts) {
+        return LodResult.{ problem: "automatic mesh reduction requires valid indexed triangles without duplicate or degenerate faces" }
+    }
+    let additional = (levels - 1) as usize
+    let full = indices / 3
+    var faces = full
+    var steps: usize
+    for sweep in 0..32 {
+        let end = lodBatch(vertices, faces, steps)
+        if end == steps {
+            break
+        }
+        lodMap(vertices, steps, end)
+        faces = lodCompact(faces)
+        steps = end
+        if faces == 0 || faces != (lodSteps[end - 1].remaining as usize) {
+            return LodResult.{ problem: "automatic mesh reduction failed topology validation" }
+        }
+        if faces <= (full >> additional) && steps >= additional {
+            break
+        }
+    }
+    if steps < additional {
+        return LodResult.{ problem: "mesh cannot be reduced to the requested levels while preserving its seams and orientation" }
+    }
+    let first = 32 + 64 * parts + 32 * vertices
+    let header = additional * 4
+    if out.len < header {
+        return LodResult.{ problem: "level table exceeds output capacity" }
+    }
+    var counts = wire.NewByteWriter(out[0..header])
+    var w = wire.NewByteWriter(out[header..])
+    var previous = full
+    var end: usize
+    let ratio = lodRatio(full, faces, additional)
+    for i in 0..additional {
+        let left = additional - i
+        var goal = previous * ratio / 1024
+        if left == 1 && ratio > 512 {
+            goal = faces
+        }
+        let limit = steps - (left - 1)
+        end += 1
+        while end < limit && (lodSteps[end - 1].remaining as usize) > goal {
+            end += 1
+        }
+        previous = lodSteps[end - 1].remaining as usize
+        if indices + w.pos / 4 + previous * 3 > 4194304 || w.pos + previous * 12 > out.len - header {
+            return LodResult.{ problem: "combined mesh levels exceed the index buffer capacity" }
+        }
+        lodMap(vertices, 0, end)
+        if !wire.WriteU32LE(&mut counts, (previous * 3) as u32) || !lodEmit(model[first..(first + indices * 4)], &mut w, previous) {
+            return LodResult.{ problem: "automatic mesh reduction produced duplicate or invalid triangles" }
+        }
+    }
+    return LodResult.{ size: header + w.pos }
+}
+
+func simplifyLevels(model: []u8, levels: u32, mut out: []mut u8) -> usize uses /io/stderr:wo {
+    let result = lodBuild(model, levels, out)
+    if result.size == 0 {
+        eprintln("{}", result.problem)
+    }
+    return result.size
+}
+
+// Two coplanar 3x3 grids with coincident but distinct UVs along x = 2.
+func lodFixture(mut data: []mut u8) {
+    var w = wire.NewByteWriter(data)
+    wire.WriteU32LE(&mut w, 0x324d534b)
+    wire.WriteU32LE(&mut w, 18)
+    wire.WriteU32LE(&mut w, 48)
+    wire.WriteU32LE(&mut w, 2)
+    w.pos = 28
+    wire.WriteF32LE(&mut w, 4.0f32)
+    for i in 0..2 {
+        w.pos = 32 + i * 64
+        wire.WriteU32LE(&mut w, (i * 24) as u32)
+        wire.WriteU32LE(&mut w, 24)
+        wire.WriteU32LE(&mut w, 928)
+        w.pos = 72 + i * 64
+        wire.WriteU32LE(&mut w, (i * 9) as u32)
+        wire.WriteU32LE(&mut w, 9)
+    }
+    w.pos = 160
+    for i in 0..18 {
+        wire.WriteF32LE(&mut w, (i % 3 + 2 * (i / 9)) as f32)
+        wire.WriteF32LE(&mut w, (i / 3 % 3) as f32)
+        w.pos += 12
+        wire.WriteF32LE(&mut w, 1.0f32)
+        wire.WriteF32LE(&mut w, (i % 3) as f32)
+        wire.WriteF32LE(&mut w, (i / 3 % 3) as f32)
+    }
+    let cell = [0u32, 1, 4, 0, 4, 3]
+    for i in 0..8 {
+        let base = (i / 4 * 9 + i / 2 % 2 * 3 + i % 2) as u32
+        for j in 0..6 {
+            wire.WriteU32LE(&mut w, base + cell[j])
+        }
+    }
+    wire.WriteU32LE(&mut w, 1)
+    wire.WriteU32LE(&mut w, 1)
+    wire.WriteU32LE(&mut w, 256)
+}
+
+func lodGridCheck(data: []u8, count: usize) -> bool {
+    var r = wire.NewByteReader(data)
+    var used: [18]bool
+    for i in 0..(count / 3) {
+        let a = wire.ReadU32LE(&mut r) as usize
+        let b = wire.ReadU32LE(&mut r) as usize
+        let c = wire.ReadU32LE(&mut r) as usize
+        if a >= 18 || a / 9 != b / 9 || a / 9 != c / 9 {
+            return false
+        }
+        let u = lodSub(lodVertices[b].p, lodVertices[a].p)
+        let v = lodSub(lodVertices[c].p, lodVertices[a].p)
+        if lodCross(u, v).z <= 0 {
+            return false
+        }
+        used[a] = true
+        used[b] = true
+        used[c] = true
+        lodIndices[3 * i] = a as u32
+        lodIndices[3 * i + 1] = b as u32
+        lodIndices[3 * i + 2] = c as u32
+        for j in 0..i {
+            if lodKey(i) == lodKey(j) {
+                return false
+            }
+        }
+    }
+    return used[2] && used[5] && used[8] && used[9] && used[12] && used[15]
+}
+
+func simplifyChecks() -> bool uses /io/stderr:wo {
+    var data: [1200]u8
+    var first: [384]u8
+    var second: [384]u8
+    lodFixture(data[..])
+    let model = data[..].as_bytes()
+    let size = simplifyLevels(model, 3, first[..])
+    if size == 0 || simplifyLevels(model, 3, second[..]) != size {
+        return false
+    }
+    for i in 0..size {
+        if first[i] != second[i] {
+            return false
+        }
+    }
+    let levels = first[0..size].as_bytes()
+    let medium = lodWord(levels, 0) as usize
+    let far = lodWord(levels, 4) as usize
+    if medium >= 48 || far == 0 || far >= medium || medium % 3 != 0 || far % 3 != 0 || size != 8 + (medium + far) * 4 {
+        return false
+    }
+    if !lodGridCheck(levels[8..], medium) || !lodGridCheck(levels[(8 + medium * 4)..], far) {
+        return false
+    }
+    if lodBuild(model, 3, second[0..(size - 1)]).size != 0 || lodBuild(model, 17, second[..]).size != 0 {
+        return false
+    }
+    // Neither a triangle crossing a KSM2 material nor duplicate reversed
+    // winding nor a zero-area triangle is a valid contraction source.
+    data[736] = 9
+    if lodRead(model, 18, 48, 2) {
+        return false
+    }
+    data[736] = 0
+    data[756] = 1
+    if lodRead(model, 18, 48, 2) {
+        return false
+    }
+    data[756] = 3
+    data[744] = 2
+    if lodRead(model, 18, 48, 2) {
+        return false
+    }
+    data[744] = 4
+    // KSM1 permits shared ranges. Its coincident seam still stays pinned.
+    data[3] = 0x31
+    for i in 0..2 {
+        data[40 + 64 * i] = 0
+        data[41 + 64 * i] = 0
+        data[72 + 64 * i] = 0
+        data[76 + 64 * i] = 0
+    }
+    if simplifyLevels(model[0..928], 3, second[..]) != size {
+        return false
+    }
+    for i in 0..size {
+        if first[i] != second[i] {
+            return false
+        }
+    }
+    // A single triangle cannot furnish any lower nonempty detail level.
+    var single: [204]u8
+    var w = wire.NewByteWriter(single[..])
+    wire.WriteU32LE(&mut w, 0x314d534b)
+    wire.WriteU32LE(&mut w, 3)
+    wire.WriteU32LE(&mut w, 3)
+    wire.WriteU32LE(&mut w, 1)
+    w.pos = 28
+    wire.WriteF32LE(&mut w, 1.0f32)
+    single[36] = 3
+    for i in 0..3 {
+        w.pos = 96 + 32 * i
+        wire.WriteF32LE(&mut w, (i % 2) as f32)
+        wire.WriteF32LE(&mut w, (i / 2) as f32)
+        w.pos += 12
+        wire.WriteF32LE(&mut w, 1.0f32)
+        single[192 + i * 4] = i as u8
+    }
+    let result = lodBuild(single[..].as_bytes(), 2, second[..])
+    return result.size == 0 && str.contains(result.problem, "cannot be reduced")
+}

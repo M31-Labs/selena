@@ -125,7 +125,7 @@ func streamShader(exe: str, file: str, app: str, identity: &mut crypto.Sha256Sta
 }
 
 // Hash the exact packed model, including external buffers and baked transforms.
-func streamModel(exe: str, src: str, app: str, levels: bool, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo, /proc:exec {
+func streamModel(exe: str, src: str, app: str, levels: &LevelSource, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo, /proc:exec {
     var a: [4096]u8
     var b: [4096]u8
     var c: [4096]u8
@@ -138,8 +138,8 @@ func streamModel(exe: str, src: str, app: str, levels: bool, identity: &mut cryp
         }
         model = binary
     } else if !fs.exists(model) {
-        if levels {
-            eprintln("levels.bin requires scene.gltf or scene.glb")
+        if levels.embedded || levels.levels != 0 {
+            eprintln("mesh levels require scene.gltf or scene.glb")
             return false
         }
         return true
@@ -158,13 +158,13 @@ func streamModel(exe: str, src: str, app: str, levels: bool, identity: &mut cryp
     var header = wire.NewByteReader(data.val[12..16])
     *capacity += data.val.len + (wire.ReadU32LE(&mut header) as usize) * 512
     crypto.Sha256Update(identity, data.val)
-    if levels {
-        return stageLevels(src, app, data.val, identity, capacity)
+    if levels.embedded || levels.levels != 0 {
+        return stageLevels(src, app, data.val, levels, identity, capacity)
     }
     return true
 }
 
-func streamShaders(exe: str, src: str, app: str, levels: bool, capacity: &mut usize) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+func streamShaders(exe: str, src: str, app: str, levels: &LevelSource, capacity: &mut usize) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     var files: [32768]u8
     let n = discoverShaders(src, app, files[..])
     if n == 0 {
@@ -303,12 +303,9 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     if fs.mkdir_all(app).err != 0 || fs.mkdir_all(web).err != 0 {
         return false
     }
-    if !copyInput(app, "main.kd", joined(c[..], src, "main.kd")) {
-        return false
-    }
-    var pathBuf: [4096]u8
-    let data = fs.mmap_ro(joined(pathBuf[..], app, "main.kd"))
+    let data = fs.mmap_ro(joined(c[..], src, "main.kd"))
     if data.err != 0 {
+        eprintln("cannot read {}/main.kd", src)
         return false
     }
     defer fs.munmap(data.val)
@@ -322,10 +319,18 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     if pkgName == "" || pkgName.len > 128 {
         return false
     }
+    var request: LevelSource
+    if !levelSource(lexer.src, &mut request) {
+        eprintln("use one @mesh_lod(2..16) or embed authored levels.bin in main.kd")
+        return false
+    }
+    if !stageProducer(app, lexer.src, &request) {
+        return false
+    }
     var exeBuf: [4096]u8
     let exe = joined(exeBuf[..], root, "shadernative")
     var capacity: usize = 65536
-    if !stageCompiler(assets, exe) || !streamShaders(exe, src, app, embedsLevels(lexer.src), &mut capacity) {
+    if !stageCompiler(assets, exe) || !streamShaders(exe, src, app, &request, &mut capacity) {
         return false
     }
     if native {

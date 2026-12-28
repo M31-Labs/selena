@@ -235,8 +235,7 @@ func shaderImports(root: str, app: str, pkgName: str, check: bool, initial: usiz
     if out.n >= code.len || deps.n >= pkgData.len || !kgpu.Edit(joined(pathBuf[..], app, "kuda.toml"), "[targets]", str.from_bytes(pkgData[0..deps.n])) {
         return false
     }
-    // Avoid truncating a mapped input. stageStream also holds the original
-    // source mapping while reading the package name.
+    // Avoid truncating the mapped producer source.
     if !emit(app, "linked.src", code[0..out.n]) {
         return false
     }

@@ -324,11 +324,21 @@ func NativeCommand() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
 }
 
 func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo, /proc:exec {
+    if os.argc() >= 2 && os.argv(1) == "--lod" {
+        if os.argc() != 5 || levelCount(os.argv(2)) == 0 {
+            eprintln("usage: kuda selena --lod LEVELS MODEL NEW-FILE.bin (2 to 16 levels including the original)")
+            return 2
+        }
+        if !exportLevels(os.argv(3), levelCount(os.argv(2)), os.argv(4)) {
+            return 1
+        }
+        return 0
+    }
     if os.argc() >= 2 && (os.argv(1) == "--wgsl" || os.argv(1) == "--metal") {
         return NativeCommand()
     }
     if os.argc() == 2 && os.argv(1) == "--self-test" {
-        if !selfTest() || !uniformChecks() || !discoveryChecks() || !levelChecks() || !bindingChecks() || !graphChecks() || !scheduleChecks() || !graphShaderChecks() {
+        if !selfTest() || !uniformChecks() || !discoveryChecks() || !levelChecks() || !simplifyChecks() || !bindingChecks() || !graphChecks() || !scheduleChecks() || !graphShaderChecks() {
             return 1
         }
         return 0

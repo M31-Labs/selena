@@ -176,7 +176,7 @@ func row(id: usize, first: usize, base: usize, textured: bool, p: &Part) -> bool
 
 // Write each vertex once. Measure the radius from the final positions
 // so the bounds cover exactly the geometry that the renderer receives.
-func convert(source: str, doc: []u8, b: []u8, destination: str) -> bool uses /fs:rw, /io/stderr:wo {
+func convert(source: str, doc: []u8, b: []u8, length: &mut usize) -> bool uses /fs:ro, /io/stderr:wo {
     var scene: Scene
     if !collect(&mut scene, doc, b.len) {
         return false
@@ -234,9 +234,6 @@ func convert(source: str, doc: []u8, b: []u8, destination: str) -> bool uses /fs
     wire.WriteU32LE(&mut w, scene.count as u32)
     writeVec(&mut w, center)
     wire.WriteF32LE(&mut w, sqrt(radius2) as f32)
-    let saved = fs.write_file(destination, packed[0..size].as_bytes())
-    if saved.err != 0 || saved.val != size {
-        return bad("could not write packed mesh")
-    }
+    *length = size
     return true
 }

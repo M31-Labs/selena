@@ -262,7 +262,7 @@ func load(path: str, mut dst: []mut u8) -> usize uses /fs:ro {
     return n
 }
 
-func document(source: str, dest: str, raw: []u8, embedded: []u8, start: usize) -> bool uses /fs:rw, /io/stderr:wo {
+func document(source: str, length: &mut usize, raw: []u8, embedded: []u8, start: usize) -> bool uses /fs:ro, /io/stderr:wo {
     let doc = text.TrimAscii(raw)
     if doc.len == 0 || !text.ValidUTF8(doc) || json.SkipValue(doc, 0) != doc.len || !text.Equal(field(field(doc, "asset"), "version"), b"\"2.0\"") {
         return bad("expected a valid glTF 2.0 JSON document")
@@ -288,7 +288,7 @@ func document(source: str, dest: str, raw: []u8, embedded: []u8, start: usize) -
         if uri.len != 0 || size > embedded.len || embedded.len - size > 3 {
             return bad("GLB BIN chunk and declared buffer size disagree")
         }
-        return convert(source, doc, embedded[0..size], dest)
+        return convert(source, doc, embedded[0..size], length)
     }
     var path: [4096]u8
     let file = sibling(path[..], source, uri)
@@ -300,25 +300,43 @@ func document(source: str, dest: str, raw: []u8, embedded: []u8, start: usize) -
         eprintln("glTF: missing, truncated or oversized buffer {} (36 MiB combined input limit)", file)
         return false
     }
-    return convert(source, doc, input[start..(start + size)].as_bytes(), dest)
+    return convert(source, doc, input[start..(start + size)].as_bytes(), length)
 }
 
-// Import flattens the default static glTF scene into a new KSM1 file.
+// Pack returns the imported scene in the compiler's scratch buffer. Use
+// it before the next import. An empty result means the import failed.
+func Pack(source: str) -> []u8 uses /fs:ro, /io/stderr:wo {
+    let n = load(source, input[..])
+    if n == 0 {
+        eprintln("glTF: cannot read {} (36 MiB input limit)", source)
+        return b""
+    }
+    var length: usize
+    if !decode(source, &mut length, input[0..n].as_bytes()) {
+        return b""
+    }
+    return packed[0..length].as_bytes()
+}
+
+// Import flattens the default static glTF scene into a new KSM1 or KSM2 file.
 func Import(source: str, destination: str) -> bool uses /fs:rw, /io/stderr:wo {
     if fs.exists(destination) {
         return bad("destination already exists")
     }
-    let n = load(source, input[..])
-    if n == 0 {
-        eprintln("glTF: cannot read {} (36 MiB input limit)", source)
+    let data = Pack(source)
+    if data.len == 0 {
         return false
     }
-    return decode(source, destination, input[0..n].as_bytes())
+    let saved = fs.write_file(destination, data)
+    if saved.err != 0 || saved.val != data.len {
+        return bad("could not write packed mesh")
+    }
+    return true
 }
 
-func decode(source: str, destination: str, b: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+func decode(source: str, length: &mut usize, b: []u8) -> bool uses /fs:ro, /io/stderr:wo {
     if b.len < 4 || word(b, 0) != 0x46546c67 {
-        return document(source, destination, b, b[0..0], b.len)
+        return document(source, length, b, b[0..0], b.len)
     }
     if b.len < 28 || word(b, 4) != 2 || word(b, 8) != b.len || word(b, 16) != 0x4e4f534a {
         return bad("invalid GLB 2.0 header or JSON chunk")
@@ -327,5 +345,5 @@ func decode(source: str, destination: str, b: []u8) -> bool uses /fs:rw, /io/std
     if end % 4 != 0 || end > b.len - 8 || word(b, end + 4) != 0x004e4942 || word(b, end) != b.len - end - 8 || b.len % 4 != 0 || end + 8 == b.len {
         return bad("expected one aligned BIN chunk after GLB JSON")
     }
-    return document(source, destination, b[20..end], b[(end + 8)..], b.len)
+    return document(source, length, b[20..end], b[(end + 8)..], b.len)
 }
