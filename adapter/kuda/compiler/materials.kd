@@ -81,6 +81,14 @@ func writeExpr(p: &Parser, out: &mut Code, index: usize, metal: bool) {
         if e.ty == "vec3" {
             put(out, ".xyz")
         }
+    } else if e.op == "member" && p.ir.nodes[a].ty == "geo" && t == "frontFacing" {
+        // KGPU uses the default winding on each device. Metal's default
+        // is clockwise, while WebGPU and the Vulkan player use CCW.
+        if metal {
+            put(out, "(!selFrontFacing)")
+        } else {
+            put(out, "selFrontFacing")
+        }
     } else if e.op == "member" && p.ir.nodes[a].ty == "cell" {
         put(out, "cellUV")
     } else if e.op == "member" {
@@ -513,13 +521,16 @@ func vertexHead(s: &Shader, out: &mut Code, metal: bool) {
     }
 }
 
-func fragmentHead(s: &Shader, out: &mut Code, metal: bool) {
+func fragmentHead(s: &Shader, out: &mut Code, metal: bool, frontFacing: bool) {
     targetHead(s, out, metal)
     if metal {
+        if frontFacing {
+            put(out, ", bool selFrontFacing [[front_facing]]")
+        }
         textureHead(s, out, true)
         put(out, ") {\n")
     } else {
-        targetEntry(s, out)
+        targetEntry(s, out, frontFacing)
     }
 }
 
@@ -650,8 +661,9 @@ func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code, compute: &mut Cod
     if !detail(w, false, p.src) || !detail(m, true, p.src) {
         return diagnose(p, "detail helpers")
     }
-    fragmentHead(&p.shader, w, false)
-    fragmentHead(&p.shader, m, true)
+    let frontFacing = surfaceFrontFacing(&chain)
+    fragmentHead(&p.shader, w, false, frontFacing)
+    fragmentHead(&p.shader, m, true, frontFacing)
     if !parentSurfaces(p, &chain, w, m, result) {
         return false
     }

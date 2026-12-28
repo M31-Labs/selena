@@ -188,6 +188,51 @@ func depthReadChecks() -> bool {
     return true
 }
 
+func frontFacingChecks() -> bool {
+    let face = "material A { surface(geo) -> color { if !geo.frontFacing { discard } return vec3(1.0) } }"
+    if !sample(face, false, 4096, "@builtin(front_facing) selFrontFacing: bool", "input.frontFacing") || !sample(face, false, 4096, "! selFrontFacing", "(!selFrontFacing)") {
+        return false
+    }
+    if !sample(face, true, 4096, "bool selFrontFacing [[front_facing]]", "input.frontFacing") || !sample(face, true, 4096, "(!selFrontFacing)", "input.frontFacing") {
+        return false
+    }
+    let depth = "material A { depth z: float surface(pixel) -> Fragment { if !pixel.frontFacing { discard } return Fragment(pixel.fragCoord.z) } }"
+    if !sample(depth, false, 4096, "front_facing", "input.frontFacing") || !sample(depth, true, 4096, "front_facing", "input.frontFacing") {
+        return false
+    }
+    let inherited = """
+        material A { surface(g) -> color { if !g.frontFacing { discard } return vec3(1.0) } }
+        material B extends A { surface(g) -> color { return super.surface(g) } }
+        """
+    let replaced = """
+        material A { surface(g) -> color { if !g.frontFacing { discard } return vec3(1.0) } }
+        material B extends A { surface(g) -> color { return vec3(0.0) } }
+        """
+    let ordinary = """
+        material A {
+            // geo.frontFacing is not used.
+            surface(geo) -> color { let frontFacing = 0.0 return vec3(frontFacing) }
+        }
+        """
+    if !sample(inherited, false, 4096, "front_facing", "input.frontFacing") || !sample(replaced, false, 4096, "fragmentMain", "front_facing") || !sample(ordinary, true, 4096, "fragmentMain", "front_facing") {
+        return false
+    }
+    let bad = [
+        "material A { vertex(geo) -> vec4 { if geo.frontFacing { let a = 1.0 } return vec4(1.0) } surface(geo) -> color { return vec3(0.0) } }",
+        "material A { varying frontFacing: vec4 vertex() -> vec4 { frontFacing = vec4(0.0) return vec4(1.0) } surface(geo) -> color { return geo.frontFacing.xyz } }",
+        "material A { surface(geo) -> color { return vec3(geo.frontFacing) } }",
+        "material A { surface(geo) -> color { return geo.frontFacing.xyz } }",
+        "material A kind feedback { state s feedback(cell) -> vec4 { if cell.frontFacing { let a = 1.0 } return vec4(1.0) } }",
+        "compute { @workgroup(1) kernel k(gid: global_invocation_id) { let side = geo.frontFacing; } }"
+    ]
+    for i in 0..bad.len {
+        if !sample(bad[i], false, 4096, "", "") {
+            return false
+        }
+    }
+    return true
+}
+
 func valueChecks() -> bool {
     let pixel = "material A { surface(geo) -> color { return geo.fragCoord.xyz } }"
     let inVertex = "material A { vertex(geo) -> vec4 { return geo.fragCoord } surface(geo) -> color { return vec3(0.0) } }"
@@ -258,6 +303,10 @@ func selfTest() -> bool uses /io/stderr:wo {
     }
     if !depthReadChecks() {
         eprintln("compute depth textures need read-only texels, dimensions and typed views")
+        return false
+    }
+    if !frontFacingChecks() {
+        eprintln("geo.frontFacing requires an opt-in fragment boolean with consistent winding")
         return false
     }
     if !valueChecks() {

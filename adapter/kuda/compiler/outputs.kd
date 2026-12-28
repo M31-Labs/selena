@@ -226,8 +226,12 @@ func targetHead(s: &Shader, out: &mut Code, metal: bool) {
     }
 }
 
-func targetEntry(s: &Shader, out: &mut Code) {
-    put(out, "@fragment fn fragmentMain(input: VertexOutput) -> ")
+func targetEntry(s: &Shader, out: &mut Code, frontFacing: bool) {
+    put(out, "@fragment fn fragmentMain(input: VertexOutput")
+    if frontFacing {
+        put(out, ", @builtin(front_facing) selFrontFacing: bool")
+    }
+    put(out, ") -> ")
     if hasTargets(s) {
         put(out, "FragmentOutput")
     } else {

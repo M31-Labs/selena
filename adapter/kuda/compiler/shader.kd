@@ -293,11 +293,18 @@ func body(p: &mut Parser, out: &mut Code, stage: str) -> bool {
     var reads: [16]DepthRead
     var active: usize
     var member = false
+    var geometry = false
     var condition = false
     while p.tok != "" && p.problem == "" {
         let t = p.tok
         let qualified = member
         member = t == "."
+        if qualified && geometry && t == "frontFacing" {
+            return diagnose(p, "geo.frontFacing in a fragment stage")
+        }
+        if !member {
+            geometry = !qualified && t == "geo"
+        }
         if active > 0 {
             let i = active - 1
             if t == "{" || t == "}" || t == ";" {

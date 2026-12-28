@@ -484,6 +484,9 @@ func expression(p: &mut Parser, minimum: usize) -> usize {
                 if id == "fragCoord" {
                     ty = "vec4"
                 }
+                if id == "frontFacing" {
+                    ty = "bool"
+                }
                 if p.shader.mesh && !p.shader.custom && id == "position" {
                     ty = "vec3"
                 }

@@ -7,6 +7,7 @@ struct MaterialDecl {
     parent: str,
     kind: str,
     usesParent: bool,
+    frontFacing: bool,
     line: usize,
     start: usize,
     end: usize,
@@ -16,6 +17,20 @@ struct Inheritance {
     src: str,
     items: [32]MaterialDecl,
     count: usize,
+}
+
+// Entry-point arguments are emitted before surface bodies. The selection
+// pass already visits each token, including in inherited surfaces.
+func surfaceFrontFacing(chain: &Inheritance) -> bool {
+    for i in 0..chain.count {
+        if chain.items[i].frontFacing {
+            return true
+        }
+        if !chain.items[i].usesParent {
+            break
+        }
+    }
+    return false
 }
 
 func declarationIndex(items: []MaterialDecl, id: str) -> usize {
@@ -47,6 +62,7 @@ func readMaterial(p: &mut Parser, item: &mut MaterialDecl) -> bool {
         return false
     }
     var depth: usize = 1
+    var member = false
     while depth > 0 {
         if p.tok == "" {
             return diagnose(p, "closing material brace")
@@ -58,7 +74,10 @@ func readMaterial(p: &mut Parser, item: &mut MaterialDecl) -> bool {
             item.end = p.at
         } else if p.tok == "super" && depth > 1 {
             item.usesParent = true
+        } else if member && p.tok == "frontFacing" {
+            item.frontFacing = true
         }
+        member = p.tok == "."
         advance(p)
     }
     return true
