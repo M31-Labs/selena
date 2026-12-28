@@ -10,8 +10,10 @@ graph Meridian(size: uvec2) {
     buffer levels: upload(u32, 3)
     buffer casters: storage(vec4, 192)
     buffer shadowDraw: storage(u32, 15)
+    buffer lightHistory: history(u32, 64)
     buffer visible: storage(vec4, 192)
     buffer shipDraw: storage(u32, 15)
+    buffer viewHistory: history(u32, 64)
 
     resource atlas: textureDepth2d(1024, 1024)
     resource depth: textureDepth2d(size)
@@ -21,12 +23,14 @@ graph Meridian(size: uvec2) {
     external finish: texture2d(rgba8unorm) repeat
 
     pass cullLight = once compute hull.classify(frame: light, fleet: fleet,
-        bounds: bounds, levels: levels, instances: casters, args: shadowDraw) dispatch(1, 1, 1)
+        bounds: bounds, levels: levels, instances: casters, args: shadowDraw,
+        history: lightHistory) dispatch(1, 1, 1)
     pass sun = once render shadow(light) indirect(casters, shadowDraw, 3) -> depth(atlas)
     pass lighting = once render environment(light) -> color(probe)
 
     pass cullView = compute hull.classify(frame: camera, fleet: fleet,
-        bounds: bounds, levels: levels, instances: visible, args: shipDraw) dispatch(1, 1, 1)
+        bounds: bounds, levels: levels, instances: visible, args: shipDraw,
+        history: viewHistory) dispatch(1, 1, 1)
     pass dusk = render sky(camera) -> color(color)
     pass ship = render hull(camera, atlas: atlas, paintMap: paint,
                             finishMap: finish, skyMap: probe)

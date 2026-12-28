@@ -200,6 +200,16 @@ jobs:
           kuda run --target=native adapter/kuda/native/meridiancheck -- "$fleet" --detail "$detail"
           kuda run adapter/kuda/native/replay -- --trace "$detail" "$fine"
           kuda run --target=native adapter/kuda/native/meridiancheck -- "$fine" --full "$fleet"
+          jitter="$RUNNER_TEMP/jitter-trace"
+          motion="$RUNNER_TEMP/motion"
+          mkdir "$jitter"
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$fleet" --jitter "$jitter"
+          kuda run adapter/kuda/native/replay -- --trace "$jitter" "$motion"
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$motion" --motion
+          if kuda run --target=native adapter/kuda/native/meridiancheck -- "$fleet" --motion; then
+            echo "The motion check accepted a capture without a fade."
+            exit 1
+          fi
           kuda run adapter/kuda/native/replay -- meridian "$canvas" --size=896
           kuda run --target=native adapter/kuda/native/meridiancheck -- "$canvas" --larger "$fleet"
           node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/meridian" "$canvas"

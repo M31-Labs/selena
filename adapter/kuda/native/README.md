@@ -48,16 +48,16 @@ Three indirect draws per view give 102 GPU counts across one light and
 33 camera views. The checker compares every count, checks the texture
 uploads and cached passes, and requires two distinct opaque images.
 
-The camera triangle total multiplies each level's instance count by its
-triangle count. The full-detail reference uses the same visible ships.
+The camera triangle total counts both submissions for each blending
+ship. The full-detail reference counts each visible ship once.
 Each updated frame occupies 928 bytes including 80 bytes of camera data.
 
 To check for missing pixels, use the default `dist/airship` capture above
 and run both replays on the same device. Give `--control` an empty
-directory. The checker copies the trace, enlarging only the sphere radius
-used for culling and updating the frame checksum. The `--all` check
-requires the three levels to include all 64 ships between them in every
-view. Both comparisons should produce no output.
+directory. The checker copies the trace, sets the force-submit flag
+and updates the frame checksum. Hidden ships still reset their history
+so they reenter at the same level in both runs. The `--all` check requires
+all 64 ships in every view. Both comparisons should produce no output.
 
 ```sh
 mkdir dist/full-trace
@@ -95,9 +95,28 @@ kuda run --target=native adapter/kuda/native/meridiancheck -- dist/canvas --larg
 ```
 
 The checker projects all 33 views again and compares their GPU counts.
-Visible totals must stay fixed, the cumulative count at each detail
-cutoff must never decrease, and at least one count must increase. This
-test compares the draw decisions across resolutions.
+The same ships must stay visible, no ship may lose detail, and at
+least one must gain detail.
+
+## Check detail transitions
+
+Start with a 256 × 256 `dist/airship` capture. The checker isolates one
+ship, moves its projected size across both cutoffs and reverses direction
+mid-fade. The scripted path also tests jitter within the 8% margin and
+two departures from the frustum.
+
+```sh
+mkdir dist/jitter
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/airship --jitter dist/jitter
+kuda run adapter/kuda/native/replay -- --trace dist/jitter dist/motion
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/motion --motion
+```
+
+The first and last frames use the same camera. The first shows the
+original mesh and the last is halfway through a fade. The checker
+compares all 102 GPU counts with the Kuda projection, checks the
+33 expected fade steps, and measures the image difference on each
+half of the Bayer pattern after edge filtering.
 
 ## Run on a Windows GPU from WSL
 

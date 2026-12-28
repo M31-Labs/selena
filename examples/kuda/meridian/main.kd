@@ -73,8 +73,9 @@ func resources(mut out: []mut u8, s: &Meridian, slots: &mut gpu.ResourceSlots, s
     }
     if !CreateMeridian(out, s, side, inputs) { return false; }
     gpu.GpuOpWriteBuffer(out, s.camera, hull.MaterialsOffset as u32, table[..].as_bytes())
-    // Stage 19,212 u32 indices once. All three draws share the uploads.
-    var order: [81920]u8
+    // Even a seam-heavy model can keep almost all its triangles. Allow
+    // three complete ranges of 13,512 u32 indices in the shared upload.
+    var order: [162144]u8
     return gpu.GpuUploadMeshLOD(out, s.vertices, s.indices, data, extra, 3, order[..])
 }
 
@@ -93,7 +94,11 @@ func camera(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh, tick: u32, x: f32, 
     let target = [mesh.centerX, mesh.centerY, mesh.centerZ]
     let eye = [target[0] + d * a.sin * b.cos, target[1] + d * b.sin, target[2] + d * a.cos * b.cos]
     var view = hull.Defaults()
-    view.eye = [eye[0], eye[1], eye[2], 1.0f32]
+    // Reuse the existing eye update to mark when GPU history is valid.
+    // On the first frame both projections start without a previous view.
+    var warm = 0.0f32
+    if tick != 0 { warm = 1.0f32; }
+    view.eye = [eye[0], eye[1], eye[2], warm]
     if !gpu.PerspectiveMatrix(view.mvp[..], eye[..], target[..], 0.765, 1, 0.25f32 * r, 7.5f32 * r) {
         return false
     }
@@ -106,7 +111,7 @@ func camera(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh, tick: u32, x: f32, 
         if !gpu.OrthographicMatrix(view.lightSpace[..], light[..], target[..], 2.1f32 * r, 2.1f32 * r, 0.5f32 * r, 3.5f32 * r) {
             return false
         }
-        let caster = shadow.Uniforms.{ mvp: view.lightSpace, normalMatrix: view.normalMatrix }
+        let caster = shadow.Uniforms.{ mvp: view.lightSpace, normalMatrix: view.normalMatrix, lightSpace: view.lightSpace, sun: view.sun, eye: view.eye }
         if !shadow.Pack(block[..], &caster) { return false; }
         gpu.GpuOpWriteBuffer(out, s.light, 0, block[0..shadow.UniformBytes].as_bytes())
         if !hull.Pack(block[..], &view) { return false; }

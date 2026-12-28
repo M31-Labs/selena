@@ -1,5 +1,9 @@
 // Orthographic projection has w = 1. The attachment stores clip-space z.
 material SunDepth {
+    // Match the classifier's frame prefix. The static sun has no previous view.
+    param lightSpace : mat4
+    param sun : vec4
+    param eye : vec4
     instance pose : vec4
     varying projected : float
     depth z : float

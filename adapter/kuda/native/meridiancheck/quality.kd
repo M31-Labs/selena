@@ -49,24 +49,20 @@ func compareDetail(name: str, lod: []u8, full: []u8) -> bool uses /io/stdout:wo 
     return changed != 0 && center == 0 && sum * 4 <= channels && large * 400 <= 65536
 }
 
-// Ensure the full-detail control sees the same number of ships per view.
-// Otherwise a lost or additional ship could hide behind a low image error.
-func quality(dir: str, full: &Capture, first: []u8, last: []u8, mut scratch: []mut u8) -> bool uses /fs:ro, /io/stdout:wo {
+// Count each visible ship once, including the frames where a dithered
+// transition submits its geometry at two adjacent detail levels.
+func quality(dir: str, base: &Capture, full: &Capture, first: []u8, last: []u8, mut scratch: []mut u8) -> bool uses /fs:ro, /io/stdout:wo {
     var path: [4096]u8
-    var counts: [408]u8
-    if load(file(path[..], dir, "indirect.bin"), counts[..]) != counts.len {
-        return false
-    }
-    var lower: u32
+    var lower: u64
     for i in 0..34 {
-        let near = word(counts[..], i * 12)
-        let middle = word(counts[..], i * 12 + 4)
-        let far = word(counts[..], i * 12 + 8)
-        if near > 64 || middle > 64 || far > 64 || near + middle + far != full.expected[i * 3] {
+        let near = base.selected[i * 3]
+        let middle = base.selected[i * 3 + 1]
+        let far = base.selected[i * 3 + 2]
+        if (near | middle | far) != full.selected[i * 3] {
             return false
         }
         if i != 0 {
-            lower += middle + far
+            lower = lower | middle | far
         }
     }
     if lower == 0 || load(file(path[..], dir, "first.rgba"), scratch) != first.len || !compareDetail("first.rgba", scratch.as_bytes(), first) {
@@ -95,30 +91,21 @@ func largerSide(base: str, dir: str) -> u32 uses /fs:ro {
     return side
 }
 
-// Compare cumulative counts at both thresholds. Enlarging the image
-// cannot move a visible ship to a coarser tier or change the frustum.
-func promoted(base: str, c: &Capture) -> bool uses /fs:ro, /io/stdout:wo {
-    var path: [4096]u8
-    var counts: [408]u8
-    if load(file(path[..], base, "indirect.bin"), counts[..]) != counts.len {
-        return false
-    }
+// Compare cumulative sets of fleet rows. A promotion in one row must
+// never hide a demotion or a culling change in another.
+func promoted(base: &Capture, c: &Capture) -> bool uses /io/stdout:wo {
     var finer: u32
     for view in 1..34 {
-        var before: u32
-        var after: u32
+        var before: u64
+        var after: u64
         for tier in 0..3 {
             let j = 3 * view + tier
-            let n = word(counts[..], j * 4)
-            if n > 64 {
+            before = before | base.selected[j]
+            after = after | c.selected[j]
+            if (before & after) != before || (tier == 2 && before != after) {
                 return false
             }
-            before += n
-            after += c.expected[j]
-            if after < before || (tier == 2 && before != after) {
-                return false
-            }
-            finer += after - before
+            finer += rowCount(after ^ before)
         }
     }
     println("The {}px camera crossed {} detail thresholds with unchanged visible counts", c.side, finer)

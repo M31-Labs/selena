@@ -4,6 +4,9 @@ compute {
     struct Frame {
         mvp: mat4;
         normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
     }
     @group(0) @binding(0) uniform frame: Frame;
     @group(0) @binding(1) storage read fleet: [64]vec4;
@@ -11,6 +14,7 @@ compute {
     @group(0) @binding(3) storage read levels: [3]u32;
     @group(0) @binding(4) storage read_write instances: [192]vec4;
     @group(0) @binding(5) storage read_write args: [15]u32;
+    @group(0) @binding(6) storage read_write history: [64]u32;
 
     @workgroup(64) kernel classify(gid: global_invocation_id) {
         shared ranks: [64]u32;
@@ -26,21 +30,52 @@ compute {
         let n = rows[2];
         let f = rows[3] - rows[2];
         var keep = 0u;
-        if pose.w > 0.0 &&
+        var phase = 0u;
+        var nextState = 0u;
+        let inView =
             dot(l, center) >= -radius * length(l.xyz) &&
             dot(r, center) >= -radius * length(r.xyz) &&
             dot(b, center) >= -radius * length(b.xyz) &&
             dot(t, center) >= -radius * length(t.xyz) &&
             dot(n, center) >= -radius * length(n.xyz) &&
-            dot(f, center) >= -radius * length(f.xyz) {
+            dot(f, center) >= -radius * length(f.xyz);
+        // The culling control submits every active pose. Offscreen poses
+        // still reset their history exactly as they do during normal play.
+        let detail = bounds[1];
+        if pose.w > 0.0 && (inView || detail.w > 0.0) {
             // Diameter as a fraction of viewport height. Orthographic w
             // is one. A sphere crossing the eye needs the finest level.
-            let detail = bounds[1];
             let diameter = detail.x * pose.w * length(rows[1].xyz) / max(dot(rows[3], center), 0.0001);
-            keep = 1u;
-            if diameter < detail.y { keep = 256u; }
-            if diameter < detail.z { keep = 65536u; }
+            // The low two bits hold the previous destination plus one.
+            // Reset on culling so a returning ship starts at the right size.
+            var prior = 0u;
+            if inView && frame.eye.w > 0.0 { prior = history[i]; }
+            var gates = detail.yz;
+            if prior != 0u {
+                let last = prior & 3u;
+                gates = detail.yz * 1.08;
+                if last == 1u { gates.x = detail.y * 0.92; }
+                if last <= 2u { gates.y = detail.z * 0.92; }
+            }
+            var tier = 0u;
+            if diameter < gates.x { tier = 1u; }
+            if diameter < gates.y { tier = 2u; }
+
+            // Phase 0, 8 and 16 are solid near, medium and far draws.
+            // Move one step even on reversal. A large jump crosses medium.
+            let goal = tier * 8u;
+            phase = goal;
+            if prior != 0u {
+                phase = prior >> 2u;
+                if phase < goal { phase = phase + 1u; }
+                if phase > goal { phase = phase - 1u; }
+            }
+            if inView { nextState = (phase << 2u) | (tier + 1u); }
+            if phase < 8u { keep = 1u; }
+            if phase > 0u && phase < 16u { keep = keep + 256u; }
+            if phase > 8u { keep = keep + 65536u; }
         }
+        history[i] = nextState;
 
         // Three packed counters share a single prefix scan. With 64 lanes
         // no byte can carry into its neighbour. Keep source order per level.
@@ -56,9 +91,23 @@ compute {
         let fine = ranks[i] & 255u;
         let medium = (ranks[i] >> 8u) & 255u;
         let coarse = ranks[i] >> 16u;
-        if keep == 1u { instances[fine - 1u] = pose; }
-        if keep == 256u { instances[64u + medium - 1u] = pose; }
-        if keep == 65536u { instances[128u + coarse - 1u] = pose; }
+        // Only blended pairs carry a signed step. Fleet scales lie in (0,1],
+        // so half the scale always fits in the fractional part of either tag.
+        var finer = pose;
+        var rougher = pose;
+        let amount = phase & 7u;
+        if amount != 0u {
+            let tag = float(amount) + 0.5 * pose.w;
+            finer.w = -tag;
+            rougher.w = tag;
+        }
+        if (keep & 1u) != 0u { instances[fine - 1u] = finer; }
+        if (keep & 256u) != 0u {
+            var middle = finer;
+            if phase < 8u { middle = rougher; }
+            instances[64u + medium - 1u] = middle;
+        }
+        if (keep & 65536u) != 0u { instances[128u + coarse - 1u] = rougher; }
         if i == 63u {
             // Publish complete indexed draws even when a batch is empty.
             // Slot 1 binds each pose range, so firstInstance stays zero.
@@ -98,6 +147,7 @@ material Meridian {
     varying pigment : vec4
     varying finish : vec4
     varying glow : vec4
+    varying fade : float
 
     vertex(geo) -> vec4 {
         let id = float(vertexIndex)
@@ -108,11 +158,18 @@ material Meridian {
         pigment = materials[row]
         finish = materials[row+1u]
         glow = materials[row+2u]
+        var scale = pose.w
+        var stepTag = 0.0
+        if abs(pose.w) > 1.0 {
+            scale = 2.0 * fract(abs(pose.w))
+            stepTag = sign(pose.w) * floor(abs(pose.w))
+        }
+        fade = stepTag
         // The plinth occupies the next tile in the repeating UV atlas.
         // Only the full-scale exhibit keeps it. Collapse its triangles on the fleet.
         var local = geo.position
-        if pose.w < 1.0 && geo.uv.x >= 1.0 { local = vec3(0.0) }
-        let world = pose.xyz + local * pose.w
+        if scale < 1.0 && geo.uv.x >= 1.0 { local = vec3(0.0) }
+        let world = pose.xyz + local * scale
         worldPos = world
         worldNormal = normalMatrix * geo.normal
         uv = geo.uv
@@ -131,6 +188,16 @@ material Meridian {
         // Hardware decodes sRGB paint. The linear map follows glTF's B/G order.
         let ink = mix(vec3(1.0), sample(paintMap, geo.uv).rgb, geo.finish.w)
         let mr = geo.finish.xy * mix(vec2(1.0), sample(finishMap, geo.uv).bg, geo.glow.w)
+        // A fixed 4x4 Bayer pattern assigns two more pixels per step to
+        // the coarser mesh. Both draws use exactly the same pixel ranks.
+        let blend = round(geo.fade)
+        if blend != 0.0 {
+            let low = 2.0 * fract(floor(geo.fragCoord.xy) * 0.5)
+            let high = 2.0 * fract(floor(geo.fragCoord.xy * 0.5) * 0.5)
+            let rank = 8.0 * abs(low.x-low.y) + 4.0 * low.y + 2.0 * abs(high.x-high.y) + high.y
+            let useCoarse = rank + 0.5 < 2.0 * abs(blend)
+            if useCoarse != (blend > 0.0) { discard }
+        }
         let base = withNormal(pbr(geo.pigment.rgb * ink, mr.y, mr.x), n)
         let coated = withClearcoat(base, 0.26 * (1.0 - mr.x), 0.18)
         let s = withEmissive(coated, 3.0 * geo.glow.rgb)

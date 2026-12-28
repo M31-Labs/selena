@@ -81,8 +81,8 @@ rejects a graph that already exceeds the limit. The generated frame
 function checks it again with the application's upload counts. The
 96-byte header and bulk data occupy separate space.
 
-Meridian needs 2,152 command bytes on frame zero. Two texture uploads,
-one mesh and six buffer writes bring it to 2,712 bytes. Later frames need
+Meridian needs 2,200 command bytes on frame zero. Two texture uploads,
+one mesh and six buffer writes bring it to 2,760 bytes. Later frames need
 568 command bytes plus 48 for the two writes. The writes carry 80 bytes
 of camera data. The full update occupies 928 bytes including the header,
 alignment and attachment data.
@@ -673,9 +673,11 @@ mesh to `DrawMeridian` so the index binding covers every level.
 buffer levels: upload(u32, 3)
 buffer visible: storage(vec4, 192)
 buffer shipDraw: storage(u32, 15)
+buffer viewHistory: history(u32, 64)
 
 pass cullView = compute hull.classify(frame: camera, fleet: fleet,
-    bounds: bounds, levels: levels, instances: visible, args: shipDraw) dispatch(1, 1, 1)
+    bounds: bounds, levels: levels, instances: visible, args: shipDraw,
+    history: viewHistory) dispatch(1, 1, 1)
 pass ship = render hull(camera, atlas: atlas, paintMap: paint,
                         finishMap: finish, skyMap: probe)
     indirect(visible, shipDraw, 3) -> load(color), depth(depth)
@@ -685,7 +687,8 @@ The [compute shader](../examples/kuda/meridian/hull.sel) tests each sphere
 against the six clip planes. It estimates the sphere's diameter in pixels
 by multiplying its world radius by the length of the vertical projection
 row's XYZ vector and the viewport height, then dividing by clip-space
-`w`. Meridian uses these cutoffs at its 896-pixel canvas size.
+`w`. Meridian uses these cutoffs when a ship first appears on its
+896-pixel canvas.
 
 | Level | Projected diameter | Triangles | Index count | First index |
 |---|---|---:|---:|---:|
@@ -707,6 +710,34 @@ both base vertex and first instance at zero, so devices without
 The [native checks](../adapter/kuda/native/README.md#check-mesh-culling)
 compare the result with full-detail and unculled draws, then check how
 the GPU changes detail at a larger resolution.
+
+### Fade between detail levels
+
+Move the camera back and forth near the 160-pixel boundary. A near ship
+stays near until it shrinks below 147.2 pixels. A medium ship stays
+medium until it reaches 172.8 pixels. This 8% margin on either side of
+each cutoff prevents small camera movements from repeatedly switching
+the mesh.
+
+The classifier stores the destination level and fade step in a single
+`u32` per ship. The camera sets `eye.w` to zero at startup and one on
+subsequent frames. A ship outside the frustum clears its history. When
+it reappears, the classifier selects the appropriate level immediately.
+The static light uses an independent buffer and only runs at startup.
+
+Each adjacent transition takes eight submitted frames. Reversing direction
+continues from the current step. A jump across two levels passes through
+the middle one. During the seven intermediate steps the ship appears in
+both adjacent batches. The three indirect draws keep their usual sizes
+and no CPU readback is needed.
+
+Meridian uses scales in `(0, 1]`. For a blending pose it packs the fade
+step and half the scale into `pose.w`, negative for the finer draw and
+positive for the coarser draw. The vertex shader recovers both values.
+At each step a 4 × 4 Bayer pattern assigns two more pixels to the coarser
+level. Complementary discard tests use `geo.fragCoord` so each shared
+pixel belongs to exactly one draw. The [motion check](../adapter/kuda/native/README.md#check-detail-transitions)
+exercises both directions and measures coverage after antialiasing.
 
 ## Try a lit material
 

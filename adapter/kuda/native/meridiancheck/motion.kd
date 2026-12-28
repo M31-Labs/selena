@@ -1,0 +1,112 @@
+pkg meridiancheck
+
+import std.wire
+
+// Vary only the camera projection of the central exhibit. A value of 100
+// is the near cutoff, 50 is the medium cutoff and zero moves it offscreen.
+// Both endpoint views are identical apart from the classifier's history.
+func writeMotion(c: &Capture, mut frames: []mut u8) -> bool {
+    let zoom = [102, 98, 103, 99, 90, 98, 102, 112, 102, 98, 44, 49, 51, 50, 49, 52, 51, 50, 48, 55, 0, 44, 55, 49, 43, 51, 0, 101, 98, 90, 99, 101, 102]
+    let exhibit = c.spheres[0]
+    if exhibit.radius == 0 || c.counts != 102 {
+        return false
+    }
+    var reader = wire.NewByteReader(frames[c.viewOffsets[0]..].as_bytes())
+    var m: [16]f32
+    for i in 0..16 {
+        m[i] = wire.ReadF32LE(&mut reader)
+    }
+    let w = m[3] * exhibit.x + m[7] * exhibit.y + m[11] * exhibit.z + m[15]
+    let height = math.sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9])
+    if w <= 0 || height <= 0 {
+        return false
+    }
+    let fine = exhibit.detailRadius * height / w / 1.02f32
+    var fields = wire.NewByteWriter(frames[(c.boundsOffset + 20)..(c.boundsOffset + 28)])
+    wire.WriteF32LE(&mut fields, fine)
+    wire.WriteF32LE(&mut fields, 0.5f32 * fine)
+    for i in 16..1024 {
+        frames[c.fleetOffset + i] = 0
+    }
+    var start = word(frames.as_bytes(), 8) as usize
+    for tick in 1..zoom.len {
+        let end = start + (word(frames.as_bytes(), start + 8) as usize)
+        let at = start + c.viewOffsets[tick]
+        var camera = wire.NewByteWriter(frames[at..(at + 64)])
+        let factor = (zoom[tick] as f32) / 102.0f32
+        for i in 0..16 {
+            var v = m[i]
+            if zoom[tick] == 0 {
+                if i == 12 {
+                    v += w * 8.0f32
+                }
+            } else if i % 4 < 2 {
+                v *= factor
+            }
+            wire.WriteF32LE(&mut camera, v)
+        }
+        // Keep the warm flag at eye.w and freeze the actual eye position.
+        for j in 0..12 {
+            frames[start + c.eyeOffsets[tick] + j] = frames[c.eyeOffsets[0] + j]
+        }
+        seal(frames[start..end])
+        start = end
+    }
+    return start == frames.len
+}
+
+// This sequence is independent of the projection oracle. The opening
+// jitter stays near, then reverses a partial fade. The jump to far must
+// traverse medium. Two offscreen frames (17) force cold reentry.
+func checkMotion(c: &Capture, frames: []u8, first: []u8, last: []u8) -> bool uses /io/stdout:wo {
+    if c.forceSubmit {
+        return false
+    }
+    let path = [0, 0, 0, 0, 1, 2, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 8, 17, 16, 15, 14, 15, 16, 17, 0, 0, 1, 2, 3, 4]
+    for i in 1..64 {
+        if c.spheres[i].radius != 0 {
+            return false
+        }
+    }
+    var start: usize
+    for i in 0..path.len {
+        let state = c.central[i]
+        if state.visible != (path[i] != 17) || (state.visible && state.step != (path[i] as usize)) {
+            return false
+        }
+        for j in 0..12 {
+            if frames[c.eyeOffsets[0] + j] != frames[start + c.eyeOffsets[i] + j] {
+                return false
+            }
+        }
+        if i + 1 == path.len {
+            for j in 0..64 {
+                if frames[c.viewOffsets[0] + j] != frames[start + c.viewOffsets[i] + j] {
+                    return false
+                }
+            }
+        }
+        start += word(frames, start + 8) as usize
+    }
+    // At half coverage a 4x4 Bayer mask replaces the even checkerboard
+    // pixels. Edge filtering can spread some of their error to odd pixels.
+    var error: [2]usize
+    for i in 0..65536 {
+        let p = i * 4
+        if first[p + 3] != 255 || last[p + 3] != 255 {
+            return false
+        }
+        let parity = (i + i / 256) % 2
+        for j in 0..3 {
+            let a = first[p + j] as usize
+            let b = last[p + j] as usize
+            if a > b {
+                error[parity] += a - b
+            } else {
+                error[parity] += b - a
+            }
+        }
+    }
+    println("All 102 counts match the scripted motion. Half-fade RGB error on even pixels {}, odd pixels {}", error[0], error[1])
+    return error[0] * 4 > error[1] * 5 && error[0] > 1024
+}
