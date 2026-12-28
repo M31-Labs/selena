@@ -200,7 +200,7 @@ func edit(file: str, old: str, replacement: str) -> bool uses /fs:rw, /io/stderr
 // Use the existing import-privacy pass for std.selena on wasm32. Give
 // those packages their own cache key and preserve normal CLI parsing.
 func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
-    if !nativeScripts(project) || !sceneRunner(project) || !gpuStream(project) {
+    if !nativeScripts(project) || !sceneRunner(project) || !gpuStream(project) || !sceneCapacity(project) {
         return false
     }
     var stdlibBuf: [4096]u8

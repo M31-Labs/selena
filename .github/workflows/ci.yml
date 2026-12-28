@@ -73,6 +73,8 @@ jobs:
           kuda selena examples/kuda/pulse.sel examples/kuda/pulse
           kuda build --target=wasm32 -o examples/kuda/app/app.wasm examples/kuda/app
           node examples/kuda/stream/verify.mjs
+          kuda build --target=wasm32 -o "$RUNNER_TEMP/capacity.wasm" adapter/kuda/testdata/capacity
+          node adapter/kuda/testdata/capacity/verify.mjs "$RUNNER_TEMP/capacity.wasm"
           if kuda run examples/kuda/pulse.sel -- check; then
             echo "A mixed compute shader passed the render-only preview check."
             exit 1

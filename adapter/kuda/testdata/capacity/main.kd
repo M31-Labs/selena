@@ -1,0 +1,76 @@
+pkg capacity
+
+import x.scene3d
+import std.selena
+
+@export("snapshot")
+func Snapshot(mut packet: []mut u8, count: u32, mesh: bool) -> usize {
+    var m: [64]u8
+    for i in 0..64 {
+        m[i] = 0
+    }
+    for i in 0..4 {
+        selena.PackF32(m[..], 20 * i, 1.0f32)
+    }
+    let identity = m[..].as_bytes()
+    var p: usize = 0
+    if mesh {
+        p = scene3d.SceneBeginMeshWire(packet, 1, 1, count, 1, count, count, count)
+    } else {
+        p = scene3d.SceneBeginWire(packet, 1, 1, count, 1, count, count, count)
+    }
+    if p == 0 {
+        return 0
+    }
+    p = scene3d.ScenePutCamera(packet, p, identity, identity, 0)
+    var model: [64]u8
+    for i in 0..64 {
+        model[i] = m[i]
+    }
+    selena.PackF32(model[..], 0, 0.11f32)
+    selena.PackF32(model[..], 20, 0.11f32)
+    for i in 0..(count as usize) {
+        selena.PackF32(model[..], 48, ((i % 16) as f32) * 0.125f32 - 1.0f32)
+        selena.PackF32(model[..], 52, ((i / 16) as f32) * 0.125f32 - 1.0f32)
+        p = scene3d.ScenePutTransform(packet, p, (i as u32) + 1, model[..].as_bytes())
+    }
+    for i in 0..(count as usize) {
+        p = scene3d.ScenePutMaterial(packet, p, (i as u32) + 1, 0.1f32, 0.6f32, 0.9f32, 1.0f32, 0.4f32, 0.0f32, 0)
+    }
+    for i in 0..(count as usize) {
+        p = scene3d.ScenePutInstances(packet, p, (i as u32) + 1, 0, 1, 0, identity)
+    }
+    if mesh {
+        let white: [4]u8 = [255, 255, 255, 255]
+        p = scene3d.ScenePutMeshSurface(packet, p, 64, 64, 1, 1, white[..])
+        var vertices: [96]u8
+        for i in 0..96 {
+            vertices[i] = 0
+        }
+        selena.PackF32(vertices[..], 32, 1.0f32)
+        selena.PackF32(vertices[..], 68, 1.0f32)
+        let indices: [6]u8 = [0, 0, 1, 0, 2, 0]
+        for i in 0..(count as usize) {
+            p = scene3d.ScenePutMesh(packet, p, (i as u32) + 1, vertices[..].as_bytes(), 0, indices[..])
+        }
+    }
+    return scene3d.SceneSealWire(packet, p)
+}
+
+@export("hide_last")
+func HideLast(mut packet: []mut u8, count: u32) -> usize {
+    let start = scene3d.SceneBeginMeshWire(packet, 2, 1, count, 0, 0, 0, 0)
+    let end = scene3d.ScenePutMeshDrawCount(packet, start, count, 0)
+    return scene3d.SceneSealWire(packet, end)
+}
+
+@export("scene_frame")
+func Frame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if packet.len < 48 {
+        return 0
+    }
+    if packet[4] == 2 {
+        return scene3d.SceneEncodeMeshFrameV2(state, packet, out)
+    }
+    return scene3d.SceneEncodeFrameV2(state, packet, out)
+}
