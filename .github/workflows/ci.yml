@@ -106,15 +106,17 @@ jobs:
           kuda check adapter/kuda/testdata/graph/scene.sel
           mkdir "$RUNNER_TEMP/gltf-fixtures"
           kuda run --target=native adapter/kuda/compiler/gltf/testdata -- "$RUNNER_TEMP/gltf-fixtures"
-          kuda selena --wgsl examples/kuda/meridian/hull.sel > "$RUNNER_TEMP/hull.wgsl"
-          kuda selena --metal examples/kuda/meridian/hull.sel > "$RUNNER_TEMP/hull.metal"
-          bin/selena examples/kuda/meridian/hull.sel "$RUNNER_TEMP/hull"
-          kuda check "$RUNNER_TEMP/hull/bindings"
-          cmp "$RUNNER_TEMP/hull/render.wgsl" "$RUNNER_TEMP/hull.wgsl"
-          cmp "$RUNNER_TEMP/hull/render.metal" "$RUNNER_TEMP/hull.metal"
-          for lang in wgsl metal; do
-            kuda selena "--$lang" --compute examples/kuda/meridian/hull.sel > "$RUNNER_TEMP/fleet.$lang"
-            cmp "$RUNNER_TEMP/hull/compute.$lang" "$RUNNER_TEMP/fleet.$lang"
+          for shader in hull occluder; do
+            src="examples/kuda/meridian/$shader.sel"
+            pkg="$RUNNER_TEMP/$shader"
+            bin/selena "$src" "$pkg"
+            kuda check "$pkg/bindings"
+            for lang in wgsl metal; do
+              kuda selena "--$lang" "$src" > "$pkg.$lang"
+              kuda selena "--$lang" --compute "$src" > "$pkg-compute.$lang"
+              cmp "$pkg/render.$lang" "$pkg.$lang"
+              cmp "$pkg/compute.$lang" "$pkg-compute.$lang"
+            done
           done
           kuda run --target=native --no-cache examples/kuda/meridian/model
           git diff --exit-code -- examples/kuda/meridian/{levels.bin,scene.gltf,scene.bin,livery.png,finish.png}
@@ -229,6 +231,15 @@ jobs:
           node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/meridian" "$canvas"
           kuda run adapter/kuda/native/replay -- "$automatic" "$RUNNER_TEMP/native-automatic"
           kuda run --target=native adapter/kuda/native/meridiancheck -- "$fine" --full "$RUNNER_TEMP/native-automatic"
+          guards="$RUNNER_TEMP/guards"
+          mkdir "$guards-trace"
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$fleet" --guards "$guards-trace"
+          kuda run adapter/kuda/native/replay -- --trace "$guards-trace" "$guards"
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$guards" --guards
+          # Exercise partial tiles on both axes and compare the exact same
+          # views and LOD transitions with occlusion rejection disabled.
+          odd="$RUNNER_TEMP/odd"
+          kuda run adapter/kuda/native/replay -- meridian "$odd" --size=257
           for demo in meridian automatic; do
             project="$demo"
             if [ "$demo" = automatic ]; then project="$automatic"; fi
@@ -237,6 +248,16 @@ jobs:
             kuda run --target=native adapter/kuda/native/meridiancheck -- "$orbit" --orbit
             node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/$demo" "$orbit"
           done
+          for source in "$fleet" "$RUNNER_TEMP/native-automatic" "$RUNNER_TEMP/orbit-meridian" "$RUNNER_TEMP/orbit-automatic" "$odd" "$canvas"; do
+            mkdir "$source-frustum-trace"
+            kuda run --target=native adapter/kuda/native/meridiancheck -- "$source" --no-hiz "$source-frustum-trace"
+            kuda run adapter/kuda/native/replay -- --trace "$source-frustum-trace" "$source-frustum"
+            kuda run --target=native adapter/kuda/native/meridiancheck -- "$source-frustum" --compare-hiz "$source"
+          done
+          if kuda run --target=native adapter/kuda/native/meridiancheck -- "$fleet-frustum" --compare-hiz "$odd"; then
+            echo "The depth check accepted controls from different camera traces."
+            exit 1
+          fi
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

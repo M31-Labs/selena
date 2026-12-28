@@ -48,15 +48,15 @@ Three indirect draws per view give 102 GPU counts across one light and
 33 camera views. The checker compares every count, checks the texture
 uploads and cached passes, and requires two distinct opaque images.
 
-The camera triangle total counts both submissions for each blending
+The camera triangle total counts both color submissions for each blending
 ship. The full-detail reference counts each visible ship once.
-Each updated frame occupies 928 bytes including 80 bytes of camera data.
+Each updated frame occupies 1,200 bytes including 80 bytes of camera data.
 
 To check for missing pixels, use the default `dist/airship` capture above
 and run both replays on the same device. Give `--control` an empty
 directory. The checker copies the trace, sets the force-submit flag
-and updates the frame checksum. Hidden ships still reset their history
-so they reenter at the same level in both runs. The `--all` check requires
+and updates the frame checksum. Ships outside the frustum still reset
+their history so they reenter at the same level. The `--all` check requires
 all 64 ships in every view. Both comparisons should produce no output.
 
 ```sh
@@ -66,6 +66,44 @@ kuda run adapter/kuda/native/replay -- --trace dist/full-trace dist/full
 kuda run --target=native adapter/kuda/native/meridiancheck -- dist/full --all
 cmp dist/airship/first.rgba dist/full/first.rgba
 cmp dist/airship/last.rgba dist/full/last.rgba
+```
+
+## Check hierarchical Z
+
+Use a matched replay to measure the color draws saved by
+[hierarchical Z](../../../docs/kuda.md#cull-hidden-meshes-with-hierarchical-z).
+With `--no-hiz`, the classifier still tests the frustum, selects detail
+levels and advances fades. It ignores the depth result. Use a fresh
+trace directory and the same Vulkan device for both runs.
+
+```sh
+mkdir dist/frustum-trace
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/airship --no-hiz dist/frustum-trace
+kuda run adapter/kuda/native/replay -- --trace dist/frustum-trace dist/frustum
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/frustum --compare-hiz dist/airship
+```
+
+The [Kuda reference](meridiancheck/occlusion.kd) rasterizes the original
+mesh at pixel centers in the 4 × 4 blocks that overlap candidate bounds.
+It checks the finest level directly, independently of the GPU’s coarser
+levels. The checker verifies all 102 draw counts in each capture and
+requires identical first and last RGBA images. It also checks that the
+input packets, pipelines and frame commands match apart from the control
+flag and checksum.
+
+Read the savings as color-pass geometry. Both runs draw the 4,504-triangle
+occluder on every frame and build the pyramid. That costs 148,632 depth
+triangles across 33 frames. With few hidden ships or very coarse meshes
+the prepass can cost more triangles than it saves.
+
+To test a sphere that intersects both the near plane and the right edge,
+move the final escort with `--guards`. Its first draw must survive.
+
+```sh
+mkdir dist/edge-trace
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/airship --guards dist/edge-trace
+kuda run adapter/kuda/native/replay -- --trace dist/edge-trace dist/edge
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/edge --guards
 ```
 
 ## Check detail and image quality
@@ -95,14 +133,16 @@ kuda run --target=native adapter/kuda/native/meridiancheck -- dist/canvas --larg
 ```
 
 The checker projects all 33 views again and compares their GPU counts.
-The same ships must stay visible, no ship may lose detail, and at
-least one must gain detail.
+The frustum must contain the same ships. No ship may lose detail, and
+at least one must gain detail. The check reports promotions for the
+whole frustum and for ships drawn at both sizes.
 
 ## Check detail transitions
 
 Use `--orbit` to drive a 33-frame camera drag with normal pointer packets.
-The check requires a visible ship to blend between levels. Use the same
-input packets for native Vulkan and the WebAssembly producer.
+The check requires a visible ship to blend between levels and a hidden
+ship to reappear. Use the same input packets for native Vulkan and the
+WebAssembly producer.
 
 ```sh
 kuda run adapter/kuda/native/replay -- meridian dist/orbit --orbit
@@ -219,6 +259,8 @@ can be the sole output or accompany color. Pipeline byte offset 28
 contains a little-endian `u32` with bit 0 for a less-than depth test and
 bit 1 for depth writes. Supported values are 0, 1 and 3. Use 3 for a
 shadow pass, store the depth image, then sample it in a later pass.
+Compute bindings accept stored `depth32float` views with sampled usage.
+Use a texel load without a sampler.
 
 Set `SELENA` to select an existing compiler. Otherwise the runner builds
 the compiler from the checkout. Set `KUDA`, `KUDA_CC` and `CC` to select

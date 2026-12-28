@@ -52,7 +52,7 @@ Both textures stay live across frames.
   argument of each shader names its uniform block. A shader can read a
   prefix of another shader’s block when field names, types, array lengths
   and byte offsets agree. Named inputs connect render shaders to textures
-  and compute kernels to buffers. A `post` pass uses `selScene` for its
+  and compute kernels to buffers or depth textures. A `post` pass uses `selScene` for its
   scene color.
 - Use `color(a, b)` for two outputs in location order. Each target has one
   clear writer. One later pass may use `load(a)` to draw over its contents.
@@ -73,19 +73,20 @@ Both textures stay live across frames.
 
 `check` prints the order, first-frame and later command counts in bytes,
 and the target and buffer allocations at `maxSide` (default 2,048). The optional
-`vram` limit covers physical offscreen textures and declared `upload`
-and `storage` buffers. It excludes the swapchain, external assets, uniform
+`vram` limit covers physical offscreen textures and declared `upload`,
+`history` and `storage` buffers. It excludes the swapchain, external assets, uniform
 blocks and driver overhead. The optional
 `commands` limit counts KGPU command records in bytes. The compiler
 rejects a graph that already exceeds the limit. The generated frame
 function checks it again with the application's upload counts. The
 96-byte header and bulk data occupy separate space.
 
-Meridian needs 2,200 command bytes on frame zero. Two texture uploads,
-one mesh and six buffer writes bring it to 2,760 bytes. Later frames need
-568 command bytes plus 48 for the two writes. The writes carry 80 bytes
-of camera data. The full update occupies 928 bytes including the header,
-alignment and attachment data.
+Meridian needs 2,656 command bytes on frame zero. Two texture uploads,
+one mesh and seven buffer writes bring it to 3,240 bytes. Later frames need
+816 command bytes plus 48 for the two writes. The writes carry 80 bytes
+of camera data. The full update occupies 1,200 bytes including the header,
+alignment and attachment data. At 2,048 pixels per side, four physical
+targets and eleven buffers use 57,499,308 bytes of the 64 MiB budget.
 
 ### Use the generated Kuda functions
 
@@ -94,14 +95,17 @@ alignment and attachment data.
 2. Call `AllocateMeridian(&mut slots)` with the same starting cursor on
    every frame. On frame zero, upload the external textures, pass their
    views in `MeridianInputs` to `CreateMeridian`, then upload the mesh,
-   poses, bounding sphere, detail thresholds and index counts.
+   poses, bounding sphere, detail thresholds, index counts and the light's
+   zero depth extent.
 3. Pack and write the uniforms that changed. Call
-   `DrawMeridian(out, &scene, tick, mesh)` to run the schedule and submit
+   `DrawMeridian(out, &scene, tick, mesh, side)` to run the schedule and submit
    the frame. A zero result signals failure. Start again at frame zero
    with fresh resources after a resize.
 
 The compiler omits the input argument for graphs without external
-textures and the mesh argument for graphs without indexed draws.
+textures and the mesh argument for graphs without indexed draws. Only
+graphs that use `tiles(n)` take the last `side` argument on `Draw`. Use
+the same side as `Begin` and `Create`.
 A graph supports up to 64 passes, 63 textures and 64 buffers. Combine
 compute, opaque render and post passes with up to four color attachments
 per render pass, one shared indexed mesh and
@@ -245,7 +249,7 @@ import shader "hull.sel" as hull
 ```
 
 Place these declarations after the package name in `main.kd`. The
-[airship](../examples/kuda/meridian/main.kd) uses five such imports.
+[airship](../examples/kuda/meridian/main.kd) uses six such imports.
 Check all the modules together or build a web project.
 
 ```sh
@@ -572,7 +576,9 @@ radii or adding batches.
 - `compute geometry.classify` selects the single kernel in the imported
   `geometry` shader, which also defines the material for `surfaces`.
   `dispatch(1, 1, 1)` launches one workgroup. Each dimension accepts
-  1 to 65,535 workgroups.
+  1 to 65,535 workgroups. On the X and Y axes, `tiles(n)` rounds the
+  surface side divided by `n` up to a whole number of workgroups.
+  Tile sizes range from 1 to 2,048 pixels.
 - `frame: light` binds the kernel’s uniform at slot zero. Its struct starts
   with `mvp: mat4;` and `normalMatrix: mat3;` or skips both matrices with
   `reserved: [7]vec4;`. The remaining fields must match a prefix of the
@@ -637,6 +643,53 @@ Selena binds the mesh at vertex slot 0 and the index buffer once per
 pass. It binds the compacted poses at slot 1 for each batch. Use a depth
 attachment with depth test or write enabled. A depth-only pass requires
 writes.
+
+### Cull hidden meshes with hierarchical Z
+
+Draw an opaque occluder with the current camera, reduce its depth, then
+read the result in the kernel that writes the indirect draws. Here is the
+depth portion of [Meridian’s graph](../examples/kuda/meridian/scene.sel).
+
+```selena
+resource occlusion: textureDepth2d(size)
+buffer pyramid: storage(float, 348161)
+
+pass silhouette = render occluder(camera) indexed(13512) -> depth(occlusion)
+pass buildDepth = compute occluder.reduce(frame: camera, occlusionMap: occlusion,
+    pyramid: pyramid) dispatch(tiles(32), tiles(32), 1)
+```
+
+`indexed(13512)` draws the first 4,504 triangles in the combined index
+buffer. The reduced levels follow them. Use a positive multiple of three
+on a direct mesh draw. The generated draw function checks the index
+count against the bound mesh.
+
+In a compute block, declare
+`@group(0) @binding(1) textureDepth2d occlusionMap;`.
+Use `size(occlusionMap)` for the two unsigned dimensions and
+`load(occlusionMap, x, y)` for a scalar depth at mip zero. Integer
+coordinates clamp to the image edges. The generated Kuda group takes a
+`gpu.DepthView` without a sampler.
+
+The [reduction kernel](../examples/kuda/meridian/occluder.sel) uses 64
+lanes per 32 × 32 tile. Each lane takes the maximum of 16 depth samples.
+Shared memory combines those values into 8, 16 and 32 pixel blocks.
+The four levels use fixed pitches for a maximum side of 2,048. The first
+float stores the actual side. Once reduction finishes, the graph reuses
+the depth texture for the main draw.
+
+The [classifier](../examples/kuda/meridian/hull.sel) bounds each sphere
+in screen space and pads the rectangle by half a pixel. It starts at
+32 pixels and refines uncertain boundaries down to 4 pixels. It drops a
+ship only when the nearest possible ship depth exceeds the farthest
+depth of every covering block by more than 0.0001. A clear pixel has
+depth 1. A sphere crossing the near plane stays visible.
+
+Meridian uses only the stationary, full-detail airship as an occluder.
+Moving it or blending its mesh disables rejection. The cached sun pass
+reads a single zero in place of the pyramid. Camera occlusion never
+changes the shadow map. The [replay comparison](../adapter/kuda/native/README.md#check-hierarchical-z)
+separates saved color geometry from the cost of drawing the occluder.
 
 ### Generate mesh levels at build time
 
@@ -717,7 +770,7 @@ buffer viewHistory: history(u32, 64)
 
 pass cullView = compute hull.classify(frame: camera, fleet: fleet,
     bounds: bounds, levels: levels, instances: visible, args: shipDraw,
-    history: viewHistory) dispatch(1, 1, 1)
+    history: viewHistory, pyramid: pyramid) dispatch(1, 1, 1)
 pass ship = render hull(camera, atlas: atlas, paintMap: paint,
                         finishMap: finish, skyMap: probe)
     indirect(visible, shipDraw, 3) -> load(color), depth(depth)
@@ -763,9 +816,11 @@ The classifier stores the destination level and fade step in a single
 `u32` per ship. The camera sets `eye.w` to zero at startup and one on
 subsequent frames. A ship outside the frustum clears its history. When
 it reappears, the classifier selects the appropriate level immediately.
-The static light uses an independent buffer and only runs at startup.
+Ships inside the frustum advance their fades even when the depth test
+skips their draws. The static light uses an independent buffer and only
+runs at startup.
 
-Each adjacent transition takes eight submitted frames. Reversing direction
+Each adjacent transition takes eight frames in view. Reversing direction
 continues from the current step. A jump across two levels passes through
 the middle one. During the seven intermediate steps the ship appears in
 both adjacent batches. The three indirect draws keep their usual sizes

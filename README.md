@@ -31,10 +31,15 @@ For an imported model, write `let extra = @mesh_lod(3)` in the Kuda
 producer to [generate two smaller meshes at build time](docs/kuda.md#generate-mesh-levels-at-build-time).
 Meridian keeps its hand-authored levels by default.
 
-The [render graph](examples/kuda/meridian/scene.sel) runs the same test
+Orbit past the hull to reveal the low-flying escorts. Each frame the GPU
+builds a [depth pyramid](docs/kuda.md#cull-hidden-meshes-with-hierarchical-z)
+from the central airship. Ships fully behind it skip the color draws while
+their fades keep advancing. The GPU writes the three indirect counts
+without sending visibility back to the CPU.
+
+The [render graph](examples/kuda/meridian/scene.sel) selects shadow casters
 from the sun’s viewpoint once and keeps the shadow map and HDR sky.
-Each later frame updates 80 bytes of camera data, culls the fleet, draws
-the sky and ships, then smooths the edges.
+Each later frame uploads only 80 bytes of camera data.
 
 Check the [graph](docs/kuda.md#compile-a-render-graph), shader bindings
 and memory budget without opening a browser or a GPU device.
@@ -43,9 +48,10 @@ and memory budget without opening a browser or a GPU device.
 bin/kuda check examples/kuda/meridian/scene.sel
 ```
 
-To inspect the GPU code that selects the detail level, run
+To inspect the GPU code that builds the pyramid and selects the detail level, run
 
 ```sh
+bin/kuda selena --wgsl --compute examples/kuda/meridian/occluder.sel
 bin/kuda selena --wgsl --compute examples/kuda/meridian/hull.sel
 ```
 
