@@ -18,6 +18,7 @@ struct GraphBuffer {
     count: usize,
     bytes: usize,
     upload: bool,
+    mapped: bool,
     history: bool,
     instance: bool,
     indirect: bool,
@@ -206,7 +207,8 @@ func graphBuffer(p: &mut Parser, g: &mut Graph) -> bool {
     if id == "" || !need(p, ":") {
         return false
     }
-    let upload = take(p, "upload")
+    let mapped = take(p, "mapped")
+    let upload = mapped || take(p, "upload")
     let history = !upload && take(p, "history")
     if upload && (id == "inputs" || id == "targetBytes" || id == "bufferBytes" || id == "maxSide" || id == "firstCommands" || id == "frameCommands") {
         return diagnose(p, "an upload name distinct from the generated graph types and constants")
@@ -234,7 +236,7 @@ func graphBuffer(p: &mut Parser, g: &mut Graph) -> bool {
     if bytes == 0 || bytes > 16777216 {
         return diagnose(p, "buffer size in 1..16 MiB")
     }
-    g.buffers[g.bufferCount] = GraphBuffer.{ id: id, ty: ty, count: count, bytes: bytes, upload: upload, history: history }
+    g.buffers[g.bufferCount] = GraphBuffer.{ id: id, ty: ty, count: count, bytes: bytes, upload: upload, mapped: mapped, history: history }
     g.bufferCount += 1
     return true
 }
@@ -688,13 +690,16 @@ func graphChecks() -> bool {
     if !depthGraphChecks() {
         return false
     }
-    var history = Parser.{ src: "phases: history(u32, 64) poses: storage(vec4, 1048576) past: storage(vec4, 1048577)" }
+    var history = Parser.{ src: "phases: history(u32, 64) fleet: mapped(vec4, 32768) poses: storage(vec4, 1048576) past: storage(vec4, 1048577)" }
     var state: Graph
     advance(&mut history)
     if !graphBuffer(&mut history, &mut state) || !state.buffers[0].history || state.buffers[0].upload || state.buffers[0].bytes != 256 {
         return false
     }
-    if !graphBuffer(&mut history, &mut state) || state.buffers[1].bytes != 16777216 || graphBuffer(&mut history, &mut state) {
+    if !graphBuffer(&mut history, &mut state) || !state.buffers[1].mapped || !state.buffers[1].upload || state.buffers[1].bytes != 524288 {
+        return false
+    }
+    if !graphBuffer(&mut history, &mut state) || state.buffers[2].bytes != 16777216 || graphBuffer(&mut history, &mut state) {
         return false
     }
     let src = "// scene\n@budget(maxSide=256,vram=2MiB) graph Demo(size:uvec2) { uniform view: base; resource hdr: texture2d(rgba16float, size) pass show = post show(view, selScene: hdr) -> color(swapchain) pass fill = render base(view) -> color(hdr) clear(1/2, 0.2, 2, 1) }"

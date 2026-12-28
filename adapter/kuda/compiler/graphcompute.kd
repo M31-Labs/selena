@@ -23,7 +23,19 @@ func graphUpload(out: &mut Code, g: &Graph, b: GraphBuffer) {
     let scalar = graphUploadScalar(b.ty)
     put(out, "\nstruct ")
     graphUploadName(out, g, b)
-    graphNumber(out, " {\n    bytes: [", b.bytes, "]u8,\n}\n\nfunc Set")
+    if b.mapped {
+        put(out, " {\n    bytes: []mut u8,\n}\n\nfunc Map")
+        graphUploadName(out, g, b)
+        graphText(out, "(mut out: []mut u8, s: &", g.id, ") -> ")
+        graphUploadName(out, g, b)
+        graphText(out, " {\n    let start = gpu.GpuMapWriteBuffer(out, s.", b.id, ", ")
+        number(out, b.bytes)
+        put(out, ")\n    var view: ")
+        graphUploadName(out, g, b)
+        graphNumber(out, "\n    if start != 0 { view.bytes = out[start..(start + ", b.bytes, ")]; }\n    return view\n}\n\nfunc Set")
+    } else {
+        graphNumber(out, " {\n    bytes: [", b.bytes, "]u8,\n}\n\nfunc Set")
+    }
     graphUploadName(out, g, b)
     put(out, "(dst: &mut ")
     graphUploadName(out, g, b)
@@ -33,6 +45,9 @@ func graphUpload(out: &mut Code, g: &Graph, b: GraphBuffer) {
     }
     graphText(out, "", scalar, ") -> bool {\n")
     graphNumber(out, "    if index >= ", b.count, " { return false; }\n")
+    if b.mapped {
+        graphNumber(out, "    if dst.bytes.len != ", b.bytes, " { return false; }\n")
+    }
     // Reject the entire value before writing any of its lanes.
     if scalar == "f32" {
         if lanes == 1 {
@@ -56,6 +71,10 @@ func graphUpload(out: &mut Code, g: &Graph, b: GraphBuffer) {
         put(out, "(&mut w, value[i])\n    }\n")
     } else {
         put(out, "(&mut w, value)\n")
+    }
+    if b.mapped {
+        put(out, "    return true\n}\n")
+        return
     }
     put(out, "    return true\n}\n\nfunc Upload")
     graphUploadName(out, g, b)

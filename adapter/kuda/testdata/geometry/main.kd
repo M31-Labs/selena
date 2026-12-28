@@ -241,7 +241,6 @@ func lod() {
         assert(scratch[j] == f[384 + j])
     }
     assert(get(f, 456) == 0 && get(f, 460) == 0)
-
     // A prepacked permutation must supply every index and stay in bounds.
     // Failed uploads must not consume command bytes or staging records.
     assert(gpu.GpuBeginFrameV2(out[..], 152, 1, 1, 1, digest[..].as_bytes()))
@@ -262,7 +261,30 @@ func lod() {
     assert(gpu.GpuUploadSpatialMesh(out[..], v, i, input, lower, 3, order))
     assert(gpu.GpuBindMesh(out[..], v, i, m))
     assert(gpu.GpuOpSubmit(out[..]) == out.len)
-    for j in 0..72 { assert(out[384 + j] == order[j]); }
+    for j in 0..72 {
+        assert(out[384 + j] == order[j])
+    }
+}
+
+func mapUpload() {
+    var data: [176]u8
+    var digest: [32]u8
+    let b = data[..]
+    assert(gpu.GpuBeginFrameV2(b, 32, 1, 1, 1, digest[..].as_bytes()))
+    for j in 128..176 {
+        data[j] = 73
+    }
+    assert(gpu.GpuMapWriteBuffer(b, 65537, 0) == 0)
+    assert(gpu.GpuMapWriteBuffer(b, 65537, 3) == 0)
+    assert(gpu.GpuMapWriteBuffer(b, 65537, 52) == 0)
+    assert(gpu.GpuMapWriteBuffer(b, 0, 16) == 0)
+    assert(gpu.GpuMapWriteBuffer(b, 65537, 36) == 128)
+    for j in 128..176 {
+        assert(data[j] == 0)
+    }
+    assert(get(b.as_bytes(), 104) == 65537 && get(b.as_bytes(), 112) == 128 && get(b.as_bytes(), 116) == 36)
+    put(b, 128, 42)
+    assert(gpu.GpuOpSubmit(b) == 176 && get(b.as_bytes(), 128) == 42)
 }
 
 func indexed16() {
@@ -521,6 +543,7 @@ func Check() -> u32 {
     records()
     lodLimits()
     lod()
+    mapUpload()
     indexed16()
     attachments()
     textures()
