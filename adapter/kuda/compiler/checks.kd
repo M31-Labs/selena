@@ -43,6 +43,12 @@ func integerBufferChecks() -> bool {
 }
 
 func valueChecks() -> bool {
+    let pixel = "material A { surface(geo) -> color { return geo.fragCoord.xyz } }"
+    let inVertex = "material A { vertex(geo) -> vec4 { return geo.fragCoord } surface(geo) -> color { return vec3(0.0) } }"
+    let duplicate = "material A { varying fragCoord : vec4 vertex() -> vec4 { fragCoord = vec4(0.0) return fragCoord } surface(geo) -> color { return geo.fragCoord.xyz } }"
+    if !sample(pixel, false, 4096, "input.position.xyz", "input.fragCoord") || !sample(pixel, true, 4096, "input.position.xyz", "input.fragCoord") || !sample(inVertex, false, 4096, "", "") || !sample(duplicate, false, 4096, "", "") {
+        return false
+    }
     let updates = """
         material Swatches {
             param ink : color = srgb8(9, 26, 51)

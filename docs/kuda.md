@@ -581,9 +581,18 @@ radii or adding batches.
 - Bind storage arrays by shader field name. The element types and fixed
   lengths must match. Runtime-sized arrays accept a positive count.
   Each buffer can hold up to 16 MiB. Kernels can only read `upload`
-  buffers. Each compute pass must write at least one `storage` buffer,
-  and each `storage` buffer needs exactly one writer. The compiler rejects
-  duplicate bindings, unused buffers and dependency cycles.
+  buffers. Each compute pass must write at least one `storage` or `history`
+  buffer. Each of these buffers needs exactly one writer. The compiler
+  rejects duplicate bindings, unused buffers and dependency cycles.
+- Declare `buffer phases: history(u32, 64)` to carry state between
+  dispatches. Bind it as `storage read_write phases: [64]u32`. The
+  kernel can read the value it wrote last frame. Initialize every lane
+  before its first read, including lanes for hidden objects. Index by a
+  stable object ID so the history follows the object when draw order
+  changes. The graph counts the 256 bytes against its memory budget.
+- Read `geo.fragCoord.xy` in a surface function to anchor a pattern to
+  pixel centers. The fragment stage exposes the rasterizer's position as
+  a `vec4` in WGSL and Metal. It costs no extra varying.
 - `indirect(poses, draws, 2)` splits the computed `vec4` instances into
   two equal ranges. For Lantern each range needs four `u32` values
   in `draws` for vertex count, instance count, first vertex and first

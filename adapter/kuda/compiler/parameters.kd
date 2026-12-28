@@ -153,7 +153,7 @@ func fields(p: &mut Parser) -> bool {
             advance(p)
         }
         f.engine = context
-        if shaderName(&p.shader, p.tok) {
+        if shaderName(&p.shader, p.tok) || (role == "varying" && p.tok == "fragCoord") {
             return diagnose(p, "distinct declaration name")
         }
         f.id = name(p)

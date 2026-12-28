@@ -92,6 +92,8 @@ func writeExpr(p: &Parser, out: &mut Code, index: usize, metal: bool) {
             } else {
                 put(out, "w")
             }
+        } else if t == "fragCoord" && p.ir.nodes[a].ty == "geo" && !p.ir.vertex {
+            put(out, "position")
         } else if t == "position" && !p.ir.vertex {
             put(out, "worldPos")
         } else {

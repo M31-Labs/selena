@@ -481,6 +481,9 @@ func expression(p: &mut Parser, minimum: usize) -> usize {
         if a == "geo" {
             if !p.ir.vertex {
                 ty = fieldType(p.shader.varyings[0..p.shader.varyingCount], id)
+                if id == "fragCoord" {
+                    ty = "vec4"
+                }
                 if p.shader.mesh && !p.shader.custom && id == "position" {
                     ty = "vec3"
                 }

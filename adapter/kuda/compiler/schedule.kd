@@ -89,6 +89,11 @@ func computeWriters(g: &mut Graph, deps: &mut GraphDependencies, i: usize) -> bo
                 return graphBufferError(g, "multiple storage buffer writers", id)
             }
             deps.bufferWriter[id] = i + 1
+            // The read in a history kernel observes the previous dispatch.
+            // It cannot create a dependency on itself in this frame.
+            if g.buffers[id].history {
+                deps.bufferReads = deps.bufferReads | (1u64 << (id as u64))
+            }
             writes = true
         }
     }
@@ -583,6 +588,32 @@ func bufferChecks() -> bool {
     if g.bufferBytes != 288 || g.targetBytes != 512 || !g.buffers[1].instance || !g.buffers[2].indirect || g.buffers[0].instance || g.buffers[1].indirect {
         return false
     }
+    // A persistent read_write input may be its own only consumer. It
+    // still needs a single writer and still counts against the VRAM cap.
+    g.bufferCount = 4
+    g.buffers[3] = GraphBuffer.{ id: "state", ty: "u32", count: 8, bytes: 32, history: true }
+    g.passes[2].inputCount = 3
+    g.passes[2].inputs[2] = GraphInput.{ resource: 3, writable: true }
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.budget = 832
+    if !scheduleGraph(&mut g) || g.bufferBytes != 320 {
+        return false
+    }
+    g.passes[3].inputCount = 3
+    g.passes[3].inputs[2] = g.passes[2].inputs[2]
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[3].inputCount = 2
+    g.passes[3].inputs[2] = GraphInput.{  }
+    g.buffers[3].history = false
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.bufferCount = 3
+    g.passes[2].inputCount = 2
     g.budget = 799
     if !scheduleRejected(&mut g) {
         return false

@@ -18,6 +18,7 @@ struct GraphBuffer {
     count: usize,
     bytes: usize,
     upload: bool,
+    history: bool,
     instance: bool,
     indirect: bool,
 }
@@ -185,8 +186,8 @@ func graphName(p: &mut Parser, g: &Graph) -> str {
     return id
 }
 
-// Uploads are written by the producer. Storage is written by one compute
-// pass. Derive the usage flags later from all consumers of the buffer.
+// The producer writes uploads. One compute pass writes each storage or
+// history buffer. A history writer also consumes its previous frame.
 func graphBuffer(p: &mut Parser, g: &mut Graph) -> bool {
     if g.bufferCount == g.buffers.len {
         return diagnose(p, "up to 64 graph buffers")
@@ -196,10 +197,11 @@ func graphBuffer(p: &mut Parser, g: &mut Graph) -> bool {
         return false
     }
     let upload = take(p, "upload")
+    let history = !upload && take(p, "history")
     if upload && (id == "inputs" || id == "targetBytes" || id == "bufferBytes" || id == "maxSide" || id == "firstCommands" || id == "frameCommands") {
         return diagnose(p, "an upload name distinct from the generated graph types and constants")
     }
-    if !upload && !need(p, "storage") {
+    if !upload && !history && !need(p, "storage") {
         return false
     }
     if !need(p, "(") {
@@ -222,7 +224,7 @@ func graphBuffer(p: &mut Parser, g: &mut Graph) -> bool {
     if bytes == 0 || bytes > 16777216 {
         return diagnose(p, "buffer size in 1..16 MiB")
     }
-    g.buffers[g.bufferCount] = GraphBuffer.{ id: id, ty: ty, count: count, bytes: bytes, upload: upload }
+    g.buffers[g.bufferCount] = GraphBuffer.{ id: id, ty: ty, count: count, bytes: bytes, upload: upload, history: history }
     g.bufferCount += 1
     return true
 }
@@ -558,6 +560,12 @@ func parseGraph(src: str, g: &mut Graph) -> bool uses /io/stderr:wo {
 }
 
 func graphChecks() -> bool {
+    var history = Parser.{ src: "phases: history(u32, 64)" }
+    var state: Graph
+    advance(&mut history)
+    if !graphBuffer(&mut history, &mut state) || !state.buffers[0].history || state.buffers[0].upload || state.buffers[0].bytes != 256 {
+        return false
+    }
     let src = "// scene\n@budget(maxSide=256,vram=2MiB) graph Demo(size:uvec2) { uniform view: base; resource hdr: texture2d(rgba16float, size) pass show = post show(view, selScene: hdr) -> color(swapchain) pass fill = render base(view) -> color(hdr) clear(1/2, 0.2, 2, 1) }"
     var p = Parser.{ src: src }
     var g: Graph
