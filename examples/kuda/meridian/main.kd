@@ -14,6 +14,10 @@ import (
 
 const tau: f32 = 6.28318530718f32
 
+// Stage up to three complete ranges of 13,512 u32 indices on frame
+// zero. Keep this scratch outside the WebAssembly call stack.
+var indexScratch: [162144]u8
+
 // One full-size exhibit and three rings of distant airships. The GPU
 // keeps the candidate list and selects a different subset for each view.
 func formation(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh, side: u32, data: []u8, extra: []u8) -> bool {
@@ -73,10 +77,7 @@ func resources(mut out: []mut u8, s: &Meridian, slots: &mut gpu.ResourceSlots, s
     }
     if !CreateMeridian(out, s, side, inputs) { return false; }
     gpu.GpuOpWriteBuffer(out, s.camera, hull.MaterialsOffset as u32, table[..].as_bytes())
-    // Even a seam-heavy model can keep almost all its triangles. Allow
-    // three complete ranges of 13,512 u32 indices in the shared upload.
-    var order: [162144]u8
-    return gpu.GpuUploadMeshLOD(out, s.vertices, s.indices, data, extra, 3, order[..])
+    return gpu.GpuUploadMeshLOD(out, s.vertices, s.indices, data, extra, 3, indexScratch[..])
 }
 
 func camera(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh, tick: u32, x: f32, y: f32) -> bool {
