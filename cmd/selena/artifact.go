@@ -55,7 +55,7 @@ func artifactCommand(args []string, stdout io.Writer) error {
 	// The versioned .sel.json format is material-only. Never silently
 	// discard compute stages when producing a distributable artifact.
 	if _, kernels, _ := pipeline.Split(source); kernels != nil || strings.HasSuffix(file, ".elio") {
-		return fmt.Errorf("selena artifact stores materials only. Use selena compile --bundle or selena kuda for compute stages")
+		return fmt.Errorf("selena artifact stores materials only. Use selena compile --bundle for compute stages")
 	}
 	dest := *out
 	if dest == "" {

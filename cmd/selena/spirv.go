@@ -9,9 +9,9 @@ import (
 	"strings"
 
 	"m31labs.dev/selena"
-	"m31labs.dev/selena/adapter/kuda/surface"
 	"m31labs.dev/selena/bindings"
 	"m31labs.dev/selena/emit/spirv"
+	"m31labs.dev/selena/legacy/kuda/surface"
 	"m31labs.dev/selena/materiallib"
 	"m31labs.dev/selena/pipeline"
 )

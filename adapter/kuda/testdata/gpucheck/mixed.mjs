@@ -1,4 +1,4 @@
-// Build examples/kuda/pulse.sel with 'selena kuda -web'. Place this test in
+// Build examples/kuda/pulse.sel with 'kuda selena --web'. Place this test in
 // that output directory, then pass the directory to run.mjs --mixed.
 import {createSelena} from "./selena.mjs";
 

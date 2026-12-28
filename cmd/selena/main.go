@@ -4,7 +4,6 @@
 //	selena spirv -o out.spv <file.sel> [material]
 //	selena compute <check|emit|spirv> ...       # Elio kernels or compute blocks in .sel
 //	selena check <file.sel|file.elio> [material]
-//	selena kuda -o dir [-web] [-stdlib] <file.sel|file.elio|file.sel.json> [material]
 //	selena check-wgsl <file.wgsl...>            # pure-Go static WGSL + WebGPU budget check
 //	selena inspect <file.sel> [material]        # print interface + descriptor
 //	selena graph [--format json|dot] <file.sel|file.elio> [material]
@@ -27,19 +26,18 @@ import (
 	"strings"
 
 	"m31labs.dev/selena"
-	"m31labs.dev/selena/adapter/kuda"
-	kudacli "m31labs.dev/selena/adapter/kuda/cli"
 	"m31labs.dev/selena/bindings"
 	"m31labs.dev/selena/compute"
 	"m31labs.dev/selena/hir"
 	"m31labs.dev/selena/ir"
+	"m31labs.dev/selena/legacy/kuda"
 	"m31labs.dev/selena/lsp"
 	"m31labs.dev/selena/materiallib"
 	"m31labs.dev/selena/parse"
 	"m31labs.dev/selena/pipeline"
 )
 
-const usage = `selena - material and compute shaders for Kuda and GoSX
+const usage = `selena - legacy material and compute tools
 
 usage:
   selena emit <target> <file.sel> [material]  emit a shader (target: wgsl|glsl|metal|gles)
@@ -64,9 +62,6 @@ usage:
                                     artifact: layout + shaders + source hash
   selena bindgen [-lang go|kuda] [-pkg name] [-type Name] [-material Mat] [-o output] <file.sel>
                                      generate typed, zero-reflection uniform bindings
-  selena kuda -o dir [-web] [-stdlib] [-scene] [-optimize] <file.sel|file.elio|file.sel.json> [material]
-  selena kuda -list | -o dir [-web] [-stdlib] -builtin name
-                                     link compute and render stages for Kuda
   selena doctor                     print local compiler/runtime facts
   selena lsp                        run the language server on stdin/stdout
                                     (diagnostics, hover, completion, definition)
@@ -120,7 +115,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-	case "artifact", "kuda":
+	case "artifact":
 	default:
 		if hasModulesFlag(args[1:]) {
 			return fmt.Errorf("selena %s does not support -modules", args[0])
@@ -151,8 +146,6 @@ func run(args []string) error {
 		return emit(target, args[2], material, firstInstance, modules)
 	case "spirv":
 		return spirvCommand(args[1:], os.Stdout, firstInstance, modules)
-	case "kuda":
-		return kudacli.Run(args[1:], os.Stdout)
 	case "compute":
 		return computeCommand(args[1:], os.Stdout)
 	case "check":

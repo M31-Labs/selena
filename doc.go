@@ -1,9 +1,9 @@
-// Package selena compiles materials for Kuda and GoSX. It emits WGSL, GLSL,
+// Package selena contains the legacy Go material compiler. It emits WGSL, GLSL,
 // Metal and GLSL ES from one material definition.
 //
 // Use m31labs.dev/selena/pipeline for .sel files that include compute blocks
-// and for standalone .elio kernels. The adapter/kuda package links those
-// stages into a resource plan and generates a Kuda package.
+// and for standalone .elio kernels. Use the Kuda compiler in
+// adapter/kuda/compiler for current Selena shader packages.
 //
 // The root Compile APIs parse a material with gotreesitter, lower it to IR,
 // compute its binding descriptor and optionally emit shader source.

@@ -60,6 +60,7 @@ jobs:
         run: |
           GOBIN="$RUNNER_TEMP" go install github.com/odvcencio/kuda/cmd/kuda@v0.12.0
           "$RUNNER_TEMP/kuda" build --target=bin --cc=gcc -o "$RUNNER_TEMP/portable" adapter/kuda/testdata/portable/check.kd
+          test -z "$(find adapter/kuda examples/kuda -name '*.go' -print -quit)"
           KUDA="$RUNNER_TEMP/kuda" "$RUNNER_TEMP/portable" --validate
           "$RUNNER_TEMP/kuda" build --target=bin --cc=gcc -o "$RUNNER_TEMP/assemble" adapter/kuda/bootstrap
           "$RUNNER_TEMP/assemble" bin/kuda
@@ -71,6 +72,9 @@ jobs:
           fi
           KUDA_CC=gcc kuda run adapter/kuda/standalone/main.kd -- bin/selena
           kuda run adapter/kuda/standalone/check.kd -- bin/selena
+          kuda run adapter/kuda/testdata/gpucheck/build.kd -- "$RUNNER_TEMP/gpu"
+          test -s "$RUNNER_TEMP/gpu/tide/water.wasm"
+          test -s "$RUNNER_TEMP/gpu/ripple/reference.wasm"
           mkdir "$RUNNER_TEMP/targets"
           kuda run adapter/kuda/testdata/targets -- "$PWD/bin/selena" "$RUNNER_TEMP/targets"
           kuda api std.scene3d.GpuOpDrawIndirect

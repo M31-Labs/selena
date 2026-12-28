@@ -12,9 +12,9 @@ import (
 	"slices"
 	"strings"
 
-	"m31labs.dev/selena/adapter/kuda"
 	"m31labs.dev/selena/artifact"
 	"m31labs.dev/selena/compute/kernelsets"
+	"m31labs.dev/selena/legacy/kuda"
 	"m31labs.dev/selena/pipeline"
 	"m31labs.dev/selena/postchain"
 	"m31labs.dev/selena/result"

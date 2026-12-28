@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"m31labs.dev/selena/adapter/kuda"
 	"m31labs.dev/selena/internal/shadertest"
+	"m31labs.dev/selena/legacy/kuda"
 	"m31labs.dev/selena/postchain"
 	"m31labs.dev/selena/sim"
 )

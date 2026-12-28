@@ -1,4 +1,4 @@
-// Generate with go run ./adapter/kuda/testdata/gpucheck [-builtins] [-effects] [*.sel] [*.sel.json] >plans.json.
+// Use --compile-only to validate an array of Kuda plans without the legacy PBR fixture.
 // Set GPU_CHROME_ENDPOINT to a browser CDP WebSocket URL, then run
 // node adapter/kuda/testdata/gpucheck/run.mjs plans.json [--mixed DIR] [--bench] [--scene DIR] [--cull examples/kuda].
 // DIR is a dedicated fixture folder containing mixed.mjs and its dependencies.
@@ -11,6 +11,8 @@ const mime = {".js":"text/javascript", ".mjs":"text/javascript", ".json":"applic
 const args = process.argv.slice(2);
 const bench = args.indexOf("--bench");
 if (bench >= 0) args.splice(bench,1);
+const compileOnly = args.indexOf("--compile-only");
+if (compileOnly >= 0) args.splice(compileOnly,1);
 const flag = args.indexOf("--mixed");
 const mixed = flag < 0 ? process.env.SELENA_MIXED : args.splice(flag, 2)[1];
 const sceneFlag = args.indexOf("--scene");
@@ -18,7 +20,7 @@ const scene = sceneFlag < 0 ? null : args.splice(sceneFlag,2)[1];
 const cullFlag = args.indexOf("--cull");
 const cull = cullFlag < 0 ? null : args.splice(cullFlag,2)[1];
 const plans = args[0];
-if ((bench >= 0 && !mixed) || !process.env.GPU_CHROME_ENDPOINT || args.length > 1 || !(plans || mixed || scene || cull) || (cullFlag >= 0 && !cull)) {
+if ((compileOnly >= 0 && !plans) || (bench >= 0 && !mixed) || !process.env.GPU_CHROME_ENDPOINT || args.length > 1 || !(plans || mixed || scene || cull) || (cullFlag >= 0 && !cull)) {
   throw new Error("set GPU_CHROME_ENDPOINT and supply plans.json, --mixed DIR, --scene DIR or --cull examples/kuda");
 }
 if (plans) files.set("/plans.json", plans);
@@ -59,7 +61,7 @@ const server = http.createServer((req, res) => {
 
 // This function runs in Chrome. Test a front-lit and a back-lit surface,
 // then compile every supplied plan with the device used for the readback.
-async function checkGPU(hasPlans, hasMixed, benchmark, hasScene, hasCull) {
+async function checkGPU(hasPlans, hasMixed, benchmark, hasScene, hasCull, compileOnly) {
   const {createDevicePipeline, requiredFeatures, requiredLimits} = await import("/device.mjs");
   const adapter = await navigator.gpu.requestAdapter({powerPreference:"high-performance"});
   if (!adapter) throw new Error("no WebGPU adapter");
@@ -145,19 +147,20 @@ async function checkGPU(hasPlans, hasMixed, benchmark, hasScene, hasCull) {
 
   try {
     if (hasPlans) {
+      if (!Array.isArray(plans) || !plans.length) throw new Error("expected a nonempty array of plans");
       result.compiled = [];
       for (const [i, plan] of plans.entries()) {
         const name = plan.layout?.material ?? plan.compute?.kernels[0].name ?? plan.render.fragment;
         try {
           const pipeline = await createDevicePipeline(device, plan, {format:"rgba8unorm"});
-          if (i === 0) result.surface = await drawProbe(plan, pipeline);
-          if (!plan.render && name === "scan") await scanProbe(pipeline);
+          if (!compileOnly && i === 0) result.surface = await drawProbe(plan, pipeline);
+          if (!compileOnly && !plan.render && name === "scan") await scanProbe(pipeline);
           result.compiled.push(name);
         } catch (e) {
           throw new Error(name + " failed: " + e.message);
         }
       }
-      if (!result.surface) throw new Error("missing PBR probe");
+      if (!compileOnly && !result.surface) throw new Error("missing PBR probe");
     }
     if (hasScene) result.scene = await (await import("/scene/probe.mjs")).checkScene(device);
     if (hasCull) result.cull = await (await import("/culling/probe.mjs")).checkCulling(device);
@@ -202,7 +205,7 @@ try {
     if (r.result.value === url) break;
     await new Promise(resolve => setTimeout(resolve, 40));
   }
-  const expression = "(" + checkGPU.toString() + ")(..." + JSON.stringify([!!plans,!!mixed,bench >= 0,!!scene,!!cull]) + ")";
+  const expression = "(" + checkGPU.toString() + ")(..." + JSON.stringify([!!plans,!!mixed,bench >= 0,!!scene,!!cull,compileOnly >= 0]) + ")";
   const {result, exceptionDetails} = await send("Runtime.evaluate", {expression, awaitPromise:true, returnByValue:true}, sessionId);
   if (exceptionDetails) throw new Error(exceptionDetails.exception?.description || exceptionDetails.text);
   console.log(JSON.stringify(result.value));

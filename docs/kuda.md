@@ -42,8 +42,86 @@ kuda run adapter/kuda/testdata/lighting
 kuda run adapter/kuda/testdata/portable/check.kd -- --validate
 ```
 
-The second command also needs Naga on PATH. It validates the supported
-conformance sources and builds their generated packages with Kuda.
+The second command needs Naga and SPIR-V Tools on PATH. It checks every
+conformance source, validates each generated stage with Naga and
+`spirv-val`, then builds the generated Kuda packages for WASM.
+
+## Package Selena as a native command
+
+Run these commands from the checkout with a fresh output path.
+
+```sh
+kuda run adapter/kuda/standalone/main.kd -- bin/selena
+kuda run adapter/kuda/standalone/check.kd -- bin/selena
+bin/selena --material Base testdata/conformance/extends.sel dist/base
+bin/selena --web examples/kuda/tideglass/step.sel dist/waves
+```
+
+The executable carries the Kuda support files and the optional browser
+runtime. Checking a source or emitting a native package needs no checkout,
+Go installation, JavaScript engine or external compiler. `--web`,
+`--wasm` and `--scene` invoke Kuda for WASM. Use `KUDA` to select a
+compiler and `KUDA_CC` to select a native backend such as GCC.
+
+A file may define several materials. The compiler selects the last one by
+default. Use `--material NAME` to select another one. A derived mesh with
+an implicit vertex stage can call `super.surface(geo)`. Inherited
+parameters keep their offsets. See [Base and Tinted](../testdata/conformance/extends.sel).
+
+## Render water with feedback and post-processing
+
+```sh
+kuda run serve.kd -- tide
+```
+
+Open [Tideglass](http://127.0.0.1:8000/) and drag on the water.
+Use `kuda run serve.kd -- tide check` for a one-shot HTTP check.
+The [Kuda frame producer](../examples/kuda/tideglass/main.kd) selects
+the buffers, brush values and pass order. The browser binds GPU resources,
+records commands and presents the canvas. It uploads a 16-byte brush per
+frame. The water state stays on the GPU.
+
+1. [Ripple](../examples/kuda/tideglass/step.sel) reads a cell and its four
+   neighbors with `state(dx, dy)`. Signed offsets clamp at the grid edges.
+   `cell.uv` is the normalized center of the cell.
+2. The GPU copies the new state into a 256 × 256 `rgba32float` texture.
+   [Tideglass](../examples/kuda/tideglass/water.sel) reconstructs the water
+   surface from integer texel reads, then writes radiance and highlights
+   to two `rgba16float` attachments.
+3. [Develop](../examples/kuda/tideglass/finish.sel) reads the scene with
+   `sceneColor(post.uv)` and scales its bloom taps with `sceneSize()`.
+   Bind the scene as `selScene` and its sampler as `sam_selScene`. For
+   explicit mip levels use `sceneColorLevel(uv, lod)`.
+
+A `kind feedback` package emits a single 20-byte dispatch record and no
+draw. Set width and height to positive cell counts and layers to one.
+Each workgroup covers 8 × 8 cells. Bind group zero as follows.
+
+| Binding | Name | Resource |
+|---|---|---|
+| 0 | `uniforms` | Material defaults and parameter updates |
+| 1 | `grid` | Four unsigned 32-bit words holding width, height, cell capacity and zero |
+| 2 | `src` | Read-only storage with one `vec4` per cell |
+| 3 | `dst` | Separate writable storage with one `vec4` per cell |
+
+Set capacity to the smaller buffer's cell count. Swap the buffers after
+each dispatch. A grid larger than the declared capacity produces no writes.
+The [numeric probe](../adapter/kuda/testdata/ripple/main.kd) supplies
+an independent Kuda implementation of the drop, wave and normal passes.
+
+## Multiple render targets
+
+Mesh and screen shaders can return up to four named color outputs and an
+optional depth value. Pass a `formats` array indexed by fragment location
+to `createDevicePipeline`. Leave gaps in the target list as `null`. A
+depth-only shader uses an empty color list. Supply attachments with matching
+formats when recording. See [two outputs](../testdata/conformance/fragment-two.sel)
+and [explicit locations](../testdata/conformance/fragment-four.sel).
+
+A three-component output uses `rg11b10ufloat` and requires the
+`rg11b10ufloat-renderable` device feature. Use an explicit `vec4` output
+for an RGBA attachment on adapters without it. Call `requiredFeatures(...plans)`
+when requesting a device for multiple pipelines.
 
 ## Try a lit material
 
@@ -228,10 +306,24 @@ kernels. It still relies on device compilers for kernel expression checks.
   [texture sampling](../examples/textured.sel) and
   [uniform arrays](../testdata/conformance/uniform-array-narrow.sel).
 
-Unsupported inputs produce diagnostics. The older Go compiler remains
-separate. Its linked modules, material inheritance, standalone Elio files,
-feedback passes, post materials and multiple render targets are outside
-this compiler's current profile.
+- Use `context` to mark engine input fields. Matrix defaults are column-major.
+  A `mat3` uses three 16-byte columns. Read a cascade with
+  `sampleDepth(shadowMap, uv, layer)`. See the [self-contained lighting
+  material](../examples/scene-lit.sel) for directional and point lights,
+  two shadow arrays and fog.
+- In `vertex(geo)`, read mesh attributes and assign every declared varying.
+  Use `sampleLevel` for explicit mip selection or `load(texture, x, y)`
+  for integer texels. Float32 data textures omit the sampler.
+- A [points material](../testdata/conformance/glow-points.sel) draws six
+  vertices per instance. Pack position XYZ, pixel size and RGBA as eight
+  floats. Supply the view-projection matrix, `pointView0` through
+  `pointView2` as model-view rows, and `pointViewport` as width, height,
+  minimum and maximum pixel size. A zero maximum disables the upper limit.
+  `pointParams` holds opacity, fog density, the perspective flag and size scale.
+
+Linked Go material modules and standalone Elio files still use the
+[legacy tools](legacy-go.md). The Kuda compiler accepts embedded compute
+blocks in Selena source.
 
 ## Render through std.scene3d
 
@@ -473,7 +565,7 @@ Buffer offsets below count bytes and must be multiples of four.
 | `GpuOpDrawIndexedIndirect` | 44 | Argument buffer handle and offset |
 | `GpuOpDispatchIndirect` | 45 | Argument buffer handle and offset |
 
-The Kuda CLI includes `kgpu.mjs` in the package from `kuda selena`. Register
+The integrated CLI includes `kgpu.mjs` in `kuda selena --web` packages. Register
 `gpuComputePipelines[id]` as a descriptor factory taking the GPU device and
 shader module. The [browser adapter](../adapter/kuda/device.mjs) derives
 those factories and the render layout from the plan. WebGPU validates usage,
@@ -554,6 +646,21 @@ They have no window system or general scene loader.
 
 ## Check browser output
 
+Build the standalone command first. With a WebGPU-enabled Chrome debugging
+session in `GPU_CHROME_ENDPOINT`, run the two pixel and numeric checks.
+
+```sh
+kuda run adapter/kuda/testdata/gpucheck/build.kd -- dist/gpu
+node adapter/kuda/testdata/gpucheck/run.mjs --mixed dist/gpu/ripple
+node adapter/kuda/testdata/gpucheck/run.mjs --mixed dist/gpu/tide
+```
+
+The first compares 13,832 values against the Kuda CPU reference on a
+19 × 13 grid. The second checks the mosaic colors, pointer response
+and wave propagation after the HDR post pass. Use `--compile-only plans.json`
+with a JSON array of generated plans to validate pipelines without a
+specific draw fixture.
+
 The WebGPU test checks draw calls, tint reuse and pose writes, then compares
 every pixel at matching animation ticks for all three pairs. After building
 ScenePaint, Pulse and the culling example with `serve.kd`, set
@@ -595,7 +702,8 @@ node adapter/kuda/testdata/gpucheck/run.mjs --mixed dist/capacity
 | `kuda build --target=wasm32 -o scene.wasm scene.sel` | Produce a freestanding WASM module with the plan, defaults and command encoder |
 | `kuda shader -web -o out scene.sel` | Write the package, WASM and browser modules |
 | `kuda shader -scene -web -o out scene.sel` | Build a runnable Scene3D app for a compatible pose and tint material |
-Each file has one material and an optional preceding compute block.
+
+Select one material per package. A compute block may precede the materials.
 Choose a new output directory for each build. The Kuda package contains
 `kuda.toml`, `pipeline.kd`, shader sources and `plan.json`. Keep these
 files together when compiling. For browser deployments, ship the generated
@@ -718,73 +826,3 @@ For a device you already have, `createSelena(device, {format})` loads the
 module and creates the pipelines together. `kgpuPipeline(plan)` provides a
 render descriptor callback for KGPU v2. The compute and mixed paths use
 Selena's WebGPU command stream.
-
-## Legacy Go tools and other targets
-
-The remaining sections describe the separate Go toolchain and its hosts.
-
-The built-in catalog includes tiled scan, reduction, compaction and sorting,
-skinning, culling, hierarchical depth, particles, FFT, ocean, wake and
-deformation kernels. Allocate buffers according to each kernel's contract.
-For example, `scan` reads `input` and writes inclusive prefix sums to
-`output` in independent groups of 64 unsigned integers. Pad to whole tiles.
-A multi-tile global prefix sum needs additional passes.
-
-The [Go API](../pipeline/program.go) returns a checked compute module and
-the selected material. `compute/kernelsets.Builtin` returns fresh kernel IR.
-Use `compute/run.Run` for explicit CPU execution, `kuda.Link` for a WebGPU
-plan and `kuda.GenerateStdlib` for a package. `kuda.LinkEffect` and
-`kuda.LinkPostChain` expose simulation and post-processing passes. The host
-owns ping-pong swaps and render targets. Auxiliary post inputs and tunable
-parameters remain descriptor metadata where a pass has no corresponding WGSL
-binding.
-
-```sh
-go build -o bin/selena ./cmd/selena
-selena check examples/kuda/pulse.sel
-selena graph --format dot examples/kuda/pulse.sel
-selena shaders --target wgsl --out dist/sources examples/kuda/pulse.sel
-selena kernels --target wgsl --out dist/kernels examples/kuda/pulse.sel
-selena compute emit wgsl examples/kuda/pulse.sel
-selena emit metal examples/kuda/pulse.sel
-selena compile --bundle dist/shaders --validate-shaders examples/kuda/pulse.sel
-selena compute spirv -o dist/advance.spv examples/kuda/pulse.sel
-selena spirv -o dist/pulse.spv examples/kuda/pulse.sel
-selena bindgen -lang kuda -o dist/uniforms.kd examples/defaults.sel
-```
-
-`selena emit` selects the material in a mixed source. `selena compute emit`
-selects compute and supports WGSL, Metal, GLSL compute and the WebGL2 gather
-subset. Use `-kernel` for one entry. `selena shaders` writes both stages and
-`selena kernels` writes compute only. `selena graph` includes the resource
-bindings for compute kernels. SPIR-V output requires `naga` and
-`spirv-val`. `selena artifact` retains the material-only v1 format.
-Use `selena compile --bundle` for both stages.
-
-For stock Kuda 0.12.0, use `selena kuda -web -o out scene.sel`. Set `KUDA`
-to the compiler path if needed. This includes local command functions in
-the generated package. Add `-stdlib` when the compiler provides `std.selena`.
-
-## Multiple render targets
-
-Mesh and screen shaders can return up to four named color outputs and an
-optional depth value. Pass a `formats` array indexed by fragment location
-to `createDevicePipeline`. Leave gaps in the target list as `null`. A
-depth-only shader uses an empty color list. Supply attachments with matching
-formats when recording. See [two outputs](../testdata/conformance/fragment-two.sel)
-and [explicit locations](../testdata/conformance/fragment-four.sel).
-
-A three-component output uses `rg11b10ufloat` and requires the
-`rg11b10ufloat-renderable` device feature. Use an explicit `vec4` output
-for an RGBA attachment on adapters without it. Call `requiredFeatures(...plans)`
-when requesting a device for multiple pipelines.
-
-## Rendering scope
-
-The built-in surface host uses interleaved position, normal and UV attributes,
-a 208-byte frame block, direct and ambient lighting, and a single color
-attachment. `plan.defaultFrame` supplies initial frame data. See the
-[packing offsets](../adapter/kuda/surface/surface.go) for camera and lighting
-updates. Transmission and dispersion are approximations. Environment lighting,
-scene refraction and shadows require a custom host. The browser adapter
-targets WebGPU. Native applications can consume Metal or SPIR-V output.

@@ -1,7 +1,8 @@
 # Contributing to Selena
 
-Selena is early, but the goal is stable: one material source should produce
-correct shaders and binding descriptors for every GoSX rendering surface.
+The [Kuda compiler](adapter/kuda/compiler/) emits WGSL, Metal and a shared
+binding descriptor. Keep shader semantics, layout and command generation
+in Kuda. The browser bridge connects generated WASM to WebGPU.
 
 ## Good First Areas
 
@@ -15,24 +16,20 @@ correct shaders and binding descriptors for every GoSX rendering surface.
 
 ## Development
 
+Use stock Kuda 0.13. Install Naga and SPIR-V Tools for the full shader checks.
+
 ```sh
-go test ./...
-go test -run '^$' -bench=. ./parse .
-go test -run TestConformanceGoldenOutputs -update-conformance-golden .
-go run ./cmd/selena check examples/textured.sel
-go run ./cmd/selena emit wgsl examples/directional-diffuse.sel
-go run ./cmd/selena demo /tmp/selena-textured.html textured
+kuda run adapter/kuda/compiler -- --self-test
+kuda run adapter/kuda/testdata/portable/check.kd -- --validate
+kuda run serve.kd -- tide check
 ```
 
-The validator package uses optional external tools:
+The portable test finds all top-level `.sel` files in `testdata/conformance`.
+Each one must compile with an empty PATH, pass WGSL and SPIR-V validation
+and produce a package that Kuda can build for WASM. Keep negative examples
+in the diagnostics directory.
 
-- `naga` for WGSL compile checks
-- `glslangValidator` for GLSL ES compile checks
-
-Tests skip those checks cleanly when the tools are not installed. Set
-`SELENA_REQUIRE_VALIDATORS=1` to make a missing tool fail the test instead; CI
-does this. Install with `sudo apt-get install -y glslang-tools` and
-`cargo install naga-cli --version 29.0.3 --locked`.
+For legacy compiler and adapter work, see the [Go reference](docs/legacy-go.md).
 
 ## Pull Requests
 

@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"sort"
 
-	"m31labs.dev/selena/adapter/kuda/surface"
 	"m31labs.dev/selena/bindings"
 	"m31labs.dev/selena/compute"
 	cir "m31labs.dev/selena/compute/ir"
 	"m31labs.dev/selena/emit/wgsl"
+	"m31labs.dev/selena/legacy/kuda/surface"
 	"m31labs.dev/selena/lower"
 	"m31labs.dev/selena/pipeline"
 	"m31labs.dev/selena/result"

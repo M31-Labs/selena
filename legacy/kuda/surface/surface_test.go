@@ -5,10 +5,10 @@ import (
 	"testing"
 
 	"m31labs.dev/selena"
-	"m31labs.dev/selena/adapter/kuda/surface"
 	"m31labs.dev/selena/artifact"
 	"m31labs.dev/selena/bindings"
 	"m31labs.dev/selena/internal/shadertest"
+	"m31labs.dev/selena/legacy/kuda/surface"
 	"m31labs.dev/selena/wgslcheck"
 )
 

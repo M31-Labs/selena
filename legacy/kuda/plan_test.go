@@ -2,10 +2,8 @@ package kuda
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -30,11 +28,10 @@ func loadProgram(t *testing.T, file string) pipeline.Program {
 
 func TestLinkMixed(t *testing.T) {
 	p := loadProgram(t, "examples/kuda/pulse.sel")
-	b, err := GenerateStdlib(p)
+	plan, err := Link(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan := b.Plan
 	if plan.Schema != Schema || plan.Render == nil || plan.Compute == nil || plan.Layout.Material != "Pulse" {
 		t.Fatalf("missing stages: %+v", plan)
 	}
@@ -49,26 +46,6 @@ func TestLinkMixed(t *testing.T) {
 	}
 	if got := plan.Render.Groups[0][0]; got.Name != "uniforms" || got.Kind != "uniform" || got.Binding != 0 {
 		t.Fatal(got)
-	}
-	if _, found := b.Files["commands.kd"]; found || !bytes.Contains(b.Files["pipeline.kd"], []byte("import std.selena")) {
-		t.Fatal("builtin shader bundled a duplicate command library")
-	}
-	portable, err := Generate(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(portable.Files["commands.kd"], []byte("pkg selena")) || !bytes.Equal(portable.Files["plan.json"], b.Files["plan.json"]) {
-		t.Fatal("standalone package changed the plan")
-	}
-	dir := filepath.Join(t.TempDir(), "out")
-	if err := b.WriteDir(dir); err != nil {
-		t.Fatal(err)
-	}
-	if err := portable.WriteDir(dir); err == nil {
-		t.Fatal("overwrote existing output")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "commands.kd")); !os.IsNotExist(err) {
-		t.Fatal("merged stale files")
 	}
 }
 
@@ -123,11 +100,11 @@ func TestSlotsAndStandaloneInputs(t *testing.T) {
 		t.Fatalf("group order: %v %v", g, err)
 	}
 	for _, file := range []string{"artifact/builder/testdata/tinted.sel.json", "compute/parse/testdata/cull.elio"} {
-		b, err := GenerateStdlib(loadProgram(t, file))
+		b, err := Link(loadProgram(t, file))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if onlyCompute := strings.HasSuffix(file, ".elio"); onlyCompute != (b.Plan.Render == nil) || onlyCompute != (b.Plan.Compute != nil) {
+		if onlyCompute := strings.HasSuffix(file, ".elio"); onlyCompute != (b.Render == nil) || onlyCompute != (b.Compute != nil) {
 			t.Fatalf("incorrect stages for %s", file)
 		}
 	}
@@ -136,14 +113,14 @@ func TestSlotsAndStandaloneInputs(t *testing.T) {
 func TestFragmentTargets(t *testing.T) {
 	for _, file := range []string{"fragment-two", "fragment-four", "fragment-depth"} {
 		p := loadProgram(t, "testdata/conformance/"+file+".sel")
-		b, err := GenerateStdlib(p)
+		b, err := Link(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(b.Plan.Render.Outputs, p.Material.Layout.FragmentOutputs) || len(b.Plan.Render.Outputs) < 2 {
-			t.Fatalf("lost outputs for %s: %+v", file, b.Plan.Render)
+		if !reflect.DeepEqual(b.Render.Outputs, p.Material.Layout.FragmentOutputs) || len(b.Render.Outputs) < 2 {
+			t.Fatalf("lost outputs for %s: %+v", file, b.Render)
 		}
-		if p.Material.Layout.WritesDepth && (!b.Plan.Render.DepthTest || !b.Plan.Render.DepthWrite) {
+		if p.Material.Layout.WritesDepth && (!b.Render.DepthTest || !b.Render.DepthWrite) {
 			t.Fatal("missing depth")
 		}
 		l := p.Material.Layout
@@ -161,31 +138,5 @@ func TestFragmentTargets(t *testing.T) {
 		if err != nil || !bytes.Contains(blob, []byte(`"outputs":[]`)) {
 			t.Fatal("depth-only target omitted")
 		}
-	}
-}
-
-func TestScenePackage(t *testing.T) {
-	b, err := GenerateStdlib(loadProgram(t, "examples/kuda/scene.sel"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := b.AddScene(); err != nil {
-		t.Fatal(err)
-	}
-	digest := sha256.Sum256(b.Files["plan.json"])
-	if !bytes.Equal(b.Files["scene.digest"], digest[:]) || string(b.Files["render.wgsl"]) != b.Plan.Render.Source ||
-		!bytes.Contains(b.Files["scene.mjs"], []byte("createSelenaScene")) || !bytes.Contains(b.Files["scene.kd"], []byte("RenderSource()")) {
-		t.Fatal("incomplete Scene3D package")
-	}
-	b.Plan.Layout.UniformBlock.Size += 16
-	if err := b.AddScene(); err == nil {
-		t.Fatal("accepted wrong uniform block size")
-	}
-	bad, err := GenerateStdlib(loadProgram(t, "examples/kuda/pulse.sel"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := bad.AddScene(); err == nil {
-		t.Fatal("accepted compute in KGPU v2 scene")
 	}
 }
