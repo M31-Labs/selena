@@ -13,25 +13,281 @@ func word(data: []u8, pos: usize) -> u32 {
     return wire.ReadU32LE(&mut reader)
 }
 
-// Find the payload of a KGPU WriteBuffer without assuming shader lengths.
-func upload(frame: []u8, handle: u32, offset: u32) -> []u8 {
-    let end = 96 + (word(frame, 36) as usize)
-    var pos: usize = 96
-    while end <= frame.len && pos + 8 <= end {
-        let size = word(frame, pos + 4) as usize
-        if size < 8 || size > end - pos {
+// Persistent declarations live in the first frame. Follow handles from the
+// actual passes, independently of shader IDs and the order of allocation.
+struct Resources {
+    declarations: [256]usize,
+    light: u32,
+    orbits: u32,
+    instances: u32,
+    arguments: u32,
+    tints: [2]u32,
+}
+
+struct Commands {
+    pos: usize,
+    end: usize,
+    writes: [4]usize,
+    count: usize,
+    surface: u32,
+    views: [3]u32,
+}
+
+func setup(r: &mut Resources, c: &mut Commands, frame: []u8, cold: bool) -> bool {
+    c.pos = 96
+    c.end = 96 + (word(frame, 36) as usize)
+    if c.end > frame.len || word(frame, 48) != 4 {
+        return false
+    }
+    var buffers: usize
+    while c.pos + 8 <= c.end {
+        let op = word(frame, c.pos)
+        if op == 38 {
             break
         }
-        if word(frame, pos) == 48 && size == 24 && word(frame, pos + 8) == handle && word(frame, pos + 12) == offset {
-            let addr = word(frame, pos + 16) as usize
-            let count = word(frame, pos + 20) as usize
-            if addr >= end && addr <= frame.len && count <= frame.len - addr {
-                return frame[addr..(addr + count)]
+        let size = word(frame, c.pos + 4) as usize
+        if size < 16 || size > c.end - c.pos {
+            return false
+        }
+        let handle = word(frame, c.pos + 8)
+        if op == 24 {
+            if size != 16 || c.surface != 0 {
+                return false
+            }
+            c.surface = handle
+        } else if op == 48 {
+            if size != 24 || c.count == c.writes.len {
+                return false
+            }
+            c.writes[c.count] = c.pos + 8
+            c.count += 1
+        } else {
+            let slot = (handle & 65535) as usize
+            if !cold || op < 16 || op > 22 || slot == 0 || slot >= r.declarations.len || r.declarations[slot] != 0 {
+                return false
+            }
+            let sizes = [24, 24, 24, 32, 40, 40, 48]
+            if size != sizes[(op - 16) as usize] as usize {
+                return false
+            }
+            r.declarations[slot] = c.pos
+            if op == 16 {
+                buffers += 1
             }
         }
-        pos += size
+        c.pos += size
     }
-    return b""
+    return c.surface != 0 && ((cold && buffers == 6 && c.count == 4) || (!cold && c.count == 1))
+}
+
+func uploadAt(frame: []u8, c: &Commands, handle: u32, offset: u32, size: usize) -> usize {
+    for i in 0..c.count {
+        let p = c.writes[i]
+        if word(frame, p) == handle && word(frame, p + 4) == offset && word(frame, p + 12) as usize == size {
+            let addr = word(frame, p + 8) as usize
+            if addr >= c.end && addr <= frame.len && size <= frame.len - addr {
+                return addr
+            }
+        }
+    }
+    return 0
+}
+
+func upload(frame: []u8, c: &Commands, handle: u32, offset: u32, size: usize) -> []u8 {
+    let addr = uploadAt(frame, c, handle, offset, size)
+    if addr == 0 {
+        return b""
+    }
+    return frame[addr..(addr + size)]
+}
+
+func declaration(r: &Resources, first: []u8, handle: u32, op: u32) -> usize {
+    let slot = (handle & 65535) as usize
+    if slot < r.declarations.len {
+        let p = r.declarations[slot]
+        if p != 0 && word(first, p) == op && word(first, p + 8) == handle {
+            return p + 8
+        }
+    }
+    return 0
+}
+
+func buffer(r: &Resources, first: []u8, handle: u32, bytes: u32, usage: u32) -> bool {
+    let p = declaration(r, first, handle, 16)
+    return p != 0 && word(first, p + 4) == bytes && word(first, p + 8) == usage
+}
+
+// Consume exactly one command. Zero is never a valid payload position.
+func command(c: &mut Commands, frame: []u8, op: u32, size: usize) -> usize {
+    let p = c.pos
+    if size > c.end - p || word(frame, p) != op || word(frame, p + 4) as usize != size {
+        return 0
+    }
+    c.pos += size
+    return p + 8
+}
+
+struct Group {
+    start: usize,
+    count: usize,
+}
+
+func bindGroup(c: &mut Commands, frame: []u8, r: &Resources, first: []u8, pipeline: u32, count: usize) -> Group {
+    let p = command(c, frame, 34, 24)
+    if p == 0 || word(frame, p) != 0 || word(frame, p + 8) != 0 || word(frame, p + 12) != 0 {
+        return Group.{  }
+    }
+    let group = declaration(r, first, word(frame, p + 4), 19)
+    if group == 0 || word(first, group + 4) != pipeline || word(first, group + 8) != 0 || word(first, group + 12) as usize != count {
+        return Group.{  }
+    }
+    let start = word(first, group + 16) as usize
+    if start < (word(first, 40) as usize) || start + 24 * count > first.len {
+        return Group.{  }
+    }
+    return Group.{ start: start, count: count }
+}
+
+func binding(first: []u8, group: Group, slot: u32, kind: u32, bytes: u32) -> u32 {
+    for i in 0..group.count {
+        let p = group.start + 24 * i
+        if word(first, p) == slot && word(first, p + 4) == kind && word(first, p + 12) == 0 && word(first, p + 16) == bytes && word(first, p + 20) == 0 {
+            return word(first, p + 8)
+        }
+    }
+    return 0
+}
+
+func pipeline(c: &mut Commands, frame: []u8, r: &Resources, first: []u8, kind: u32) -> u32 {
+    let p = command(c, frame, 33, 16)
+    if p == 0 {
+        return 0
+    }
+    let id = word(frame, p)
+    let pipe = declaration(r, first, id, 18)
+    if pipe == 0 || word(first, pipe + 4) != kind {
+        return 0
+    }
+    return id
+}
+
+func classify(c: &mut Commands, frame: []u8, r: &mut Resources, first: []u8) -> bool {
+    let pass = command(c, frame, 38, 16)
+    if pass == 0 || word(frame, pass) != 1 {
+        return false
+    }
+    let pipe = pipeline(c, frame, r, first, 1)
+    let group = bindGroup(c, frame, r, first, pipe, 4)
+    if pipe == 0 || group.count == 0 {
+        return false
+    }
+    r.light = binding(first, group, 0, 1, 128)
+    r.orbits = binding(first, group, 1, 2, 1024)
+    r.instances = binding(first, group, 2, 3, 2048)
+    r.arguments = binding(first, group, 3, 3, 32)
+    // Uniform and orbit data permit CPU writes. Compute outputs are
+    // storage + vertex/indirect + COPY_SRC, never COPY_DST.
+    if !buffer(r, first, r.light, 128, 72) || !buffer(r, first, r.orbits, 1024, 136) || !buffer(r, first, r.instances, 2048, 164) || !buffer(r, first, r.arguments, 32, 388) {
+        return false
+    }
+    let p = command(c, frame, 39, 24)
+    return p != 0 && word(frame, p) == 1 && word(frame, p + 4) == 1 && word(frame, p + 8) == 1 && command(c, frame, 37, 8) != 0
+}
+
+func beginRender(c: &mut Commands, frame: []u8, id: u32, count: usize) -> bool {
+    let p = command(c, frame, 32, 32)
+    if p == 0 || word(frame, p) != id || word(frame, p + 4) as usize != count || word(frame, p + 12) != 0 || word(frame, p + 16) != 1 {
+        return false
+    }
+    let addr = word(frame, p + 8) as usize
+    if addr < c.end || addr + count * 32 > frame.len {
+        return false
+    }
+    for i in 0..count {
+        let at = addr + i * 32
+        let view = word(frame, at)
+        if view == 0 || word(frame, at + 8) != 0 || word(frame, at + 12) != 0 {
+            return false
+        }
+        if id == 4 {
+            return view == c.surface
+        }
+        c.views[(id as usize) - 2 + i] = view
+    }
+    return true
+}
+
+// Both passes draw the same compacted 64-row slices. Only geometry
+// changes material between the brass and glazed batches.
+func batches(c: &mut Commands, frame: []u8, r: &mut Resources, first: []u8, materials: bool) -> bool {
+    let pipe = pipeline(c, frame, r, first, 0)
+    if pipe == 0 {
+        return false
+    }
+    for i in 0..2 {
+        if materials || i == 0 {
+            let group = bindGroup(c, frame, r, first, pipe, 1)
+            let block = binding(first, group, 0, 1, 128)
+            if materials {
+                if !buffer(r, first, block, 128, 72) || block == r.light || (r.tints[i] != 0 && r.tints[i] != block) {
+                    return false
+                }
+                r.tints[i] = block
+            } else if block != r.light {
+                return false
+            }
+        }
+        let v = command(c, frame, 35, 24)
+        let d = command(c, frame, 43, 16)
+        if v == 0 || word(frame, v) != 0 || word(frame, v + 4) != r.instances || word(frame, v + 8) != (i as u32) * 1024 || word(frame, v + 12) != 1024 {
+            return false
+        }
+        if d == 0 || word(frame, d) != r.arguments || word(frame, d + 4) != (i as u32) * 16 {
+            return false
+        }
+    }
+    return command(c, frame, 37, 8) != 0
+}
+
+func resolve(c: &mut Commands, frame: []u8, r: &Resources, first: []u8) -> bool {
+    let pipe = pipeline(c, frame, r, first, 0)
+    let group = bindGroup(c, frame, r, first, pipe, 7)
+    let sampler = binding(first, group, 2, 5, 0)
+    if pipe == 0 || binding(first, group, 0, 1, 128) != r.light || declaration(r, first, sampler, 22) == 0 {
+        return false
+    }
+    var images: [3]u32
+    for i in 0..3 {
+        let slot = 1 + (i as u32) * 2
+        let view = c.views[i]
+        let entry = declaration(r, first, view, 20)
+        if entry == 0 || binding(first, group, slot, 4, 0) != view || binding(first, group, slot + 1, 5, 0) != sampler {
+            return false
+        }
+        images[i] = word(first, entry + 4)
+        let texture = declaration(r, first, images[i], 21)
+        if texture == 0 || word(first, texture + 4) != 256 || word(first, texture + 8) != 256 || word(first, texture + 16) != 3 || word(first, texture + 20) != 20 {
+            return false
+        }
+        for j in 0..i {
+            if images[i] == images[j] {
+                return false
+            }
+        }
+    }
+    let p = command(c, frame, 36, 24)
+    if p == 0 || word(frame, p) != 3 || word(frame, p + 4) != 1 || word(frame, p + 8) != 0 || word(frame, p + 12) != 0 {
+        return false
+    }
+    return command(c, frame, 37, 8) != 0 && command(c, frame, 40, 8) != 0 && c.pos == c.end
+}
+
+func tint(data: []u8, red: f32, green: f32, blue: f32, metal: f32) -> bool {
+    if data.len != 16 {
+        return false
+    }
+    var r = wire.NewByteReader(data)
+    return wire.ReadF32LE(&mut r) == red && wire.ReadF32LE(&mut r) == green && wire.ReadF32LE(&mut r) == blue && wire.ReadF32LE(&mut r) == metal
 }
 
 struct Sphere {
@@ -173,6 +429,8 @@ func compare(frames: []u8, counts: []u8, first: []u8, last: []u8) -> bool uses /
         return false
     }
     var orbits = b""
+    var cold = b""
+    var r: Resources
     var pos: usize
     var initial: u32
     for tick in 0..33 {
@@ -186,19 +444,42 @@ func compare(frames: []u8, counts: []u8, first: []u8, last: []u8) -> bool uses /
         let frame = frames[pos..(pos + n)]
         pos += n
         if tick == 0 {
-            orbits = upload(frame, 0x1000c, 0)
+            cold = frame
         } else if n != 832 || word(frame, 52) != 1 {
             eprintln("expected an 832-byte update and one surface alias")
             return false
         }
-        // The compute shader owns both complete indirect records. The
-        // host only writes the 16-byte light vector after initialization.
-        if upload(frame, 0x1000e, 0).len != 0 {
-            eprintln("unexpected CPU upload of indirect draw arguments")
+        var c: Commands
+        if !setup(&mut r, &mut c, frame, tick == 0) || !classify(&mut c, frame, &mut r, cold) {
+            eprintln("Tick {} has unexpected uploads, resources or classify bindings", tick)
             return false
         }
+        if !beginRender(&mut c, frame, 2, 1) || !batches(&mut c, frame, &mut r, cold, false) || !beginRender(&mut c, frame, 3, 2) || !batches(&mut c, frame, &mut r, cold, true) {
+            eprintln("Tick {} has unexpected shadow or material batches at byte {}", tick, c.pos)
+            return false
+        }
+        if !beginRender(&mut c, frame, 4, 1) || !resolve(&mut c, frame, &r, cold) {
+            eprintln("Tick {} did not resolve shadow, albedo and relief to the surface", tick)
+            return false
+        }
+        // These four distinct writes account for all CPU uploads on the
+        // first frame. Only the light vector is uploaded on later frames.
+        if tick == 0 {
+            let addr = uploadAt(frame, &c, r.orbits, 0, 1024)
+            if addr == 0 {
+                return false
+            }
+            orbits = frame[addr..(addr + 1024)]
+            let brass = upload(frame, &c, r.tints[0], 112, 16)
+            let ceramic = upload(frame, &c, r.tints[1], 112, 16)
+            if !tint(brass, 0.97f32, 0.49f32, 0.14f32, 1.0f32) || !tint(ceramic, 0.026f32, 0.52f32, 0.73f32, 0.0f32) {
+                eprintln("Missing or swapped brass and ceramic tint uploads")
+                return false
+            }
+        }
         var p: Plate
-        if !project(&mut p, orbits, upload(frame, 0x10009, 112)) {
+        if !project(&mut p, orbits, upload(frame, &c, r.light, 112, 16)) {
+            eprintln("Tick {} has invalid orbit or light data", tick)
             return false
         }
         for pass in 0..2 {

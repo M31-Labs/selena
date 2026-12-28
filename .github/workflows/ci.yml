@@ -96,6 +96,8 @@ jobs:
           kuda run serve.kd -- tide check
           kuda run serve.kd -- lantern check
           kuda run serve.kd -- solstice check
+          kuda check examples/kuda/lantern/scene.sel
+          kuda run examples/kuda/lantern/scene.sel -- check
           kuda check examples/kuda/meridian/scene.sel
           kuda run examples/kuda/meridian/scene.sel -- check
           kuda check examples/kuda/solstice/scene.sel
@@ -156,7 +158,7 @@ jobs:
           test -f "$VK_ICD_FILENAMES"
           kuda run adapter/kuda/native/check.kd -- vulkan
           export SELENA="$PWD/bin/selena"
-          kuda selena --stream examples/kuda/lantern "$RUNNER_TEMP/gpu/lantern"
+          kuda build examples/kuda/lantern/scene.sel -o "$RUNNER_TEMP/gpu/lantern"
           kuda build examples/kuda/solstice/scene.sel -o "$RUNNER_TEMP/gpu/solstice"
           kuda build examples/kuda/meridian/scene.sel -o "$RUNNER_TEMP/gpu/meridian"
           kuda run adapter/kuda/native/replay -- adapter/kuda/testdata/graph "$RUNNER_TEMP/graph"

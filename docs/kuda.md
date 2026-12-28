@@ -47,11 +47,12 @@ on every frame because the sun moves. For fixed lighting, see
 [Meridian](../examples/kuda/meridian/scene.sel). Its `once` passes create a
 shadow map and sky on frame zero. Their textures stay live across frames.
 
-- Declare each uniform block and texture before using it. The first
+- Declare each uniform block, buffer and texture before using it. The first
   argument of each shader names its uniform block. A shader can read a
   prefix of another shader’s block when field names, types, array lengths
-  and byte offsets agree. The remaining arguments connect named shader
-  inputs to textures. A `post` pass uses `selScene` for its scene color.
+  and byte offsets agree. Named inputs connect render shaders to textures
+  and compute kernels to buffers. A `post` pass uses `selScene` for its
+  scene color.
 - Use `color(a, b)` for two outputs in location order. Each target has one
   clear writer. One later pass may use `load(a)` to draw over its contents.
   The optional `clear(r, g, b, a)` applies to all color attachments.
@@ -62,17 +63,18 @@ shadow map and sky on frame zero. Their textures stay live across frames.
   come from the producer, for example
   `external paint: texture2d(rgba8unorm_srgb) repeat`. Color samplers
   clamp by default. The producer supplies the declared format.
-- Passes using the same imported shader share one pipeline with separate
-  bind groups. Two temporary targets can share an allocation if their
-  formats and extents match and their lifetimes do not overlap. See the
+- Passes using the same stage of an imported shader share one pipeline
+  with separate bind groups. Two temporary targets can share an allocation
+  if their formats and extents match and their lifetimes do not overlap. See the
   [four-pass reuse test](../adapter/kuda/testdata/graph/scene.sel).
 
 ### Read the budget
 
 `check` prints the order, first-frame and later command counts in bytes,
-and the target allocation at `maxSide` (default 2,048). The optional
-`vram` limit covers the physical offscreen textures. It excludes the
-swapchain, external assets, buffers and driver overhead. The optional
+and the target and buffer allocations at `maxSide` (default 2,048). The optional
+`vram` limit covers physical offscreen textures and declared `upload`
+and `storage` buffers. It excludes the swapchain, external assets, uniform
+blocks and driver overhead. The optional
 `commands` limit counts KGPU command records in bytes. The compiler
 rejects a graph that already exceeds the limit. The generated frame
 function checks it again with the application's upload counts. The
@@ -96,11 +98,13 @@ carry 80 bytes of camera data.
    with fresh resources after a resize.
 
 The compiler omits the input argument for graphs without external
-textures and the mesh argument for fullscreen graphs. The current graph
-profile supports up to 64 opaque render or post passes, 63 textures,
-four color attachments per pass and one shared indexed mesh. Use a
-[stream producer](#build-a-multi-pass-project) for compute, indirect draws,
-feedback, blending and custom vertex layouts.
+textures and the mesh argument for graphs without indexed draws.
+A graph supports up to 64 passes, 63 textures and 64 buffers. Combine
+compute, opaque render and post passes with up to four color attachments
+per render pass, one shared indexed mesh and
+[indirect draws](#batch-materials-and-light-them-in-a-later-pass).
+Use a [stream producer](#build-a-multi-pass-project) for feedback,
+blending or other vertex layouts.
 
 ## Compile directly to a shader stage
 
@@ -494,14 +498,42 @@ the matching Vulkan format and the Windows and Linux checks.
 
 ## Batch materials and light them in a later pass
 
+Check [Lantern’s graph](../examples/kuda/lantern/scene.sel), build a web
+bundle in a fresh directory or start the WebGPU preview. Drag on the dial
+to move the light.
+
 ```sh
-kuda run serve.kd -- lantern
+bin/kuda check examples/kuda/lantern/scene.sel
+bin/kuda build examples/kuda/lantern/scene.sel -o dist/lantern-web
+bin/kuda run examples/kuda/lantern/scene.sel
 ```
 
-[Lantern](../examples/kuda/lantern/main.kd) uses four passes in one
-submission. Its 64 candidate orbits stay in GPU storage. Each subsequent
-frame carries 832 bytes of KGPU commands and data, including just one
-16-byte write for light direction, time and pixel size.
+The graph lists the final lighting pass first. Kuda follows buffer and
+texture dependencies to schedule the four passes in one submission.
+
+```selena
+@budget(vram = 97MiB, commands = 1536)
+graph Lantern(size: uvec2) {
+    uniform light: projection
+    uniform brass: geometry
+    uniform ceramic: geometry
+    buffer orbits: upload(vec4, 64)
+    buffer poses: storage(vec4, 128)
+    buffer draws: storage(u32, 8)
+    resource mask: texture2d(rgba16float, size)
+    resource albedo: texture2d(rgba16float, size)
+    resource relief: texture2d(rgba16float, size)
+
+    pass shade = render lighting(light, mask: mask, albedo: albedo, relief: relief)
+        -> color(swapchain)
+    pass shadows = render projection(light) indirect(poses, draws, 2)
+        -> color(mask) clear(0, 0, 0, 0)
+    pass surfaces = render geometry(brass, ceramic) indirect(poses, draws, 2)
+        -> color(albedo, relief) clear(0, 0, 0, 0)
+    pass cull = compute geometry.classify(frame: light, orbits: orbits,
+        instances: poses, args: draws) dispatch(1, 1, 1)
+}
+```
 
 1. [Classify](../examples/kuda/lantern/geometry.sel) keeps spheres that
    touch the canvas or cast a visible shadow. A 64-lane prefix scan
@@ -519,6 +551,58 @@ frame carries 832 bytes of KGPU commands and data, including just one
 These are projected shadows on a plane. The demo has no general shadow
 map or depth test. Keep the non-overlapping orbit layout when changing
 radii or adding batches.
+
+### Connect compute to indirect draws
+
+- `compute geometry.classify` selects the single kernel in the imported
+  `geometry` shader, which also defines the material for `surfaces`.
+  `dispatch(1, 1, 1)` launches one workgroup. Each dimension accepts
+  1 to 65,535 workgroups.
+- `frame: light` binds the kernel’s uniform at slot zero. Its struct starts
+  with `mvp: mat4;` and `normalMatrix: mat3;` or skips both matrices with
+  `reserved: [7]vec4;`. The remaining fields must match a prefix of the
+  selected uniform block. Here the classifier and the shadow shader
+  both read `sun` at byte 112.
+- Bind storage arrays by shader field name. The element types and fixed
+  lengths must match. Runtime-sized arrays accept a positive count.
+  Each buffer can hold up to 16 MiB. Kernels can only read `upload`
+  buffers. Each compute pass must write at least one `storage` buffer,
+  and each `storage` buffer needs exactly one writer. The compiler rejects
+  duplicate bindings, unused buffers and dependency cycles.
+- `indirect(poses, draws, 2)` splits the computed `vec4` instances into
+  two equal ranges. Each range needs one record of four `u32` values
+  in `draws` for vertex count, instance count, first vertex and first
+  instance. Lantern writes zero for first instance because each draw
+  binds its own range. Use 1–16 batches with a single `vec4` instance
+  attribute, opaque blending and depth off. Supply one uniform block
+  for all batches, as in `shadows`, or one per batch, as in `surfaces`.
+
+### Upload orbit data from Kuda
+
+The [producer](../examples/kuda/lantern/main.kd) fills the generated
+`LanternOrbits` value on frame zero. Each row holds the orbit radius,
+phase, angular speed and signed sphere radius. A negative sphere radius
+selects ceramic. This first row places the central orb.
+
+```kuda
+var orbits: LanternOrbits
+if !SetLanternOrbits(&mut orbits, 0, [0.0f32, 0.0f32, 0.0f32, -0.158f32]) {
+    return false
+}
+```
+
+The setter returns `false` for an out-of-bounds index or a nonfinite
+component and leaves the row unchanged. Fill rows 1 through 63, then
+call `UploadLanternOrbits(out, &s, &orbits)`.
+The producer writes both material finishes with `geometry.PackFinish`.
+On later frames, `projection.PackSun` packs just the light direction,
+time and pixel size into one 16-byte update. The instance data and draw
+counts stay on the GPU.
+
+With these shaders, `check` reports 1,344 command bytes at setup and
+560 on subsequent frames. The four initial writes add 96 command bytes.
+Later frames add 24 command bytes for the light update. The full update
+occupies 832 bytes including the header, alignment and attachment data.
 
 ## Try a lit material
 
@@ -1028,7 +1112,7 @@ Only a layout change resends the candidate rows.
 ## Record a native KGPU stream
 
 ```sh
-bin/selena --stream --native examples/kuda/lantern dist/recorder
+bin/kuda selena --stream --native examples/kuda/lantern dist/recorder
 kuda run adapter/kuda/native/replay -- lantern dist/native
 kuda run adapter/kuda/native/replay -- --trace dist/native dist/repeated
 ```
@@ -1079,7 +1163,7 @@ pixels and every indirect instance count in a WebGPU browser. For the
 browser command set `GPU_CHROME_ENDPOINT` to Chrome's DevTools WebSocket.
 
 ```sh
-bin/selena --stream examples/kuda/lantern dist/lantern-web
+bin/kuda build examples/kuda/lantern/scene.sel -o dist/lantern-web
 node adapter/kuda/testdata/gpucheck/compare.mjs dist/lantern-web dist/native
 node adapter/kuda/testdata/gpucheck/run.mjs --replay dist/lantern-web dist/native
 ```

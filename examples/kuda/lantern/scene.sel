@@ -1,0 +1,23 @@
+// The classifier fills both the instance ranges and the indirect draw records.
+// Each material gets 64 rows. The shadow pass uses both ranges with one light.
+@budget(vram = 97MiB, commands = 1536)
+graph Lantern(size: uvec2) {
+    uniform light: projection
+    uniform brass: geometry
+    uniform ceramic: geometry
+    buffer orbits: upload(vec4, 64)
+    buffer poses: storage(vec4, 128)
+    buffer draws: storage(u32, 8)
+    resource mask: texture2d(rgba16float, size)
+    resource albedo: texture2d(rgba16float, size)
+    resource relief: texture2d(rgba16float, size)
+
+    pass shade = render lighting(light, mask: mask, albedo: albedo, relief: relief)
+        -> color(swapchain)
+    pass shadows = render projection(light) indirect(poses, draws, 2)
+        -> color(mask) clear(0, 0, 0, 0)
+    pass surfaces = render geometry(brass, ceramic) indirect(poses, draws, 2)
+        -> color(albedo, relief) clear(0, 0, 0, 0)
+    pass cull = compute geometry.classify(frame: light, orbits: orbits,
+        instances: poses, args: draws) dispatch(1, 1, 1)
+}

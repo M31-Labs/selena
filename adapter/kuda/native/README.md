@@ -18,10 +18,12 @@ kuda run adapter/kuda/native/solsticecheck -- dist/observatory dist/controls
 ```
 
 Open `first.png` and `last.png` in each replay directory. Each run renders 33
-frames at 256 × 256 with a single pointer press on frame two. The Lantern check
-compares all 132 indirect counts with [Kuda's CPU projection](lanterncheck/main.kd)
-and checks both materials, shadow contrast and motion. It expects the
-default Lantern capture. The [Solstice check](solsticecheck/main.kd)
+frames at 256 × 256 with a single pointer press on frame two. The
+[Lantern graph](../../../examples/kuda/lantern/scene.sel) draws brass and
+ceramic batches in both the shadow and geometry passes. For the default
+capture, the [Lantern check](lanterncheck/main.kd) compares all 132 indirect
+counts with a CPU projection and checks both materials, shadow contrast
+and motion. The [Solstice check](solsticecheck/main.kd)
 replays the first frame twice. It disables writes to the shadow map and
 then to the camera depth buffer, checking the effect of each on the pixels.
 

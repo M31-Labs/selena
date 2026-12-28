@@ -124,6 +124,84 @@ func rejectGraph(args: []str, dir: str, src: str, old: str, replacement: str, me
     return fixture(dir, "scene.sel", str.from_bytes(buf[0..n])) && expect(args, message)
 }
 
+// Link Lantern's real kernel and three render stages without running a GPU.
+// Mutate only the scratch graph. Keep the shader signatures fixed.
+func computeGraphChecks(args: []str, dir: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let copy = ["cp", "examples/kuda/lantern/geometry.sel", "examples/kuda/lantern/shadow.sel", "examples/kuda/lantern/lighting.sel", dir]
+    let source = fs.mmap_ro("examples/kuda/lantern/scene.sel")
+    if source.err != 0 {
+        return false
+    }
+    defer fs.munmap(source.val)
+    let graph = str.from_bytes(source.val)
+    let main = """
+        pkg test_scene
+        import shader "geometry.sel" as geometry
+        import shader "shadow.sel" as projection
+        import shader "lighting.sel" as lighting
+        import std.scene3d as gpu
+        func probe() -> bool {
+            var rows: LanternOrbits
+            return SetLanternOrbits(&mut rows, 63, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        }
+        """
+    if !expect(copy[..], "") || !fixture(dir, "main.kd", main) || !fixture(dir, "scene.sel", graph) || !expect(args, "") {
+        return false
+    }
+    if !rejectGraph(args, dir, graph, "geometry.classify", "geometry.missing", "matching compute kernel") {
+        return false
+    }
+    // Two passes share the same compute stage and use different groups.
+    // Reordering the named inputs must preserve the shader binding slots.
+    // 1,344 + 48 for two buffers + 32 for a group + 88 for a dispatch.
+    let reuse = """
+        @budget(commands = 1512)
+        graph Lantern(size: uvec2) {
+            uniform light: projection
+            uniform brass: geometry
+            uniform ceramic: geometry
+            buffer orbits: upload(vec4, 64)
+            buffer poses: storage(vec4, 128)
+            buffer draws: storage(u32, 8)
+            buffer casters: storage(vec4, 128)
+            buffer ranges: storage(u32, 8)
+            resource mask: texture2d(rgba16float, size)
+            resource albedo: texture2d(rgba16float, size)
+            resource relief: texture2d(rgba16float, size)
+            pass shade = render lighting(light, mask: mask, albedo: albedo, relief: relief) -> color(swapchain)
+            pass shadows = render projection(light) indirect(casters, ranges, 2) -> color(mask)
+            pass surfaces = render geometry(brass, ceramic) indirect(poses, draws, 2) -> color(albedo, relief)
+            pass cull = compute geometry.classify(frame: light, orbits: orbits, instances: poses, args: draws) dispatch(1, 1, 1)
+            pass freeze = once compute geometry.classify(frame: light, args: ranges, instances: casters, orbits: orbits) dispatch(1, 1, 1)
+        }
+        """
+    if !fixture(dir, "scene.sel", reuse) || !expect(args, "") || !rejectGraph(args, dir, reuse, "1512", "1511", "exceeds the command budget") {
+        return false
+    }
+    if !rejectGraph(args, dir, graph, "brass, ceramic", "brass, light", "incompatible uniform block") {
+        return false
+    }
+    // Both blocks occupy 128 bytes. Only light has the sun field.
+    if !rejectGraph(args, dir, graph, "frame: light", "frame: brass", "incompatible compute uniform block") {
+        return false
+    }
+    let mismatch = "storage array with matching element type and count"
+    if !rejectGraph(args, dir, graph, "upload(vec4, 64)", "upload(vec4u, 64)", mismatch) {
+        return false
+    }
+    if !rejectGraph(args, dir, graph, "storage(vec4, 128)", "storage(vec4, 126)", mismatch) {
+        return false
+    }
+    if !rejectGraph(args, dir, graph, "ceramic) indirect(poses, draws, 2)", "ceramic)", "indirect draws for multiple materials") {
+        return false
+    }
+    if !rejectGraph(args, dir, graph, "relief: relief)", "relief: relief) indirect(poses, draws, 2)", "one vec4 instance stream") {
+        return false
+    }
+    // Three 2048-square RGBA16F textures fit exactly. The buffers do not.
+    return rejectGraph(args, dir, graph, "97MiB", "96MiB", "physical targets and buffers exceed the memory budget")
+}
+
 func streamChecks(dir: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     let manifest = "[package]\nname = \"test_scene\"\nversion = \"0.1.0\"\n[targets]\nenabled = [\"wasm32\"]\n"
     if !fixture(dir, "kuda.toml", manifest) || !importCheck(dir) {
@@ -219,7 +297,10 @@ func streamChecks(dir: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     if !rejectGraph(entry[..], dir, chain, "source: a", "source: c", "dependency cycle") {
         return false
     }
-    return rejectGraph(entry[..], dir, chain, "4MiB", "3MiB", "physical targets exceed the memory budget")
+    if !rejectGraph(entry[..], dir, chain, "4MiB", "3MiB", "physical targets exceed the memory budget") {
+        return false
+    }
+    return computeGraphChecks(entry[..], dir)
 }
 
 func verify(dir: str, binary: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
