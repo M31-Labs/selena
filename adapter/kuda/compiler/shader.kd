@@ -171,7 +171,7 @@ func declaration(p: &mut Parser, item: &mut Buffer) -> bool {
     item.array = take(p, "[")
     item.count = 0
     if item.array && !take(p, "]") {
-        item.count = size(p)
+        item.count = unsignedSize(p, 7)
         if item.count == 0 || !need(p, "]") {
             return diagnose(p, "positive array length")
         }

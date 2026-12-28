@@ -241,6 +241,28 @@ func lod() {
         assert(scratch[j] == f[384 + j])
     }
     assert(get(f, 456) == 0 && get(f, 460) == 0)
+
+    // A prepacked permutation must supply every index and stay in bounds.
+    // Failed uploads must not consume command bytes or staging records.
+    assert(gpu.GpuBeginFrameV2(out[..], 152, 1, 1, 1, digest[..].as_bytes()))
+    let order = scratch[0..72].as_bytes()
+    assert(!gpu.GpuUploadSpatialMesh(out[..], v, i, input, lower, 3, order[0..60]))
+    assert(!gpu.GpuUploadSpatialMesh(out[..], v, v, input, lower, 3, order))
+    assert(!gpu.GpuUploadSpatialMesh(out[0..463], v, i, input, lower, 3, order))
+    let last = get(order, 68)
+    put(scratch[..], 68, 4)
+    assert(!gpu.GpuUploadSpatialMesh(out[..], v, i, input, lower, 3, order))
+    assert(get(out[..].as_bytes(), 36) == 0)
+    put(scratch[..], 68, last)
+    for j in 0..12 {
+        let saved = scratch[j]
+        scratch[j] = scratch[j + 12]
+        scratch[j + 12] = saved
+    }
+    assert(gpu.GpuUploadSpatialMesh(out[..], v, i, input, lower, 3, order))
+    assert(gpu.GpuBindMesh(out[..], v, i, m))
+    assert(gpu.GpuOpSubmit(out[..]) == out.len)
+    for j in 0..72 { assert(out[384 + j] == order[j]); }
 }
 
 func indexed16() {

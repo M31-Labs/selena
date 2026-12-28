@@ -196,6 +196,20 @@ func frontFacingChecks() -> bool {
     if !sample(face, true, 4096, "bool selFrontFacing [[front_facing]]", "input.frontFacing") || !sample(face, true, 4096, "(!selFrontFacing)", "input.frontFacing") {
         return false
     }
+    let collision = """
+        fn selFrontFacing1(x: vec3) -> vec3 { return x }
+        material A {
+            param selFrontFacing: texture2d
+            surface(g) -> color {
+                let texel = sample(selFrontFacing, g.uv)
+                if !g.frontFacing { discard }
+                return selFrontFacing1(texel.xyz)
+            }
+        }
+        """
+    if !sample(collision, false, 4096, "! selFrontFacing2", "selFrontFacing: bool") || !sample(collision, true, 4096, "(!selFrontFacing2)", "selFrontFacing [[front_facing]]") {
+        return false
+    }
     let depth = "material A { depth z: float surface(pixel) -> Fragment { if !pixel.frontFacing { discard } return Fragment(pixel.fragCoord.z) } }"
     if !sample(depth, false, 4096, "front_facing", "input.frontFacing") || !sample(depth, true, 4096, "front_facing", "input.frontFacing") {
         return false

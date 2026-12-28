@@ -427,6 +427,17 @@ func Geometry() -> str {
             return uploadMeshBuffers(b, vertices, indices, data[start..end], scratch[0..(n as usize)].as_bytes())
         }
 
+        // A spatial meshlet table already supplies the complete index
+        // stream. Validate that order against the original vertex ranges.
+        func GpuUploadSpatialMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8) -> bool {
+            let m = ReadMeshLOD(data, extra, levels)
+            if m.partCount == 0 || !meshHandles(vertices, indices) || order.len != (m.indexCount as usize) * 4 { return false; }
+            if !ValidateMesh(data) || !validMeshLODIndices(data, m, order) { return false; }
+            let start = (32 + m.partCount * 64) as usize
+            let end = start + (m.vertexCount as usize) * 32
+            return uploadMeshBuffers(b, vertices, indices, data[start..end], order)
+        }
+
         // Procedural position/normal/UV vertices and little-endian u16
         // triangles. Supply pairs of triangles for four-byte buffer writes.
         func GpuUploadIndexed16(mut b: []mut u8, vertices: u32, indices: u32, points: []u8, order: []u8) -> bool {

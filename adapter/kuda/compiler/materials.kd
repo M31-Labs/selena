@@ -25,6 +25,36 @@ func writeSymbol(p: &Parser, out: &mut Code, e: &Expr, metal: bool) {
     put(out, id)
 }
 
+// Texture and helper names reach fragment code verbatim. Locals have
+// a v_ prefix, so one more candidate than textures and helpers suffices.
+func facingName(p: &Parser, out: &mut Code) {
+    var data: [32]u8
+    var name = Code.{ data: data[..] }
+    put(&mut name, "selFrontFacing")
+    let stem = name.n
+    for i in 0..(p.shader.textureCount + p.ir.fnCount + 1) {
+        if i != 0 {
+            name.n = stem
+            number(&mut name, i)
+        }
+        let id = str.from_bytes(data[0..name.n])
+        if fieldType(p.shader.textures[0..p.shader.textureCount], id) != "" {
+            continue
+        }
+        var used = false
+        for j in 0..p.ir.fnCount {
+            if p.ir.functions[j].id == id {
+                used = true
+                break
+            }
+        }
+        if !used {
+            put(out, id)
+            return
+        }
+    }
+}
+
 func writeExpr(p: &Parser, out: &mut Code, index: usize, metal: bool) {
     if out.n >= out.data.len {
         return
@@ -85,9 +115,11 @@ func writeExpr(p: &Parser, out: &mut Code, index: usize, metal: bool) {
         // KGPU uses the default winding on each device. Metal's default
         // is clockwise, while WebGPU and the Vulkan player use CCW.
         if metal {
-            put(out, "(!selFrontFacing)")
-        } else {
-            put(out, "selFrontFacing")
+            put(out, "(!")
+        }
+        facingName(p, out)
+        if metal {
+            put(out, ")")
         }
     } else if e.op == "member" && p.ir.nodes[a].ty == "cell" {
         put(out, "cellUV")
@@ -521,16 +553,18 @@ func vertexHead(s: &Shader, out: &mut Code, metal: bool) {
     }
 }
 
-func fragmentHead(s: &Shader, out: &mut Code, metal: bool, frontFacing: bool) {
-    targetHead(s, out, metal)
+func fragmentHead(p: &Parser, out: &mut Code, metal: bool, frontFacing: bool) {
+    targetHead(&p.shader, out, metal)
     if metal {
         if frontFacing {
-            put(out, ", bool selFrontFacing [[front_facing]]")
+            put(out, ", bool ")
+            facingName(p, out)
+            put(out, " [[front_facing]]")
         }
-        textureHead(s, out, true)
+        textureHead(&p.shader, out, true)
         put(out, ") {\n")
     } else {
-        targetEntry(s, out, frontFacing)
+        targetEntry(p, out, frontFacing)
     }
 }
 
@@ -662,8 +696,8 @@ func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code, compute: &mut Cod
         return diagnose(p, "detail helpers")
     }
     let frontFacing = surfaceFrontFacing(&chain)
-    fragmentHead(&p.shader, w, false, frontFacing)
-    fragmentHead(&p.shader, m, true, frontFacing)
+    fragmentHead(p, w, false, frontFacing)
+    fragmentHead(p, m, true, frontFacing)
     if !parentSurfaces(p, &chain, w, m, result) {
         return false
     }

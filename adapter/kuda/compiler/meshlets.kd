@@ -9,6 +9,7 @@ import (
 // @meshlets(a, b, ...) partitions each LOD into the requested number of
 // contiguous triangle ranges. Every range owns one indexed indirect draw.
 struct MeshletSource {
+    spatial: bool,
     start: usize,
     end: usize,
     levels: usize,
@@ -112,7 +113,7 @@ func meshletRecord(vertices: []u8, indices: []u8, first: usize, level: usize, w:
 // Use the same original and extra index streams as GpuUploadMeshLOD.
 // The 16 MiB buffer limit keeps first and count exactly representable
 // as floats. A range never crosses an LOD or splits a triangle.
-func buildMeshlets(model: []u8, extra: []u8, groups: []usize, mut out: []mut u8) -> usize {
+func buildClusters(model: []u8, extra: []u8, groups: []usize, spatial: bool, mut out: []mut u8) -> usize {
     if model.len < 32 || groups.len == 0 || groups.len > 16 {
         return 0
     }
@@ -129,8 +130,22 @@ func buildMeshlets(model: []u8, extra: []u8, groups: []usize, mut out: []mut u8)
     if ib + full * 4 > model.len || at > extra.len {
         return 0
     }
+    var total: usize
+    for i in 0..groups.len {
+        if groups[i] == 0 || groups[i] > 64 - total {
+            return 0
+        }
+        total += groups[i]
+    }
+    var bytes = total * 32
+    if spatial {
+        bytes = total * 48
+    }
+    if bytes > out.len {
+        return 0
+    }
     let vertices = model[vb..ib]
-    var w = wire.NewByteWriter(out)
+    var w = wire.NewByteWriter(out[0..bytes])
     var first: usize
     var limit: usize = 4194305
     for level in 0..groups.len {
@@ -146,16 +161,23 @@ func buildMeshlets(model: []u8, extra: []u8, groups: []usize, mut out: []mut u8)
         let count = data.len / 4
         let triangles = count / 3
         let batches = groups[level]
-        if count >= limit || count % 3 != 0 || batches == 0 || batches > triangles || batches > 64 - w.pos / 32 {
+        if count >= limit || count % 3 != 0 || batches > triangles {
             return 0
         }
-        var begin: usize
-        for i in 0..batches {
-            let end = (i + 1) * triangles / batches * 3
-            if !meshletRecord(vertices, data[(begin * 4)..(end * 4)], first + begin, level, &mut w) {
+        if spatial {
+            if data.len > out.len - bytes || !spatialLevel(vertices, data, first, level, batches, &mut w, out[bytes..(bytes + data.len)]) {
                 return 0
             }
-            begin = end
+            bytes += data.len
+        } else {
+            var begin: usize
+            for i in 0..batches {
+                let end = (i + 1) * triangles / batches * 3
+                if !meshletRecord(vertices, data[(begin * 4)..(end * 4)], first + begin, level, &mut w) {
+                    return 0
+                }
+                begin = end
+            }
         }
         first += count
         limit = count
@@ -163,23 +185,33 @@ func buildMeshlets(model: []u8, extra: []u8, groups: []usize, mut out: []mut u8)
     if at != extra.len {
         return 0
     }
-    return w.pos
+    return bytes
 }
+
+func buildMeshlets(model: []u8, extra: []u8, groups: []usize, mut out: []mut u8) -> usize {
+    return buildClusters(model, extra, groups, false, out)
+}
+
+// The largest spatial table precedes a 16 MiB combined u32 index buffer.
+var meshletBytes: [16780288]u8
 
 func stageMeshlets(app: str, model: []u8, extra: []u8, m: &MeshletSource, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
     if m.levels == 0 {
         return true
     }
-    var records: [2048]u8
-    let n = buildMeshlets(model, extra, m.groups[0..m.levels], records[..])
+    let n = buildClusters(model, extra, m.groups[0..m.levels], m.spatial, meshletBytes[..])
     if n == 0 {
-        eprintln("@meshlets requires one count per mesh level and at least one triangle per meshlet")
+        eprintln("meshlets require one count per mesh level and at least one triangle per meshlet")
         return false
     }
     *capacity += n
-    crypto.Sha256Update(identity, b"selena.meshlets.v1\n")
-    crypto.Sha256Update(identity, records[0..n])
-    return emit(app, "meshlets.bin", records[0..n])
+    if m.spatial {
+        crypto.Sha256Update(identity, b"selena.spatial_meshlets.v1\n")
+    } else {
+        crypto.Sha256Update(identity, b"selena.meshlets.v1\n")
+    }
+    crypto.Sha256Update(identity, meshletBytes[0..n])
+    return emit(app, "meshlets.bin", meshletBytes[0..n])
 }
 
 func meshletChecks() -> bool {
@@ -264,5 +296,5 @@ func meshletChecks() -> bool {
         return false
     }
     data[736] = 18
-    return buildMeshlets(model, b"", groups[0..1], b[..]) == 0
+    return buildMeshlets(model, b"", groups[0..1], b[..]) == 0 && spatialChecks()
 }

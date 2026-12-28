@@ -126,9 +126,14 @@ func name(p: &mut Parser) -> str {
 }
 
 func size(p: &mut Parser) -> usize {
+    return unsignedSize(p, 6)
+}
+
+// The 16 MiB graph buffer limit admits up to 4,194,304 scalar elements.
+func unsignedSize(p: &mut Parser, digits: usize) -> usize {
     let t = p.tok
     var n: usize = 0
-    if t.len == 0 || t.len > 6 {
+    if t.len == 0 || t.len > digits {
         diagnose(p, "small unsigned integer")
         return 0
     }

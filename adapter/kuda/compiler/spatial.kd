@@ -1,0 +1,449 @@
+pkg selena_compiler
+
+import (
+    std.math
+    std.text
+    std.wire
+)
+
+// Compiler scratch indexed by original face number, shared across LODs.
+// Centroid and winding normal are only used during this offline partition.
+var spatialFeatures: [1398101][6]f32
+
+struct SpatialBin {
+    start: usize,
+    end: usize,
+    axis: LodPoint,
+    dim: usize,
+    split: f64,
+    cost: f64,
+}
+
+func unitAxis(v: LodPoint) -> LodPoint {
+    let length = sqrt(lodDot(v, v))
+    if length == 0 {
+        return LodPoint.{  }
+    }
+    return LodPoint.{ x: v.x / length, y: v.y / length, z: v.z / length }
+}
+
+func normalOf(face: usize) -> LodPoint {
+    let f = spatialFeatures[face]
+    return LodPoint.{ x: f[3] as f64, y: f[4] as f64, z: f[5] as f64 }
+}
+
+// Reuse the simplifier's order and adjacency scratch after it has
+// finished writing all index levels. The vertex attributes stay put.
+func spatialRead(vertices: []u8, indices: []u8, extent: &mut f64) -> bool {
+    var lo: LodPoint
+    var hi: LodPoint
+    for i in 0..(indices.len / 12) {
+        var v: [3]LodPoint
+        var upper: u32
+        for j in 0..3 {
+            let index = lodWord(indices, 12 * i + 4 * j) as usize
+            if index >= vertices.len / 32 {
+                return false
+            }
+            var r = wire.NewByteReader(vertices[(32 * index)..])
+            let p = lodPoint(&mut r)
+            r.pos = 24
+            let u = wire.ReadF32LE(&mut r)
+            if !math.IsFiniteF64(lodDot(p, p)) || !math.IsFiniteF32(u) {
+                return false
+            }
+            if u >= 1 {
+                upper = 1
+            }
+            v[j] = p
+            if i == 0 && j == 0 {
+                lo = p
+                hi = p
+            } else {
+                lo.x = math.min(lo.x, p.x)
+                lo.y = math.min(lo.y, p.y)
+                lo.z = math.min(lo.z, p.z)
+                hi.x = math.max(hi.x, p.x)
+                hi.y = math.max(hi.y, p.y)
+                hi.z = math.max(hi.z, p.z)
+            }
+        }
+        let b = lodSub(v[1], v[0])
+        let c = lodSub(v[2], v[0])
+        let cross = lodCross(b, c)
+        var normal: LodPoint
+        if lodDot(cross, cross) > 1.0e-18 * lodDot(b, b) * lodDot(c, c) {
+            normal = unitAxis(cross)
+        }
+        let x = (v[0].x + v[1].x + v[2].x) / 3.0
+        let y = (v[0].y + v[1].y + v[2].y) / 3.0
+        let z = (v[0].z + v[1].z + v[2].z) / 3.0
+        spatialFeatures[i][0] = x as f32
+        spatialFeatures[i][1] = y as f32
+        spatialFeatures[i][2] = z as f32
+        spatialFeatures[i][3] = normal.x as f32
+        spatialFeatures[i][4] = normal.y as f32
+        spatialFeatures[i][5] = normal.z as f32
+        lodNext[i] = upper
+    }
+    let span = lodSub(hi, lo)
+    *extent = math.max(1.0e-20, lodDot(span, span))
+    return true
+}
+
+// Seed direction cones before refining spatially. With five bins use
+// the vertices of a triangular bipyramid, with four a tetrahedron.
+// Any nondegenerate normal then belongs to an open hemisphere.
+func seedAxes(mut axes: []mut LodPoint) {
+    axes[0].x = 1
+    if axes.len < 2 {
+        return
+    }
+    axes[1].x = -1
+    if axes.len < 3 {
+        return
+    }
+    axes[2].y = 1
+    if axes.len == 4 {
+        axes[0] = unitAxis(LodPoint.{ x: 1, y: 1, z: 1 })
+        axes[1] = unitAxis(LodPoint.{ x: 1, y: -1, z: -1 })
+        axes[2] = unitAxis(LodPoint.{ x: -1, y: 1, z: -1 })
+        axes[3] = unitAxis(LodPoint.{ x: -1, y: -1, z: 1 })
+    } else if axes.len == 5 {
+        axes[3] = LodPoint.{ y: -0.5, z: 0.8660254037844386 }
+        axes[4] = LodPoint.{ y: -0.5, z: -0.8660254037844386 }
+    } else if axes.len == 6 {
+        axes[3].y = -1
+        axes[4].z = 1
+        axes[5].z = -1
+    }
+}
+
+// Split the most dispersed bin at the mean of its highest variance
+// dimension. Normalize spatial variance to the model diagonal. Balance
+// ties and coincident faces without dropping any of their triangles.
+func measureBin(bin: &mut SpatialBin, extent: f64) {
+    let n = (bin.end - bin.start) as f64
+    bin.cost = 0
+    if n <= 1 {
+        return
+    }
+    var sums: [6]f64
+    var squares: [6]f64
+    for i in bin.start..bin.end {
+        let p = spatialFeatures[lodOrder[i] as usize]
+        for j in 0..6 {
+            let value = p[j] as f64
+            sums[j] += value
+            squares[j] += value * value
+        }
+    }
+    var best = -1.0
+    bin.cost = n * 0.000001
+    for j in 0..6 {
+        let mean = sums[j] / n
+        var weight = math.max(0.0, squares[j] - mean * sums[j])
+        if j < 3 {
+            weight *= 8.0 / extent
+        }
+        bin.cost += weight
+        if weight > best {
+            best = weight
+            bin.dim = j
+            bin.split = mean
+        }
+    }
+}
+
+func splitBin(bin: &mut SpatialBin, other: &mut SpatialBin, extent: f64) {
+    let middle = (bin.start + bin.end) / 2
+    var cut = bin.start
+    for i in bin.start..bin.end {
+        let id = lodOrder[i]
+        let x = spatialFeatures[id as usize][bin.dim] as f64
+        if x < bin.split || (x == bin.split && i < middle) {
+            lodOrder[i] = lodOrder[cut]
+            lodOrder[cut] = id
+            cut += 1
+        }
+    }
+    if cut == bin.start || cut == bin.end {
+        cut = middle
+    }
+    other.start = cut
+    other.end = bin.end
+    other.axis = bin.axis
+    bin.end = cut
+    measureBin(bin, extent)
+    measureBin(other, extent)
+}
+
+func partitionSpatial(mut bins: []mut SpatialBin, faces: usize, extent: f64) {
+    var upper: usize
+    for i in 0..faces {
+        upper += lodNext[i] as usize
+    }
+    let separate = upper != 0 && upper < faces && bins.len > 1
+    var seeds = bins.len
+    if separate {
+        seeds -= 1
+    }
+    if seeds > 6 {
+        seeds = 6
+    }
+    var axes: [7]LodPoint
+    seedAxes(axes[0..seeds])
+    var counts: [7]usize
+    for i in 0..faces {
+        let normal = normalOf(i)
+        var slot: usize
+        if separate && lodNext[i] != 0 {
+            slot = seeds
+        } else {
+            var best = lodDot(normal, axes[0])
+            for j in 1..seeds {
+                let d = lodDot(normal, axes[j])
+                if d > best {
+                    best = d
+                    slot = j
+                }
+            }
+        }
+        counts[slot] += 1
+        lodNext[i] = slot as u32
+    }
+    var starts: [7]usize
+    var used: usize
+    var at: usize
+    for i in 0..counts.len {
+        if counts[i] != 0 {
+            starts[i] = at
+            bins[used] = SpatialBin.{ start: at, end: at + counts[i], axis: axes[i] }
+            at += counts[i]
+            used += 1
+        }
+    }
+    for i in 0..faces {
+        let slot = lodNext[i] as usize
+        lodOrder[starts[slot]] = i as u32
+        starts[slot] += 1
+    }
+    for i in 0..used {
+        measureBin(&mut bins[i], extent)
+    }
+    while used < bins.len {
+        var best: usize
+        for i in 1..used {
+            if bins[i].cost > bins[best].cost {
+                best = i
+            }
+        }
+        var right: SpatialBin
+        splitBin(&mut bins[best], &mut right, extent)
+        bins[used] = right
+        used += 1
+    }
+    // Splitting appends the right half to the work list. Publish records
+    // in index order so each draw begins exactly where the last one ends.
+    for i in 1..bins.len {
+        let bin = bins[i]
+        var j = i
+        while j > 0 && bins[j - 1].start > bin.start {
+            bins[j] = bins[j - 1]
+            j -= 1
+        }
+        bins[j] = bin
+    }
+}
+
+// Fit the tightest of the seed, mean and a few successive adjustments
+// toward the worst face. Always recheck the rounded axis against all
+// winding normals. A zero normal or a spread >= 90 degrees disables it.
+func coneAxis(bin: &SpatialBin) -> LodPoint {
+    var sum: LodPoint
+    for i in bin.start..bin.end {
+        let n = normalOf(lodOrder[i] as usize)
+        sum.x += n.x
+        sum.y += n.y
+        sum.z += n.z
+    }
+    var axis = bin.axis
+    var best: LodPoint
+    var score = -2.0
+    for j in 0..10 {
+        var worst: LodPoint
+        var cosine = 2.0
+        for i in bin.start..bin.end {
+            let n = normalOf(lodOrder[i] as usize)
+            let d = lodDot(n, axis)
+            if d < cosine {
+                cosine = d
+                worst = n
+            }
+        }
+        if cosine > score {
+            score = cosine
+            best = axis
+        }
+        if j == 0 {
+            axis = unitAxis(sum)
+        } else {
+            let step = 1.0 / (j as f64)
+            axis = unitAxis(LodPoint.{ x: axis.x + worst.x * step, y: axis.y + worst.y * step, z: axis.z + worst.z * step })
+        }
+    }
+    return best
+}
+
+func spatialCone(bin: &SpatialBin, w: &mut wire.ByteWriter) -> bool {
+    let fit = coneAxis(bin)
+    if lodDot(fit, fit) == 0 {
+        // Opposing or degenerate faces have no usable mean. Keep the
+        // axis normalized even for shaders that ignore a disabled cone.
+        return wire.WriteF32LE(w, 1) && wire.WriteF32LE(w, 0) && wire.WriteF32LE(w, 0) && wire.WriteF32LE(w, 1)
+    }
+    let x = fit.x as f32
+    let y = fit.y as f32
+    let z = fit.z as f32
+    let axis = unitAxis(LodPoint.{ x: x as f64, y: y as f64, z: z as f64 })
+    var sine2: f64
+    for i in bin.start..bin.end {
+        let n = normalOf(lodOrder[i] as usize)
+        if lodDot(axis, n) <= 0.00001 {
+            sine2 = 1
+            break
+        }
+        let edge = lodCross(axis, n)
+        sine2 = math.max(sine2, lodDot(edge, edge))
+    }
+    let sine = math.min(1.0, sqrt(sine2) + 0.00002) as f32
+    return wire.WriteF32LE(w, x) && wire.WriteF32LE(w, y) && wire.WriteF32LE(w, z) && wire.WriteF32LE(w, sine)
+}
+
+func spatialLevel(vertices: []u8, indices: []u8, first: usize, level: usize, batches: usize, table: &mut wire.ByteWriter, mut output: []mut u8) -> bool {
+    var extent: f64
+    if !spatialRead(vertices, indices, &mut extent) {
+        return false
+    }
+    var bins: [64]SpatialBin
+    partitionSpatial(bins[0..batches], indices.len / 12, extent)
+    for j in 0..batches {
+        let bin = &bins[j]
+        for i in bin.start..bin.end {
+            let src = (lodOrder[i] as usize) * 12
+            for k in 0..12 {
+                output[i * 12 + k] = indices[src + k]
+            }
+        }
+        let ordered = output[(12 * bin.start)..(12 * bin.end)].as_bytes()
+        if !meshletRecord(vertices, ordered, first + 3 * bin.start, level, table) || !spatialCone(bin, table) {
+            return false
+        }
+    }
+    return true
+}
+
+// Check against the source triangles, without relying on the partition
+// internals. The fixture has 16 original faces and 2 + 1 reduced faces.
+func spatialFixtureValid(model: []u8, extra: []u8, blob: []u8) -> bool {
+    let data = blob[336..]
+    let tier = [0usize, 0, 0, 0, 1, 1, 2]
+    let offset = [0usize, 16, 18, 19]
+    var r = wire.NewByteReader(blob)
+    var seen: [19]bool
+    var first: usize
+    var shuffled = false
+    for i in 0..tier.len {
+        let center = lodPoint(&mut r)
+        let radius = wire.ReadF32LE(&mut r) as f64
+        let start = wire.ReadF32LE(&mut r)
+        let count = wire.ReadF32LE(&mut r) as usize
+        let level = wire.ReadF32LE(&mut r)
+        let flag = wire.ReadF32LE(&mut r)
+        let axis = lodPoint(&mut r)
+        let sine = wire.ReadF32LE(&mut r) as f64
+        if start != first as f32 || count == 0 || count % 3 != 0 || first + count > 57 || level != tier[i] as f32 || flag > 2 || sine <= 0 || sine >= 1 || math.abs(lodDot(axis, axis) - 1.0) > 0.000002 {
+            return false
+        }
+        for face in (first / 3)..((first + count) / 3) {
+            var v: [3]LodPoint
+            for k in 0..3 {
+                let id = lodWord(data, 12 * face + k * 4) as usize
+                if id >= 18 {
+                    return false
+                }
+                var point = wire.NewByteReader(model[(160 + 32 * id)..])
+                v[k] = lodPoint(&mut point)
+                let delta = lodSub(v[k], center)
+                if !(lodDot(delta, delta) < radius * radius) {
+                    return false
+                }
+            }
+            let normal = lodCross(lodSub(v[1], v[0]), lodSub(v[2], v[0]))
+            let dot = lodDot(normal, axis)
+            if dot <= 0 || dot * dot < (1.0 - sine * sine) * lodDot(normal, normal) {
+                return false
+            }
+            var matched = false
+            for j in offset[tier[i]]..offset[tier[i] + 1] {
+                if seen[j] {
+                    continue
+                }
+                var source = model[736..]
+                var at = j * 12
+                if j >= 16 {
+                    source = extra[8..]
+                    at -= 192
+                }
+                if text.Equal(data[(face * 12)..(face * 12 + 12)], source[at..(at + 12)]) {
+                    seen[j] = true
+                    if j != face {
+                        shuffled = true
+                    }
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                return false
+            }
+        }
+        first += count
+    }
+    return first == 57 && shuffled
+}
+
+func spatialChecks() -> bool {
+    var plan: LevelSource
+    var bad: LevelSource
+    if !levelSource("@mesh_lod(3) @spatial_meshlets(16,10,6)", &mut plan) || !plan.meshlets.spatial || levelSource("@meshlets(1) @spatial_meshlets(1)", &mut bad) {
+        return false
+    }
+    var data: [1200]u8
+    lodFixture(data[..])
+    let model = data[..].as_bytes()
+    var extra: [44]u8
+    var w = wire.NewByteWriter(extra[..])
+    let words = [6u32, 3, 0, 3, 9, 1, 2, 5, 0, 1, 4]
+    for i in 0..words.len {
+        wire.WriteU32LE(&mut w, words[i])
+    }
+    let levels = extra[..].as_bytes()
+    let groups = [4usize, 2, 1]
+    var a: [564]u8
+    var b: [564]u8
+    if buildClusters(model, levels, groups[..], true, a[..]) != a.len || buildClusters(model, levels, groups[..], true, b[..]) != b.len || !text.Equal(a[..], b[..]) || !spatialFixtureValid(model, levels, a[..]) {
+        return false
+    }
+    if buildClusters(model, levels, groups[..], true, b[0..563]) != 0 || buildClusters(model, levels[0..43], groups[..], true, b[..]) != 0 {
+        return false
+    }
+    // Degenerate faces must survive the permutation with no cone test.
+    data[736] = data[740]
+    let single = [1usize]
+    if buildClusters(model, b"", single[..], true, b[..]) != 240 || lodWord(b[..], 44) != 0x3f800000 {
+        return false
+    }
+    data[736] = 18
+    return buildClusters(model, levels, groups[..], true, b[..]) == 0
+}

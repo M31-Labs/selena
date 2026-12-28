@@ -318,7 +318,7 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     }
     var request: LevelSource
     if !levelSource(lexer.src, &mut request) {
-        eprintln("use one @mesh_lod(2..16) or embed authored levels.bin, and at most one @meshlets(...) with one positive count per level and at most 64 total")
+        eprintln("use one @mesh_lod(2..16) or embed authored levels.bin, and at most one @meshlets(...) or @spatial_meshlets(...) with one positive count per level and at most 64 total")
         return false
     }
     if !stageProducer(app, lexer.src, &request) {
