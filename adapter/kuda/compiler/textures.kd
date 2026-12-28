@@ -1,0 +1,287 @@
+pkg selena_compiler
+
+func textureType(ty: str) -> bool {
+    return ty == "texture2d" || ty == "textureCube" || ty == "textureDepth2d" || ty == "textureDepth2dArray"
+}
+
+func validFormat(t: str) -> bool {
+    return t == "rgba8unorm" || t == "rgba16float" || t == "r16float" || t == "rg16float" || t == "r32float" || t == "rg32float" || t == "rgba32float"
+}
+
+func unfiltered(f: &Field) -> bool {
+    return f.format == "r32float" || f.format == "rg32float" || f.format == "rgba32float"
+}
+
+func sampled(f: &Field) -> bool {
+    return !unfiltered(f) && (f.ty == "texture2d" || f.ty == "textureCube")
+}
+
+func location(s: &Shader, i: usize) -> usize {
+    if s.mesh {
+        return i + 3
+    }
+    return i
+}
+
+func textureCall(t: str) -> bool {
+    return t == "sample" || t == "sampleCube" || t == "sampleLevel" || t == "load" || t == "size" || t == "sampleDepth" || t == "stateAt" || t == "sceneColor" || t == "sceneColorLevel" || t == "sceneSize" || t == "screenSize"
+}
+
+func filterableArg(p: &Parser, arg: usize) -> bool {
+    if p.ir.nodes[arg].op != "symbol" {
+        return false
+    }
+    if p.ir.helper {
+        return true
+    }
+    for i in 0..p.shader.textureCount {
+        let f = p.shader.textures[i]
+        if f.id == p.ir.nodes[arg].text {
+            return sampled(&f)
+        }
+    }
+    return false
+}
+
+func textureResult(p: &Parser, e: &Expr, args: []str) -> str {
+    let t = e.text
+    let n = args.len
+    if (p.ir.helper && t != "sample" && t != "sampleLevel") || p.shader.kind == "feedback" {
+        return ""
+    }
+    if t == "stateAt" && p.shader.state != "" && n == 1 && args[0] == "vec2" {
+        return "vec4"
+    }
+    if !p.ir.vertex {
+        if t == "screenSize" && p.shader.kind == "screen" && n == 0 && !p.shader.custom {
+            return "vec2"
+        }
+        if p.shader.kind == "post" {
+            if t == "sceneSize" && n == 0 {
+                return "vec2"
+            }
+            if t == "sceneColor" && n == 1 && args[0] == "vec2" {
+                return "vec4"
+            }
+            if t == "sceneColorLevel" && n == 2 && args[0] == "vec2" && args[1] == "float" {
+                return "vec4"
+            }
+        }
+    }
+    if n == 0 || !textureType(args[0]) {
+        return ""
+    }
+    if t == "size" && n == 1 {
+        return "vec2"
+    }
+    if t == "sampleDepth" && n >= 2 && args[1] == "vec2" {
+        if args[0] == "textureDepth2d" && n == 2 {
+            return "float"
+        }
+        if args[0] == "textureDepth2dArray" && n == 3 && args[2] == "i32" {
+            return "float"
+        }
+    }
+    if t == "sampleCube" && !p.ir.vertex && n == 2 && args[0] == "textureCube" && args[1] == "vec3" {
+        return "vec4"
+    }
+    if args[0] != "texture2d" {
+        return ""
+    }
+    if t == "load" && n == 3 && args[1] == "i32" && args[2] == "i32" {
+        return "vec4"
+    }
+    if !filterableArg(p, e.args[0]) {
+        return ""
+    }
+    if t == "sampleLevel" && n == 3 && args[1] == "vec2" && args[2] == "float" {
+        return "vec4"
+    }
+    if t == "sample" && !p.ir.vertex && n == 2 && args[1] == "vec2" {
+        return "vec4"
+    }
+    return ""
+}
+
+func textureHead(s: &Shader, out: &mut Code, metal: bool) {
+    for i in 0..s.textureCount {
+        let f = s.textures[i]
+        if metal {
+            put(out, ", ")
+            if f.ty == "textureCube" {
+                put(out, "texturecube<float> ")
+            } else if f.ty == "textureDepth2d" {
+                put(out, "depth2d<float> ")
+            } else if f.ty == "textureDepth2dArray" {
+                put(out, "depth2d_array<float> ")
+            } else {
+                put(out, "texture2d<float> ")
+            }
+            put(out, f.id)
+            put(out, " [[texture(")
+            number(out, i)
+            put(out, ")]]")
+            if sampled(&f) {
+                put(out, ", sampler sam_")
+                put(out, f.id)
+                put(out, " [[sampler(")
+                number(out, i)
+                put(out, ")]]")
+            }
+        } else {
+            put(out, "@group(0) @binding(")
+            number(out, 1 + 2 * i)
+            put(out, ") var ")
+            put(out, f.id)
+            if f.ty == "textureCube" {
+                put(out, ": texture_cube<f32>;\n")
+            } else if f.ty == "textureDepth2d" {
+                put(out, ": texture_depth_2d;\n")
+            } else if f.ty == "textureDepth2dArray" {
+                put(out, ": texture_depth_2d_array;\n")
+            } else {
+                put(out, ": texture_2d<f32>;\n")
+            }
+            if sampled(&f) {
+                put(out, "@group(0) @binding(")
+                number(out, 2 + 2 * i)
+                put(out, ") var sam_")
+                put(out, f.id)
+                put(out, ": sampler;\n")
+            }
+        }
+    }
+}
+
+func dimensions(out: &mut Code, id: str, metal: bool) {
+    if metal {
+        put(out, "uint2(")
+        put(out, id)
+        put(out, ".get_width(), ")
+        put(out, id)
+        put(out, ".get_height())")
+    } else {
+        put(out, "textureDimensions(")
+        put(out, id)
+        put(out, ", 0)")
+    }
+}
+
+func writeTexture(p: &Parser, out: &mut Code, e: &Expr, metal: bool) {
+    let t = e.text
+    if t == "screenSize" {
+        if metal {
+            put(out, "(float2(1.0f) / fwidth(input.uv))")
+        } else {
+            put(out, "(vec2f(1.0) / fwidth(input.uv))")
+        }
+        return
+    }
+    var id = p.ir.nodes[e.args[0]].text
+    var at: usize = 1
+    if t == "stateAt" {
+        id = p.shader.state
+        at = 0
+    } else if t == "sceneSize" || t == "sceneColor" || t == "sceneColorLevel" {
+        id = "selScene"
+        at = 0
+    }
+    if t == "size" || t == "sceneSize" {
+        put(out, typeName("vec2", metal))
+        put(out, "(")
+        dimensions(out, id, metal)
+        put(out, ")")
+        return
+    }
+    if t == "load" || t == "sampleDepth" || t == "stateAt" {
+        // Use the same edge behavior for explicit texels and UV reads,
+        // including negative coordinates and the last pixel at UV = 1.
+        if metal {
+            put(out, id)
+            put(out, ".read(uint2(clamp(int2(")
+        } else {
+            put(out, "textureLoad(")
+            put(out, id)
+            put(out, ", clamp(vec2i(")
+        }
+        writeExpr(p, out, e.args[at], metal)
+        if t == "load" {
+            put(out, ", ")
+            writeExpr(p, out, e.args[2], metal)
+        } else {
+            put(out, " * ")
+            put(out, typeName("vec2", metal))
+            put(out, "(")
+            dimensions(out, id, metal)
+            put(out, ")")
+        }
+        if metal {
+            put(out, "), int2(0), int2(")
+        } else {
+            put(out, "), vec2i(0), vec2i(")
+        }
+        dimensions(out, id, metal)
+        if metal {
+            put(out, ") - int2(1)))")
+        } else {
+            put(out, ") - vec2i(1))")
+        }
+        if t == "sampleDepth" && e.count == 3 {
+            if metal {
+                put(out, ", uint(clamp(")
+            } else {
+                put(out, ", clamp(")
+            }
+            writeExpr(p, out, e.args[2], metal)
+            if metal {
+                put(out, ", 0, int(")
+                put(out, id)
+                put(out, ".get_array_size()) - 1))")
+            } else {
+                put(out, ", 0, i32(textureNumLayers(")
+                put(out, id)
+                put(out, ")) - 1)")
+            }
+        }
+        put(out, ", 0)")
+        return
+    }
+    let lod = t == "sampleLevel" || t == "sceneColorLevel"
+    if metal {
+        if p.ir.helper {
+            put(out, "v_")
+        }
+        put(out, id)
+        put(out, ".sample(")
+    } else {
+        if lod {
+            put(out, "textureSampleLevel(")
+        } else {
+            put(out, "textureSample(")
+        }
+        if p.ir.helper {
+            put(out, "v_")
+        }
+        put(out, id)
+        put(out, ", ")
+    }
+    put(out, "sam_")
+    if p.ir.helper {
+        put(out, "v_")
+    }
+    put(out, id)
+    put(out, ", ")
+    writeExpr(p, out, e.args[at], metal)
+    if lod {
+        if metal {
+            put(out, ", level(")
+        } else {
+            put(out, ", ")
+        }
+        writeExpr(p, out, e.args[at + 1], metal)
+        if metal {
+            put(out, ")")
+        }
+    }
+    put(out, ")")
+}

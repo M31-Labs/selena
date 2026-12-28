@@ -214,7 +214,7 @@ func stage(root: str, project: str, dest: str, state: &mut crypto.Sha256State) -
     let scene = join(sceneBuf[..], runtime, "scene")
     var compilerBuf: [4096]u8
     let packageDir = join(compilerBuf[..], runtime, "compiler")
-    let compiler = ["cp", "adapter/kuda/compiler/kuda.toml", "adapter/kuda/compiler/main.kd", "adapter/kuda/compiler/tokens.kd", "adapter/kuda/compiler/shader.kd", "adapter/kuda/compiler/stages.kd", "adapter/kuda/compiler/plan.kd", "adapter/kuda/compiler/surface.kd", "adapter/kuda/compiler/checks.kd", "adapter/kuda/compiler/portable.kd", "adapter/kuda/compiler/expressions.kd", "adapter/kuda/compiler/materials.kd", "adapter/kuda/compiler/functions.kd", "adapter/kuda/compiler/parameters.kd", packageDir]
+    let compiler = ["cp", "adapter/kuda/compiler/kuda.toml", "adapter/kuda/compiler/main.kd", "adapter/kuda/compiler/tokens.kd", "adapter/kuda/compiler/shader.kd", "adapter/kuda/compiler/stages.kd", "adapter/kuda/compiler/plan.kd", "adapter/kuda/compiler/surface.kd", "adapter/kuda/compiler/checks.kd", "adapter/kuda/compiler/portable.kd", "adapter/kuda/compiler/expressions.kd", "adapter/kuda/compiler/materials.kd", "adapter/kuda/compiler/functions.kd", "adapter/kuda/compiler/parameters.kd", "adapter/kuda/compiler/assets.kd", "adapter/kuda/compiler/feedback.kd", "adapter/kuda/compiler/outputs.kd", "adapter/kuda/compiler/textures.kd", "adapter/kuda/compiler/points.kd", "adapter/kuda/compiler/values.kd", "adapter/kuda/compiler/selection.kd", packageDir]
     let assets = ["cp", "adapter/kuda/scene.kd", "adapter/kuda/scene.mjs", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", runtime]
     let producer = ["cp", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", scene]
     if runtime.len == 0 || scene.len == 0 || fs.exists(runtime) || !run(install[..]) || !run(preview[..]) {
@@ -301,9 +301,9 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
                                   Compile and preview a std.scene3d shader or check it on loopback
           run [--timeout=30s] <file.kd> [-- args...]
                                   Run until exit or interruption. Set a duration to opt into a deadline
-          selena [--web] [--scene] <file.sel> <new-directory>
+          selena [--material NAME] [--web] [--scene] <file.sel> <new-directory>
                                   Compile an instanced material and compute kernels with the Kuda front end
-          shader -o dir [-web] [-scene] <file.sel>
+          shader -o dir [-web] [-scene] [--material NAME] <file.sel>
                                   Compile Selena kernels and materials into a Kuda package, optionally with WebAssembly
           check <file.sel>
                                   Validate a shader and its resource bindings
@@ -596,8 +596,9 @@ func probes(root: str, binary: str) -> bool uses /proc:exec, /io/stderr:wo, /fs:
     }
     let scene = [binary, "shader", "-scene", "-web", "-o", stageDir, "examples/kuda/scene.sel"]
     let validate = [binary, "selena", "--self-test"]
+    let select = [binary, "selena", "--material", "Tinted", "--check", "testdata/conformance/extends.sel"]
     let pure = [binary, "selena", "--scene", "examples/kuda/studio.sel", join(webBuf[..], root, "kuda-preview")]
-    return run(scene[..]) && run(validate[..]) && run(pure[..])
+    return run(scene[..]) && run(validate[..]) && run(select[..]) && run(pure[..])
 }
 
 // Atomically link a staged executable on the output filesystem. link

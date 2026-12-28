@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tideglass · Selena</title>
+<style>
+* { box-sizing:border-box }
+body { background:#09171a; color:#f6eedb; margin:0; font:16px/1.55 system-ui,sans-serif }
+main { width:min(92%,75rem); margin:auto; padding:3vh 0 }
+header, footer, aside { display:flex; align-items:center; justify-content:space-between; gap:1em }
+header, footer, small { font:12px/1.5 ui-monospace,monospace; letter-spacing:.1em; text-transform:uppercase }
+header, footer { color:#96b7b6; padding:1.2em 0 }
+header { border-bottom:1px solid #31474a }
+b, small { color:#edc482 }
+b { font-size:15px; letter-spacing:.16em }
+section { display:grid; grid-template-columns:minmax(0,1.52fr) minmax(18rem,1fr); align-items:center; gap:6%; padding:2rem 0 }
+canvas { width:100%; height:auto; max-width:78vh; justify-self:center; display:block; touch-action:none; cursor:crosshair; background:#0d292d; outline:1px solid #305155 }
+h1 { font:normal clamp(4rem,7.8vw,7.2rem)/1.1 Georgia,serif; margin:.09em 0 .28em; letter-spacing:-.064em }
+p { max-width:32ch; margin:1.2rem 0 2rem; color:#b6cecc; font-size:1.06rem }
+button { font:500 15px system-ui,sans-serif; padding:.8em 2em; min-width:8rem; color:#10252b; background:#eac185; border:0; border-radius:2px; cursor:pointer }
+button:hover { background:#ffe0a4 }
+button:focus-visible { outline:2px solid #fff; outline-offset:4px }
+button:disabled { opacity:.5 }
+[role=alert] { font-size:.95em; color:#f6a37e }
+footer { border-top:1px solid #31474a; font-size:11px }
+@media(max-width:760px) {
+  main { padding:1vh 0 }
+  section { grid-template-columns:1fr; gap:1.5rem; padding:1rem 0 1.5rem }
+  h1 { font-size:3.8rem }
+  p { margin:.5em 0 1em; font-size:1rem }
+  header,footer { font-size:10px; letter-spacing:.05em }
+  small { font-size:10px }
+}
+</style>
+<main>
+  <header><b>✦ Selena</b><span>Kuda &nbsp; / &nbsp; Material studies</span></header>
+  <section>
+    <canvas width="896" height="896" aria-label="Rippling turquoise water over a brass compass in a mosaic floor"></canvas>
+    <div>
+      <small>Study 02 &nbsp; / &nbsp; Water</small>
+      <h1>Tideglass</h1>
+      <p>Drag across the water to bend the light. Watch each wave distort the brass inlay and scatter over the tiles.</p>
+      <button type="button" disabled>Pause</button>
+      <div role="alert"></div>
+    </div>
+  </section>
+  <footer><span>256 × 256 cells</span><span>Feedback &nbsp; / &nbsp; HDR &nbsp; / &nbsp; Bloom</span></footer>
+</main>
+<script type="module">
+  import {preview} from "./app.mjs";
+  const report = err => document.querySelector("[role=alert]").textContent = err.message;
+  preview(document.querySelector("canvas"),document.querySelector("button"),report).catch(report);
+</script>
+</html>

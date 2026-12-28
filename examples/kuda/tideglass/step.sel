@@ -1,0 +1,16 @@
+// Height and velocity stay on the GPU between frames.
+material Ripple kind feedback {
+    param impulse : vec4
+    param damping : float = 0.987
+    state water
+
+    feedback(cell) -> vec4 {
+        let here = state(0, 0)
+        let crossSum = state(-1, 0).x + state(1, 0).x + state(0, -1).x + state(0, 1).x
+        let wave = (crossSum - 4.0 * here.x) * 0.42
+        let offset = (cell.uv - impulse.xy) * impulse.z
+        let drop = impulse.w * exp(-dot(offset, offset))
+        let velocity = (here.y + wave + drop) * damping
+        return vec4(here.x + velocity, velocity, 0, 0)
+    }
+}

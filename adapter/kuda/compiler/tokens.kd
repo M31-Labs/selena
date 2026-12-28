@@ -6,6 +6,10 @@ import std.text
 struct Parser {
     shader: Shader,
     ir: Program,
+    requested: str,
+    capture: bool,
+    parentDepth: usize,
+    parentResult: str,
     src: str,
     at: usize,
     line: usize,
@@ -86,13 +90,17 @@ func advance(p: &mut Parser) {
             }
         } else if p.at < s.len {
             let pair = str.slice(s, i, i + 2)
-            if pair == "->" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == ">>" || pair == "<<" || pair == "&&" || pair == "||" {
+            if pair == "->" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == ">>" || pair == "<<" || pair == "&&" || pair == "||" || compound(pair) {
                 p.at += 1
             }
         }
         p.tok = str.slice(s, i, p.at)
         return
     }
+}
+
+func compound(op: str) -> bool {
+    return op == "+=" || op == "-=" || op == "*=" || op == "/="
 }
 
 func take(p: &mut Parser, token: str) -> bool {

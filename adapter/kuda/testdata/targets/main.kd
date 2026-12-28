@@ -1,0 +1,181 @@
+// Run from the Selena root with a standalone compiler and clean scratch directory.
+// kuda run adapter/kuda/testdata/targets -- "$work/selena" "$work"
+pkg targets
+
+import std.json
+import std.path
+
+func join(mut buf: []mut u8, dir: str, file: str) -> str {
+    let n = path.Join(dir.bytes(), file.bytes(), buf)
+    return str.from_bytes(buf[0..n])
+}
+
+func invoke(args: []str, valid: bool) -> bool uses /proc:exec, /io/stderr:wo {
+    var log: [4096]u8
+    var n: usize = 0
+    let result = proc.run("/usr/bin/env", args, b"", log[..], &mut n, 30000)
+    if result.err != 0 || (valid && result.val != 0) || (!valid && result.val != 1) {
+        eprintln("unexpected compiler result {} for {} {}: {}", result.val, args[1], args[2], str.from_bytes(log[0..n]))
+        return false
+    }
+    return true
+}
+
+func field(data: []u8, key: str) -> []u8 {
+    // SkipValue is shared by Kuda 0.12 and 0.13. FindFieldValue changed
+    // return types between those releases. Descriptor keys are plain ASCII.
+    let start = json.SkipWs(data, 0)
+    if start >= data.len || data[start] != 123 {
+        return data[0..0]
+    }
+    var pos = json.SkipWs(data, start + 1)
+    while pos < data.len && data[pos] == 34 {
+        let nameEnd = json.SkipValue(data, pos)
+        if nameEnd == 0 {
+            break
+        }
+        let colon = json.SkipWs(data, nameEnd)
+        if colon >= data.len || data[colon] != 58 {
+            break
+        }
+        let value = json.SkipWs(data, colon + 1)
+        let end = json.SkipValue(data, value)
+        if end == 0 {
+            break
+        }
+        if str.from_bytes(data[(pos + 1)..(nameEnd - 1)]) == key {
+            return data[value..end]
+        }
+        let comma = json.SkipWs(data, end)
+        if comma >= data.len || data[comma] != 44 {
+            break
+        }
+        pos = json.SkipWs(data, comma + 1)
+    }
+    return data[0..0]
+}
+
+// The reference descriptors are pretty-printed. Output names and types are
+// identifiers, so whitespace in these selected fields is never significant.
+func same(a: []u8, b: []u8) -> bool {
+    var j: usize = 0
+    for i in 0..a.len {
+        if a[i] <= 32 {
+            continue
+        }
+        j = json.SkipWs(b, j)
+        if j >= b.len || b[j] != a[i] {
+            return false
+        }
+        j += 1
+    }
+    return json.SkipWs(b, j) == b.len
+}
+
+func checkPlan(dir: str, reference: str) -> bool uses /fs:ro {
+    var buf: [4096]u8
+    let plan = fs.mmap_ro(join(buf[..], dir, "plan.json"))
+    if plan.err != 0 {
+        return false
+    }
+    defer fs.munmap(plan.val)
+    let golden = fs.mmap_ro(join(buf[..], "testdata/conformance/golden", reference))
+    if golden.err != 0 {
+        return false
+    }
+    defer fs.munmap(golden.val)
+    let layout = field(plan.val, "layout")
+    let render = field(plan.val, "render")
+    let colors = field(golden.val, "fragmentOutputs")
+    if colors.len == 0 || !same(colors, field(render, "outputs")) || !same(colors, field(layout, "fragmentOutputs")) {
+        return false
+    }
+    let depth = field(golden.val, "writesDepth")
+    if !same(depth, field(layout, "writesDepth")) || (depth.len > 0 && !same(b"true", field(render, "depthWrite"))) {
+        return false
+    }
+    let state = field(golden.val, "pipeline")
+    if state.len == 0 {
+        return true
+    }
+    let keys = ["blend", "depthTest", "depthWrite"]
+    for i in 0..keys.len {
+        let key = keys[i]
+        if !same(field(state, key), field(render, key)) || !same(field(state, key), field(field(layout, "pipeline"), key)) {
+            return false
+        }
+    }
+    return true
+}
+
+func contains(dir: str, file: str, needle: str) -> bool uses /fs:ro {
+    var buf: [4096]u8
+    let data = fs.mmap_ro(join(buf[..], dir, file))
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    return str.contains(str.from_bytes(data.val), needle)
+}
+
+func specialCases(compiler: str, work: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var buf: [4096]u8
+    var file: [4096]u8
+    let clear = join(file[..], work, "clear.sel")
+    let source = b"material Clear kind screen { depth z:float render { depth write } surface(s) -> Fragment { return Fragment(0.5) } }"
+    if fs.exists(clear) || fs.write_file(clear, source).err != 0 {
+        return false
+    }
+    let depth = join(buf[..], work, "depth-only")
+    let depthArgs = [compiler, clear, depth]
+    if !invoke(depthArgs[..], true) || !contains(depth, "plan.json", "\"outputs\":[]") || !contains(depth, "plan.json", "\"writesDepth\":true") {
+        return false
+    }
+    let ids = join(buf[..], work, "integer")
+    let idArgs = [compiler, "testdata/conformance/diagnostics/fragment-integer-webgl1.sel", ids]
+    if !invoke(idArgs[..], true) || !contains(ids, "plan.json", "\"blend\":\"opaque\"") || !contains(ids, "render.wgsl", "target_objectID: u32") || !contains(ids, "render.metal", "uint target_objectID") {
+        return false
+    }
+    let points = join(buf[..], work, "points")
+    let pointArgs = [compiler, "testdata/conformance/glow-points.sel", points]
+    return invoke(pointArgs[..], true) && contains(points, "plan.json", "\"arrayStride\":32,\"stepMode\":\"instance\"") && contains(points, "plan.json", "\"blend\":\"alpha\",\"depthTest\":true,\"depthWrite\":false") && contains(points, "render.wgsl", "@interpolate(flat) fogFactor") && contains(points, "render.metal", "corners[vertexIndex % 6u]")
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    if os.argc() != 3 {
+        eprintln("usage: targets COMPILER SCRATCH-DIR")
+        return 2
+    }
+    let compiler = os.argv(1)
+    let work = os.argv(2)
+    var buf: [4096]u8
+    var name: [4096]u8
+    let cases = ["fragment-two.sel", "fragment-four.sel", "fragment-depth.sel", "fragment-mesh-depth.sel"]
+    let references = ["fragment-two.json", "fragment-four.json", "fragment-depth.json", "fragment-mesh-depth.json"]
+    let wgsl = ["@location(1) target_normal: vec2f", "@location(3) target_coverage: f32", "@builtin(frag_depth)", "@builtin(frag_depth)"]
+    let metal = ["float2 target_normal [[color(1)]]", "float target_coverage [[color(3)]]", "[[depth(any)]]", "[[depth(any)]]"]
+    for i in 0..cases.len {
+        let dir = join(buf[..], work, cases[i])
+        let emit = [compiler, join(name[..], "testdata/conformance", cases[i]), dir]
+        if !invoke(emit[..], true) || !checkPlan(dir, references[i]) || !contains(dir, "render.wgsl", wgsl[i]) || !contains(dir, "render.metal", metal[i]) {
+            eprintln("fragment output mismatch for {}", cases[i])
+            return 1
+        }
+    }
+    // The WebGL 1 integer and SpecularMRT option diagnostics are specific to
+    // other backends. Both source files are valid for Metal and WebGPU.
+    let bad = ["fragment-depth-feedback.sel", "fragment-depth-points.sel", "fragment-depth-post.sel", "fragment-depth-surface.sel", "fragment-depth-type.sel", "fragment-duplicate-depth.sel", "fragment-duplicate-location.sel", "fragment-duplicate-name.sel", "fragment-early-arity.sel", "fragment-implicit-location-collision.sel", "fragment-location-fraction.sel", "fragment-location-range.sel", "fragment-missing-declarations.sel", "fragment-specular-companion.sel", "fragment-too-many.sel", "fragment-type-mismatch.sel", "fragment-unsupported-type.sel", "fragment-wrong-arity.sel"]
+    for i in 0..bad.len {
+        let file = join(buf[..], "testdata/conformance/diagnostics", bad[i])
+        let check = [compiler, "--check", file]
+        if !fs.exists(file) || !invoke(check[..], false) {
+            return 1
+        }
+    }
+    if !specialCases(compiler, work) {
+        eprintln("depth-only, integer or point target mismatch")
+        return 1
+    }
+    println("fragment output descriptors, WGSL, Metal, points and {} invalid shaders passed", bad.len)
+    return 0
+}

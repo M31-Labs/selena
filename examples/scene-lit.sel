@@ -1,10 +1,48 @@
-// A mesh material lit by the renderer's scene lights: every light in the scene,
-// both directional shadow slots with their cascades, and fog. Build it with the
-// lighting module linked:
-//
-//     selena artifact -modules lighting examples/scene-lit.sel
-//
-// In GoSX, list "lighting" in build.selena.modules (gosx.config.json).
+// A complete mesh material using the scene lighting block in docs/engine-inputs.md.
+// Each shadow slot holds up to four layers, ordered by camera depth.
+fn cascadeIndex(viewDepth: float, count: float, splits: vec4) -> float {
+    if (count >= 4.0 && viewDepth >= splits.z) { return 3.0 }
+    if (count >= 3.0 && viewDepth >= splits.y) { return 2.0 }
+    if (count >= 2.0 && viewDepth >= splits.x) { return 1.0 }
+    return 0.0
+}
+
+// The renderer includes clip-to-texture mapping in each column-major matrix.
+fn shadowCoords(world: vec3, a: vec4, b: vec4, c: vec4, d: vec4) -> vec3 {
+    let projected = a * world.x + b * world.y + c * world.z + d
+    return projected.xyz / max(projected.w, 0.000001)
+}
+
+fn insideShadow(uvz: vec3) -> float {
+    let inside = uvz.x >= 0.0 && uvz.x <= 1.0 && uvz.y >= 0.0 && uvz.y <= 1.0
+    return inside && uvz.z <= 1.0 ? 1.0 : 0.0
+}
+
+// Compare each sample before averaging so a single occluder casts partial shade.
+fn shadowFilter(reference: float, center: float, left: float, right: float, up: float, down: float) -> float {
+    let horizontal = step(reference, left) + step(reference, right)
+    let vertical = step(reference, up) + step(reference, down)
+    return (step(reference, center) + horizontal + vertical) * 0.2
+}
+
+fn lightFalloff(dist: float, radius: float, decay: float) -> float {
+    if (radius > 0.0) {
+        let r = dist / max(radius, 0.0001)
+        let r2 = r * r
+        let weight = clamp(1.0 - r2 * r2, 0.0, 1.0)
+        return weight * weight / max(dist * dist, 0.0001)
+    }
+    return 1.0 / max(pow(max(dist, 0.0001), decay), 0.0001)
+}
+
+fn blinnPhong(n: vec3, l: vec3, v: vec3, gloss: float) -> float {
+    let halfSum = l + v
+    let lengthSquared = dot(halfSum, halfSum)
+    let h = lengthSquared > 0.00000001 ? halfSum / sqrt(lengthSquared) : n
+    let norm = (gloss + 8.0) / 25.1327412287
+    return pow(max(dot(n, h), 0.0), gloss) * norm
+}
+
 material SceneLit {
     context {
         cameraPos       : vec3
@@ -27,15 +65,80 @@ material SceneLit {
     param specular  : float = 0.25
 
     surface(geo) -> color {
+        let world = geo.worldPos
         let n = normalize(geo.worldNormal)
-        let v = normalize(cameraPos - geo.worldPos)
-        let s0 = mlShadow0(geo.worldPos)
-        let s1 = mlShadow1(geo.worldPos)
+        let v = normalize(cameraPos - world)
+        let viewDepth = dot(world - cameraPos, cameraForward)
+
+        // Compute visibility once per map. Empty slots and points outside a
+        // cascade are fully lit and need no texture reads.
+        var s0 = 1.0
+        if (shadow0.x >= 1.0) {
+            let layer = int(cascadeIndex(viewDepth, shadow0.x, shadowSplits0))
+            let base = layer * 4i
+            let uvz = shadowCoords(world, shadowMatrices0[base], shadowMatrices0[base + 1i],
+                                  shadowMatrices0[base + 2i], shadowMatrices0[base + 3i])
+            if (insideShadow(uvz) > 0.0) {
+                let dx = vec2f(shadow0.z, 0.0)
+                let dy = vec2f(0.0, shadow0.z)
+                s0 = shadowFilter(uvz.z - shadow0.y, sampleDepth(shadowMap0, uvz.xy, layer),
+                    sampleDepth(shadowMap0, uvz.xy - dx, layer), sampleDepth(shadowMap0, uvz.xy + dx, layer),
+                    sampleDepth(shadowMap0, uvz.xy + dy, layer), sampleDepth(shadowMap0, uvz.xy - dy, layer))
+            }
+        }
+        var s1 = 1.0
+        if (shadow1.x >= 1.0) {
+            let layer = int(cascadeIndex(viewDepth, shadow1.x, shadowSplits1))
+            let base = layer * 4i
+            let uvz = shadowCoords(world, shadowMatrices1[base], shadowMatrices1[base + 1i],
+                                  shadowMatrices1[base + 2i], shadowMatrices1[base + 3i])
+            if (insideShadow(uvz) > 0.0) {
+                let dx = vec2f(shadow1.z, 0.0)
+                let dy = vec2f(0.0, shadow1.z)
+                s1 = shadowFilter(uvz.z - shadow1.y, sampleDepth(shadowMap1, uvz.xy, layer),
+                    sampleDepth(shadowMap1, uvz.xy - dx, layer), sampleDepth(shadowMap1, uvz.xy + dx, layer),
+                    sampleDepth(shadowMap1, uvz.xy + dy, layer), sampleDepth(shadowMap1, uvz.xy - dy, layer))
+            }
+        }
+
         var lit = ambient * albedo
         for (var i = 0i; i < 8i; i = i + 1i) {
-            let shadow = mlLightShadow(i, s0, s1)
-            lit = lit + (albedo * mlLightDiffuse(i, n, geo.worldPos) + specular * mlLightSpecular(i, n, v, geo.worldPos, shininess)) * shadow
+            if (float(i) >= lightCount) { break }
+            let p = lights[i * 4i]
+            let d = lights[i * 4i + 1i]
+            let c = lights[i * 4i + 2i]
+            let extra = lights[i * 4i + 3i]
+            let visibility = extra.w == 0.0 ? s0 : (extra.w == 1.0 ? s1 : 1.0)
+
+            // Ambient and hemisphere lights have no specular term.
+            if (p.w == 0.0 || p.w == 4.0) {
+                let sky = clamp(n.y * 0.5 + 0.5, 0.0, 1.0)
+                let diffuse = p.w == 4.0 ? mix(extra.xyz, c.xyz, sky) : c.xyz
+                lit = lit + albedo * diffuse * visibility
+            } else {
+                // Directionals store the travel direction. Points and
+                // spots use world positions and an optional range.
+                let epsilon = vec3f(0.0, 0.000001, 0.0)
+                var l = normalize(-d.xyz + epsilon)
+                var radiance = c.xyz
+                if (p.w == 2.0 || p.w == 3.0) {
+                    let toLight = p.xyz - world
+                    let dist = length(toLight)
+                    l = toLight / max(dist, 0.0001)
+                    radiance = radiance * lightFalloff(dist, d.w, c.w)
+                    if (p.w == 3.0) {
+                        let axis = dot(-l, normalize(d.xyz + epsilon))
+                        radiance = radiance * smoothstep(extra.x, extra.y, axis)
+                    }
+                }
+                let cosine = dot(n, l)
+                if (cosine > 0.0) {
+                    let highlight = specular * blinnPhong(n, l, v, shininess)
+                    lit = lit + (albedo * cosine + vec3f(highlight)) * radiance * visibility
+                }
+            }
         }
-        return mlFog(lit, geo.worldPos)
+        let opticalDepth = length(world - cameraPos) * fog.w
+        return mix(fog.xyz, lit, clamp(exp(-(opticalDepth * opticalDepth)), 0.0, 1.0))
     }
 }

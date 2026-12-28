@@ -1,0 +1,128 @@
+pkg check_standalone
+
+// kuda run adapter/kuda/standalone/check.kd -- bin/selena
+// Run a copied executable and shader away from the checkout. A blank
+// environment and unusable PATH rule out dependencies on external tools.
+import std.path
+
+func join(mut buf: []mut u8, dir: str, file: str) -> str {
+    let n = path.Join(dir.bytes(), file.bytes(), buf)
+    return str.from_bytes(buf[0..n])
+}
+
+func expect(args: []str, errorText: str) -> bool uses /proc:exec, /io/stderr:wo {
+    var log: [4096]u8
+    var n: usize
+    let r = proc.run("/usr/bin/env", args, b"", log[..], &mut n, 10000)
+    let output = str.from_bytes(log[0..n])
+    if r.err == 0 && n < log.len {
+        if errorText == "" && r.val == 0 {
+            return true
+        }
+        if errorText != "" && r.val != 0 && str.contains(output, errorText) {
+            return true
+        }
+    }
+    eprintln("unexpected exit {} (errno {}), expected error '{}': {}", r.val, r.err, errorText, output)
+    return false
+}
+
+func contains(dir: str, file: str, expected: str) -> bool uses /fs:ro, /io/stderr:wo {
+    var buf: [4096]u8
+    let data = fs.mmap_ro(join(buf[..], dir, file))
+    if data.err != 0 {
+        eprintln("missing {}", file)
+        return false
+    }
+    defer fs.munmap(data.val)
+    if !str.contains(str.from_bytes(data.val), expected) {
+        eprintln("missing '{}' in {}", expected, file)
+        return false
+    }
+    return true
+}
+
+func reject(dir: str, src: str, message: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var buf: [4096]u8
+    let saved = fs.write_file(join(buf[..], dir, "bad.sel"), src.bytes())
+    let args = ["-i", "-C", dir, "PATH=/nonexistent", "./selena", "--check", "bad.sel"]
+    return saved.err == 0 && saved.val == src.len && expect(args[..], message)
+}
+
+func overrideCheck(dir: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let src = """
+        material Parent { surface(geo) -> color { discard return rgb(0, 0, 0) } }
+        material Child extends Parent { surface(geo) -> color { return rgb(1, 1, 1) } }
+        """
+    var buf: [4096]u8
+    let saved = fs.write_file(join(buf[..], dir, "override.sel"), src.bytes())
+    let args = ["-i", "-C", dir, "PATH=/nonexistent", "./selena", "override.sel", "override"]
+    if saved.err != 0 || saved.val != src.len || !expect(args[..], "") {
+        return false
+    }
+    let data = fs.mmap_ro(join(buf[..], dir, "override/render.wgsl"))
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    return !str.contains(str.from_bytes(data.val), "discard")
+}
+
+func verify(dir: str, binary: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var a: [4096]u8
+    var b: [4096]u8
+    let copy = ["cp", binary, join(a[..], dir, "selena")]
+    let input = ["cp", "testdata/conformance/extends.sel", dir]
+    let base = ["-i", "-C", dir, "PATH=/nonexistent", "./selena", "--material", "Base", "extends.sel", "base"]
+    let child = ["-i", "-C", dir, "PATH=/nonexistent", "./selena", "extends.sel", "--material=Tinted", "child"]
+    let last = ["-i", "-C", dir, "PATH=/nonexistent", "./selena", "extends.sel", "last"]
+    if !expect(copy[..], "") || !expect(input[..], "") || !expect(base[..], "") || !expect(child[..], "") || !expect(last[..], "") {
+        return false
+    }
+    let compare = ["cmp", join(a[..], dir, "last/plan.json"), join(b[..], dir, "child/plan.json")]
+    if !expect(compare[..], "") || !contains(dir, "base/plan.json", "\"material\":\"Base\"") || !contains(dir, "child/plan.json", "\"material\":\"Tinted\"") {
+        return false
+    }
+    if !contains(dir, "child/plan.json", "\"name\":\"tint\",\"type\":\"vec3\",\"offset\":144") || !contains(dir, "child/render.wgsl", "selParent0 * u.tint") || !contains(dir, "child/render.metal", "selParent0 * u.tint") {
+        return false
+    }
+    let missing = ["-i", "-C", dir, "PATH=/nonexistent", "./selena", "--material", "Unknown", "--check", "extends.sel"]
+    if !expect(missing[..], "declared material for --material") || !reject(dir, "material A extends B {}", "declared parent material") {
+        return false
+    }
+    if !reject(dir, "material A extends B {}\nmaterial B extends A {}", "acyclic material inheritance") || !reject(dir, "material A {}\nmaterial A {}", "line 2: expected distinct material name") {
+        return false
+    }
+    let parent = "material A { param tint: color surface(geo) -> color { return tint } }\nmaterial B extends A { param tint: color }"
+    return reject(dir, parent, "line 2: expected distinct declaration name") && reject(dir, "material A extends {}", "identifier") && reject(dir, "material A {", "closing material brace") && overrideCheck(dir)
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    if os.argc() != 2 || !fs.exists(os.argv(1)) || str.starts_with(os.argv(1), "-") {
+        eprintln("usage from Selena root: kuda run adapter/kuda/standalone/check.kd -- bin/selena")
+        return 2
+    }
+    var buf: [4096]u8
+    var tmp: [4096]u8
+    let pattern = join(buf[..], os.env("TMPDIR").unwrap_or("/tmp"), "selena-check.XXXXXXXX")
+    if !str.starts_with(pattern, "/") || pattern.len > 4000 {
+        return 1
+    }
+    let create = ["mktemp", "-d", pattern]
+    var n: usize
+    let r = proc.run("/usr/bin/env", create[..], b"", tmp[..], &mut n, 5000)
+    if r.err != 0 || r.val != 0 || n != pattern.len + 1 || tmp[n - 1] != 10 {
+        return 1
+    }
+    let dir = str.from_bytes(tmp[0..(n - 1)])
+    if !str.starts_with(dir, str.slice(pattern, 0, pattern.len - 8)) || str.contains(str.slice(dir, dir.len - 8, dir.len), "/") {
+        return 1
+    }
+    let ok = verify(dir, os.argv(1))
+    let clean = ["rm", "-rf", dir]
+    if !expect(clean[..], "") || !ok {
+        return 1
+    }
+    println("Standalone material selection and inheritance checks passed outside the checkout")
+    return 0
+}

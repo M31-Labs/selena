@@ -1,0 +1,140 @@
+pkg ripple
+
+import std.math as trig
+
+// Scalar CPU reference for the water feedback fixtures. Each pass reads
+// and writes disjoint rows of (height, velocity, normal.x, normal.z).
+func fits(src: []f32, dstLen: usize, width: usize, height: usize) -> bool {
+    if width == 0 || height == 0 {
+        return false
+    }
+    return width <= src.len / 4 / height && width <= dstLen / 4 / height
+}
+
+func before(i: usize) -> usize {
+    if i == 0 {
+        return 0
+    }
+    return i - 1
+}
+
+func after(i: usize, limit: usize) -> usize {
+    if i + 1 == limit {
+        return i
+    }
+    return i + 1
+}
+
+// water-sim-step uses 2*waveSpeed. A speed of 0.5 gives water-step.
+@export("step")
+func Step(src: []f32, mut dst: []mut f32, width: u32, height: u32, speed: f32, damping: f32) -> bool {
+    let w = width as usize
+    let h = height as usize
+    if !fits(src, dst.len, w, h) {
+        return false
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            let east = src[(y * w + after(x, w)) * 4]
+            let west = src[(y * w + before(x)) * 4]
+            let north = src[(after(y, h) * w + x) * 4]
+            let south = src[(before(y) * w + x) * 4]
+            let avg = 0.25f32 * (east + west + north + south)
+            let velocity = (src[i + 1] + (avg - src[i]) * 2.0f32 * speed) * damping
+            dst[i] = src[i] + velocity
+            dst[i + 1] = velocity
+            dst[i + 2] = src[i + 2]
+            dst[i + 3] = src[i + 3]
+        }
+    }
+    return true
+}
+
+@export("normals")
+func Normals(src: []f32, mut dst: []mut f32, width: u32, height: u32) -> bool {
+    let w = width as usize
+    let h = height as usize
+    if !fits(src, dst.len, w, h) {
+        return false
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            let nx = src[i] - src[(y * w + after(x, w)) * 4]
+            let nz = src[i] - src[(after(y, h) * w + x) * 4]
+            let length = math.sqrt(nx * nx + 1.0f32 + nz * nz)
+            dst[i] = src[i]
+            dst[i + 1] = src[i + 1]
+            dst[i + 2] = nx / length
+            dst[i + 3] = nz / length
+        }
+    }
+    return true
+}
+
+// The center is in NDC. Radius is measured in normalized UV coordinates.
+@export("drop")
+func Drop(src: []f32, mut dst: []mut f32, width: u32, height: u32, x: f32, y: f32, radius: f32, strength: f32) -> bool {
+    let w = width as usize
+    let h = height as usize
+    if !fits(src, dst.len, w, h) {
+        return false
+    }
+    let r = math.max(radius, 0.0001f32)
+    for j in 0..h {
+        let dy = (y * 0.5f32 + 0.5f32) - ((j as f32) + 0.5f32) / (h as f32)
+        for i in 0..w {
+            let dx = (x * 0.5f32 + 0.5f32) - ((i as f32) + 0.5f32) / (w as f32)
+            let d = math.max(0.0f32, 1.0f32 - math.sqrt(dx * dx + dy * dy) / r)
+            let bump = 0.5f32 - 0.5f32 * trig.CosF32(d * 3.141592653589793f32)
+            let pos = 4 * (j * w + i)
+            dst[pos] = src[pos] + bump * strength
+            for k in 1..4 {
+                dst[pos + k] = src[pos + k]
+            }
+        }
+    }
+    return true
+}
+
+func main() -> i32 {
+    var a: [140]f32
+    var b: [140]f32
+    for i in 0..140 {
+        a[i] = 0.0f32
+        b[i] = -7.0f32
+    }
+    assert(!Step(a[..], b[..], 0, 5, 0.5f32, 1.0f32))
+    assert(!Step(a[..], b[..], 4294967295, 4294967295, 0.5f32, 1.0f32))
+    assert(!Normals(a[0..139], b[..], 7, 5))
+    assert(!Drop(a[..], b[0..139], 7, 5, 0.0f32, 0.0f32, 0.1f32, 1.0f32))
+    for i in 0..140 {
+        assert(b[i] == -7.0f32)
+    }
+    // Top right impulse. A linear clamp would leak into the next row.
+    a[24] = 1.0f32
+    a[26] = 0.75f32
+    assert(Step(a[..], b[..], 7, 5, 0.5f32, 1.0f32))
+    assert(b[24] == 0.5f32 && b[25] == -0.5f32 && b[26] == 0.75f32)
+    assert(b[20] == 0.25f32 && b[52] == 0.25f32 && b[28] == 0.0f32)
+    assert(Normals(a[..], b[..], 7, 5))
+    assert(b[26] == 0.0f32 && math.abs(b[27] - 0.70710678f32) < 0.000001f32)
+    assert(b[22] < 0.0f32 && b[23] == 0.0f32)
+    a[24] = 0.0f32
+    a[26] = 0.0f32
+    // The central pixel of an odd rectangular grid is exactly UV (0.5,0.5).
+    assert(Drop(a[..], b[..], 7, 5, 0.0f32, 0.0f32, 0.1f32, 1.0f32))
+    assert(b[68] == 1.0f32 && b[64] == 0.0f32 && b[96] == 0.0f32)
+    for tick in 0..12 {
+        assert(Step(b[..], a[..], 7, 5, 0.4f32, 0.99f32))
+        assert(Step(a[..], b[..], 7, 5, 0.4f32, 0.99f32))
+        var mass: f32 = 0.0f32
+        for i in 0..35 {
+            mass += b[4 * i]
+            assert(math.abs(b[4 * i] - b[4 * (34 - i)]) < 0.00001f32)
+        }
+        assert(math.abs(mass - 1.0f32) < 0.00001f32)
+    }
+    return 0
+}

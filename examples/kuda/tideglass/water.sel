@@ -1,0 +1,100 @@
+material Tideglass kind screen {
+    render { blend opaque depth off }
+    param waves : texture2d format rgba32float
+    output radiance : vec4
+    output glow : vec4
+    surface(screen) -> Fragment {
+        // Smooth surface reconstruction from integer neighbor loads
+        let uv = screen.uv
+        let gridPos = uv * 256.0 - vec2(0.5)
+        let gridCell = min(max(floor(gridPos), vec2(1.0)), vec2(253.0))
+        let f = min(max(gridPos - gridCell, vec2(0.0)), vec2(1.0))
+        let x1 = int(min(max(gridCell.x, 1.0), 253.0))
+        let y1 = int(min(max(gridCell.y, 1.0), 253.0))
+        let x0 = x1 - 1i
+        let x2 = x1 + 1i
+        let x3 = x2 + 1i
+        let y0 = y1 - 1i
+        let y2 = y1 + 1i
+        let y3 = y2 + 1i
+        let rowA = vec4f(load(waves, x0, y0).r, load(waves, x1, y0).r, load(waves, x2, y0).r, load(waves, x3, y0).r)
+        let rowB = vec4f(load(waves, x0, y1).r, load(waves, x1, y1).r, load(waves, x2, y1).r, load(waves, x3, y1).r)
+        let rowC = vec4f(load(waves, x0, y2).r, load(waves, x1, y2).r, load(waves, x2, y2).r, load(waves, x3, y2).r)
+        let rowD = vec4f(load(waves, x0, y3).r, load(waves, x1, y3).r, load(waves, x2, y3).r, load(waves, x3, y3).r)
+        let g = vec2(1.0) - f
+        let wx = vec4f(g.x * g.x * g.x, 4.0 - 6.0 * f.x * f.x + 3.0 * f.x * f.x * f.x, 4.0 - 6.0 * g.x * g.x + 3.0 * g.x * g.x * g.x, f.x * f.x * f.x) / 6.0
+        let wy = vec4f(g.y * g.y * g.y, 4.0 - 6.0 * f.y * f.y + 3.0 * f.y * f.y * f.y, 4.0 - 6.0 * g.y * g.y + 3.0 * g.y * g.y * g.y, f.y * f.y * f.y) / 6.0
+        let dwx = vec4f(-0.5 * g.x * g.x, 1.5 * f.x * f.x - 2.0 * f.x, 2.0 * g.x - 1.5 * g.x * g.x, 0.5 * f.x * f.x)
+        let dwy = vec4f(-0.5 * g.y * g.y, 1.5 * f.y * f.y - 2.0 * f.y, 2.0 * g.y - 1.5 * g.y * g.y, 0.5 * f.y * f.y)
+        let cwx = vec4f(g.x, 3.0 * f.x - 2.0, 1.0 - 3.0 * f.x, f.x)
+        let cwy = vec4f(g.y, 3.0 * f.y - 2.0, 1.0 - 3.0 * f.y, f.y)
+        let column = vec4f(dot(rowA, wx), dot(rowB, wx), dot(rowC, wx), dot(rowD, wx))
+        let height = dot(column, wy)
+        let sx = 2.0 * dot(vec4f(dot(rowA, dwx), dot(rowB, dwx), dot(rowC, dwx), dot(rowD, dwx)), wy)
+        let sy = 2.0 * dot(column, dwy)
+        let bend = dot(vec4f(dot(rowA, cwx), dot(rowB, cwx), dot(rowC, cwx), dot(rowD, cwx)), wy) + dot(column, cwy)
+
+        // Surface tilt and refracted floor position
+        let slope = vec2(sx, sy) * 14.0
+        let tilt = slope / sqrt(1.0 + 0.5 * dot(slope, slope))
+        let normal = normalize(vec3(-tilt.x, -tilt.y, 1.0))
+        let base = uv * 2.0 - vec2(1.0)
+        let bed = base + tilt * 0.10
+        let aa = max(fwidth(bed.x), fwidth(bed.y)) * 0.75 + 0.0003
+        let radius = length(bed)
+        let angle = atan2(bed.y, bed.x + 0.000001)
+
+        // Eight-point compass, rings and degree ticks
+        let q = abs(bed)
+        let diag = abs(vec2(bed.x + bed.y, bed.x - bed.y)) * 0.70711
+        let cardinal = max(q.x, q.y) * 0.1889 + min(q.x, q.y) * 0.9820 - 0.1171
+        let ordinal = max(diag.x, diag.y) * 0.2459 + min(diag.x, diag.y) * 0.9693 - 0.1033
+        let star = min(cardinal, ordinal)
+        let turn = bed.x * bed.y * (q.x - q.y)
+        let facet = 0.5 + 0.5 * turn / (abs(turn) + 0.00002)
+        let outline = min(abs(cardinal), abs(star))
+        let rings = min(min(abs(radius - 0.69), abs(radius - 0.76)), min(abs(radius - 0.135), abs(radius - 0.965)))
+        let ticks = max(abs(fract(angle * 11.459156 + 0.5) - 0.5) * radius * 0.087266, abs(radius - 0.725) - 0.020)
+        let brassLine = 1.0 - smoothstep(-aa, aa, min(min(outline, rings) - 0.0034, ticks - 0.0018))
+        let starMask = 1.0 - smoothstep(-aa, aa, star)
+
+        // Radial tesserae inside the dial, diamond tiles outside
+        let outer = step(0.725, radius)
+        let cells = mix(vec2(radius * 16.0, angle * 10.185916), vec2(bed.x + bed.y, bed.x - bed.y) * 6.5, outer)
+        let inset = vec2(0.5) - abs(fract(cells) - vec2(0.5))
+        let tileSize = mix(vec2(0.0625, radius * 0.098175), vec2(0.10879), outer)
+        let edge = min(inset.x * tileSize.x, inset.y * tileSize.y)
+        let tileId = floor(cells)
+        let seed = fract(sin(dot(tileId, vec2(12.9898, 78.233))) * 437.5853)
+        let parity = step(0.25, fract((tileId.x + tileId.y) * 0.5))
+        let tileMask = smoothstep(0.0024 - aa, 0.0024 + aa, edge)
+        let motif = outer * (1.0 - smoothstep(-aa, aa, abs(edge - 0.026) - 0.0028))
+        let glaze = mix(mix(vec3(0.008, 0.070, 0.095), vec3(0.018, 0.230, 0.260), parity), vec3(0.070, 0.560, 0.540), seed * seed * 0.65 + motif * 0.35)
+        let mosaic = mix(vec3(0.006, 0.020, 0.026), glaze * (0.78 + 0.32 * smoothstep(0.002, 0.018, edge)), tileMask)
+        let dial = mosaic * (1.0 - 0.72 * step(abs(radius - 0.725), 0.035))
+        let brass = vec3(1.55, 0.66, 0.13)
+        let inlaid = mix(dial, mix(vec3(0.010, 0.075, 0.095), brass * 0.62, facet), starMask)
+        let floorColor = mix(inlaid, brass, brassLine)
+
+        // Curvature-focused caustics with slight spectral separation
+        let focus = pow(vec3(1.0) / max(vec3(1.0) + vec3(53.0, 60.0, 68.0) * bend, vec3(0.12)), vec3(1.35))
+        let warp = (bed + tilt * 0.16) * 8.0 + sin(bed.yx * 6.3 + vec2(0.7, 2.1)) * 1.3
+        let filament = pow(max(1.0 - 0.5 * abs(sin(warp.x + warp.y * 0.4) + sin(warp.y * 1.2 - warp.x * 0.5)), 0.0), 9.0)
+        let sunlight = vec3(0.16, 0.23, 0.26) + focus * vec3(0.72, 0.67, 0.55) * (0.72 + 0.85 * filament)
+        let water = exp(vec3(-0.78, -0.20, -0.16) * (1.0 + height * 4.0))
+
+        // Fresnel reflection, sun glints and final grade
+        let view = normalize(vec3(-0.25 * base.x, 0.30 - 0.25 * base.y, 1.0))
+        let fresnel = 0.025 + 0.975 * pow(1.0 - clamp(dot(normal, view), 0.0, 1.0), 3.0)
+        let bounce = reflect(-view, normal)
+        let softbox = 1.0 - smoothstep(0.06, 0.34, length(bounce.xy - vec2(-0.36, -0.52)))
+        let sky = mix(vec3(0.015, 0.10, 0.14), vec3(0.42, 1.05, 1.12), smoothstep(-0.1, 0.9, -bounce.y)) + vec3(5.2, 5.8, 5.4) * softbox
+        let sunFacing = max(dot(normal, normalize(view + vec3(-0.55, -0.62, 0.56))), 0.0)
+        let glint = vec3(1.0, 0.88, 0.66) * (9.0 * pow(sunFacing, 260.0) + 0.14 * pow(sunFacing, 42.0))
+        let scatter = vec3(0.002, 0.022, 0.027) * max(1.0 + height * 14.0, 0.2)
+        let vignette = 1.0 - 0.58 * smoothstep(0.55, 1.42, length(base))
+        let light = max((floorColor * sunlight * water * (1.0 - fresnel) + scatter) * vignette + sky * fresnel + glint, vec3(0.0))
+        let bright = light * smoothstep(0.75, 2.20, dot(light, vec3(0.2126, 0.7152, 0.0722)))
+        return Fragment(vec4f(light, 1.0), vec4f(bright, 1.0))
+    }
+}

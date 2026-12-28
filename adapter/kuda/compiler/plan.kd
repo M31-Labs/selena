@@ -15,20 +15,14 @@ func source(out: &mut Code, data: []u8) {
     put(out, "\"")
 }
 
-func literal(out: &mut Code, f: &Field, i: usize) {
-    if f.negative[i] {
-        put(out, "-")
-    }
-    put(out, f.value[i])
-    if !str.contains(f.value[i], ".") {
-        put(out, ".0")
-    }
-}
-
 func vertexBuffers(out: &mut Code, s: &Shader) {
     if s.mesh {
         put(out, "{\"name\":\"vertices\",\"arrayStride\":32,\"stepMode\":\"vertex\",\"attributes\":[{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x3\"},{\"shaderLocation\":1,\"offset\":12,\"format\":\"float32x3\"},{\"shaderLocation\":2,\"offset\":24,\"format\":\"float32x2\"}]}")
-    } else if s.instanceCount > 0 {
+    }
+    if s.instanceCount > 0 {
+        if s.mesh {
+            put(out, ",")
+        }
         put(out, "{\"name\":\"instances\",\"arrayStride\":")
         number(out, s.stride)
         put(out, ",\"stepMode\":\"instance\",\"attributes\":[")
@@ -38,7 +32,7 @@ func vertexBuffers(out: &mut Code, s: &Shader) {
             }
             let f = s.instances[i]
             put(out, "{\"shaderLocation\":")
-            number(out, i)
+            number(out, location(s, i))
             put(out, ",\"offset\":")
             number(out, f.offset)
             put(out, ",\"format\":\"float32")
@@ -65,16 +59,36 @@ func textures(out: &mut Code, s: &Shader, layout: bool) {
         if layout {
             put(out, ",\"type\":\"")
             put(out, f.ty)
-            put(out, "\",\"group\":0,\"samplerBinding\":")
-            number(out, 2 + 2 * i)
+            put(out, "\",\"group\":0")
+            if f.format != "" {
+                put(out, ",\"format\":\"")
+                put(out, f.format)
+                put(out, "\"")
+            }
+            if f.engine {
+                put(out, ",\"engine\":true")
+            }
+            if sampled(&f) {
+                put(out, ",\"samplerBinding\":")
+                number(out, 2 + 2 * i)
+            }
             put(out, ",\"metalIndex\":")
             number(out, i)
             put(out, "}")
         } else {
-            if f.ty == "textureCube" {
+            if f.ty == "textureDepth2d" {
+                put(out, ",\"kind\":\"texture-depth\"}")
+            } else if f.ty == "textureDepth2dArray" {
+                put(out, ",\"kind\":\"texture-depth-array\"}")
+            } else if unfiltered(&f) {
+                put(out, ",\"kind\":\"texture-unfilterable\"}")
+            } else if f.ty == "textureCube" {
                 put(out, ",\"kind\":\"texture-cube\"}")
             } else {
                 put(out, ",\"kind\":\"texture\"}")
+            }
+            if !sampled(&f) {
+                continue
             }
             put(out, ",{\"name\":\"sam_")
             put(out, f.id)
@@ -99,7 +113,11 @@ func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
             put(out, s.kernels[i])
             put(out, "\",\"workgroupSize\":[")
             number(out, s.widths[i])
-            put(out, ",1,1]}")
+            if s.kind == "feedback" {
+                put(out, ",8,1]}")
+            } else {
+                put(out, ",1,1]}")
+            }
         }
         put(out, "],\"groups\":[[")
         for i in 0..s.bindings {
@@ -116,23 +134,31 @@ func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
         }
         put(out, "]]},")
     }
-    put(out, "\"render\":{\"source\":")
-    source(out, render)
-    put(out, ",\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\",\"buffers\":[")
-    vertexBuffers(out, s)
-    put(out, "],\"groups\":[[{\"name\":\"uniforms\",\"binding\":0,\"kind\":\"uniform\"}")
-    textures(out, s, false)
-    put(out, "]],\"blend\":\"opaque\",")
-    if s.mesh {
-        put(out, "\"depthTest\":true,\"depthWrite\":true},")
-    } else {
-        put(out, "\"depthTest\":false,\"depthWrite\":false},")
+    if s.kind != "feedback" {
+        put(out, "\"render\":{\"source\":")
+        source(out, render)
+        put(out, ",\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\",\"buffers\":[")
+        vertexBuffers(out, s)
+        put(out, "],\"groups\":[[{\"name\":\"uniforms\",\"binding\":0,\"kind\":\"uniform\"}")
+        textures(out, s, false)
+        renderTargets(out, s)
     }
     put(out, "\"layout\":{\"schemaVersion\":\"selena.descriptor.v1\",\"languageVersion\":\"selena.lang.v1\",\"material\":\"")
     put(out, s.material)
     put(out, "\",\"kind\":\"")
     put(out, s.kind)
-    put(out, "\",\"entryPoints\":{\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\"},\"uniformBlock\":{\"size\":")
+    put(out, "\",\"entryPoints\":{")
+    if s.kind == "feedback" {
+        put(out, "\"compute\":\"feedbackMain\"}")
+    } else {
+        put(out, "\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\"}")
+    }
+    if s.state != "" {
+        put(out, ",\"state\":\"")
+        put(out, s.state)
+        put(out, "\"")
+    }
+    put(out, ",\"uniformBlock\":{\"size\":")
     number(out, s.uniformBytes)
     put(out, ",\"fields\":[{\"name\":\"mvp\",\"type\":\"mat4\",\"offset\":0,\"size\":64},{\"name\":\"normalMatrix\",\"type\":\"mat3\",\"offset\":64,\"size\":48}")
     for i in 0..s.paramCount {
@@ -143,6 +169,9 @@ func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
         put(out, storageType(f.ty))
         put(out, "\",\"offset\":")
         number(out, f.offset)
+        if f.engine {
+            put(out, ",\"engine\":true")
+        }
         put(out, ",\"size\":")
         if f.count > 0 {
             number(out, f.count * 16)
@@ -150,7 +179,7 @@ func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
             number(out, f.count)
             put(out, ",\"arrayStride\":16")
         } else {
-            number(out, widthOf(f.ty) * 4)
+            number(out, uniformSize(f.ty))
         }
         put(out, "}")
     }
@@ -198,7 +227,7 @@ func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
         put(out, "{\"name\":\"")
         put(out, f.id)
         put(out, "\",\"location\":")
-        number(out, i)
+        number(out, location(s, i))
         put(out, ",\"type\":\"")
         put(out, f.ty)
         put(out, "\",\"offset\":")
@@ -207,6 +236,10 @@ func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
     }
     put(out, "],\"instanceStride\":")
     number(out, s.stride)
+    if s.kind == "points" {
+        put(out, ",\"verticesPerInstance\":6")
+    }
+    layoutTargets(out, s)
     put(out, "}}")
 }
 
@@ -235,7 +268,11 @@ func pipeline(out: &mut Code, s: &Shader, portable: bool) {
         put(out, "\n")
     }
     put(out, "const FrameBytes: usize = ")
-    number(out, (s.dispatches + 1) * 20)
+    if s.kind == "feedback" {
+        number(out, 20)
+    } else {
+        number(out, (s.dispatches + 1) * 20)
+    }
     put(out, "\n\n")
     put(out, """
         @export("selena_plan")
@@ -258,7 +295,7 @@ func pipeline(out: &mut Code, s: &Shader, portable: bool) {
             put(out, "    if !")
             put(out, prefix)
             put(out, "PackF32(dst, ")
-            number(out, f.offset + j * 4)
+            number(out, componentOffset(&f, j))
             put(out, ", ")
             literal(out, &f, j)
             put(out, "f32) { return false }\n")
@@ -274,6 +311,12 @@ func pipeline(out: &mut Code, s: &Shader, portable: bool) {
             var pos: usize = 0
         """)
     put(out, "\n")
+    if s.kind == "feedback" {
+        put(out, "    if width == 0 || height == 0 || layers != 1 { return 0 }\n    return ")
+        put(out, prefix)
+        put(out, "DispatchGrid(dst, pos, 0, width, height, layers, 8, 8, 1)\n}\n\nfunc ComputeSource() -> []u8 { return @embed_bytes(\"compute.wgsl\") }\n")
+        return
+    }
     for i in 0..s.dispatches {
         put(out, "    if !")
         put(out, prefix)
@@ -292,7 +335,11 @@ func pipeline(out: &mut Code, s: &Shader, portable: bool) {
     }
     put(out, "    return ")
     put(out, prefix)
-    put(out, "Draw(dst, pos, vertices, instances)\n}\n")
+    if s.kind == "points" {
+        put(out, "Draw(dst, pos, 6, instances)\n}\n")
+    } else {
+        put(out, "Draw(dst, pos, vertices, instances)\n}\n")
+    }
     if s.dispatches > 0 {
         put(out, "\nfunc ComputeSource() -> []u8 { return @embed_bytes(\"compute.wgsl\") }\n")
     }

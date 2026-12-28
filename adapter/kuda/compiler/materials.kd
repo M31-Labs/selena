@@ -17,7 +17,7 @@ func writeSymbol(p: &Parser, out: &mut Code, e: &Expr, metal: bool) {
             return
         }
     }
-    if fieldType(p.shader.instances[0..p.shader.instanceCount], id) != "" {
+    if p.ir.vertex && fieldType(p.shader.instances[0..p.shader.instanceCount], id) != "" {
         put(out, "input.")
     } else if e.ty != "texture2d" && e.ty != "textureCube" {
         put(out, "u.")
@@ -32,7 +32,12 @@ func writeExpr(p: &Parser, out: &mut Code, index: usize, metal: bool) {
     let e = p.ir.nodes[index]
     let t = e.text
     let a = e.args[0]
-    if e.op == "symbol" {
+    if e.ty == "Fragment" && e.op == "call" {
+        writeFragment(p, out, &e, metal)
+    } else if e.op == "parent" {
+        put(out, "selParent")
+        number(out, p.parentDepth - 1)
+    } else if e.op == "symbol" {
         writeSymbol(p, out, &e, metal)
     } else if e.op == "literal" {
         if metal && e.ty == "i32" {
@@ -48,6 +53,10 @@ func writeExpr(p: &Parser, out: &mut Code, index: usize, metal: bool) {
                 put(out, "f")
             }
         }
+    } else if e.op == "srgb8" {
+        writeSrgb(p, out, &e, metal)
+    } else if e.op == "localIndex" {
+        writeLocalIndex(p, out, &e, metal)
     } else if e.op == "index" {
         put(out, "u.")
         put(out, t)
@@ -72,6 +81,8 @@ func writeExpr(p: &Parser, out: &mut Code, index: usize, metal: bool) {
         if e.ty == "vec3" {
             put(out, ".xyz")
         }
+    } else if e.op == "member" && p.ir.nodes[a].ty == "cell" {
+        put(out, "cellUV")
     } else if e.op == "member" {
         writeExpr(p, out, a, metal)
         put(out, ".")
@@ -100,20 +111,36 @@ func writeExpr(p: &Parser, out: &mut Code, index: usize, metal: bool) {
         }
         writeExpr(p, out, rhs, metal)
         put(out, ")")
-    } else if t == "sample" || t == "sampleCube" {
-        let id = p.ir.nodes[a].text
+    } else if textureCall(t) {
+        writeTexture(p, out, &e, metal)
+    } else if t == "state" && p.shader.kind == "feedback" {
         if metal {
-            put(out, id)
-            put(out, ".sample(")
+            put(out, "selState(src, grid, coord")
         } else {
-            put(out, "textureSample(")
-            put(out, id)
-            put(out, ", ")
+            put(out, "selState(grid, coord")
         }
-        put(out, "sam_")
-        put(out, id)
-        put(out, ", ")
-        writeExpr(p, out, e.args[1], metal)
+        for i in 0..2 {
+            put(out, ", ")
+            put(out, typeName("i32", metal))
+            put(out, "(")
+            writeExpr(p, out, e.args[i], metal)
+            put(out, ")")
+        }
+        put(out, ")")
+    } else if t == "saturate" {
+        put(out, "clamp(")
+        writeExpr(p, out, a, metal)
+        for i in 0..2 {
+            put(out, ", ")
+            put(out, typeName(e.ty, metal))
+            put(out, "(")
+            number(out, i)
+            put(out, ".0")
+            if metal {
+                put(out, "f")
+            }
+            put(out, ")")
+        }
         put(out, ")")
     } else if t == "mod" {
         // Match floor modulo for negative coordinates on both back ends.
@@ -139,6 +166,8 @@ func writeExpr(p: &Parser, out: &mut Code, index: usize, metal: bool) {
         }
         if e.op == "select" {
             put(out, "select")
+        } else if t == "int" {
+            put(out, typeName("i32", metal))
         } else if t == "rgb" {
             put(out, typeName(e.ty, metal))
         } else {
@@ -156,6 +185,10 @@ func writeExpr(p: &Parser, out: &mut Code, index: usize, metal: bool) {
                 put(out, "(")
             }
             writeExpr(p, out, arg, metal)
+            if p.ir.nodes[arg].ty == "texture2d" {
+                put(out, ", sam_")
+                writeExpr(p, out, arg, metal)
+            }
             if wrap {
                 put(out, ")")
             }
@@ -166,14 +199,12 @@ func writeExpr(p: &Parser, out: &mut Code, index: usize, metal: bool) {
 
 func writeStatement(p: &Parser, out: &mut Code, role: str, id: str, value: usize, metal: bool) {
     let ty = p.ir.nodes[value].ty
-    if role == "let" || role == "var" || role == "assign" {
-        if role != "assign" {
-            if metal {
-                put(out, "auto ")
-            } else {
-                put(out, role)
-                put(out, " ")
-            }
+    if role == "let" || role == "var" {
+        if metal {
+            put(out, "auto ")
+        } else {
+            put(out, role)
+            put(out, " ")
         }
         put(out, "v_")
         put(out, id)
@@ -184,6 +215,10 @@ func writeStatement(p: &Parser, out: &mut Code, role: str, id: str, value: usize
         put(out, " = ")
     } else if p.ir.vertex {
         put(out, "out.position = ")
+    } else if p.capture {
+        put(out, "selParent")
+        number(out, p.parentDepth)
+        put(out, " = ")
     } else {
         put(out, "return ")
         if p.ir.lit {
@@ -194,7 +229,7 @@ func writeStatement(p: &Parser, out: &mut Code, role: str, id: str, value: usize
         }
     }
     writeExpr(p, out, value, metal)
-    if role == "return" && !p.ir.vertex && !p.ir.helper {
+    if role == "return" && !p.ir.vertex && !p.ir.helper && !p.capture {
         if p.ir.lit {
             put(out, ")")
         } else if ty == "vec3" {
@@ -226,16 +261,32 @@ func statements(p: &mut Parser, w: &mut Code, m: &mut Code, result: str) -> bool
             put(m, "}\n")
             return true
         }
+        if take(p, "discard") {
+            if p.ir.vertex || p.ir.helper || p.shader.kind == "feedback" {
+                return diagnose(p, "discard in a fragment stage")
+            }
+            take(p, ";")
+            put(w, "discard;\n")
+            put(m, "discard_fragment();\n")
+            continue
+        }
         if p.tok == "for" || p.tok == "if" {
             if !control(p, w, m, result) {
                 return false
             }
             continue
         }
-        if p.ir.loops > 0 && take(p, "break") {
+        if p.tok == "break" || p.tok == "continue" {
+            if p.ir.loops == 0 {
+                return diagnose(p, "break or continue inside a loop")
+            }
+            let keyword = p.tok
+            advance(p)
             take(p, ";")
-            put(w, "break;\n")
-            put(m, "break;\n")
+            put(w, keyword)
+            put(m, keyword)
+            put(w, ";\n")
+            put(m, ";\n")
             continue
         }
         var role = "return"
@@ -244,10 +295,17 @@ func statements(p: &mut Parser, w: &mut Code, m: &mut Code, result: str) -> bool
         if p.tok == "let" || p.tok == "var" {
             role = p.tok
             advance(p)
-            if p.ir.count >= 96 || symbolType(p, p.tok) != "" || shaderName(&p.shader, p.tok) {
+            if p.ir.count >= p.ir.locals.len || symbolType(p, p.tok) != "" || (shaderName(&p.shader, p.tok) && (p.ir.vertex || fieldType(p.shader.varyings[0..p.shader.varyingCount], p.tok) == "")) {
                 return diagnose(p, "distinct local name")
             }
             id = name(p)
+            if role == "var" && p.tok == ":" {
+                p.ir.locals[p.ir.count].id = id
+                if !localArray(p, w, m) {
+                    return false
+                }
+                continue
+            }
             if !need(p, "=") {
                 return false
             }
@@ -259,7 +317,10 @@ func statements(p: &mut Parser, w: &mut Code, m: &mut Code, result: str) -> bool
                 if !p.ir.locals[target].writable {
                     return diagnose(p, "mutable local variable")
                 }
-                role = "assign"
+                if !updateLocal(p, w, m, target, false) {
+                    return false
+                }
+                continue
             } else {
                 target = 0
                 if !p.ir.vertex || p.ir.nesting > 0 {
@@ -285,6 +346,9 @@ func statements(p: &mut Parser, w: &mut Code, m: &mut Code, result: str) -> bool
         }
         let ty = p.ir.nodes[value].ty
         if role == "return" {
+            if p.capture {
+                p.parentResult = ty
+            }
             if result == "color" {
                 if ty != "vec3" && ty != "vec4" {
                     return diagnose(p, "color or RGB vector")
@@ -298,10 +362,6 @@ func statements(p: &mut Parser, w: &mut Code, m: &mut Code, result: str) -> bool
                         return diagnose(p, "assignment to every varying")
                     }
                 }
-            }
-        } else if role == "assign" {
-            if p.ir.locals[target].ty != ty {
-                return diagnose(p, "matching assignment type")
             }
         } else if role == "varying" {
             if p.shader.varyings[target].ty != ty {
@@ -321,6 +381,7 @@ func statements(p: &mut Parser, w: &mut Code, m: &mut Code, result: str) -> bool
             return need(p, "}")
         }
         if role == "let" || role == "var" {
+            p.ir.locals[p.ir.count].count = 0
             p.ir.locals[p.ir.count].writable = role == "var"
             p.ir.locals[p.ir.count].id = id
             p.ir.locals[p.ir.count].ty = ty
@@ -344,7 +405,7 @@ func member(out: &mut Code, id: str, ty: str, metal: bool) {
     }
 }
 
-func vertexHead(s: &Shader, out: &mut Code, metal: bool) {
+func uniformHead(s: &Shader, out: &mut Code, metal: bool) {
     if metal {
         put(out, "struct Uniforms {float4x4 mvp; float3x3 normalMatrix; ")
     } else {
@@ -376,6 +437,13 @@ func vertexHead(s: &Shader, out: &mut Code, metal: bool) {
     if !metal {
         put(out, "@group(0) @binding(0) var<uniform> u: Uniforms;\n")
     }
+}
+
+func vertexHead(s: &Shader, out: &mut Code, metal: bool) {
+    uniformHead(s, out, metal)
+    if !metal {
+        textureHead(s, out, false)
+    }
     let input = s.mesh || s.instanceCount > 0
     if input {
         put(out, "struct VertexInput {")
@@ -393,11 +461,11 @@ func vertexHead(s: &Shader, out: &mut Code, metal: bool) {
                 put(out, " ")
                 put(out, f.id)
                 put(out, " [[attribute(")
-                number(out, i)
+                number(out, location(s, i))
                 put(out, ")]];")
             } else {
                 put(out, "@location(")
-                number(out, i)
+                number(out, location(s, i))
                 put(out, ") ")
                 member(out, f.id, f.ty, false)
             }
@@ -415,6 +483,9 @@ func vertexHead(s: &Shader, out: &mut Code, metal: bool) {
             put(out, "@location(")
             number(out, i)
             put(out, ") ")
+            if s.kind == "points" && f.id != "pointUV" {
+                put(out, "@interpolate(flat) ")
+            }
         }
         member(out, f.id, f.ty, metal)
     }
@@ -423,7 +494,11 @@ func vertexHead(s: &Shader, out: &mut Code, metal: bool) {
         if input {
             put(out, "VertexInput input [[stage_in]], ")
         }
-        put(out, "constant Uniforms& u [[buffer(0)]]) { VertexOutput out;\n")
+        put(out, "constant Uniforms& u [[buffer(0)]]")
+        if s.custom {
+            textureHead(s, out, true)
+        }
+        put(out, ") { VertexOutput out;\n")
     } else {
         put(out, "};\n@vertex fn vertexMain(@builtin(vertex_index) vertexIndex: u32")
         if input {
@@ -431,82 +506,67 @@ func vertexHead(s: &Shader, out: &mut Code, metal: bool) {
         }
         put(out, ") -> VertexOutput { var out: VertexOutput;\n")
     }
-    if s.mesh {
+    if s.mesh && !s.custom {
         put(out, "out.uv = input.uv;\nout.worldNormal = normalize(u.normalMatrix * input.normal);\nout.worldPos = input.position;\n")
     }
 }
 
 func fragmentHead(s: &Shader, out: &mut Code, metal: bool) {
+    targetHead(s, out, metal)
     if metal {
-        put(out, "fragment float4 fragmentMain(VertexOutput input [[stage_in]], constant Uniforms& u [[buffer(0)]]")
-    }
-    for i in 0..s.textureCount {
-        let f = s.textures[i]
-        if metal {
-            if f.ty == "textureCube" {
-                put(out, ", texturecube<float> ")
-            } else {
-                put(out, ", texture2d<float> ")
-            }
-            put(out, f.id)
-            put(out, " [[texture(")
-            number(out, i)
-            put(out, ")]], sampler sam_")
-            put(out, f.id)
-            put(out, " [[sampler(")
-            number(out, i)
-            put(out, ")]]")
-        } else {
-            put(out, "@group(0) @binding(")
-            number(out, 1 + 2 * i)
-            put(out, ") var ")
-            put(out, f.id)
-            if f.ty == "textureCube" {
-                put(out, ": texture_cube<f32>;\n")
-            } else {
-                put(out, ": texture_2d<f32>;\n")
-            }
-            put(out, "@group(0) @binding(")
-            number(out, 2 + 2 * i)
-            put(out, ") var sam_")
-            put(out, f.id)
-            put(out, ": sampler;\n")
-        }
-    }
-    if metal {
+        textureHead(s, out, true)
         put(out, ") {\n")
     } else {
-        put(out, "@fragment fn fragmentMain(input: VertexOutput) -> @location(0) vec4f {\n")
+        targetEntry(s, out)
     }
 }
 
-func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
+func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code, compute: &mut Code, kernel: &mut Code) -> bool {
     put(m, "#include <metal_stdlib>\nusing namespace metal;\n")
     while take(p, "fn") {
         if !functionDecl(p, w, m) {
             return false
         }
     }
-    if !need(p, "material") {
+    var chain: Inheritance
+    if !selectMaterial(p, &mut chain) {
         return false
     }
-    p.shader.material = name(p)
-    p.shader.kind = "mesh"
-    if take(p, "kind") {
-        if p.tok != "mesh" && p.tok != "screen" {
-            return diagnose(p, "mesh or screen material")
+    if p.shader.kind == "feedback" {
+        if p.shader.dispatches != 0 || p.shader.textureCount != 0 || p.shader.varyingCount != 0 || p.shader.instanceCount != 0 {
+            return diagnose(p, "standalone feedback with numeric parameters")
         }
-        p.shader.kind = name(p)
-    }
-    if !need(p, "{") || !fields(p) {
-        return false
+        if !feedbackBlock(p, w, m) {
+            return false
+        }
+        if w.n >= w.data.len || m.n >= m.data.len {
+            return diagnose(p, "smaller feedback shader")
+        }
+        put(compute, str.from_bytes(w.data[0..w.n]))
+        put(kernel, str.from_bytes(m.data[0..m.n]))
+        w.n = 0
+        m.n = 0
+        return p.tok == "" && p.problem == ""
     }
     let custom = take(p, "vertex")
-    if custom && (!need(p, "(") || (!take(p, ")") && (!need(p, "geo") || !need(p, ")")))) {
-        return false
+    p.shader.custom = custom
+    if custom {
+        if !need(p, "(") {
+            return false
+        }
+        if !take(p, ")") {
+            if !need(p, "geo") || !need(p, ")") {
+                return false
+            }
+            p.shader.mesh = true
+        }
     }
     p.ir.vertex = true
-    if !custom {
+    if p.shader.kind == "points" {
+        if !pointFields(p) {
+            return false
+        }
+    } else if !custom {
         if p.shader.varyingCount > 0 || p.shader.instanceCount > 0 {
             return diagnose(p, "explicit vertex stage for custom attributes")
         }
@@ -522,7 +582,10 @@ func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
     }
     vertexHead(&p.shader, w, false)
     vertexHead(&p.shader, m, true)
-    if custom {
+    if p.shader.kind == "points" {
+        pointVertex(w, false)
+        pointVertex(m, true)
+    } else if custom {
         if !need(p, "->") || !need(p, "vec4") || !statements(p, w, m, "vec4") {
             return false
         }
@@ -538,18 +601,20 @@ func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
     if !need(p, "surface") || !need(p, "(") {
         return false
     }
-    if p.shader.kind == "screen" {
-        if !need(p, "screen") {
-            return false
-        }
-    } else if !need(p, "geo") {
-        return false
+    if p.tok != "geo" && shaderName(&p.shader, p.tok) {
+        return diagnose(p, "distinct surface argument")
     }
+    p.shader.surfaceArg = name(p)
     if !need(p, ")") || !need(p, "->") {
         return false
     }
     var result = "color"
-    if take(p, "Surface") {
+    if hasTargets(&p.shader) {
+        if !need(p, "Fragment") {
+            return false
+        }
+        result = "Fragment"
+    } else if take(p, "Surface") {
         result = "Surface"
         p.ir.lit = true
         if !studio(w, false) || !studio(m, true) {
@@ -563,6 +628,9 @@ func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
     }
     fragmentHead(&p.shader, w, false)
     fragmentHead(&p.shader, m, true)
+    if !parentSurfaces(p, &chain, w, m, result) {
+        return false
+    }
     return statements(p, w, m, result) && need(p, "}") && p.tok == "" && p.problem == ""
 }
 
@@ -587,16 +655,19 @@ func functionDecl(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
     if !take(p, ")") {
         while true {
             let i = p.ir.count
-            if i == 8 || symbolType(p, p.tok) != "" {
-                return diagnose(p, "up to eight distinct parameters")
+            if i == 16 || symbolType(p, p.tok) != "" {
+                return diagnose(p, "up to 16 distinct parameters")
             }
+            p.ir.locals[i].count = 0
             p.ir.locals[i].id = name(p)
             if !need(p, ":") {
                 return false
             }
             p.ir.locals[i].ty = canonical(name(p))
-            if !builtinFloating(p.ir.locals[i].ty) {
-                return diagnose(p, "numeric argument type")
+            p.ir.locals[i].writable = false
+            let argType = p.ir.locals[i].ty
+            if !builtinFloating(argType) && argType != "mat4" && argType != "mat3" && argType != "texture2d" {
+                return diagnose(p, "numeric or texture2d argument type")
             }
             p.ir.functions[k].params[i] = p.ir.locals[i]
             p.ir.count += 1
@@ -633,6 +704,16 @@ func functionDecl(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
         put(w, "v_")
         put(w, item.id)
         put(w, ": ")
+        if item.ty == "texture2d" {
+            put(w, "texture_2d<f32>, sam_v_")
+            put(w, item.id)
+            put(w, ": sampler")
+            put(m, "texture2d<float> v_")
+            put(m, item.id)
+            put(m, ", sampler sam_v_")
+            put(m, item.id)
+            continue
+        }
         put(w, typeName(item.ty, false))
         put(m, typeName(item.ty, true))
         put(m, " v_")
@@ -658,7 +739,7 @@ func control(p: &mut Parser, w: &mut Code, m: &mut Code, result: str) -> bool {
     let base = p.ir.count
     let loop = take(p, "for")
     if loop {
-        if !need(p, "(") || !need(p, "var") || base == 96 || symbolType(p, p.tok) != "" || shaderName(&p.shader, p.tok) {
+        if !need(p, "(") || !need(p, "var") || base >= p.ir.locals.len || symbolType(p, p.tok) != "" || shaderName(&p.shader, p.tok) {
             return diagnose(p, "new loop variable")
         }
         let id = name(p)
@@ -686,6 +767,7 @@ func control(p: &mut Parser, w: &mut Code, m: &mut Code, result: str) -> bool {
         put(m, "; ")
         p.ir.locals[base].id = id
         p.ir.locals[base].ty = ty
+        p.ir.locals[base].count = 0
         p.ir.locals[base].writable = false
         p.ir.count += 1
     } else {
@@ -706,23 +788,11 @@ func control(p: &mut Parser, w: &mut Code, m: &mut Code, result: str) -> bool {
         if !need(p, ";") || p.tok != p.ir.locals[base].id {
             return diagnose(p, "update of loop variable")
         }
-        let id = name(p)
-        if !need(p, "=") {
+        put(w, "; ")
+        put(m, "; ")
+        if !updateLocal(p, w, m, base, true) || !need(p, ")") {
             return false
         }
-        p.ir.used = 0
-        let next = expression(p, 1)
-        if next == 0 || p.ir.nodes[next].ty != p.ir.locals[base].ty || !need(p, ")") {
-            return diagnose(p, "matching loop update")
-        }
-        put(w, "; v_")
-        put(m, "; v_")
-        put(w, id)
-        put(m, id)
-        put(w, " = ")
-        put(m, " = ")
-        writeExpr(p, w, next, false)
-        writeExpr(p, m, next, true)
         p.ir.loops += 1
     }
     put(w, ") {\n")

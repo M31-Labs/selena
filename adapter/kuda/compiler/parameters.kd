@@ -7,12 +7,19 @@ struct Field {
     ty: str,
     offset: usize,
     count: usize,
-    value: [4]str,
-    negative: [4]bool,
+    value: [16]f32,
+    format: str,
     initialized: bool,
+    engine: bool,
 }
 
 func widthOf(t: str) -> usize {
+    if t == "mat3" {
+        return 9
+    }
+    if t == "mat4" {
+        return 16
+    }
     if t == "vec2" {
         return 2
     }
@@ -58,59 +65,11 @@ func fieldType(fields: []Field, id: str) -> str {
 }
 
 func shaderName(s: &Shader, id: str) -> bool {
-    return id == "mvp" || id == "normalMatrix" || id == "vertexIndex" || id == "geo" || id == "position" || id == "true" || id == "false" || fieldType(s.params[0..s.paramCount], id) != "" || fieldType(s.instances[0..s.instanceCount], id) != "" || fieldType(s.varyings[0..s.varyingCount], id) != "" || fieldType(s.textures[0..s.textureCount], id) != ""
+    return targetName(s, id) || id == "mvp" || id == "normalMatrix" || id == "vertexIndex" || id == "geo" || id == "position" || id == "true" || id == "false" || fieldType(s.params[0..s.paramCount], id) != "" || fieldType(s.instances[0..s.instanceCount], id) != "" || fieldType(s.varyings[0..s.varyingCount], id) != "" || fieldType(s.textures[0..s.textureCount], id) != ""
 }
 
 func decimal(t: str) -> bool {
     return t.len > 0 && digit(t[0]) && digit(t[t.len - 1]) && (t.len == 1 || t[0] != 48 || t[1] == 46)
-}
-
-func component(p: &mut Parser, f: &mut Field, i: usize) -> bool {
-    f.negative[i] = take(p, "-")
-    if !decimal(p.tok) {
-        return diagnose(p, "finite decimal component")
-    }
-    f.value[i] = p.tok
-    advance(p)
-    return true
-}
-
-func defaultValue(p: &mut Parser, f: &mut Field, n: usize, sun: bool) -> bool {
-    if n == 1 {
-        return component(p, f, 0)
-    }
-    if sun {
-        if !need(p, "sun") || !need(p, "(") || !need(p, "vec3") {
-            return false
-        }
-    } else {
-        if (widthOf(canonical(p.tok)) != n || !builtinVector(canonical(p.tok))) && !(n == 3 && p.tok == "rgb") {
-            return diagnose(p, "matching vector default")
-        }
-        advance(p)
-    }
-    if !need(p, "(") {
-        return false
-    }
-    for i in 0..n {
-        if i == 3 && sun && !need(p, ")") {
-            return false
-        }
-        if i > 0 && !need(p, ",") {
-            return false
-        }
-        if !component(p, f, i) {
-            return false
-        }
-        if i == 0 && !sun && take(p, ")") {
-            for j in 1..n {
-                f.value[j] = f.value[0]
-                f.negative[j] = f.negative[0]
-            }
-            return true
-        }
-    }
-    return need(p, ")")
 }
 
 func addVarying(p: &mut Parser, f: Field) -> bool {
@@ -124,11 +83,44 @@ func addVarying(p: &mut Parser, f: Field) -> bool {
 }
 
 func fields(p: &mut Parser) -> bool {
-    p.shader.uniformBytes = 112
-    while p.tok == "param" || p.tok == "instance" || p.tok == "varying" {
-        let role = p.tok
-        advance(p)
+    if p.shader.uniformBytes == 0 {
+        p.shader.uniformBytes = 112
+    }
+    var context = false
+    while context || p.tok == "context" || targetKeyword(p.tok) || (p.tok == "state" && p.shader.kind == "mesh") || p.tok == "param" || p.tok == "instance" || p.tok == "varying" {
+        var role = "param"
+        if context {
+            if take(p, "}") {
+                context = false
+                continue
+            }
+        } else {
+            if take(p, "context") {
+                if !need(p, "{") {
+                    return false
+                }
+                context = true
+                continue
+            }
+            if targetKeyword(p.tok) {
+                if !targetDecl(p) {
+                    return false
+                }
+                continue
+            }
+            if take(p, "state") {
+                if p.shader.state != "" || shaderName(&p.shader, p.tok) {
+                    return diagnose(p, "one distinct state input")
+                }
+                p.shader.state = name(p)
+                take(p, ";")
+                continue
+            }
+            role = p.tok
+            advance(p)
+        }
         var f: Field
+        f.engine = context
         if shaderName(&p.shader, p.tok) {
             return diagnose(p, "distinct declaration name")
         }
@@ -151,7 +143,13 @@ func fields(p: &mut Parser) -> bool {
                 return diagnose(p, "array length 1..1024")
             }
         }
-        if role == "param" && (f.ty == "texture2d" || f.ty == "textureCube") {
+        if role == "param" && textureType(f.ty) {
+            if take(p, "format") {
+                if f.ty != "texture2d" || !validFormat(p.tok) {
+                    return diagnose(p, "supported texture format")
+                }
+                f.format = name(p)
+            }
             let index = p.shader.textureCount
             if index >= 8 {
                 return diagnose(p, "at most eight textures")
@@ -160,10 +158,10 @@ func fields(p: &mut Parser) -> bool {
             p.shader.textures[index] = f
             p.shader.textureCount += 1
         } else {
-            if !builtinFloating(f.ty) && !(role == "param" && f.ty == "Sun") {
+            if !builtinFloating(f.ty) && !(role == "param" && (f.ty == "Sun" || f.ty == "mat3" || f.ty == "mat4")) {
                 return diagnose(p, "numeric field type")
             }
-            let bytes = 4 * widthOf(f.ty)
+            let bytes = uniformSize(f.ty)
             if role == "param" {
                 let index = p.shader.paramCount
                 if index >= 32 {
@@ -171,11 +169,14 @@ func fields(p: &mut Parser) -> bool {
                 }
                 // Both WGSL and Metal give a vec3 a 16-byte alignment.
                 var align = bytes
-                if align == 12 || f.count > 0 {
+                if align >= 12 || f.count > 0 {
                     align = 16
                 }
                 f.offset = (p.shader.uniformBytes + align - 1) / align * align
                 p.shader.uniformBytes = f.offset + align
+                if bytes > align {
+                    p.shader.uniformBytes = f.offset + bytes
+                }
                 if f.count > 0 {
                     p.shader.uniformBytes = f.offset + f.count * 16
                 }
@@ -184,11 +185,10 @@ func fields(p: &mut Parser) -> bool {
                 }
                 if f.count == 0 && take(p, "=") {
                     var values: Field
-                    if !defaultValue(p, &mut values, bytes / 4, f.ty == "Sun") {
+                    if !defaultValue(p, &mut values, widthOf(f.ty), f.ty == "Sun") {
                         return false
                     }
                     f.initialized = true
-                    f.negative = values.negative
                     f.value = values.value
                 }
                 p.shader.params[index] = f
@@ -214,6 +214,22 @@ func fields(p: &mut Parser) -> bool {
             }
         }
         take(p, ";")
+    }
+    if p.shader.kind == "post" || p.shader.state != "" {
+        var f: Field
+        f.engine = true
+        f.ty = "texture2d"
+        f.id = "selScene"
+        if p.shader.state != "" {
+            f.id = p.shader.state
+            f.format = "rgba32float"
+        }
+        if p.shader.textureCount >= 8 || shaderName(&p.shader, f.id) {
+            return diagnose(p, "available implicit texture slot")
+        }
+        f.offset = p.shader.textureCount
+        p.shader.textures[f.offset] = f
+        p.shader.textureCount += 1
     }
     p.shader.uniformBytes = (p.shader.uniformBytes + 15) / 16 * 16
     return true

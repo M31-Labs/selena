@@ -141,24 +141,56 @@ func browser(work: str, compiler: str) -> bool uses /fs:rw, /proc:exec, /io/stde
     return true
 }
 
-// Positive Selena sources for the Kuda compiler. Validate each backend
-// artifact independently of the legacy toolchain.
+// Exercise every source in the corpus, including new fixtures. The compiler
+// gets an empty PATH. Only the test runner can invoke external validators.
 func corpus(work: str, compiler: str, kuda: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo {
-    let cases = ["boolean-expressions.sel", "comments.sel", "control.sel", "cubemap.sel", "early-return-loop.sel", "early-return.sel", "floor-modulo.sel", "functions.sel", "instance-quad.sel", "math-ext.sel", "mathlib.sel", "negate.sel", "ops.sel", "scalar-splat.sel", "screen-uniform-array-narrow.sel", "solid.sel", "ternary-paren.sel", "textured.sel", "uniform-array-narrow.sel", "uniform-array.sel", "vertex-control.sel", "vertex-index-in-control-flow.sel", "vertex.sel"]
-    var sourceBuf: [4096]u8
+    var files: [32768]u8
+    var n: usize = 0
+    let find = ["find", "testdata/conformance", "-maxdepth", "1", "-type", "f", "-name", "*.sel", "-print0"]
+    let r = proc.run("/usr/bin/env", find[..], b"", files[..], &mut n, 10000)
+    if r.err != 0 || r.val != 0 || n == 0 || n >= files.len {
+        return false
+    }
     var dirBuf: [4096]u8
-    var outputBuf: [4096]u8
-    for i in 0..cases.len {
-        let src = join(sourceBuf[..], "testdata/conformance", cases[i])
-        let dir = join(dirBuf[..], work, cases[i])
+    var sourceBuf: [4096]u8
+    var binaryBuf: [4096]u8
+    var start: usize = 0
+    var count: usize = 0
+    let stages = ["render.wgsl", "compute.wgsl"]
+    for i in 0..n {
+        if files[i] != 0 {
+            continue
+        }
+        let src = str.from_bytes(files[start..i])
+        start = i + 1
+        let dir = join(dirBuf[..], work, str.slice(src, "testdata/conformance/".len, src.len))
         let emit = ["PATH=/nonexistent", compiler, src, dir]
-        let validate = ["naga", join(outputBuf[..], dir, "render.wgsl")]
-        if !run(emit[..], true) || !run(validate[..], true) || !checkPackage(dir, kuda) {
-            eprintln("conformance failed for {}", src)
+        if !run(emit[..], true) {
+            eprintln("failed to compile {}", src)
             return false
         }
+        var checked = false
+        for j in 0..stages.len {
+            let source = join(sourceBuf[..], dir, stages[j])
+            if !fs.exists(source) {
+                continue
+            }
+            let binary = join(binaryBuf[..], dir, "module.spv")
+            let validate = ["naga", "--spirv-version", "1.3", source, binary]
+            let spirv = ["spirv-val", "--target-env", "vulkan1.1", binary]
+            if !run(validate[..], true) || !run(spirv[..], true) {
+                eprintln("validation failed for {} {}", src, stages[j])
+                return false
+            }
+            checked = true
+        }
+        if !checked || !checkPackage(dir, kuda) {
+            return false
+        }
+        count += 1
     }
-    return true
+    println("{} conformance shaders passed", count)
+    return start == n && count >= 58
 }
 
 func check(work: str, kuda: str, cc: str, validate: bool) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo {
@@ -173,8 +205,8 @@ func check(work: str, kuda: str, cc: str, validate: bool) -> bool uses /fs:rw, /
     if validate && !corpus(work, compiler, kuda) {
         return false
     }
-    let sources = ["examples/kuda/pulse.sel", "examples/kuda/cull.sel", "examples/kuda/scene.sel", "examples/kuda/studio.sel", "examples/kuda/aurora.sel", "examples/kuda/opal.sel"]
-    let names = ["pulse", "cull", "scene", "studio", "aurora", "opal"]
+    let sources = ["examples/kuda/pulse.sel", "examples/kuda/cull.sel", "examples/kuda/scene.sel", "examples/kuda/studio.sel", "examples/kuda/aurora.sel", "examples/kuda/opal.sel", "examples/kuda/tideglass/step.sel", "examples/kuda/tideglass/water.sel", "examples/kuda/tideglass/finish.sel", "examples/scene-lit.sel", "examples/ripple-bands.sel", "examples/tidal-glass.sel"]
+    let names = ["pulse", "cull", "scene", "studio", "aurora", "opal", "ripple", "water", "develop", "scene-lit", "bands", "glass"]
     for i in 0..sources.len {
         let dir = join(buf[..], work, names[i])
         let emit = ["PATH=/nonexistent", compiler, sources[i], dir]

@@ -345,7 +345,7 @@ export async function createDevicePipeline(device, plan, options = {}) {
         run = {drawing, ops: [], split: null};
         runs.push(run);
         if (drawing) {
-          firstDraw ??= run;
+          if (!firstDraw) firstDraw = run;
           lastDraw = run;
         } else needsCompute = true;
       }
@@ -440,7 +440,7 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
     gpuSurfaceView() { return currentView; },
     gpuPipelines: {1: (d,module) => renderDescriptor(d,render,module,{format})},
     gpuComputePipelines: compute.kernels.map(({name}) => (d,module) => ({
-      layout: layout ??= pipelineLayout(d,compute,COMPUTE),
+      layout: layout || (layout = pipelineLayout(d,compute,COMPUTE)),
       compute: {module,entryPoint:name},
     })),
   });

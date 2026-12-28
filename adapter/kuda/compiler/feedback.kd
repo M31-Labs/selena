@@ -1,0 +1,104 @@
+pkg selena_compiler
+
+// The host swaps disjoint src/dst buffers between passes. Grid is a uint4
+// containing width, height, capacity in float4 cells and a reserved word.
+// Clamp each signed offset before adding it to the coordinate. Clamping
+// only the flattened index would let samples wrap between rows.
+func feedbackHead(s: &Shader, w: &mut Code, m: &mut Code) {
+    uniformHead(s, w, false)
+    uniformHead(s, m, true)
+    put(w, """
+        @group(0) @binding(1) var<uniform> selGrid: vec4u;
+        @group(0) @binding(2) var<storage, read> src: array<vec4f>;
+        @group(0) @binding(3) var<storage, read_write> dst: array<vec4f>;
+        fn selState(grid: vec4u, coord: vec2i, dx: i32, dy: i32) -> vec4f {
+            let limit = vec2i(grid.xy) - vec2i(1) - coord;
+            let p = coord + clamp(vec2i(dx, dy), -coord, limit);
+            return src[u32(p.y) * grid.x + u32(p.x)];
+        }
+        fn selCell(grid: vec4u, coord: vec2i) -> vec4f {
+            let cellUV = (vec2f(coord) + vec2f(0.5)) / vec2f(grid.xy);
+        """)
+    put(m, """
+        inline float4 selState(const device float4* src, uint4 grid, int2 coord, int dx, int dy) {
+            int2 limit = int2(grid.xy) - int2(1) - coord;
+            int2 p = coord + clamp(int2(dx, dy), -coord, limit);
+            return src[uint(p.y) * grid.x + uint(p.x)];
+        }
+        inline float4 selCell(const device float4* src, uint4 grid, int2 coord, constant Uniforms& u) {
+            float2 cellUV = (float2(coord) + float2(0.5f)) / float2(grid.xy);
+        """)
+    put(w, "\n")
+    put(m, "\n")
+}
+
+// The bounds test also handles a zero dimension before the capacity
+// division. Check the product without overflowing a 32-bit grid index.
+func feedbackEntry(w: &mut Code, m: &mut Code) {
+    put(w, """
+        @compute @workgroup_size(8, 8, 1)
+        fn feedbackMain(@builtin(global_invocation_id) gid: vec3u) {
+            let grid = selGrid;
+            if (gid.z != 0u || any(gid.xy >= grid.xy)) { return; }
+            let cells = min(grid.z, min(arrayLength(&src), arrayLength(&dst)));
+            if (any(grid.xy > vec2u(2147483647u)) || grid.y > cells / grid.x) { return; }
+            dst[gid.y * grid.x + gid.x] = selCell(grid, vec2i(gid.xy));
+        }
+        """)
+    put(m, """
+        kernel void feedbackMain(constant Uniforms& u [[buffer(0)]],
+                                 constant uint4& grid [[buffer(1)]],
+                                 const device float4* src [[buffer(2)]],
+                                 device float4* dst [[buffer(3)]],
+                                 uint3 gid [[thread_position_in_grid]]) {
+            if (gid.z != 0u || any(gid.xy >= grid.xy)) { return; }
+            if (any(grid.xy > uint2(2147483647u)) || grid.y > grid.z / grid.x) { return; }
+            dst[gid.y * grid.x + gid.x] = selCell(src, grid, int2(gid.xy), u);
+        }
+        """)
+    put(w, "\n")
+    put(m, "\n")
+}
+
+func feedbackBlock(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
+    for i in 0..p.shader.paramCount {
+        let f = p.shader.params[i]
+        if f.ty == "Sun" || f.id == "cell" || f.id == "state" {
+            return diagnose(p, "numeric feedback parameters with distinct names")
+        }
+    }
+    for i in 0..p.ir.fnCount {
+        let id = p.ir.functions[i].id
+        if id == "selCell" || id == "selState" || id == "feedbackMain" || id == "state" || id == "src" || id == "dst" || id == "selGrid" || id == "u" {
+            return diagnose(p, "distinct feedback helper name")
+        }
+    }
+    if !need(p, "state") {
+        return false
+    }
+    if shaderName(&p.shader, p.tok) || p.tok == "cell" || p.tok == "state" || p.tok == "feedback" {
+        return diagnose(p, "distinct state field name")
+    }
+    p.shader.state = name(p)
+    if p.shader.state == "" {
+        return false
+    }
+    take(p, ";")
+    if !need(p, "feedback") || !need(p, "(") || !need(p, "cell") || !need(p, ")") || !need(p, "->") || !need(p, "vec4") {
+        return false
+    }
+    p.shader.buffers[0] = Buffer.{ id: "uniforms", kind: "uniform", ty: "Uniforms" }
+    p.shader.buffers[1] = Buffer.{ id: "grid", kind: "uniform", ty: "vec4u" }
+    p.shader.buffers[2] = Buffer.{ id: "src", kind: "read-only-storage", ty: "vec4", array: true }
+    p.shader.buffers[3] = Buffer.{ id: "dst", kind: "storage", ty: "vec4", array: true }
+    p.shader.bindings = 4
+    p.shader.kernels[0] = "feedbackMain"
+    p.shader.widths[0] = 8
+    p.shader.dispatches = 1
+    feedbackHead(&p.shader, w, m)
+    if !statements(p, w, m, "vec4") || !need(p, "}") || p.tok != "" || p.problem != "" {
+        return false
+    }
+    feedbackEntry(w, m)
+    return true
+}

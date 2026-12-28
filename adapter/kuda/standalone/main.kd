@@ -1,0 +1,153 @@
+pkg standalone
+
+// From the Selena root: kuda run adapter/kuda/standalone/main.kd -- bin/selena
+// Stage only source inputs. @embed_bytes resolves relative to its own module.
+import std.path
+
+func join(mut buf: []mut u8, dir: str, name: str) -> str {
+    let n = path.Join(dir.bytes(), name.bytes(), buf)
+    return str.from_bytes(buf[0..n])
+}
+
+func run(args: []str) -> bool uses /proc:exec, /io/stderr:wo {
+    var log: [16384]u8
+    var n: usize
+    let r = proc.run("/usr/bin/env", args, b"", log[..], &mut n, 120000)
+    if r.err != 0 || r.val != 0 {
+        eprintln("{} {} failed: {}", args[0], args[1], str.from_bytes(log[0..n]))
+        return false
+    }
+    return true
+}
+
+func stage(dir: str, kuda: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var a: [4096]u8
+    var b: [4096]u8
+    var c: [4096]u8
+    let assets = join(a[..], dir, "assets")
+    let player = join(b[..], assets, "kgpu.mjs")
+    let file = join(c[..], dir, "assets.kd")
+    if fs.mkdir_all(assets).err != 0 {
+        return false
+    }
+    let compiler = ["find", "adapter/kuda/compiler", "-maxdepth", "1", "-name", "*.kd", "!", "-name", "assets.kd", "-exec", "cp", "{}", dir, ";"]
+    let manifest = ["cp", "adapter/kuda/compiler/kuda.toml", dir]
+    let files = ["cp", "adapter/kuda/stdlib/selena.kd", "adapter/kuda/scene.kd", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", "adapter/kuda/scene.mjs", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", assets]
+    let gpu = [kuda, "build", "--target=js", "--gpu-runtime", "--minify=false", "-o", player]
+    if !run(compiler[..]) || !run(manifest[..]) || !run(files[..]) || !run(gpu[..]) {
+        return false
+    }
+    let module = """
+        pkg selena_compiler
+
+        func bundledAsset(file: str) -> []u8 {
+            if file == "commands.kd" { return @embed_bytes("assets/selena.kd") }
+            if file == "scene.kd" { return @embed_bytes("assets/scene.kd") }
+            if file == "kgpu.mjs" { return @embed_bytes("assets/kgpu.mjs") }
+            if file == "device.mjs" { return @embed_bytes("assets/device.mjs") }
+            if file == "selena.mjs" { return @embed_bytes("assets/runtime.mjs") }
+            if file == "scene.mjs" { return @embed_bytes("assets/scene.mjs") }
+            if file == "batch.kd" { return @embed_bytes("assets/batch.kd") }
+            if file == "main.kd" { return @embed_bytes("assets/main.kd") }
+            if file == "kuda.toml" { return @embed_bytes("assets/kuda.toml") }
+            if file == "index.html" { return @embed_bytes("assets/index.html") }
+            return b""
+        }
+        """
+    let saved = fs.write_file(file, module.bytes())
+    return saved.err == 0 && saved.val == module.len
+}
+
+func cleanup(dir: str) uses /proc:exec, /io/stderr:wo {
+    let args = ["rm", "-rf", dir]
+    let _ = run(args[..])
+}
+
+// Both the build and the publication step need a private directory. Only
+// remove a name that mktemp returned for the requested template.
+func temporary(parent: str, mut tmp: []mut u8) -> str uses /proc:exec {
+    var buf: [4096]u8
+    let pattern = join(buf[..], parent, ".selena-native.XXXXXXXX")
+    if pattern.len < 16 || pattern.len > 4000 {
+        return ""
+    }
+    let create = ["mktemp", "-d", pattern]
+    var n: usize
+    let r = proc.run("/usr/bin/env", create[..], b"", tmp, &mut n, 5000)
+    if r.err != 0 || r.val != 0 || n != pattern.len + 1 || tmp[n - 1] != 10 {
+        return ""
+    }
+    let dir = str.from_bytes(tmp[0..(n - 1)])
+    if !str.starts_with(dir, str.slice(pattern, 0, pattern.len - 8)) || str.contains(str.slice(dir, dir.len - 8, dir.len), "/") {
+        return ""
+    }
+    return str.from_bytes(tmp[0..(n - 1)])
+}
+
+// The compiler must emit a complete package with no tools or checkout
+// assets available. Browser modules are opt-in.
+func probe(binary: str, dir: str) -> bool uses /proc:exec, /io/stderr:wo, /fs:ro {
+    var a: [4096]u8
+    var b: [4096]u8
+    let out = join(a[..], dir, "probe")
+    let test = [binary, "--self-test"]
+    let emit = ["-i", "PATH=/nonexistent", "KUDA_SELENA_ASSETS=/nonexistent", binary, "examples/kuda/pulse.sel", out]
+    if !run(test[..]) || !run(emit[..]) || !fs.exists(join(b[..], out, "commands.kd")) {
+        return false
+    }
+    let browser = ["kgpu.mjs", "device.mjs", "scene.mjs", "selena.mjs"]
+    for i in 0..browser.len {
+        if fs.exists(join(b[..], out, browser[i])) {
+            return false
+        }
+    }
+    return true
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    if os.argc() != 2 || os.argv(1).len == 0 || str.starts_with(os.argv(1), "-") || !fs.exists("adapter/kuda/compiler/kuda.toml") {
+        eprintln("usage from Selena root: kuda run adapter/kuda/standalone/main.kd -- <new-output-file>")
+        return 2
+    }
+    let output = os.argv(1)
+    let parent = str.from_bytes(path.Dirname(output.bytes()))
+    if fs.exists(output) || fs.mkdir_all(parent).err != 0 {
+        eprintln("choose a new output file: {}", output)
+        return 1
+    }
+    let base = os.env("TMPDIR").unwrap_or("/tmp")
+    var tmp: [4096]u8
+    if !str.starts_with(base, "/") {
+        eprintln("TMPDIR must be an absolute path")
+        return 1
+    }
+    let dir = temporary(base, tmp[..])
+    if dir.len == 0 {
+        return 1
+    }
+    defer cleanup(dir)
+    let kuda = os.env("KUDA").unwrap_or("kuda")
+    var b: [4096]u8
+    let binary = join(b[..], dir, "selena")
+    let build = [kuda, "build", "--cc", os.env("KUDA_CC").unwrap_or("auto"), "--no-cache", "-o", binary, dir]
+    if !stage(dir, kuda) || !run(build[..]) || !probe(binary, dir) {
+        return 1
+    }
+    // Atomically link within the destination filesystem, even when the
+    // compiler was built on a different volume. Never replace an output.
+    var dst: [4096]u8
+    var bin: [4096]u8
+    let staging = temporary(parent, dst[..])
+    if staging.len == 0 {
+        return 1
+    }
+    defer cleanup(staging)
+    let staged = join(bin[..], staging, "selena")
+    let copy = ["cp", binary, staged]
+    let publish = ["link", staged, output]
+    if !run(copy[..]) || !run(publish[..]) {
+        return 1
+    }
+    println("Built standalone Selena at {}", output)
+    return 0
+}

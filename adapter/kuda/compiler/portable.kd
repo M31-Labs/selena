@@ -74,18 +74,25 @@ func localProducer(out: &mut Code, src: str) -> bool {
 }
 
 func portableFile(dir: str, file: str, path: str, packageName: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let bundled = bundledAsset(file)
+    if bundled.len > 0 {
+        return portableSource(dir, file, str.from_bytes(bundled), packageName)
+    }
     let data = fs.mmap_ro(path)
     if data.err != 0 {
         eprintln("cannot read {}", path)
         return false
     }
     defer fs.munmap(data.val)
+    return portableSource(dir, file, str.from_bytes(data.val), packageName)
+}
+
+func portableSource(dir: str, file: str, src: str, packageName: str) -> bool uses /fs:rw, /io/stderr:wo {
     var buf: [32768]u8
     var out = Code.{ data: buf[..], n: 0 }
-    let src = str.from_bytes(data.val)
     let helpers = file == "commands.kd"
     if (helpers && !localHelpers(&mut out, src, packageName)) || (!helpers && !localProducer(&mut out, src)) {
-        eprintln("cannot generate portable {} from {}", file, path)
+        eprintln("cannot generate portable {}", file)
         return false
     }
     return emit(dir, file, buf[0..out.n])

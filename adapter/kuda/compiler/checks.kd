@@ -22,7 +22,49 @@ func sample(src: str, metal: bool, limit: usize, expected: str, excluded: str) -
     return expected != "" && str.contains(result, expected) && !str.contains(result, excluded)
 }
 
+func valueChecks() -> bool {
+    let updates = """
+        material Swatches {
+            param ink : color = srgb8(9, 26, 51)
+            surface(geo) -> color {
+                var a: array<vec3, 2>
+                var total = vec3(0.0)
+                for (var i = 0i; i < 2i; i += 1i) {
+                    if (i == 0i) { continue }
+                    a[i] += ink
+                    total += a[i]
+                }
+                total *= 0.5
+                return saturate(faceForward(total, ink, ink))
+            }
+        }
+        """
+    if !sample(updates, false, 4096, "clamp(faceForward(", "saturate(") || !sample(updates, true, 4096, "clamp(faceforward(", "saturate(") {
+        return false
+    }
+    let wrongStart = "material A { surface(geo) -> color { for (var i = vec2(0); true; i += vec2(1)) {} return rgb(0,0,0) } }"
+    let wrongTest = "material A { surface(geo) -> color { for (var i = 0i; i; i += 1i) {} return rgb(0,0,0) } }"
+    let wrongStep = "material A { surface(geo) -> color { for (var i = 0i; i < 2i; i += 1u) {} return rgb(0,0,0) } }"
+    let wrongTarget = "material A { surface(geo) -> color { var j = 0i; for (var i = 0i; i < 2i; j += 1i) {} return rgb(0,0,0) } }"
+    let outside = "material A { surface(geo) -> color { continue; return rgb(0,0,0) } }"
+    let wrongIndex = "material A { surface(geo) -> color { var a: array<float,3>; a[0.5] = 1; return vec3(a[1i]) } }"
+    let wrongValue = "material A { surface(geo) -> color { var a: array<float,3>; a[0u] += vec2(1); return vec3(a[1i]) } }"
+    let wrongChannel = "material A { surface(geo) -> color { return srgb8(255,0,1.5) } }"
+    let wrongDefault = "material A { param k: float = 1/0 surface(geo) -> color { return vec3(k) } }"
+    let invalid = [wrongStart, wrongTest, wrongStep, wrongTarget, outside, wrongIndex, wrongValue, wrongChannel, wrongDefault]
+    for i in 0..invalid.len {
+        if !sample(invalid[i], false, 4096, "", "") {
+            return false
+        }
+    }
+    return true
+}
+
 func selfTest() -> bool uses /io/stderr:wo {
+    if !valueChecks() {
+        eprintln("typed loop updates, local arrays and constants")
+        return false
+    }
     let basic = """
         material Flat {
             instance pose : vec4

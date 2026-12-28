@@ -1,0 +1,22 @@
+// Resolve the two linear HDR attachments only once, after the bloom taps.
+material Develop kind post {
+    param glow : texture2d format rgba16float
+    param exposure : float = 1.05
+    param bloom : float = 0.34
+
+    surface(post) -> color {
+        let uv = post.uv
+        let pixel = vec2(1.0) / sceneSize()
+        let axis = pixel * 2.4
+        let diagonal = pixel * 4.5
+        let center = sample(glow, uv).rgb * 0.20
+        let pairX = sample(glow, uv + vec2(axis.x, 0)).rgb + sample(glow, uv - vec2(axis.x, 0)).rgb
+        let pairY = sample(glow, uv + vec2(0, axis.y)).rgb + sample(glow, uv - vec2(0, axis.y)).rgb
+        let pairA = sample(glow, uv + diagonal).rgb + sample(glow, uv - diagonal).rgb
+        let pairB = sample(glow, uv + vec2(diagonal.x, -diagonal.y)).rgb + sample(glow, uv + vec2(-diagonal.x, diagonal.y)).rgb
+        let haze = center + (pairX + pairY) * 0.13 + (pairA + pairB) * 0.07
+        let h = exposure * (sceneColor(uv).rgb + haze * bloom)
+        let mapped = h * (h * 2.51 + vec3(0.03)) / (h * (h * 2.43 + vec3(0.59)) + vec3(0.14))
+        return pow(clamp(mapped, 0.0, 1.0), vec3(0.45454545))
+    }
+}

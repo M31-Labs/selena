@@ -1,0 +1,326 @@
+pkg selena_compiler
+
+// Keep constructor arguments in declaration order. Only color declarations
+// advance the implicit location, even when a depth declaration comes first.
+struct Target {
+    id: str,
+    ty: str,
+    location: usize,
+    depth: bool,
+}
+
+struct Targets {
+    fields: [5]Target,
+    count: usize,
+    colors: usize,
+    writesDepth: bool,
+    integer: bool,
+    render: bool,
+    blend: str,
+    depth: str,
+}
+
+func targetKeyword(t: str) -> bool {
+    return t == "output" || t == "depth" || t == "render"
+}
+
+func hasTargets(s: &Shader) -> bool {
+    return s.targets.count > 0
+}
+
+func targetName(s: &Shader, id: str) -> bool {
+    for i in 0..s.targets.count {
+        if s.targets.fields[i].id == id {
+            return true
+        }
+    }
+    return false
+}
+
+func renderOptions(p: &mut Parser) -> bool {
+    if p.shader.kind != "screen" || p.shader.targets.render {
+        return diagnose(p, "one render block on a screen material")
+    }
+    p.shader.targets.render = true
+    if !need(p, "{") {
+        return false
+    }
+    while !take(p, "}") {
+        if take(p, "blend") {
+            if p.shader.targets.blend != "" {
+                return diagnose(p, "one blend setting")
+            }
+            if p.tok != "opaque" && p.tok != "alpha" && p.tok != "premultiplied" && p.tok != "additive" {
+                return diagnose(p, "opaque, alpha, premultiplied or additive blending")
+            }
+            p.shader.targets.blend = p.tok
+        } else if take(p, "depth") {
+            if p.shader.targets.depth != "" {
+                return diagnose(p, "one depth setting")
+            }
+            if p.tok != "off" && p.tok != "test" && p.tok != "write" {
+                return diagnose(p, "off, test or write depth mode")
+            }
+            p.shader.targets.depth = p.tok
+        } else {
+            return diagnose(p, "blend or depth setting")
+        }
+        advance(p)
+        take(p, ";")
+    }
+    return true
+}
+
+func targetDecl(p: &mut Parser) -> bool {
+    if p.shader.kind != "mesh" && p.shader.kind != "screen" {
+        return diagnose(p, "mesh or screen material for fragment outputs")
+    }
+    if take(p, "render") {
+        if !renderOptions(p) {
+            return false
+        }
+    } else {
+        let depth = p.tok == "depth"
+        advance(p)
+        if depth && p.shader.targets.writesDepth {
+            return diagnose(p, "at most one depth output")
+        }
+        if !depth && p.shader.targets.colors >= 4 {
+            return diagnose(p, "at most four color outputs")
+        }
+        if shaderName(&p.shader, p.tok) {
+            return diagnose(p, "distinct fragment output name")
+        }
+        var f: Target
+        f.depth = depth
+        let declarationLine = p.line
+        f.id = name(p)
+        if !need(p, ":") {
+            return false
+        }
+        f.ty = canonical(p.tok)
+        if depth {
+            if f.ty != "float" {
+                return diagnose(p, "float depth output")
+            }
+            advance(p)
+            if p.tok == "location" {
+                return diagnose(p, "depth builtin without a location")
+            }
+            p.shader.targets.writesDepth = true
+        } else {
+            if f.ty == "int" || f.ty == "uint" {
+                p.shader.targets.integer = true
+            } else if !builtinFloating(f.ty) {
+                return diagnose(p, "scalar or float vector color output")
+            }
+            advance(p)
+            f.location = p.shader.targets.colors
+            if take(p, "location") {
+                let location = p.tok
+                let line = p.line
+                f.location = size(p)
+                if p.problem != "" {
+                    return false
+                }
+                if f.location > 3 {
+                    diagnose(p, "fragment location from 0 to 3")
+                    p.bad = location
+                    p.badLine = line
+                    return false
+                }
+            }
+            for i in 0..p.shader.targets.count {
+                let other = p.shader.targets.fields[i]
+                if !other.depth && other.location == f.location {
+                    diagnose(p, "distinct fragment output location")
+                    p.bad = f.id
+                    p.badLine = declarationLine
+                    return false
+                }
+            }
+            p.shader.targets.colors += 1
+        }
+        p.shader.targets.fields[p.shader.targets.count] = f
+        p.shader.targets.count += 1
+    }
+    if p.shader.targets.integer && p.shader.targets.blend != "" && p.shader.targets.blend != "opaque" {
+        return diagnose(p, "opaque blending for integer outputs")
+    }
+    take(p, ";")
+    return true
+}
+
+func targetType(ty: str) -> str {
+    if ty == "int" {
+        return "i32"
+    }
+    if ty == "uint" {
+        return "u32"
+    }
+    return ty
+}
+
+func fragmentCall(p: &mut Parser, index: usize) -> bool {
+    if p.ir.vertex || p.ir.helper || !hasTargets(&p.shader) {
+        return diagnose(p, "surface with declared fragment outputs")
+    }
+    let e = p.ir.nodes[index]
+    if e.count != p.shader.targets.count {
+        return diagnose(p, "one Fragment argument per declared output")
+    }
+    for i in 0..e.count {
+        if p.ir.nodes[e.args[i]].ty != targetType(p.shader.targets.fields[i].ty) {
+            return diagnose(p, "matching Fragment argument types in declaration order")
+        }
+    }
+    p.ir.nodes[index].ty = "Fragment"
+    return true
+}
+
+func targetHead(s: &Shader, out: &mut Code, metal: bool) {
+    if hasTargets(s) {
+        put(out, "struct FragmentOutput {\n")
+        for i in 0..s.targets.count {
+            let f = s.targets.fields[i]
+            let ty = typeName(targetType(f.ty), metal)
+            if metal {
+                put(out, ty)
+                put(out, " target_")
+                put(out, f.id)
+                if f.depth {
+                    put(out, " [[depth(any)]];\n")
+                } else {
+                    put(out, " [[color(")
+                    number(out, f.location)
+                    put(out, ")]];\n")
+                }
+            } else {
+                if f.depth {
+                    put(out, "@builtin(frag_depth)")
+                } else {
+                    put(out, "@location(")
+                    number(out, f.location)
+                    put(out, ")")
+                }
+                put(out, " target_")
+                put(out, f.id)
+                put(out, ": ")
+                put(out, ty)
+                put(out, ",\n")
+            }
+        }
+        put(out, "}")
+        if metal {
+            put(out, ";")
+        }
+        put(out, "\n")
+    }
+    if metal {
+        if hasTargets(s) {
+            put(out, "fragment FragmentOutput")
+        } else {
+            put(out, "fragment float4")
+        }
+        put(out, " fragmentMain(VertexOutput input [[stage_in]], constant Uniforms& u [[buffer(0)]]")
+    }
+}
+
+func targetEntry(s: &Shader, out: &mut Code) {
+    put(out, "@fragment fn fragmentMain(input: VertexOutput) -> ")
+    if hasTargets(s) {
+        put(out, "FragmentOutput")
+    } else {
+        put(out, "@location(0) vec4f")
+    }
+    put(out, " {\n")
+}
+
+func writeFragment(p: &Parser, out: &mut Code, e: &Expr, metal: bool) {
+    if metal {
+        put(out, "FragmentOutput{")
+    } else {
+        put(out, "FragmentOutput(")
+    }
+    for i in 0..e.count {
+        if i > 0 {
+            put(out, ", ")
+        }
+        writeExpr(p, out, e.args[i], metal)
+    }
+    if metal {
+        put(out, "}")
+    } else {
+        put(out, ")")
+    }
+}
+
+func colorOutputs(out: &mut Code, s: &Shader) {
+    put(out, "[")
+    var first = true
+    for i in 0..s.targets.count {
+        let f = s.targets.fields[i]
+        if f.depth {
+            continue
+        }
+        if !first {
+            put(out, ",")
+        }
+        first = false
+        put(out, "{\"name\":\"")
+        put(out, f.id)
+        put(out, "\",\"location\":")
+        number(out, f.location)
+        put(out, ",\"type\":\"")
+        put(out, f.ty)
+        put(out, "\"}")
+    }
+    put(out, "]")
+}
+
+func targetState(out: &mut Code, s: &Shader) {
+    var blend = s.targets.blend
+    if blend == "" {
+        blend = "opaque"
+        if s.kind == "screen" && (hasTargets(s) || s.targets.render) && !s.targets.integer {
+            blend = "alpha"
+        }
+    }
+    put(out, "\"blend\":\"")
+    put(out, blend)
+    put(out, "\",")
+    let depth = s.targets.depth
+    if depth == "write" || (depth == "" && (s.mesh || s.targets.writesDepth)) {
+        put(out, "\"depthTest\":true,\"depthWrite\":true")
+    } else if depth == "test" {
+        put(out, "\"depthTest\":true,\"depthWrite\":false")
+    } else {
+        put(out, "\"depthTest\":false,\"depthWrite\":false")
+    }
+}
+
+func renderTargets(out: &mut Code, s: &Shader) {
+    put(out, "]],")
+    targetState(out, s)
+    if hasTargets(s) {
+        // An explicit empty list suppresses the default color attachment.
+        put(out, ",\"outputs\":")
+        colorOutputs(out, s)
+    }
+    put(out, "},")
+}
+
+func layoutTargets(out: &mut Code, s: &Shader) {
+    if hasTargets(s) {
+        put(out, ",\"fragmentOutputs\":")
+        colorOutputs(out, s)
+    }
+    if s.targets.writesDepth {
+        put(out, ",\"writesDepth\":true")
+    }
+    if s.kind == "screen" && (hasTargets(s) || s.targets.render) {
+        put(out, ",\"pipeline\":{")
+        targetState(out, s)
+        put(out, "}")
+    }
+}

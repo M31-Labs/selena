@@ -6,21 +6,23 @@ struct Expr {
     op: str,
     text: str,
     ty: str,
-    args: [8]usize,
+    args: [16]usize,
     count: usize,
     splat: str,
 }
 
 struct Symbol {
     writable: bool,
+    count: usize,
     id: str,
     ty: str,
 }
 
 struct Signature {
+    fragmentOnly: bool,
     id: str,
     result: str,
-    params: [8]Symbol,
+    params: [16]Symbol,
     count: usize,
 }
 
@@ -28,7 +30,7 @@ struct Program {
     nodes: [256]Expr,
     used: usize,
     depth: usize,
-    locals: [96]Symbol,
+    locals: [192]Symbol,
     count: usize,
     written: [12]bool,
     vertex: bool,
@@ -176,7 +178,10 @@ func symbolType(p: &Parser, id: str) -> str {
     if p.ir.vertex && id == "vertexIndex" {
         return "u32"
     }
-    if id == "geo" || (id == "screen" && p.shader.kind == "screen") {
+    if p.shader.kind == "feedback" && id == "cell" {
+        return "cell"
+    }
+    if (p.ir.vertex && p.shader.mesh && id == "geo") || (!p.ir.vertex && id != "" && id == p.shader.surfaceArg) {
         return "geo"
     }
     let uniform = fieldType(p.shader.params[0..p.shader.paramCount], id)
@@ -184,7 +189,10 @@ func symbolType(p: &Parser, id: str) -> str {
         return uniform
     }
     if p.ir.vertex {
-        return fieldType(p.shader.instances[0..p.shader.instanceCount], id)
+        let ty = fieldType(p.shader.instances[0..p.shader.instanceCount], id)
+        if ty != "" {
+            return ty
+        }
     }
     return fieldType(p.shader.textures[0..p.shader.textureCount], id)
 }
@@ -192,6 +200,12 @@ func symbolType(p: &Parser, id: str) -> str {
 func callType(p: &Parser, e: &Expr, args: []str) -> str {
     let id = canonical(e.text)
     let n = args.len
+    if (id == "int" || id == "i32") && n == 1 && (args[0] == "float" || args[0] == "u32" || args[0] == "i32") {
+        return "i32"
+    }
+    if id == "state" && !p.ir.helper && p.shader.kind == "feedback" && n == 2 && (args[0] == "float" || args[0] == "i32") && (args[1] == "float" || args[1] == "i32") {
+        return "vec4"
+    }
     if id == "float" && n == 1 && (args[0] == "i32" || args[0] == "u32" || args[0] == "float") {
         return "float"
     }
@@ -212,11 +226,8 @@ func callType(p: &Parser, e: &Expr, args: []str) -> str {
         }
         return ""
     }
-    if id == "sample" && n == 2 && args[0] == "texture2d" && args[1] == "vec2" {
-        return "vec4"
-    }
-    if id == "sampleCube" && n == 2 && args[0] == "textureCube" && args[1] == "vec3" {
-        return "vec4"
+    if textureCall(id) {
+        return textureResult(p, e, args)
     }
     if id == "mod" && n == 2 && args[0] == args[1] && builtinFloating(args[0]) {
         return args[0]
@@ -224,7 +235,13 @@ func callType(p: &Parser, e: &Expr, args: []str) -> str {
     for i in 0..p.ir.fnCount {
         let f = p.ir.functions[i]
         if e.text == f.id && n == f.count {
+            if f.fragmentOnly && p.ir.vertex {
+                return ""
+            }
             for j in 0..n {
+                if args[j] == "texture2d" && !filterableArg(p, e.args[j]) {
+                    return ""
+                }
                 if args[j] != f.params[j].ty {
                     return ""
                 }
@@ -232,7 +249,7 @@ func callType(p: &Parser, e: &Expr, args: []str) -> str {
             return f.result
         }
     }
-    let result = builtinResult(id, args, !p.ir.vertex && !p.ir.helper)
+    let result = builtinResult(id, args, !p.ir.vertex && !p.ir.helper && p.shader.kind != "feedback")
     if result == "Surface" && !p.ir.lit {
         return ""
     }
@@ -242,13 +259,19 @@ func callType(p: &Parser, e: &Expr, args: []str) -> str {
 func normalizeCall(p: &mut Parser, i: usize) -> bool {
     let e = p.ir.nodes[i]
     let id = e.text
-    var args: [8]str
+    var args: [16]str
     var vec = ""
     for j in 0..e.count {
         args[j] = p.ir.nodes[e.args[j]].ty
         if builtinVector(args[j]) {
             vec = args[j]
         }
+    }
+    if id == "srgb8" {
+        return srgbCall(p, i)
+    }
+    if id == "Fragment" {
+        return fragmentCall(p, i)
     }
     if vec != "" && (id == "min" || id == "max" || id == "clamp" || id == "pow" || id == "step" || id == "smoothstep" || id == "mod") {
         p.ir.nodes[i].splat = vec
@@ -258,9 +281,23 @@ func normalizeCall(p: &mut Parser, i: usize) -> bool {
             }
         }
     }
+    if p.ir.helper {
+        if id == "sample" {
+            p.ir.functions[p.ir.fnCount].fragmentOnly = true
+        }
+        for k in 0..p.ir.fnCount {
+            if p.ir.functions[k].id == id && p.ir.functions[k].fragmentOnly {
+                p.ir.functions[p.ir.fnCount].fragmentOnly = true
+            }
+        }
+    }
     let ty = callType(p, &e, args[0..e.count])
     if ty == "float" {
         p.ir.nodes[i].ty = "float"
+        return true
+    }
+    if ty == "i32" {
+        p.ir.nodes[i].ty = "i32"
         return true
     }
     if ty == "u32" {
@@ -322,6 +359,9 @@ func primary(p: &mut Parser) -> usize {
     }
     advance(p)
     p.ir.nodes[i].text = t
+    if t == "super" && p.parentDepth > 0 {
+        return parentCall(p, i)
+    }
     if t == "-" || t == "!" {
         let arg = expression(p, 11)
         if arg == 0 {
@@ -352,8 +392,8 @@ func primary(p: &mut Parser) -> usize {
         if !take(p, ")") {
             while true {
                 let j = p.ir.nodes[i].count
-                if j == 8 {
-                    diagnose(p, "at most eight arguments")
+                if j == 16 {
+                    diagnose(p, "at most 16 arguments")
                     return 0
                 }
                 let arg = expression(p, 1)
@@ -386,6 +426,9 @@ func primary(p: &mut Parser) -> usize {
         }
         p.ir.nodes[i].ty = ty
         p.ir.nodes[i].op = "symbol"
+        if !arrayRead(p, i) {
+            return 0
+        }
         if !p.ir.helper {
             for j in 0..p.shader.paramCount {
                 let field = p.shader.params[j]
@@ -431,10 +474,13 @@ func expression(p: &mut Parser, minimum: usize) -> usize {
         let a = p.ir.nodes[left].ty
         let id = p.tok
         var ty = swizzle(a, id)
+        if a == "cell" && id == "uv" {
+            ty = "vec2"
+        }
         if a == "geo" {
             if !p.ir.vertex {
                 ty = fieldType(p.shader.varyings[0..p.shader.varyingCount], id)
-                if p.shader.mesh && id == "position" {
+                if p.shader.mesh && !p.shader.custom && id == "position" {
                     ty = "vec3"
                 }
             } else if p.shader.mesh {

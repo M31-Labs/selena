@@ -1,0 +1,38 @@
+pkg tideglass
+
+import std.math as trig
+
+@export("resolution")
+func Resolution() -> u32 {
+    return 256
+}
+
+// One frame writes a 16-byte brush, then four pass indices. The two
+// simulation passes share a shader and exchange input and output buffers.
+// A negative x coordinate means there is no pointer input.
+@export("frame")
+func Frame(mut brush: []mut f32, mut passes: []mut u8, tick: u32, x: f32, y: f32) -> bool {
+    if brush.len < 4 || passes.len < 4 {
+        return false
+    }
+    brush[0] = x
+    brush[1] = y
+    brush[2] = 49.0f32
+    brush[3] = 0.014f32
+    if x < 0.0f32 {
+        brush[3] = 0.0f32
+        if tick % 37 == 0 {
+            let a = trig.SinCosF32(((tick / 37) % 233) as f32 * 2.39996323f32)
+            brush[0] = 0.5f32 + a.cos * 0.31f32
+            brush[1] = 0.5f32 + a.sin * 0.34f32
+            brush[2] = 58.0f32
+            brush[3] = 0.042f32
+        }
+    }
+    let pair = (tick % 2) as u8
+    passes[0] = pair
+    passes[1] = 2 + pair
+    passes[2] = 4
+    passes[3] = 5
+    return true
+}

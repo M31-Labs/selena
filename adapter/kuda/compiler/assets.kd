@@ -1,0 +1,7 @@
+pkg selena_compiler
+
+// Source and integrated builds read files from the supplied asset directory.
+// The standalone packager replaces this module with @embed_bytes lookups.
+func bundledAsset(file: str) -> []u8 {
+    return b""
+}

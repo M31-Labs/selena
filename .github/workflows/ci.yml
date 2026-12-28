@@ -10,7 +10,7 @@ env:
 
 jobs:
   test:
-    name: Go tests
+    name: Selena compiler and runtime
     runs-on: ubuntu-24.04  # ubuntu-latest moved to 26.04, which has no glslang-tools package
     steps:
       - name: Checkout
@@ -45,7 +45,7 @@ jobs:
           glslangValidator --version
           spirv-val --version
 
-      - name: Test
+      - name: Test legacy packages
         env:
           SELENA_REQUIRE_VALIDATORS: "1"
         run: go test ./...
@@ -69,9 +69,19 @@ jobs:
             echo "The integrated compiler linked a legacy renderer or shader front end."
             exit 1
           fi
+          KUDA_CC=gcc kuda run adapter/kuda/standalone/main.kd -- bin/selena
+          kuda run adapter/kuda/standalone/check.kd -- bin/selena
+          mkdir "$RUNNER_TEMP/targets"
+          kuda run adapter/kuda/testdata/targets -- "$PWD/bin/selena" "$RUNNER_TEMP/targets"
           kuda api std.scene3d.GpuOpDrawIndirect
           kuda run adapter/kuda/testdata/lighting
           kuda run serve.kd -- opal check
+          kuda run serve.kd -- tide check
+          kuda selena examples/kuda/tideglass/step.sel "$RUNNER_TEMP/feedback"
+          test -s "$RUNNER_TEMP/feedback/compute.wgsl"
+          test ! -e "$RUNNER_TEMP/feedback/render.wgsl"
+          test -z "$(find "$RUNNER_TEMP/feedback" -name '*.mjs' -print -quit)"
+          kuda selena --material Base --check testdata/conformance/extends.sel
           kuda check examples/kuda/opal.sel
           printf '%s\n' 'material Broken { surface(geo) -> color { return rgb(unknownGain,0,1) } }' > "$RUNNER_TEMP/undefined.sel"
           if kuda check "$RUNNER_TEMP/undefined.sel" > "$RUNNER_TEMP/undefined.log" 2>&1; then
@@ -93,7 +103,7 @@ jobs:
           kuda run --timeout=30s serve.kd -- check
           kuda run serve.kd -- cull check
           node examples/kuda/culling/verify.mjs
-          kuda selena examples/kuda/pulse.sel examples/kuda/pulse
+          kuda selena --web examples/kuda/pulse.sel examples/kuda/pulse
           kuda build --target=wasm32 -o examples/kuda/app/app.wasm examples/kuda/app
           node examples/kuda/stream/verify.mjs
           kuda build --target=wasm32 -o "$RUNNER_TEMP/capacity.wasm" adapter/kuda/testdata/capacity
@@ -103,7 +113,6 @@ jobs:
             exit 1
           fi
           node adapter/kuda/stdlib/testdata/commands.mjs --require-dce
-          go test -count=1 ./adapter/kuda/cli
           KUDA_CC=gcc kuda run adapter/kuda/native/check.kd -- bench
           VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
           export VK_ICD_FILENAMES

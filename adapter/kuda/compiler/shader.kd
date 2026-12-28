@@ -19,6 +19,10 @@ struct Shader {
     material: str,
     kind: str,
     mesh: bool,
+    custom: bool,
+    state: str,
+    surfaceArg: str,
+    targets: Targets,
     params: [32]Field,
     paramCount: usize,
     uniformBytes: usize,
@@ -33,7 +37,22 @@ struct Shader {
 }
 
 func typeName(t: str, metal: bool) -> str {
+    if t == "mat3" {
+        if metal {
+            return "float3x3"
+        }
+        return "mat3x3f"
+    }
+    if t == "mat4" {
+        if metal {
+            return "float4x4"
+        }
+        return "mat4x4f"
+    }
     if metal {
+        if t == "faceForward" {
+            return "faceforward"
+        }
         if t == "inverseSqrt" {
             return "rsqrt"
         }

@@ -1,0 +1,88 @@
+pkg selena_compiler
+
+// Each point occupies one 32-byte instance. Six procedural corners form two
+// triangles. mvp maps the center to clip space and pointView0..2 are the
+// corresponding model-view rows used for size attenuation and fog.
+func pointFields(p: &mut Parser) -> bool {
+    if p.shader.custom || p.shader.instanceCount > 0 || p.shader.varyingCount > 0 {
+        return diagnose(p, "built-in vertex and instance layout for points")
+    }
+    let ids = ["pointView0", "pointView1", "pointView2", "pointViewport", "pointParams"]
+    if p.shader.paramCount + ids.len > 32 || p.shader.uniformBytes + 16 * ids.len > 16384 {
+        return diagnose(p, "space for five point uniforms")
+    }
+    for i in 0..ids.len {
+        if shaderName(&p.shader, ids[i]) {
+            return diagnose(p, "parameter distinct from built-in point uniforms")
+        }
+        var f = Field.{ id: ids[i], ty: "vec4", offset: p.shader.uniformBytes, engine: true, initialized: true }
+        if i < 3 {
+            f.value[i] = 1.0f32
+        } else if i == 3 {
+            // Viewport width and height, minimum and maximum pixel size.
+            f.value[0] = 1.0f32
+            f.value[1] = 1.0f32
+            f.value[2] = 1.0f32
+        } else {
+            // Opacity, exponential fog density, perspective flag, size scale.
+            f.value[0] = 1.0f32
+            f.value[3] = 1.0f32
+        }
+        p.shader.params[p.shader.paramCount] = f
+        p.shader.paramCount += 1
+        p.shader.uniformBytes += 16
+    }
+    p.shader.instances[0] = Field.{ id: "position", ty: "vec3" }
+    p.shader.instances[1] = Field.{ id: "size", ty: "float", offset: 12 }
+    p.shader.instances[2] = Field.{ id: "color", ty: "vec4", offset: 16 }
+    p.shader.instanceCount = 3
+    p.shader.stride = 32
+    p.shader.targets.blend = "alpha"
+    p.shader.targets.depth = "test"
+    return addVarying(p, Field.{ id: "color", ty: "vec3" }) && addVarying(p, Field.{ id: "fogFactor", ty: "float" }) && addVarying(p, Field.{ id: "alpha", ty: "float" }) && addVarying(p, Field.{ id: "pointUV", ty: "vec2" }) && addVarying(p, Field.{ id: "pointSize", ty: "float" })
+}
+
+func pointVertex(out: &mut Code, metal: bool) {
+    if metal {
+        put(out, """
+            const float2 corners[6] = { {0,0}, {1,0}, {0,1}, {1,0}, {1,1}, {0,1} };
+            float2 uv = corners[vertexIndex % 6u];
+            float4 center = float4(input.position, 1.0f);
+            float4 clip = u.mvp * center;
+            float3 view = float3(dot(u.pointView0, center), dot(u.pointView1, center), dot(u.pointView2, center));
+            float2 viewport = max(u.pointViewport.xy, float2(1.0f));
+            float pixels = input.size * u.pointParams.w;
+            if (u.pointParams.z != 0.0f) { pixels *= viewport.y * 0.5f / max(-view.z, 0.001f); }
+            pixels = max(pixels, max(1.0f, u.pointViewport.z));
+            if (u.pointViewport.w > 0.0f) { pixels = min(pixels, u.pointViewport.w); }
+            float2 offset = (uv * 2.0f - 1.0f) * pixels * clip.w / viewport;
+            out.position = float4(clip.xy + offset, clip.zw);
+            """)
+    } else {
+        put(out, """
+            let corners = array<vec2f, 6>(vec2f(0,0), vec2f(1,0), vec2f(0,1), vec2f(1,0), vec2f(1,1), vec2f(0,1));
+            let uv = corners[vertexIndex % 6u];
+            let center = vec4f(input.position, 1.0);
+            let clip = u.mvp * center;
+            let view = vec3f(dot(u.pointView0, center), dot(u.pointView1, center), dot(u.pointView2, center));
+            let viewport = max(u.pointViewport.xy, vec2f(1.0));
+            var pixels = input.size * u.pointParams.w;
+            if (u.pointParams.z != 0.0) { pixels *= viewport.y * 0.5 / max(-view.z, 0.001); }
+            pixels = max(pixels, max(1.0, u.pointViewport.z));
+            if (u.pointViewport.w > 0.0) { pixels = min(pixels, u.pointViewport.w); }
+            let offset = (uv * 2.0 - vec2f(1.0)) * pixels * clip.w / viewport;
+            out.position = vec4f(clip.xy + offset, clip.zw);
+            """)
+    }
+    put(out, """
+
+        out.pointUV = uv;
+        out.pointSize = pixels;
+        out.color = input.color.rgb;
+        out.alpha = input.color.a * u.pointParams.x;
+        out.fogFactor = exp(-u.pointParams.y * u.pointParams.y * dot(view, view));
+        return out;
+        }
+        """)
+    put(out, "\n")
+}

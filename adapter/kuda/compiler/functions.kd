@@ -157,6 +157,9 @@ func builtinThree(id: str, a: str, b: str, c: str) -> str {
     if id == "refract" && builtinVector(a) && c == "float" {
         return a
     }
+    if id == "faceForward" && builtinVector(a) && c == a {
+        return a
+    }
     return ""
 }
 
