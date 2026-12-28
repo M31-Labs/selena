@@ -99,12 +99,33 @@ func hashFile(state: &mut crypto.Sha256State, file: str) -> bool uses /fs:ro {
     return true
 }
 
-func hashCopies(state: &mut crypto.Sha256State, args: []str) -> bool uses /fs:ro {
+// The compiler has more sources than one proc.run argument list can hold.
+// Write the allowlisted files directly and hash the staged bytes in order.
+func stageFile(src: str, dest: str) -> bool uses /fs:rw, /io/stderr:wo {
+    if dest == "" || fs.exists(dest) {
+        eprintln("expected a new SDK file for {}", src)
+        return false
+    }
+    let data = fs.mmap_ro(src)
+    if data.err != 0 {
+        eprintln("cannot read SDK source {}", src)
+        return false
+    }
+    defer fs.munmap(data.val)
+    let wrote = fs.write_file(dest, data.val)
+    if wrote.err != 0 || wrote.val != data.val.len {
+        eprintln("cannot stage {} as {}", src, dest)
+        return false
+    }
+    return true
+}
+
+func stageSources(state: &mut crypto.Sha256State, dir: str, files: []str) -> bool uses /fs:rw, /io/stderr:wo {
     var buf: [4096]u8
-    let last = args.len - 1
-    for i in 1..last {
-        let name = str.from_bytes(path.Basename(args[i].bytes()))
-        if !hashFile(state, join(buf[..], args[last], name)) {
+    for i in 0..files.len {
+        let name = str.from_bytes(path.Basename(files[i].bytes()))
+        let dest = join(buf[..], dir, name)
+        if !stageFile(files[i], dest) || !hashFile(state, dest) {
             return false
         }
     }
@@ -196,8 +217,6 @@ func stage(root: str, project: str, dest: str, state: &mut crypto.Sha256State) -
     if server.len == 0 || fs.exists(server) {
         return false
     }
-    let install = ["cp", source, dest]
-    let preview = ["cp", "serve.kd", server]
     var runtimeBuf: [4096]u8
     var sceneBuf: [4096]u8
     let runtime = join(runtimeBuf[..], project, "cmd/kuda/selena_src")
@@ -210,19 +229,19 @@ func stage(root: str, project: str, dest: str, state: &mut crypto.Sha256State) -
     let gltfDir = join(gltfBuf[..], packageDir, "gltf")
     var workerBuf: [4096]u8
     let worker = join(workerBuf[..], packageDir, "native")
-    let entry = ["cp", "adapter/kuda/compiler/native/main.kd", "adapter/kuda/compiler/native/kuda.toml", worker]
-    let models = ["cp", "adapter/kuda/compiler/gltf/kuda.toml", "adapter/kuda/compiler/gltf/import.kd", "adapter/kuda/compiler/gltf/mesh.kd", "adapter/kuda/compiler/gltf/scene.kd", "adapter/kuda/compiler/gltf/transform.kd", "adapter/kuda/compiler/gltf/deflate.kd", "adapter/kuda/compiler/gltf/png.kd", "adapter/kuda/compiler/gltf/textures.kd", gltfDir]
-    let compiler = ["cp", "adapter/kuda/compiler/kuda.toml", "adapter/kuda/compiler/main.kd", "adapter/kuda/compiler/tokens.kd", "adapter/kuda/compiler/shader.kd", "adapter/kuda/compiler/stages.kd", "adapter/kuda/compiler/plan.kd", "adapter/kuda/compiler/surface.kd", "adapter/kuda/compiler/checks.kd", "adapter/kuda/compiler/portable.kd", "adapter/kuda/compiler/expressions.kd", "adapter/kuda/compiler/materials.kd", "adapter/kuda/compiler/functions.kd", "adapter/kuda/compiler/parameters.kd", "adapter/kuda/compiler/assets.kd", "adapter/kuda/compiler/feedback.kd", "adapter/kuda/compiler/outputs.kd", "adapter/kuda/compiler/textures.kd", "adapter/kuda/compiler/points.kd", "adapter/kuda/compiler/values.kd", "adapter/kuda/compiler/selection.kd", "adapter/kuda/compiler/stream.kd", "adapter/kuda/compiler/modules.kd", "adapter/kuda/compiler/discovery.kd", "adapter/kuda/compiler/uniforms.kd", "adapter/kuda/compiler/bindings.kd", "adapter/kuda/compiler/graph.kd", "adapter/kuda/compiler/graphshader.kd", "adapter/kuda/compiler/schedule.kd", "adapter/kuda/compiler/graphlink.kd", "adapter/kuda/compiler/graphcode.kd", "adapter/kuda/compiler/graphcompute.kd", packageDir]
-    let extensions = ["cp", "adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", "adapter/kuda/compiler/kgpu/geometry.kd", "adapter/kuda/compiler/kgpu/budget.kd", gpuDir]
-    let assets = ["cp", "adapter/kuda/capture.kd", "adapter/kuda/scene.kd", "adapter/kuda/scene.mjs", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", runtime]
-    let producer = ["cp", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", scene]
-    if runtime.len == 0 || scene.len == 0 || fs.exists(runtime) || !run(install[..]) || !run(preview[..]) {
+    let entry = ["adapter/kuda/compiler/native/main.kd", "adapter/kuda/compiler/native/kuda.toml"]
+    let models = ["adapter/kuda/compiler/gltf/kuda.toml", "adapter/kuda/compiler/gltf/import.kd", "adapter/kuda/compiler/gltf/mesh.kd", "adapter/kuda/compiler/gltf/scene.kd", "adapter/kuda/compiler/gltf/transform.kd", "adapter/kuda/compiler/gltf/deflate.kd", "adapter/kuda/compiler/gltf/png.kd", "adapter/kuda/compiler/gltf/textures.kd"]
+    let compiler = ["adapter/kuda/compiler/kuda.toml", "adapter/kuda/compiler/main.kd", "adapter/kuda/compiler/tokens.kd", "adapter/kuda/compiler/shader.kd", "adapter/kuda/compiler/stages.kd", "adapter/kuda/compiler/plan.kd", "adapter/kuda/compiler/surface.kd", "adapter/kuda/compiler/checks.kd", "adapter/kuda/compiler/portable.kd", "adapter/kuda/compiler/expressions.kd", "adapter/kuda/compiler/materials.kd", "adapter/kuda/compiler/functions.kd", "adapter/kuda/compiler/parameters.kd", "adapter/kuda/compiler/assets.kd", "adapter/kuda/compiler/feedback.kd", "adapter/kuda/compiler/outputs.kd", "adapter/kuda/compiler/textures.kd", "adapter/kuda/compiler/points.kd", "adapter/kuda/compiler/values.kd", "adapter/kuda/compiler/selection.kd", "adapter/kuda/compiler/stream.kd", "adapter/kuda/compiler/modules.kd", "adapter/kuda/compiler/discovery.kd", "adapter/kuda/compiler/uniforms.kd", "adapter/kuda/compiler/bindings.kd", "adapter/kuda/compiler/graph.kd", "adapter/kuda/compiler/graphshader.kd", "adapter/kuda/compiler/schedule.kd", "adapter/kuda/compiler/graphlink.kd", "adapter/kuda/compiler/graphcode.kd", "adapter/kuda/compiler/graphcompute.kd"]
+    let extensions = ["adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", "adapter/kuda/compiler/kgpu/geometry.kd", "adapter/kuda/compiler/kgpu/budget.kd"]
+    let assets = ["adapter/kuda/capture.kd", "adapter/kuda/scene.kd", "adapter/kuda/scene.mjs", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs"]
+    let producer = ["examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html"]
+    if runtime.len == 0 || scene.len == 0 || fs.exists(runtime) || !stageFile(source, dest) || !stageFile("serve.kd", server) {
         return false
     }
-    if fs.mkdir_all(scene).err != 0 || fs.mkdir_all(gpuDir).err != 0 || fs.mkdir_all(gltfDir).err != 0 || fs.mkdir_all(worker).err != 0 || !run(entry[..]) || !run(models[..]) || !run(compiler[..]) || !run(extensions[..]) || !run(assets[..]) || !run(producer[..]) {
+    if fs.mkdir_all(scene).err != 0 || fs.mkdir_all(gpuDir).err != 0 || fs.mkdir_all(gltfDir).err != 0 || fs.mkdir_all(worker).err != 0 {
         return false
     }
-    return hashCopies(state, compiler[..]) && hashCopies(state, entry[..]) && hashCopies(state, models[..]) && hashCopies(state, extensions[..]) && hashCopies(state, assets[..]) && hashCopies(state, producer[..])
+    return stageSources(state, packageDir, compiler[..]) && stageSources(state, worker, entry[..]) && stageSources(state, gltfDir, models[..]) && stageSources(state, gpuDir, extensions[..]) && stageSources(state, runtime, assets[..]) && stageSources(state, scene, producer[..])
 }
 
 // Use the existing import-privacy pass for the new wasm32 modules. Give
