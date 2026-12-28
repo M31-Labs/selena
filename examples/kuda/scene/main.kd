@@ -1,6 +1,6 @@
 pkg scene
 
-import x.scene3d
+import std.scene3d
 import selena as paint
 
 // A caller can produce two-object snapshots independently for scene_frame.

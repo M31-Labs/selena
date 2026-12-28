@@ -1,0 +1,224 @@
+pkg selena_compiler
+
+// The front end owns the data layout. The descriptor, both emitters and
+// the Kuda defaults packer consume the same field records.
+struct Field {
+    id: str,
+    ty: str,
+    offset: usize,
+    count: usize,
+    value: [4]str,
+    negative: [4]bool,
+    initialized: bool,
+}
+
+func widthOf(t: str) -> usize {
+    if t == "vec2" {
+        return 2
+    }
+    if t == "vec3" {
+        return 3
+    }
+    if t == "vec4" || t == "Sun" {
+        return 4
+    }
+    return 1
+}
+
+func canonical(t: str) -> str {
+    if t == "color" || t == "vec3f" {
+        return "vec3"
+    }
+    if t == "vec2f" {
+        return "vec2"
+    }
+    if t == "vec4f" {
+        return "vec4"
+    }
+    if t == "f32" {
+        return "float"
+    }
+    return t
+}
+
+func storageType(t: str) -> str {
+    if t == "Sun" {
+        return "vec4"
+    }
+    return t
+}
+
+func fieldType(fields: []Field, id: str) -> str {
+    for i in 0..fields.len {
+        if fields[i].id == id {
+            return fields[i].ty
+        }
+    }
+    return ""
+}
+
+func shaderName(s: &Shader, id: str) -> bool {
+    return id == "mvp" || id == "normalMatrix" || id == "vertexIndex" || id == "geo" || id == "position" || id == "true" || id == "false" || fieldType(s.params[0..s.paramCount], id) != "" || fieldType(s.instances[0..s.instanceCount], id) != "" || fieldType(s.varyings[0..s.varyingCount], id) != "" || fieldType(s.textures[0..s.textureCount], id) != ""
+}
+
+func decimal(t: str) -> bool {
+    return t.len > 0 && digit(t[0]) && digit(t[t.len - 1]) && (t.len == 1 || t[0] != 48 || t[1] == 46)
+}
+
+func component(p: &mut Parser, f: &mut Field, i: usize) -> bool {
+    f.negative[i] = take(p, "-")
+    if !decimal(p.tok) {
+        return diagnose(p, "finite decimal component")
+    }
+    f.value[i] = p.tok
+    advance(p)
+    return true
+}
+
+func defaultValue(p: &mut Parser, f: &mut Field, n: usize, sun: bool) -> bool {
+    if n == 1 {
+        return component(p, f, 0)
+    }
+    if sun {
+        if !need(p, "sun") || !need(p, "(") || !need(p, "vec3") {
+            return false
+        }
+    } else {
+        if (widthOf(canonical(p.tok)) != n || !builtinVector(canonical(p.tok))) && !(n == 3 && p.tok == "rgb") {
+            return diagnose(p, "matching vector default")
+        }
+        advance(p)
+    }
+    if !need(p, "(") {
+        return false
+    }
+    for i in 0..n {
+        if i == 3 && sun && !need(p, ")") {
+            return false
+        }
+        if i > 0 && !need(p, ",") {
+            return false
+        }
+        if !component(p, f, i) {
+            return false
+        }
+        if i == 0 && !sun && take(p, ")") {
+            for j in 1..n {
+                f.value[j] = f.value[0]
+                f.negative[j] = f.negative[0]
+            }
+            return true
+        }
+    }
+    return need(p, ")")
+}
+
+func addVarying(p: &mut Parser, f: Field) -> bool {
+    let n = p.shader.varyingCount
+    if n >= 12 {
+        return diagnose(p, "at most 12 varyings")
+    }
+    p.shader.varyings[n] = f
+    p.shader.varyingCount += 1
+    return true
+}
+
+func fields(p: &mut Parser) -> bool {
+    p.shader.uniformBytes = 112
+    while p.tok == "param" || p.tok == "instance" || p.tok == "varying" {
+        let role = p.tok
+        advance(p)
+        var f: Field
+        if shaderName(&p.shader, p.tok) {
+            return diagnose(p, "distinct declaration name")
+        }
+        f.id = name(p)
+        if !need(p, ":") {
+            return false
+        }
+        let raw = name(p)
+        f.ty = canonical(raw)
+        if role == "param" && f.ty == "array" {
+            if !need(p, "<") {
+                return false
+            }
+            f.ty = canonical(name(p))
+            if !builtinFloating(f.ty) || !need(p, ",") {
+                return diagnose(p, "numeric array element")
+            }
+            f.count = size(p)
+            if f.count == 0 || f.count > 1024 || !need(p, ">") {
+                return diagnose(p, "array length 1..1024")
+            }
+        }
+        if role == "param" && (f.ty == "texture2d" || f.ty == "textureCube") {
+            let index = p.shader.textureCount
+            if index >= 8 {
+                return diagnose(p, "at most eight textures")
+            }
+            f.offset = index
+            p.shader.textures[index] = f
+            p.shader.textureCount += 1
+        } else {
+            if !builtinFloating(f.ty) && !(role == "param" && f.ty == "Sun") {
+                return diagnose(p, "numeric field type")
+            }
+            let bytes = 4 * widthOf(f.ty)
+            if role == "param" {
+                let index = p.shader.paramCount
+                if index >= 32 {
+                    return diagnose(p, "at most 32 parameters")
+                }
+                // Both WGSL and Metal give a vec3 a 16-byte alignment.
+                var align = bytes
+                if align == 12 || f.count > 0 {
+                    align = 16
+                }
+                f.offset = (p.shader.uniformBytes + align - 1) / align * align
+                p.shader.uniformBytes = f.offset + align
+                if f.count > 0 {
+                    p.shader.uniformBytes = f.offset + f.count * 16
+                }
+                if p.shader.uniformBytes > 16384 {
+                    return diagnose(p, "uniform block within 16 KiB")
+                }
+                if f.count == 0 && take(p, "=") {
+                    var values: Field
+                    if !defaultValue(p, &mut values, bytes / 4, f.ty == "Sun") {
+                        return false
+                    }
+                    f.initialized = true
+                    f.negative = values.negative
+                    f.value = values.value
+                }
+                p.shader.params[index] = f
+                p.shader.paramCount += 1
+                if f.id == "tint" && f.ty == "vec4" && f.initialized {
+                    p.shader.hasTint = true
+                }
+            } else if role == "instance" {
+                let index = p.shader.instanceCount
+                if index >= 8 {
+                    return diagnose(p, "at most eight attributes")
+                }
+                f.offset = p.shader.stride
+                p.shader.instances[index] = f
+                p.shader.instanceCount += 1
+                p.shader.stride += bytes
+            } else {
+                if p.shader.varyingCount >= 12 {
+                    return diagnose(p, "at most 12 varyings")
+                }
+                p.shader.varyings[p.shader.varyingCount] = f
+                p.shader.varyingCount += 1
+            }
+        }
+        take(p, ";")
+    }
+    p.shader.uniformBytes = (p.shader.uniformBytes + 15) / 16 * 16
+    return true
+}
+
+func sceneProfile(s: &Shader) -> bool {
+    return s.hasTint && s.paramCount == 1 && s.textureCount == 0 && s.instanceCount == 1 && s.instances[0].ty == "vec4" && s.dispatches == 0 && !s.mesh
+}

@@ -17,15 +17,26 @@ struct Shader {
     widths: [16]usize,
     dispatches: usize,
     material: str,
-    instance: str,
-    varying: str,
-    varyingType: str,
-    tint: [4]str,
+    kind: str,
+    mesh: bool,
+    params: [32]Field,
+    paramCount: usize,
+    uniformBytes: usize,
+    instances: [8]Field,
+    instanceCount: usize,
+    stride: usize,
+    varyings: [12]Field,
+    varyingCount: usize,
+    textures: [8]Field,
+    textureCount: usize,
     hasTint: bool,
 }
 
 func typeName(t: str, metal: bool) -> str {
     if metal {
+        if t == "inverseSqrt" {
+            return "rsqrt"
+        }
         if t == "vec4" || t == "vec4f" {
             return "float4"
         }
@@ -165,62 +176,30 @@ func kernelHead(out: &mut Code, s: &Shader, id: str, gid: str, width: usize) {
     put(out, " [[thread_position_in_grid]]) {\n")
 }
 
-// Lower compute statements and material expressions. Keep original grouping,
-// member access and operator precedence. Material statements may omit ';'.
+// Compute blocks and the internal lighting prelude use explicit semicolons.
 func body(p: &mut Parser, out: &mut Code, stage: str) -> bool {
-    let vertex = stage == "vertex"
-    let compute = stage == "compute"
     var depth: usize = 1
     var parens: usize = 0
-    var last: usize = 0
-    var shading = false
     var member = false
     var condition = false
-    var returned = false
-    var rgba: usize = 0
     while p.tok != "" && p.problem == "" {
         let t = p.tok
         let qualified = member
         member = t == "."
-        if !compute && last > 0 && parens == 0 && (last != p.line || t == "}") {
-            if shading {
-                put(out, ")")
-            }
-            shading = false
-            put(out, ";\n")
-            last = 0
-        }
-        last = p.line
         if take(p, "}") {
-            if vertex {
-                put(out, "return out;\n")
-            }
             depth -= 1
             put(out, "}\n")
             if depth == 0 {
-                if parens != 0 || (!compute && !returned) {
-                    return diagnose(p, "balanced function with return")
-                }
-                return true
+                return parens == 0 || diagnose(p, "balanced function")
             }
             continue
         }
         if t == "{" {
-            if !compute {
-                return diagnose(p, "straight-line material expression")
-            }
             if condition {
                 put(out, ") ")
             }
             condition = false
             depth += 1
-        }
-        if t == ";" {
-            if shading {
-                put(out, ")")
-            }
-            shading = false
-            last = 0
         }
         if t == "(" {
             parens += 1
@@ -229,40 +208,9 @@ func body(p: &mut Parser, out: &mut Code, stage: str) -> bool {
             if parens == 0 {
                 return diagnose(p, "opening parenthesis")
             }
-            if rgba > 0 && parens == 1 {
-                if rgba == 3 {
-                    put(out, ", 1.0")
-                } else if rgba != 4 {
-                    return diagnose(p, "three or four color channels")
-                }
-                rgba = 0
-            }
             parens -= 1
         }
-        if t == "," && rgba > 0 && parens == 1 {
-            rgba += 1
-        }
         advance(p)
-        if !compute && !qualified && t == "return" {
-            if returned || p.tok == "}" || p.tok == ";" {
-                return diagnose(p, "one return value")
-            }
-            returned = true
-            if vertex {
-                put(out, "out.position = ")
-            } else if stage == "lit" {
-                put(out, "return selShade(")
-                shading = true
-            } else {
-                if !need(p, "rgb") || p.tok != "(" {
-                    return diagnose(p, "rgb(...)")
-                }
-                rgba = 1
-                put(out, "return ")
-                put(out, typeName("vec4", p.shader.metal))
-            }
-            continue
-        }
         if qualified {
             if !letter(t[0]) {
                 return diagnose(p, "member name")
@@ -271,17 +219,6 @@ func body(p: &mut Parser, out: &mut Code, stage: str) -> bool {
         } else if p.shader.metal && t == "if" {
             put(out, "if (")
             condition = true
-        } else if !compute && t == "geo" {
-            put(out, "input")
-        } else if vertex && t == p.shader.instance {
-            put(out, "input.")
-            put(out, t)
-        } else if vertex && t == p.shader.varying {
-            put(out, "out.")
-            put(out, t)
-        } else if !compute && (t == "mvp" || (p.shader.hasTint && t == "tint")) {
-            put(out, "u.")
-            put(out, t)
         } else if p.shader.metal && t == "arrayLength" {
             if !need(p, "(") || !need(p, "&") {
                 return false

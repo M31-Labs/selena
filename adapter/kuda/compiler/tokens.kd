@@ -5,11 +5,14 @@ import std.text
 // All tokens borrow the mapped source. Only the first diagnostic is kept.
 struct Parser {
     shader: Shader,
+    ir: Program,
     src: str,
     at: usize,
     line: usize,
     tok: str,
     problem: str,
+    bad: str,
+    badLine: usize,
 }
 
 struct Code {
@@ -31,6 +34,8 @@ func number(out: &mut Code, n: usize) {
 func diagnose(p: &mut Parser, msg: str) -> bool {
     if p.problem == "" {
         p.problem = msg
+        p.bad = p.tok
+        p.badLine = p.line
     }
     return false
 }
@@ -76,7 +81,7 @@ func advance(p: &mut Parser) {
                 while p.at < s.len && digit(s[p.at]) {
                     p.at += 1
                 }
-            } else if p.at < s.len && s[p.at] == 117 {
+            } else if p.at < s.len && (s[p.at] == 117 || s[p.at] == 105) {
                 p.at += 1
             }
         } else if p.at < s.len {

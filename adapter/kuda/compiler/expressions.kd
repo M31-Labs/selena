@@ -1,0 +1,520 @@
+pkg selena_compiler
+
+// Node zero is the error sentinel. Nodes only live for one statement.
+// Identifiers and literals borrow the mapped input until both back ends finish.
+struct Expr {
+    op: str,
+    text: str,
+    ty: str,
+    args: [8]usize,
+    count: usize,
+    splat: str,
+}
+
+struct Symbol {
+    writable: bool,
+    id: str,
+    ty: str,
+}
+
+struct Signature {
+    id: str,
+    result: str,
+    params: [8]Symbol,
+    count: usize,
+}
+
+struct Program {
+    nodes: [256]Expr,
+    used: usize,
+    depth: usize,
+    locals: [96]Symbol,
+    count: usize,
+    written: [12]bool,
+    vertex: bool,
+    lit: bool,
+    helper: bool,
+    functions: [16]Signature,
+    fnCount: usize,
+    loops: usize,
+    nesting: usize,
+}
+
+func precedence(t: str) -> usize {
+    if t == "||" {
+        return 2
+    }
+    if t == "&&" {
+        return 3
+    }
+    if t == "|" {
+        return 4
+    }
+    if t == "&" {
+        return 5
+    }
+    if t == "==" || t == "!=" {
+        return 6
+    }
+    if t == "<" || t == ">" || t == "<=" || t == ">=" {
+        return 7
+    }
+    if t == ">>" || t == "<<" {
+        return 8
+    }
+    if t == "+" || t == "-" {
+        return 9
+    }
+    if t == "*" || t == "/" {
+        return 10
+    }
+    return 0
+}
+
+func binaryType(op: str, a: str, b: str) -> str {
+    let rank = precedence(op)
+    if rank == 2 || rank == 3 {
+        if a == "bool" && b == a {
+            return "bool"
+        }
+    } else if rank == 6 || rank == 7 {
+        if a == b && (a == "float" || a == "i32" || a == "u32" || (rank == 6 && a == "bool")) {
+            return "bool"
+        }
+    } else if a == "u32" && b == a {
+        return a
+    } else if rank >= 9 {
+        if a == "i32" && b == a {
+            return a
+        }
+        if op == "*" && ((a == "mat4" && b == "vec4") || (a == "mat3" && b == "vec3")) {
+            return b
+        }
+        if builtinFloating(a) && builtinFloating(b) {
+            if a == b || b == "float" {
+                return a
+            }
+            if a == "float" {
+                return b
+            }
+        }
+    }
+    return ""
+}
+
+func vectorType(n: usize) -> str {
+    if n == 1 {
+        return "float"
+    }
+    if n == 2 {
+        return "vec2"
+    }
+    if n == 3 {
+        return "vec3"
+    }
+    if n == 4 {
+        return "vec4"
+    }
+    return ""
+}
+
+func swizzle(t: str, member: str) -> str {
+    if t == "Sun" {
+        if member == "dir" {
+            return "vec3"
+        }
+        if member == "ambient" {
+            return "float"
+        }
+        return ""
+    }
+    if !builtinVector(t) || member.len == 0 || member.len > 4 {
+        return ""
+    }
+    let xyz = "xyzw"
+    let rgb = "rgba"
+    var first = true
+    var second = true
+    for i in 0..member.len {
+        var a = false
+        var b = false
+        for j in 0..widthOf(t) {
+            if xyz[j] == member[i] {
+                a = true
+            }
+            if rgb[j] == member[i] {
+                b = true
+            }
+        }
+        first = first && a
+        second = second && b
+    }
+    if first || second {
+        return vectorType(member.len)
+    }
+    return ""
+}
+
+func symbolType(p: &Parser, id: str) -> str {
+    if id == "true" || id == "false" {
+        return "bool"
+    }
+    for i in 0..p.ir.count {
+        if id == p.ir.locals[i].id {
+            return p.ir.locals[i].ty
+        }
+    }
+    if p.ir.helper {
+        return ""
+    }
+    if id == "mvp" {
+        return "mat4"
+    }
+    if id == "normalMatrix" {
+        return "mat3"
+    }
+    if p.ir.vertex && id == "vertexIndex" {
+        return "u32"
+    }
+    if id == "geo" || (id == "screen" && p.shader.kind == "screen") {
+        return "geo"
+    }
+    let uniform = fieldType(p.shader.params[0..p.shader.paramCount], id)
+    if uniform != "" {
+        return uniform
+    }
+    if p.ir.vertex {
+        return fieldType(p.shader.instances[0..p.shader.instanceCount], id)
+    }
+    return fieldType(p.shader.textures[0..p.shader.textureCount], id)
+}
+
+func callType(p: &Parser, e: &Expr, args: []str) -> str {
+    let id = canonical(e.text)
+    let n = args.len
+    if id == "float" && n == 1 && (args[0] == "i32" || args[0] == "u32" || args[0] == "float") {
+        return "float"
+    }
+    if id == "rgb" || builtinVector(id) {
+        var lanes: usize = 0
+        for i in 0..n {
+            if !builtinFloating(args[i]) {
+                return ""
+            }
+            lanes += widthOf(args[i])
+        }
+        if id == "rgb" {
+            if n == lanes && (n == 3 || n == 4) {
+                return vectorType(n)
+            }
+        } else if lanes == widthOf(id) || lanes == 1 {
+            return id
+        }
+        return ""
+    }
+    if id == "sample" && n == 2 && args[0] == "texture2d" && args[1] == "vec2" {
+        return "vec4"
+    }
+    if id == "sampleCube" && n == 2 && args[0] == "textureCube" && args[1] == "vec3" {
+        return "vec4"
+    }
+    if id == "mod" && n == 2 && args[0] == args[1] && builtinFloating(args[0]) {
+        return args[0]
+    }
+    for i in 0..p.ir.fnCount {
+        let f = p.ir.functions[i]
+        if e.text == f.id && n == f.count {
+            for j in 0..n {
+                if args[j] != f.params[j].ty {
+                    return ""
+                }
+            }
+            return f.result
+        }
+    }
+    let result = builtinResult(id, args, !p.ir.vertex && !p.ir.helper)
+    if result == "Surface" && !p.ir.lit {
+        return ""
+    }
+    return result
+}
+
+func normalizeCall(p: &mut Parser, i: usize) -> bool {
+    let e = p.ir.nodes[i]
+    let id = e.text
+    var args: [8]str
+    var vec = ""
+    for j in 0..e.count {
+        args[j] = p.ir.nodes[e.args[j]].ty
+        if builtinVector(args[j]) {
+            vec = args[j]
+        }
+    }
+    if vec != "" && (id == "min" || id == "max" || id == "clamp" || id == "pow" || id == "step" || id == "smoothstep" || id == "mod") {
+        p.ir.nodes[i].splat = vec
+        for j in 0..e.count {
+            if args[j] == "float" {
+                args[j] = vec
+            }
+        }
+    }
+    let ty = callType(p, &e, args[0..e.count])
+    if ty == "float" {
+        p.ir.nodes[i].ty = "float"
+        return true
+    }
+    if ty == "u32" {
+        p.ir.nodes[i].ty = "u32"
+        return true
+    }
+    if ty == "bool" {
+        p.ir.nodes[i].ty = "bool"
+        return true
+    }
+    if ty == "vec2" {
+        p.ir.nodes[i].ty = "vec2"
+        return true
+    }
+    if ty == "vec3" {
+        p.ir.nodes[i].ty = "vec3"
+        return true
+    }
+    if ty == "vec4" {
+        p.ir.nodes[i].ty = "vec4"
+        return true
+    }
+    if ty == "Surface" {
+        p.ir.nodes[i].ty = "Surface"
+        return true
+    }
+    return false
+}
+
+func node(p: &mut Parser) -> usize {
+    if p.ir.used >= 255 {
+        diagnose(p, "expression with at most 255 nodes")
+        return 0
+    }
+    p.ir.used += 1
+    let i = p.ir.used
+    var empty: Expr
+    p.ir.nodes[i] = empty
+    return i
+}
+
+func primary(p: &mut Parser) -> usize {
+    if take(p, "(") {
+        let nested = expression(p, 1)
+        if !need(p, ")") {
+            return 0
+        }
+        return nested
+    }
+    let i = node(p)
+    if i == 0 {
+        return 0
+    }
+    let t = p.tok
+    let line = p.line
+    if t == "" {
+        diagnose(p, "expression")
+        return 0
+    }
+    advance(p)
+    p.ir.nodes[i].text = t
+    if t == "-" || t == "!" {
+        let arg = expression(p, 11)
+        if arg == 0 {
+            return 0
+        }
+        let ty = p.ir.nodes[arg].ty
+        if (t == "!" && ty != "bool") || (t == "-" && !builtinFloating(ty)) {
+            diagnose(p, "valid unary operand")
+            return 0
+        }
+        p.ir.nodes[i].op = "unary"
+        p.ir.nodes[i].args[0] = arg
+        p.ir.nodes[i].ty = ty
+    } else if digit(t[0]) {
+        p.ir.nodes[i].op = "literal"
+        if t[t.len - 1] == 105 {
+            p.ir.nodes[i].ty = "i32"
+        } else if t[t.len - 1] == 117 {
+            p.ir.nodes[i].ty = "u32"
+        } else if decimal(t) {
+            p.ir.nodes[i].ty = "float"
+        } else {
+            diagnose(p, "decimal literal")
+            return 0
+        }
+    } else if letter(t[0]) && take(p, "(") {
+        p.ir.nodes[i].op = "call"
+        if !take(p, ")") {
+            while true {
+                let j = p.ir.nodes[i].count
+                if j == 8 {
+                    diagnose(p, "at most eight arguments")
+                    return 0
+                }
+                let arg = expression(p, 1)
+                if arg == 0 {
+                    return 0
+                }
+                p.ir.nodes[i].args[j] = arg
+                p.ir.nodes[i].count += 1
+                if take(p, ")") {
+                    break
+                }
+                if !need(p, ",") {
+                    return 0
+                }
+            }
+        }
+        if !normalizeCall(p, i) {
+            diagnose(p, "known function with matching argument types and shader stage")
+            p.bad = t
+            p.badLine = line
+            return 0
+        }
+    } else {
+        let ty = symbolType(p, t)
+        if ty == "" {
+            diagnose(p, "declared value")
+            p.bad = t
+            p.badLine = line
+            return 0
+        }
+        p.ir.nodes[i].ty = ty
+        p.ir.nodes[i].op = "symbol"
+        if !p.ir.helper {
+            for j in 0..p.shader.paramCount {
+                let field = p.shader.params[j]
+                if field.id != t || field.count == 0 {
+                    continue
+                }
+                if !need(p, "[") {
+                    return 0
+                }
+                let ix = expression(p, 1)
+                if ix == 0 || !need(p, "]") {
+                    return 0
+                }
+                let indexType = p.ir.nodes[ix].ty
+                if indexType != "i32" && indexType != "u32" {
+                    diagnose(p, "integer array index")
+                    return 0
+                }
+                p.ir.nodes[i].op = "index"
+                p.ir.nodes[i].args[0] = ix
+                p.ir.nodes[i].count = field.count
+            }
+        }
+    }
+    return i
+}
+
+func expression(p: &mut Parser, minimum: usize) -> usize {
+    if p.ir.depth >= 48 {
+        diagnose(p, "shallower expression")
+        return 0
+    }
+    p.ir.depth += 1
+    var left = primary(p)
+    if left == 0 {
+        return 0
+    }
+    while take(p, ".") {
+        let i = node(p)
+        if i == 0 {
+            return 0
+        }
+        let a = p.ir.nodes[left].ty
+        let id = p.tok
+        var ty = swizzle(a, id)
+        if a == "geo" {
+            if !p.ir.vertex {
+                ty = fieldType(p.shader.varyings[0..p.shader.varyingCount], id)
+                if p.shader.mesh && id == "position" {
+                    ty = "vec3"
+                }
+            } else if p.shader.mesh {
+                if id == "uv" {
+                    ty = "vec2"
+                }
+                if id == "position" || id == "normal" {
+                    ty = "vec3"
+                }
+            }
+        }
+        if ty == "" {
+            diagnose(p, "valid field or swizzle")
+            return 0
+        }
+        p.ir.nodes[i].op = "member"
+        p.ir.nodes[i].text = id
+        p.ir.nodes[i].ty = ty
+        p.ir.nodes[i].args[0] = left
+        left = i
+        advance(p)
+    }
+    while precedence(p.tok) >= minimum {
+        let op = p.tok
+        let line = p.line
+        advance(p)
+        let right = expression(p, precedence(op) + 1)
+        if right == 0 {
+            return 0
+        }
+        let a = p.ir.nodes[left].ty
+        let b = p.ir.nodes[right].ty
+        let ty = binaryType(op, a, b)
+        if ty == "" {
+            diagnose(p, "compatible operands")
+            p.bad = op
+            p.badLine = line
+            return 0
+        }
+        let i = node(p)
+        if i == 0 {
+            return 0
+        }
+        p.ir.nodes[i].op = "binary"
+        p.ir.nodes[i].text = op
+        p.ir.nodes[i].ty = ty
+        p.ir.nodes[i].args[0] = left
+        p.ir.nodes[i].args[1] = right
+        left = i
+    }
+    if minimum == 1 && take(p, "?") {
+        if p.ir.nodes[left].ty != "bool" {
+            diagnose(p, "boolean condition")
+            return 0
+        }
+        let yes = expression(p, 1)
+        if yes == 0 || !need(p, ":") {
+            return 0
+        }
+        let no = expression(p, 1)
+        if no == 0 {
+            return 0
+        }
+        let ty = p.ir.nodes[yes].ty
+        if ty != p.ir.nodes[no].ty || !(builtinFloating(ty) || ty == "bool" || ty == "u32") {
+            diagnose(p, "matching scalar or vector branches")
+            return 0
+        }
+        let i = node(p)
+        if i == 0 {
+            return 0
+        }
+        p.ir.nodes[i].op = "select"
+        p.ir.nodes[i].ty = ty
+        p.ir.nodes[i].args[0] = no
+        p.ir.nodes[i].args[1] = yes
+        p.ir.nodes[i].args[2] = left
+        p.ir.nodes[i].count = 3
+        left = i
+    }
+    p.ir.depth -= 1
+    return left
+}

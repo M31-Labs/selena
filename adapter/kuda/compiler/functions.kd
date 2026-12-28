@@ -1,0 +1,177 @@
+pkg selena_compiler
+
+func builtinVector(t: str) -> bool {
+    return t == "vec2" || t == "vec3" || t == "vec4"
+}
+
+func builtinFloating(t: str) -> bool {
+    return t == "float" || builtinVector(t)
+}
+
+func builtinUnary(id: str) -> bool {
+    if id == "abs" || id == "sign" || id == "floor" || id == "ceil" {
+        return true
+    }
+    if id == "round" || id == "trunc" || id == "fract" || id == "saturate" {
+        return true
+    }
+    if id == "sqrt" || id == "inverseSqrt" {
+        return true
+    }
+    if id == "exp" || id == "exp2" || id == "log" || id == "log2" {
+        return true
+    }
+    if id == "sin" || id == "cos" || id == "tan" {
+        return true
+    }
+    if id == "asin" || id == "acos" || id == "atan" {
+        return true
+    }
+    if id == "sinh" || id == "cosh" || id == "tanh" {
+        return true
+    }
+    return id == "asinh" || id == "acosh" || id == "atanh"
+}
+
+func builtinDerivative(id: str) -> bool {
+    return id == "dpdx" || id == "dpdy" || id == "fwidth"
+}
+
+func builtinOne(id: str, a: str, fragment: bool) -> str {
+    if builtinFloating(a) {
+        if builtinUnary(id) {
+            return a
+        }
+        if fragment && builtinDerivative(id) {
+            return a
+        }
+    }
+    if builtinVector(a) {
+        if id == "length" {
+            return "float"
+        }
+        if id == "normalize" {
+            return a
+        }
+    }
+    if fragment && id == "filteredNoise" && a == "vec2" {
+        return "float"
+    }
+    return ""
+}
+
+func builtinSurfaceTwo(id: str, b: str) -> str {
+    if b == "vec3" {
+        if id == "withBaseColor" || id == "withNormal" || id == "withEmissive" {
+            return "Surface"
+        }
+    }
+    if b == "float" {
+        if id == "withRoughness" || id == "withMetallic" || id == "withOcclusion" {
+            return "Surface"
+        }
+    }
+    return ""
+}
+
+func builtinTwo(id: str, a: str, b: str, fragment: bool) -> str {
+    if a == "Surface" {
+        return builtinSurfaceTwo(id, b)
+    }
+    if a != b {
+        return ""
+    }
+    if id == "min" || id == "max" {
+        if a == "u32" || builtinFloating(a) {
+            return a
+        }
+        return ""
+    }
+    if builtinFloating(a) {
+        if id == "pow" || id == "step" || id == "atan2" {
+            return a
+        }
+    }
+    if builtinVector(a) {
+        if id == "dot" || id == "distance" {
+            return "float"
+        }
+        if id == "reflect" {
+            return a
+        }
+    }
+    if id == "cross" && a == "vec3" {
+        return "vec3"
+    }
+    if fragment && a == "float" {
+        if id == "aaStep" {
+            return "float"
+        }
+        if id == "reliefNormal" {
+            return "vec3"
+        }
+    }
+    return ""
+}
+
+func builtinThree(id: str, a: str, b: str, c: str) -> str {
+    if id == "pbr" {
+        if a == "vec3" && b == "float" && c == "float" {
+            return "Surface"
+        }
+        return ""
+    }
+    if id == "withClearcoat" {
+        if a == "Surface" && b == "float" && c == "float" {
+            return "Surface"
+        }
+        return ""
+    }
+    if id == "mixSurface" {
+        if a == "Surface" && b == "Surface" && c == "float" {
+            return "Surface"
+        }
+        return ""
+    }
+    if a != b {
+        return ""
+    }
+    if id == "clamp" {
+        if a == c && (a == "u32" || builtinFloating(a)) {
+            return a
+        }
+        return ""
+    }
+    if id == "mix" {
+        if builtinFloating(a) && (c == a || c == "float") {
+            return a
+        }
+        return ""
+    }
+    if id == "smoothstep" || id == "fma" {
+        if a == c && builtinFloating(a) {
+            return a
+        }
+        return ""
+    }
+    if id == "refract" && builtinVector(a) && c == "float" {
+        return a
+    }
+    return ""
+}
+
+func builtinResult(id: str, args: []str, fragment: bool) -> str {
+    if id == "thinFilm" && fragment && args.len == 3 && args[0] == "float" && args[1] == "float" && args[2] == "float" {
+        return "vec3"
+    }
+    if args.len == 1 {
+        return builtinOne(id, args[0], fragment)
+    }
+    if args.len == 2 {
+        return builtinTwo(id, args[0], args[1], fragment)
+    }
+    if args.len == 3 {
+        return builtinThree(id, args[0], args[1], args[2])
+    }
+    return ""
+}

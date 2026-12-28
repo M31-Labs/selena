@@ -32,56 +32,66 @@ func asset(dir: str, file: str, src: str) -> bool uses /fs:rw, /io/stderr:wo {
     return emit(dir, file, data.val)
 }
 
-func translate(p: &mut Parser, compute: &mut Code, render: &mut Code) -> bool {
+func translate(p: &mut Parser, compute: &mut Code, render: &mut Code, kernel: &mut Code, vertex: &mut Code) -> bool {
     p.line = 1
     advance(p)
-    if take(p, "compute") && !computeBlock(p, compute) {
-        return false
+    if take(p, "compute") {
+        var metal: Parser
+        metal.src = p.src
+        metal.shader.metal = true
+        metal.at = p.at
+        metal.tok = p.tok
+        metal.line = p.line
+        if !computeBlock(p, compute) {
+            return false
+        }
+        if !computeBlock(&mut metal, kernel) {
+            p.bad = metal.bad
+            p.badLine = metal.badLine
+            p.problem = metal.problem
+            return false
+        }
     }
-    if !materialBlock(p, render) {
+    if !materialBlock(p, render, vertex) {
         return diagnose(p, "end of source")
     }
-    if compute.n >= compute.data.len || render.n >= render.data.len {
+    if compute.n >= compute.data.len || render.n >= render.data.len || kernel.n >= kernel.data.len || vertex.n >= vertex.data.len {
         return diagnose(p, "smaller shader")
     }
     return true
 }
 
-func compile(src: str, dir: str, assets: str, scene: bool) -> bool uses /fs:rw, /io/stderr:wo {
+func compile(src: str, dir: str, assets: str, scene: bool, web: bool, portable: bool) -> bool uses /fs:rw, /io/stderr:wo {
     var cb: [24576]u8
-    var rb: [12288]u8
+    var rb: [32768]u8
     var mb: [24576]u8
-    var vb: [12288]u8
+    var vb: [32768]u8
     var compute = Code.{ data: cb[..], n: 0 }
     var render = Code.{ data: rb[..], n: 0 }
     var kernel = Code.{ data: mb[..], n: 0 }
     var vertex = Code.{ data: vb[..], n: 0 }
     var wgsl: Parser
     wgsl.src = src
-    if !translate(&mut wgsl, &mut compute, &mut render) {
-        eprintln("line {}: expected {}, got '{}'", wgsl.line, wgsl.problem, wgsl.tok)
+    if !translate(&mut wgsl, &mut compute, &mut render, &mut kernel, &mut vertex) {
+        eprintln("line {}: expected {}, got '{}'", wgsl.badLine, wgsl.problem, wgsl.bad)
         return false
     }
-    if scene && (wgsl.shader.dispatches > 0 || !wgsl.shader.hasTint) {
-        eprintln("Scene3D needs a tint material without compute")
-        return false
-    }
-    var metal: Parser
-    metal.src = src
-    metal.shader.metal = true
-    if !translate(&mut metal, &mut kernel, &mut vertex) {
-        eprintln("line {}: expected {}, got '{}'", metal.line, metal.problem, metal.tok)
+    if scene && !sceneProfile(&wgsl.shader) {
+        eprintln("ScenePaint needs one vec4 instance, one default tint and no compute or textures")
         return false
     }
     var pb: [65536]u8
-    var kb: [12288]u8
+    var kb: [32768]u8
     var json = Code.{ data: pb[..], n: 0 }
     var bindings = Code.{ data: kb[..], n: 0 }
     plan(&mut json, &wgsl.shader, cb[0..compute.n], rb[0..render.n])
-    pipeline(&mut bindings, &wgsl.shader)
+    pipeline(&mut bindings, &wgsl.shader, portable)
     if json.n >= pb.len || bindings.n >= kb.len {
         eprintln("shader plan exceeds output capacity")
         return false
+    }
+    if dir == "" {
+        return true
     }
     var digest: [32]u8
     if !crypto.Sha256Into(pb[0..json.n], digest[..]) {
@@ -97,19 +107,57 @@ func compile(src: str, dir: str, assets: str, scene: bool) -> bool uses /fs:rw, 
         }
     }
     var buf: [4096]u8
-    let player = joined(buf[..], assets, "kgpu.mjs")
-    if fs.exists(player) && !asset(dir, "kgpu.mjs", player) {
+    if portable && !portableFile(dir, "commands.kd", joined(buf[..], assets, "stdlib/selena.kd"), "selena") {
         return false
     }
-    if scene && !asset(dir, "scene.mjs", joined(buf[..], assets, "scene.mjs")) {
+    if web || scene || !portable {
+        let player = joined(buf[..], assets, "kgpu.mjs")
+        if fs.exists(player) && !asset(dir, "kgpu.mjs", player) {
+            return false
+        }
+        if scene && !asset(dir, "scene.mjs", joined(buf[..], assets, "scene.mjs")) {
+            return false
+        }
+        if !asset(dir, "device.mjs", joined(buf[..], assets, "device.mjs")) || !asset(dir, "selena.mjs", joined(buf[..], assets, "runtime.mjs")) {
+            return false
+        }
+    }
+    if !emit(dir, "render.wgsl", rb[0..render.n]) || !emit(dir, "render.metal", vb[0..vertex.n]) {
         return false
     }
-    return emit(dir, "render.wgsl", rb[0..render.n]) && emit(dir, "render.metal", vb[0..vertex.n]) && emit(dir, "plan.json", pb[0..json.n]) && emit(dir, "pipeline.kd", kb[0..bindings.n]) && emit(dir, "scene.digest", digest[..]) && asset(dir, "scene.kd", joined(buf[..], assets, "scene.kd")) && asset(dir, "device.mjs", joined(buf[..], assets, "device.mjs")) && asset(dir, "selena.mjs", joined(buf[..], assets, "runtime.mjs")) && emit(dir, "kuda.toml", b"[package]\nname = \"selena\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"bin\", \"wasm32\"]\n")
+    if !emit(dir, "plan.json", pb[0..json.n]) || !emit(dir, "pipeline.kd", kb[0..bindings.n]) {
+        return false
+    }
+    if !emit(dir, "scene.digest", digest[..]) || !asset(dir, "scene.kd", joined(buf[..], assets, "scene.kd")) {
+        return false
+    }
+    return emit(dir, "kuda.toml", b"[package]\nname = \"selena\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"bin\", \"wasm32\"]\n")
 }
 
-// Build the same x.scene3d producer used by the native frame probes.
+func runBuild(args: []str) -> bool uses /proc:exec, /io/stderr:wo {
+    var log: [8192]u8
+    var n: usize = 0
+    let result = proc.run("/usr/bin/env", args, b"", log[..], &mut n, 120000)
+    if result.err != 0 || result.val != 0 {
+        eprintln("{} {} failed: {}", args[0], args[1], str.from_bytes(log[0..n]))
+        return false
+    }
+    return true
+}
+
+func buildWeb(dir: str) -> bool uses /env:ro, /proc:exec, /io/stderr:wo {
+    var buf: [4096]u8
+    return buildModule(dir, joined(buf[..], dir, "selena.wasm"))
+}
+
+func buildModule(dir: str, wasm: str) -> bool uses /env:ro, /proc:exec, /io/stderr:wo {
+    let args = [os.env("KUDA").unwrap_or("kuda"), "build", "--target=wasm32", "--opt-dce", "--no-cache", "-o", wasm, dir]
+    return runBuild(args[..])
+}
+
+// Build the same std.scene3d producer used by the native frame probes.
 // Keep compiler inputs beside the web output for inspection.
-func buildScene(dir: str, shader: str, sources: str) -> bool uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
+func buildScene(dir: str, shader: str, sources: str, assets: str, portable: bool) -> bool uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
     var a: [4096]u8
     var b: [4096]u8
     var pathBuf: [4096]u8
@@ -118,18 +166,25 @@ func buildScene(dir: str, shader: str, sources: str) -> bool uses /env:ro, /fs:r
     if fs.mkdir_all(app).err != 0 {
         return false
     }
-    let files = ["batch.kd", "main.kd", "kuda.toml"]
+    if !asset(app, "kuda.toml", joined(pathBuf[..], sources, "kuda.toml")) {
+        return false
+    }
+    if portable && !portableFile(app, "commands.kd", joined(pathBuf[..], assets, "stdlib/selena.kd"), "scene") {
+        return false
+    }
+    let files = ["batch.kd", "main.kd"]
     for i in 0..files.len {
-        if !asset(app, files[i], joined(pathBuf[..], sources, files[i])) {
+        let src = joined(pathBuf[..], sources, files[i])
+        if portable {
+            if !portableFile(app, files[i], src, "scene") {
+                return false
+            }
+        } else if !asset(app, files[i], src) {
             return false
         }
     }
     let args = [os.env("KUDA").unwrap_or("kuda"), "web-build", "--scene3d", app, "-o", web]
-    var log: [8192]u8
-    var n: usize = 0
-    let result = proc.run("/usr/bin/env", args[..], b"", log[..], &mut n, 120000)
-    if result.err != 0 || result.val != 0 {
-        eprintln("scene build failed: {}", str.from_bytes(log[0..n]))
+    if !runBuild(args[..]) {
         return false
     }
     let runtime = ["scene.mjs", "device.mjs", "plan.json"]
@@ -141,6 +196,32 @@ func buildScene(dir: str, shader: str, sources: str) -> bool uses /env:ro, /fs:r
     return asset(dir, "scene.js", joined(pathBuf[..], web, "scene.js")) && asset(dir, "scene.wasm", joined(pathBuf[..], web, "scene.wasm")) && asset(dir, "index.html", joined(pathBuf[..], sources, "index.html"))
 }
 
+// Only the single-file WASM command needs a temporary package. Restrict
+// cleanup to the exact directory returned by mktemp.
+func wasmFile(src: str, output: str, assets: str, portable: bool) -> bool uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
+    var patternBuf: [4096]u8
+    var pathBuf: [4096]u8
+    var work: [4096]u8
+    let pattern = joined(patternBuf[..], os.env("TMPDIR").unwrap_or("/tmp"), "selena-module.XXXXXXXX")
+    if !str.starts_with(pattern, "/") || pattern.len > 4000 {
+        return false
+    }
+    let create = ["mktemp", "-d", pattern]
+    var n: usize = 0
+    let made = proc.run("/usr/bin/env", create[..], b"", work[..], &mut n, 5000)
+    if made.err != 0 || made.val != 0 || n != pattern.len + 1 || work[n - 1] != 10 {
+        return false
+    }
+    let root = str.from_bytes(work[0..(n - 1)])
+    if !str.starts_with(root, str.slice(pattern, 0, pattern.len - 8)) || str.contains(str.slice(root, root.len - 8, root.len), "/") {
+        return false
+    }
+    let pkgdir = joined(pathBuf[..], root, "shader")
+    let ok = compile(src, pkgdir, assets, false, false, portable) && buildModule(pkgdir, output)
+    let clean = ["rm", "-rf", root]
+    return runBuild(clean[..]) && ok
+}
+
 func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
     if os.argc() == 2 && os.argv(1) == "--self-test" {
         if !selfTest() {
@@ -148,20 +229,51 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
         }
         return 0
     }
-    let scene = os.argv(1) == "--scene"
+    let portable = os.env("KUDA_SELENA_STDLIB").unwrap_or("") != "1"
+    var scene = false
+    var web = false
+    var check = false
+    var wasm = false
+    var output = ""
+    var input = ""
+    var flags = true
     var pos: usize = 1
-    if scene {
-        pos = 2
+    while pos < os.argc() {
+        let flag = os.argv(pos)
+        if flags && flag == "--" {
+            flags = false
+        } else if flags && (flag == "--scene" || flag == "-scene") {
+            scene = true
+        } else if flags && (flag == "--web" || flag == "-web") {
+            web = true
+        } else if flags && flag == "--check" {
+            check = true
+        } else if flags && flag == "--wasm" {
+            wasm = true
+        } else if flags && flag == "-o" && output == "" && pos + 1 < os.argc() {
+            pos += 1
+            output = os.argv(pos)
+        } else if flags && str.starts_with(flag, "-") {
+            eprintln("unknown shader option {}", flag)
+            return 2
+        } else if input == "" {
+            input = flag
+        } else if output == "" {
+            output = flag
+        } else {
+            eprintln("unexpected shader argument {}", flag)
+            return 2
+        }
+        pos += 1
     }
-    if os.argc() != pos + 2 {
-        eprintln("usage: kuda selena [--scene] INPUT.sel NEW-DIR")
+    if input == "" || (check && (scene || web || wasm || output != "")) || (wasm && (web || scene)) || (!check && output == "") {
+        eprintln("usage: kuda selena [--web] [--scene] INPUT.sel NEW-DIR | --check INPUT.sel | --wasm INPUT.sel OUTPUT.wasm")
         return 2
     }
-    let input = os.argv(pos)
-    let dir = os.argv(pos + 1)
+    let dir = output
     let assets = os.env("KUDA_SELENA_ASSETS").unwrap_or("adapter/kuda")
     let sources = os.env("KUDA_SELENA_SCENE").unwrap_or("examples/kuda/scene")
-    if dir == "" || dir.len > 4000 || assets.len > 4000 || sources.len > 4000 || fs.exists(dir) {
+    if dir.len > 4000 || assets.len > 4000 || sources.len > 4000 || (!check && fs.exists(dir)) {
         eprintln("choose a new output directory: {}", dir)
         return 1
     }
@@ -171,15 +283,24 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
         return 1
     }
     defer fs.munmap(data.val)
+    if wasm {
+        if !wasmFile(str.from_bytes(data.val), output, assets, portable) {
+            return 1
+        }
+        return 0
+    }
     var buf: [4096]u8
     var shader = dir
     if scene {
         shader = joined(buf[..], dir, "scene-shader")
     }
-    if !compile(str.from_bytes(data.val), shader, assets, scene) {
+    if !compile(str.from_bytes(data.val), shader, assets, scene, web, portable) {
         return 1
     }
-    if scene && !buildScene(dir, shader, sources) {
+    if web && !buildWeb(shader) {
+        return 1
+    }
+    if scene && !buildScene(dir, shader, sources, assets, portable) {
         return 1
     }
     return 0

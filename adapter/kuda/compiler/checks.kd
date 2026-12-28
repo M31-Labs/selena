@@ -3,13 +3,20 @@ pkg selena_compiler
 func sample(src: str, metal: bool, limit: usize, expected: str, excluded: str) -> bool {
     var p: Parser
     p.src = src
-    p.shader.metal = metal
+    var mb: [4096]u8
+    var vb: [12288]u8
+    var kernel = Code.{ data: mb[..], n: 0 }
+    var vertex = Code.{ data: vb[0..limit], n: 0 }
     var cb: [4096]u8
     var rb: [12288]u8
     var compute = Code.{ data: cb[..], n: 0 }
     var render = Code.{ data: rb[0..limit], n: 0 }
-    if !translate(&mut p, &mut compute, &mut render) {
+    if !translate(&mut p, &mut compute, &mut render, &mut kernel, &mut vertex) {
         return expected == "" && p.problem != ""
+    }
+    if metal {
+        let m = str.from_bytes(vb[0..vertex.n])
+        return expected != "" && str.contains(m, expected) && !str.contains(m, excluded)
     }
     let result = str.from_bytes(rb[0..render.n])
     return expected != "" && str.contains(result, expected) && !str.contains(result, excluded)
@@ -74,6 +81,39 @@ func selfTest() -> bool uses /io/stderr:wo {
     }
     if !sample("material A { instance x : vec4", false, 2048, "", "") {
         eprintln("unfinished material")
+        return false
+    }
+    let invalid = ["material A { surface(geo) -> color { return rgb(missing,0,0) } }", "material A { surface(geo) -> color { return vec3(1) + vec2(1) } }", "material A { surface(geo) -> color { return vec3(1).xw } }", "material A { surface(geo) -> color { return rgb(dot(1,2),0,0) } }", "material A { vertex() -> vec4 { return vec4(dpdx(1)) } surface(geo) -> color { return vec3(1) } }", "material A { surface(geo) -> color { let a = 2; a = 1; return vec3(a) } }", "material A { surface(geo) -> color { if true { let c = vec3(1) } return c } }", "material A { param t : texture2d surface(geo) -> color { return sample(t,geo.worldPos) } }", "material A { param t : array<float,8> surface(geo) -> color { return vec3(t[1.0]) } }", "material A { varying a : vec2 vertex() -> vec4 { return vec4(1) } surface(geo) -> color { return vec3(1) } }", "material A { param a : float param a : float surface(geo) -> color { return vec3(a) } }", "fn foo(a:float) -> float { return foo(a) } material A { surface(geo) -> color { return vec3(1) } }"]
+    for i in 0..invalid.len {
+        if !sample(invalid[i], false, 12288, "", "") {
+            eprintln("accepted invalid shader {}", i)
+            return false
+        }
+    }
+    let material = """
+        material A {
+            param gain : float = 0.5
+            param tint : vec3 = rgb(1,0,0)
+            param weights : array<float,2>
+            param paper : texture2d
+            surface(geo) -> color {
+                return sample(paper,geo.uv).rgb * tint * (gain + weights[1i])
+            }
+        }
+        """
+    if !sample(material, false, 4096, "textureSample(paper, sam_paper, input.uv)", "float3") || !sample(material, true, 4096, "paper.sample(sam_paper, input.uv)", "vec3f") {
+        eprintln("typed texture sample lowering")
+        return false
+    }
+    var parser: Parser
+    parser.src = material
+    advance(&mut parser)
+    if !need(&mut parser, "material") || !need(&mut parser, "A") || !need(&mut parser, "{") || !fields(&mut parser) {
+        return false
+    }
+    let s = parser.shader
+    if s.params[0].offset != 112 || s.params[1].offset != 128 || s.params[2].offset != 144 || s.uniformBytes != 176 || s.textureCount != 1 || sceneProfile(&s) {
+        eprintln("cross-backend uniform alignment and scene profile")
         return false
     }
     return true

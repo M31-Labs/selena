@@ -15,11 +15,74 @@ func source(out: &mut Code, data: []u8) {
     put(out, "\"")
 }
 
-func uniformSize(s: &Shader) -> usize {
-    if s.hasTint {
-        return 128
+func literal(out: &mut Code, f: &Field, i: usize) {
+    if f.negative[i] {
+        put(out, "-")
     }
-    return 112
+    put(out, f.value[i])
+    if !str.contains(f.value[i], ".") {
+        put(out, ".0")
+    }
+}
+
+func vertexBuffers(out: &mut Code, s: &Shader) {
+    if s.mesh {
+        put(out, "{\"name\":\"vertices\",\"arrayStride\":32,\"stepMode\":\"vertex\",\"attributes\":[{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x3\"},{\"shaderLocation\":1,\"offset\":12,\"format\":\"float32x3\"},{\"shaderLocation\":2,\"offset\":24,\"format\":\"float32x2\"}]}")
+    } else if s.instanceCount > 0 {
+        put(out, "{\"name\":\"instances\",\"arrayStride\":")
+        number(out, s.stride)
+        put(out, ",\"stepMode\":\"instance\",\"attributes\":[")
+        for i in 0..s.instanceCount {
+            if i > 0 {
+                put(out, ",")
+            }
+            let f = s.instances[i]
+            put(out, "{\"shaderLocation\":")
+            number(out, i)
+            put(out, ",\"offset\":")
+            number(out, f.offset)
+            put(out, ",\"format\":\"float32")
+            if f.ty != "float" {
+                put(out, "x")
+                number(out, widthOf(f.ty))
+            }
+            put(out, "\"}")
+        }
+        put(out, "]}")
+    }
+}
+
+func textures(out: &mut Code, s: &Shader, layout: bool) {
+    for i in 0..s.textureCount {
+        let f = s.textures[i]
+        if !layout || i > 0 {
+            put(out, ",")
+        }
+        put(out, "{\"name\":\"")
+        put(out, f.id)
+        put(out, "\",\"binding\":")
+        number(out, 1 + 2 * i)
+        if layout {
+            put(out, ",\"type\":\"")
+            put(out, f.ty)
+            put(out, "\",\"group\":0,\"samplerBinding\":")
+            number(out, 2 + 2 * i)
+            put(out, ",\"metalIndex\":")
+            number(out, i)
+            put(out, "}")
+        } else {
+            if f.ty == "textureCube" {
+                put(out, ",\"kind\":\"texture-cube\"}")
+            } else {
+                put(out, ",\"kind\":\"texture\"}")
+            }
+            put(out, ",{\"name\":\"sam_")
+            put(out, f.id)
+            put(out, "\",\"binding\":")
+            number(out, 2 + 2 * i)
+            put(out, ",\"kind\":\"sampler\"}")
+        }
+    }
 }
 
 func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
@@ -55,34 +118,121 @@ func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
     }
     put(out, "\"render\":{\"source\":")
     source(out, render)
-    put(out, ",\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\",\"buffers\":[{\"name\":\"instances\",\"arrayStride\":16,\"stepMode\":\"instance\",\"attributes\":[{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x4\"}]}],")
-    put(out, "\"groups\":[[{\"name\":\"uniforms\",\"binding\":0,\"kind\":\"uniform\"}]],\"blend\":\"opaque\",\"depthTest\":false,\"depthWrite\":false},")
+    put(out, ",\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\",\"buffers\":[")
+    vertexBuffers(out, s)
+    put(out, "],\"groups\":[[{\"name\":\"uniforms\",\"binding\":0,\"kind\":\"uniform\"}")
+    textures(out, s, false)
+    put(out, "]],\"blend\":\"opaque\",")
+    if s.mesh {
+        put(out, "\"depthTest\":true,\"depthWrite\":true},")
+    } else {
+        put(out, "\"depthTest\":false,\"depthWrite\":false},")
+    }
     put(out, "\"layout\":{\"schemaVersion\":\"selena.descriptor.v1\",\"languageVersion\":\"selena.lang.v1\",\"material\":\"")
     put(out, s.material)
-    put(out, "\",\"kind\":\"mesh\",\"entryPoints\":{\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\"},\"uniformBlock\":{\"size\":")
-    number(out, uniformSize(s))
+    put(out, "\",\"kind\":\"")
+    put(out, s.kind)
+    put(out, "\",\"entryPoints\":{\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\"},\"uniformBlock\":{\"size\":")
+    number(out, s.uniformBytes)
     put(out, ",\"fields\":[{\"name\":\"mvp\",\"type\":\"mat4\",\"offset\":0,\"size\":64},{\"name\":\"normalMatrix\",\"type\":\"mat3\",\"offset\":64,\"size\":48}")
-    if s.hasTint {
-        put(out, ",{\"name\":\"tint\",\"type\":\"vec4\",\"offset\":112,\"size\":16}],\"defaults\":[{\"name\":\"tint\",\"type\":\"vec4\",\"values\":[")
-        for i in 0..4 {
-            if i > 0 {
+    for i in 0..s.paramCount {
+        let f = s.params[i]
+        put(out, ",{\"name\":\"")
+        put(out, f.id)
+        put(out, "\",\"type\":\"")
+        put(out, storageType(f.ty))
+        put(out, "\",\"offset\":")
+        number(out, f.offset)
+        put(out, ",\"size\":")
+        if f.count > 0 {
+            number(out, f.count * 16)
+            put(out, ",\"arrayLength\":")
+            number(out, f.count)
+            put(out, ",\"arrayStride\":16")
+        } else {
+            number(out, widthOf(f.ty) * 4)
+        }
+        put(out, "}")
+    }
+    put(out, "]")
+    var first = true
+    for i in 0..s.paramCount {
+        let f = s.params[i]
+        if !f.initialized {
+            continue
+        }
+        if first {
+            put(out, ",\"defaults\":[")
+            first = false
+        } else {
+            put(out, ",")
+        }
+        put(out, "{\"name\":\"")
+        put(out, f.id)
+        put(out, "\",\"type\":\"")
+        put(out, storageType(f.ty))
+        put(out, "\",\"values\":[")
+        for j in 0..widthOf(f.ty) {
+            if j > 0 {
                 put(out, ",")
             }
-            put(out, s.tint[i])
+            literal(out, &f, j)
         }
         put(out, "]}")
     }
-    put(out, "]},\"attributes\":[],\"textures\":[],\"wgsl\":{\"group\":0,\"binding\":0},\"metal\":{\"buffer\":0},\"instanceAttributes\":[{\"name\":\"")
-    put(out, s.instance)
-    put(out, "\",\"location\":0,\"type\":\"vec4\",\"offset\":0}],\"instanceStride\":16}}")
+    if !first {
+        put(out, "]")
+    }
+    put(out, "},\"attributes\":[")
+    if s.mesh {
+        put(out, "{\"name\":\"position\",\"location\":0,\"type\":\"vec3\",\"offset\":0},{\"name\":\"normal\",\"location\":1,\"type\":\"vec3\",\"offset\":12},{\"name\":\"uv\",\"location\":2,\"type\":\"vec2\",\"offset\":24}")
+    }
+    put(out, "],\"textures\":[")
+    textures(out, s, true)
+    put(out, "],\"wgsl\":{\"group\":0,\"binding\":0},\"metal\":{\"buffer\":0},\"instanceAttributes\":[")
+    for i in 0..s.instanceCount {
+        let f = s.instances[i]
+        if i > 0 {
+            put(out, ",")
+        }
+        put(out, "{\"name\":\"")
+        put(out, f.id)
+        put(out, "\",\"location\":")
+        number(out, i)
+        put(out, ",\"type\":\"")
+        put(out, f.ty)
+        put(out, "\",\"offset\":")
+        number(out, f.offset)
+        put(out, "}")
+    }
+    put(out, "],\"instanceStride\":")
+    number(out, s.stride)
+    put(out, "}}")
 }
 
-func pipeline(out: &mut Code, s: &Shader) {
-    put(out, "pkg selena\n\nimport std.selena as shader\n\nconst UniformsByteSize: usize = ")
-    number(out, uniformSize(s))
+func pipeline(out: &mut Code, s: &Shader, portable: bool) {
+    put(out, "pkg selena\n\n")
+    var prefix = "shader."
+    if portable {
+        prefix = "local"
+    } else {
+        put(out, "import std.selena as shader\n\n")
+    }
+    put(out, "const UniformsByteSize: usize = ")
+    number(out, s.uniformBytes)
     put(out, "\nconst UniformsMvpOffset: usize = 0\nconst UniformsNormalMatrixOffset: usize = 64\n")
-    if s.hasTint {
-        put(out, "const UniformsTintOffset: usize = 112\n")
+    for i in 0..s.paramCount {
+        let f = s.params[i]
+        put(out, "const Uniforms")
+        if f.id == "tint" {
+            put(out, "Tint")
+        } else {
+            put(out, "_")
+            put(out, f.id)
+        }
+        put(out, "Offset: usize = ")
+        number(out, f.offset)
+        put(out, "\n")
     }
     put(out, "const FrameBytes: usize = ")
     number(out, (s.dispatches + 1) * 20)
@@ -99,12 +249,18 @@ func pipeline(out: &mut Code, s: &Shader) {
             for i in 0..UniformsByteSize { dst[i] = 0 }
         """)
     put(out, "\n")
-    if s.hasTint {
-        for i in 0..4 {
-            put(out, "    if !shader.PackF32(dst, ")
-            number(out, 112 + i * 4)
+    for i in 0..s.paramCount {
+        let f = s.params[i]
+        if !f.initialized {
+            continue
+        }
+        for j in 0..widthOf(f.ty) {
+            put(out, "    if !")
+            put(out, prefix)
+            put(out, "PackF32(dst, ")
+            number(out, f.offset + j * 4)
             put(out, ", ")
-            put(out, s.tint[i])
+            literal(out, &f, j)
             put(out, "f32) { return false }\n")
         }
     }
@@ -119,18 +275,24 @@ func pipeline(out: &mut Code, s: &Shader) {
         """)
     put(out, "\n")
     for i in 0..s.dispatches {
-        put(out, "    if !shader.GridFits(width, height, layers, ")
+        put(out, "    if !")
+        put(out, prefix)
+        put(out, "GridFits(width, height, layers, ")
         number(out, s.widths[i])
         put(out, ", 1, 1) { return 0 }\n")
     }
     for i in 0..s.dispatches {
-        put(out, "    pos = shader.DispatchGrid(dst, pos, ")
+        put(out, "    pos = ")
+        put(out, prefix)
+        put(out, "DispatchGrid(dst, pos, ")
         number(out, i)
         put(out, ", width, height, layers, ")
         number(out, s.widths[i])
         put(out, ", 1, 1)\n    if pos == 0 { return 0 }\n")
     }
-    put(out, "    return shader.Draw(dst, pos, vertices, instances)\n}\n")
+    put(out, "    return ")
+    put(out, prefix)
+    put(out, "Draw(dst, pos, vertices, instances)\n}\n")
     if s.dispatches > 0 {
         put(out, "\nfunc ComputeSource() -> []u8 { return @embed_bytes(\"compute.wgsl\") }\n")
     }

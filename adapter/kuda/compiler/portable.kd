@@ -1,0 +1,92 @@
+pkg selena_compiler
+
+// The stock toolchain has no std.selena. Keep a private copy of its
+// helpers in each generated package that calls them. Reuse the lexer
+// to rename complete identifiers and preserve comments and formatting.
+func localHelpers(out: &mut Code, src: str, packageName: str) -> bool {
+    var p: Parser
+    p.src = src
+    advance(&mut p)
+    if !take(&mut p, "pkg") || !take(&mut p, "std") || !take(&mut p, ".") || p.tok != "selena" {
+        return false
+    }
+    put(out, "pkg ")
+    put(out, packageName)
+    var copied = p.at
+    advance(&mut p)
+    while p.tok != "" {
+        if p.tok == "import" || p.tok == "@" || p.tok == "\"" {
+            return false
+        }
+        if p.tok[0] >= 65 && p.tok[0] <= 90 {
+            let start = p.at - p.tok.len
+            put(out, str.slice(src, copied, start))
+            put(out, "local")
+            copied = start
+        }
+        advance(&mut p)
+    }
+    put(out, str.slice(src, copied, src.len))
+    return out.n <= out.data.len
+}
+
+// Stock Kuda exposes Scene3D as x.scene3d. Only the demo's pack alias
+// refers to the private helpers. Other package references stay intact.
+func localProducer(out: &mut Code, src: str) -> bool {
+    var p: Parser
+    p.src = src
+    advance(&mut p)
+    if !take(&mut p, "pkg") || !take(&mut p, "scene") {
+        return false
+    }
+    var copied: usize = 0
+    var usesPack = false
+    while p.tok != "" {
+        let start = p.at - p.tok.len
+        if take(&mut p, "import") {
+            if take(&mut p, "std") && take(&mut p, ".") {
+                if p.tok == "scene3d" {
+                    put(out, str.slice(src, copied, start))
+                    put(out, "import x.scene3d")
+                    copied = p.at
+                } else if take(&mut p, "selena") {
+                    if !take(&mut p, "as") || p.tok != "pack" {
+                        return false
+                    }
+                    put(out, str.slice(src, copied, start))
+                    copied = p.at
+                    usesPack = true
+                }
+            }
+        } else if usesPack && p.tok == "pack" {
+            advance(&mut p)
+            if p.tok != "." {
+                return false
+            }
+            put(out, str.slice(src, copied, start))
+            put(out, "local")
+            copied = p.at
+        }
+        advance(&mut p)
+    }
+    put(out, str.slice(src, copied, src.len))
+    return out.n <= out.data.len
+}
+
+func portableFile(dir: str, file: str, path: str, packageName: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let data = fs.mmap_ro(path)
+    if data.err != 0 {
+        eprintln("cannot read {}", path)
+        return false
+    }
+    defer fs.munmap(data.val)
+    var buf: [32768]u8
+    var out = Code.{ data: buf[..], n: 0 }
+    let src = str.from_bytes(data.val)
+    let helpers = file == "commands.kd"
+    if (helpers && !localHelpers(&mut out, src, packageName)) || (!helpers && !localProducer(&mut out, src)) {
+        eprintln("cannot generate portable {} from {}", file, path)
+        return false
+    }
+    return emit(dir, file, buf[0..out.n])
+}

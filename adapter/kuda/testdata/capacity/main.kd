@@ -1,6 +1,6 @@
 pkg capacity
 
-import x.scene3d
+import std.scene3d
 import std.selena
 
 @export("snapshot")

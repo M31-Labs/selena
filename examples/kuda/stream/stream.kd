@@ -1,7 +1,7 @@
 pkg stream
 
 import std.selena as pack
-import x.scene3d as gpu
+import std.scene3d as gpu
 
 // One instance stream, shared by compute and draw. The optional culling
 // resources add planes, input rows and a GPU-written indirect argument.

@@ -1,0 +1,35 @@
+pkg bootstrap
+
+// Promote the patched producer only after the KGPU and capacity changes.
+// Leave x.scene3d intact for applications that use its original imports
+// and x_scene3d__* WebAssembly exports.
+func promoteScene(project: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var legacyBuf: [4096]u8
+    var moduleBuf: [4096]u8
+    let legacy = join(legacyBuf[..], project, "x/scene3d.kd")
+    let module = join(moduleBuf[..], project, "stdlib/scene3d.kd")
+    if module.len == 0 || fs.exists(module) {
+        eprintln("Kuda already provides std.scene3d")
+        return false
+    }
+    let src = fs.mmap_ro(legacy)
+    if src.err != 0 {
+        return false
+    }
+    defer fs.munmap(src.val)
+    if !write(module, str.from_bytes(src.val)) {
+        return false
+    }
+    if !edit(module, "// x.scene3d", "// std.scene3d") || !edit(module, "pkg x.scene3d", "pkg std.scene3d") {
+        return false
+    }
+    var apiBuf: [4096]u8
+    let api = join(apiBuf[..], project, "internal/apidoc/catalog.go")
+    if !edit(api, "(e.g. std.math, x.scene3d)", "(e.g. std.math, std.scene3d)") {
+        return false
+    }
+    if !edit(api, "(x.web, x.scene3d)", "(x.web, std.scene3d)") {
+        return false
+    }
+    return edit(api, "x.scene3d encodes KSCN v2", "std.scene3d encodes KSCN v2")
+}
