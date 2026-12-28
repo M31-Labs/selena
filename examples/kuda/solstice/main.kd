@@ -1,5 +1,8 @@
 pkg solstice
 
+import shader "shadow.sel" as shadow
+import shader "observatory.sel" as dial
+
 import (
     std.math as trig
     std.scene3d as gpu
@@ -8,41 +11,9 @@ import (
 
 const tau: f32 = 6.28318530718f32
 
-const shadowPipe: u32 = 0x10003
+const vertexCount: u32 = 1180
 
-const cameraPipe: u32 = 0x10004
-
-const lightBlock: u32 = 0x10005
-
-const cameraBlock: u32 = 0x10006
-
-const vertices: u32 = 0x10007
-
-const indices: u32 = 0x10008
-
-const atlas: u32 = 0x10009
-
-const depth: u32 = 0x1000b
-
-const sunGroup: u32 = 0x1000d
-
-const cameraGroup: u32 = 0x1000e
-
-@export("gpu_plan")
-func Plan(id: u32) -> []u8 {
-    if id == 1 {
-        return @embed_bytes("shadow/plan.json")
-    }
-    if id == 2 {
-        return @embed_bytes("observatory/plan.json")
-    }
-    return b""
-}
-
-@export("gpu_format")
-func Format(id: u32) -> u32 {
-    return 0
-}
+const indexCount: u32 = 4542
 
 // A single static indexed mesh. The last two vertex lanes carry a
 // material number and an optional coordinate along a masonry arch.
@@ -211,22 +182,18 @@ func observatory(m: &mut Mesh) {
     globe(m)
 }
 
+func resources(mut out: []mut u8, s: &Solstice, side: u32) -> bool {
+    var mesh: Mesh
+    observatory(&mut mesh)
+    if mesh.n != vertexCount || mesh.count != indexCount || !CreateSolstice(out, s, side) {
+        return false
+    }
+    return gpu.GpuUploadIndexed16(out, s.vertices, s.indices, mesh.points[0..(mesh.n * 32)].as_bytes(), mesh.order[0..(mesh.count * 2)].as_bytes())
+}
+
 // Column-major transforms. Z spans [0,1] in both projections. The camera
 // looks at (0,0.68,0) and the sun's orthographic volume is ten units deep.
-func vec(w: &mut wire.ByteWriter, x: f32, y: f32, z: f32, t: f32) {
-    wire.WriteF32LE(w, x)
-    wire.WriteF32LE(w, y)
-    wire.WriteF32LE(w, z)
-    wire.WriteF32LE(w, t)
-}
-
-func normalMatrix(w: &mut wire.ByteWriter) {
-    vec(w, 1, 0, 0, 0)
-    vec(w, 0, 1, 0, 0)
-    vec(w, 0, 0, 1, 0)
-}
-
-func uniforms(mut out: []mut u8, tick: u32, x: f32, y: f32) {
+func uniforms(mut out: []mut u8, scene: &Solstice, tick: u32, x: f32, y: f32) -> bool {
     let t = (tick % 7200) as f32 * (tau / 7200.0f32)
     let orbit = trig.SinCosF32(4.0f32 * t)
     var yaw = 0.30f32 + 0.70f32 * orbit.sin
@@ -251,104 +218,33 @@ func uniforms(mut out: []mut u8, tick: u32, x: f32, y: f32) {
     let dz = a.cos * b.cos
     let sx = c.sin * d.cos
     let sz = c.cos * d.cos
-    var view: [208]u8
-    var v = wire.NewByteWriter(view[..])
-    vec(&mut v, f * a.cos, -f * a.sin * b.sin, -near * dx, -dx)
-    vec(&mut v, 0, f * b.cos, -near * b.sin, -b.sin)
-    vec(&mut v, -f * a.sin, -f * a.cos * b.sin, -near * dz, -dz)
-    vec(&mut v, 0, -0.68f32 * f * b.cos, (distance - 1.0f32) * near, distance)
-    normalMatrix(&mut v)
+    var view = dial.Defaults()
+    view.mvp = [
+        f * a.cos, -f * a.sin * b.sin, -near * dx, -dx,
+        0.0f32, f * b.cos, -near * b.sin, -b.sin,
+        -f * a.sin, -f * a.cos * b.sin, -near * dz, -dz,
+        0.0f32, -0.68f32 * f * b.cos, (distance - 1.0f32) * near, distance,
+    ]
+    view.normalMatrix = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
     let s = 0.225f32
-    vec(&mut v, s * c.cos, -s * c.sin * d.sin, -0.1f32 * sx, 0)
-    vec(&mut v, 0, s * d.cos, -0.1f32 * d.sin, 0)
-    vec(&mut v, -s * c.sin, -s * c.cos * d.sin, -0.1f32 * sz, 0)
-    vec(&mut v, 0, 0, 0.50, 1)
-    vec(&mut v, sx, d.sin, sz, t * 26.0f32)
-    vec(&mut v, r * dx, 0.68f32 + r * b.sin, r * dz, 1)
-    var light: [112]u8
-    for i in 0..64 {
-        light[i] = view[112 + i]
-    }
-    var w = wire.NewByteWriter(light[64..112])
-    normalMatrix(&mut w)
-    gpu.GpuOpWriteBuffer(out, lightBlock, 0, light[..].as_bytes())
-    gpu.GpuOpWriteBuffer(out, cameraBlock, 0, view[..].as_bytes())
-}
+    view.lightSpace = [
+        s * c.cos, -s * c.sin * d.sin, -0.1f32 * sx, 0.0f32,
+        0.0f32, s * d.cos, -0.1f32 * d.sin, 0.0f32,
+        -s * c.sin, -s * c.cos * d.sin, -0.1f32 * sz, 0.0f32,
+        0.0f32, 0.0f32, 0.50f32, 1.0f32,
+    ]
+    view.sun = [sx, d.sin, sz, t * 26.0f32]
+    view.eye = [r * dx, 0.68f32 + r * b.sin, r * dz, 1.0f32]
 
-func entry(w: &mut wire.ByteWriter, binding: u32, kind: u32, resource: u32, size: u32) {
-    wire.WriteU32LE(w, binding)
-    wire.WriteU32LE(w, kind)
-    wire.WriteU32LE(w, resource)
-    wire.WriteU32LE(w, 0)
-    wire.WriteU32LE(w, size)
-    wire.WriteU32LE(w, 0)
-}
-
-func resources(mut out: []mut u8, side: u32) -> bool {
-    var mesh: Mesh
-    observatory(&mut mesh)
-    if mesh.n != vertexCount || mesh.count != indexCount {
+    let caster = shadow.Uniforms.{ mvp: view.lightSpace, normalMatrix: view.normalMatrix }
+    var light: shadow.UniformBlock
+    var camera: dial.UniformBlock
+    if !shadow.Pack(light.bytes[..], &caster) || !dial.Pack(camera.bytes[..], &view) {
         return false
     }
-    gpu.GpuResShader(out, 0x10001, 1, @embed_bytes("shadow/render.wgsl"))
-    gpu.GpuResShader(out, 0x10002, 2, @embed_bytes("observatory/render.wgsl"))
-    gpu.GpuResPipeline(out, shadowPipe, 0x10001, 1)
-    gpu.GpuResPipeline(out, cameraPipe, 0x10002, 2)
-    gpu.GpuResBuffer(out, lightBlock, 112, 72)
-    gpu.GpuResBuffer(out, cameraBlock, 208, 72)
-    gpu.GpuResBuffer(out, vertices, vertexCount * 32, 40)
-    gpu.GpuResBuffer(out, indices, indexCount * 2, 24)
-    gpu.GpuResTexture(out, atlas, 1024, 1024, 7, 20)
-    gpu.GpuResTextureView(out, atlas + 1, atlas, 7)
-    gpu.GpuResTexture(out, depth, side, side, 7, 16)
-    gpu.GpuResTextureView(out, depth + 1, depth, 7)
-    var entries: [48]u8
-    var w = wire.NewByteWriter(entries[..])
-    entry(&mut w, 0, 1, lightBlock, 112)
-    let light = gpu.GpuBulk(out, entries[0..24].as_bytes())
-    gpu.GpuResBindGroup(out, sunGroup, shadowPipe, 0, 1, light)
-    var v = wire.NewByteWriter(entries[..])
-    entry(&mut v, 0, 1, cameraBlock, 208)
-    entry(&mut v, 1, 4, atlas + 1, 0)
-    let camera = gpu.GpuBulk(out, entries[..].as_bytes())
-    gpu.GpuResBindGroup(out, cameraGroup, cameraPipe, 0, 2, camera)
-    gpu.GpuOpWriteBuffer(out, vertices, 0, mesh.points[0..(mesh.n * 32)].as_bytes())
-    gpu.GpuOpWriteBuffer(out, indices, 0, mesh.order[0..(mesh.count * 2)].as_bytes())
+    gpu.GpuOpWriteBuffer(out, scene.light, 0, light.bytes[..].as_bytes())
+    gpu.GpuOpWriteBuffer(out, scene.camera, 0, camera.bytes[..].as_bytes())
     return true
-}
-
-const vertexCount: u32 = 1180
-
-const indexCount: u32 = 4542
-
-func render(mut out: []mut u8, pass: u32, pipeline: u32, group: u32, z: u32, color: u32) {
-    var attachment: [32]u8
-    var d = wire.NewByteWriter(attachment[..])
-    wire.WriteU32LE(&mut d, z)
-    wire.WriteU32LE(&mut d, 1)
-    wire.WriteU32LE(&mut d, 0)
-    wire.WriteU32LE(&mut d, 0)
-    vec(&mut d, 1, 0, 0, 0)
-    let depthAddr = gpu.GpuBulk(out, attachment[..].as_bytes())
-    var count: u32 = 0
-    var addr: u32 = 0
-    if color != 0 {
-        var c = wire.NewByteWriter(attachment[..])
-        wire.WriteU32LE(&mut c, color)
-        wire.WriteU32LE(&mut c, 0)
-        wire.WriteU32LE(&mut c, 0)
-        wire.WriteU32LE(&mut c, 0)
-        vec(&mut c, 0.008, 0.026, 0.071, 1)
-        count = 1
-        addr = gpu.GpuBulk(out, attachment[..].as_bytes())
-    }
-    gpu.GpuOpBeginRenderPass(out, pass, count, addr, depthAddr, 1)
-    gpu.GpuOpSetPipeline(out, pipeline)
-    gpu.GpuOpSetBindGroup(out, 0, group, 0, 0)
-    gpu.GpuOpSetVertexBuffer(out, 0, vertices, 0, vertexCount * 32)
-    gpu.GpuOpSetIndexBuffer(out, indices, 0, 0, indexCount * 2)
-    gpu.GpuOpDrawIndexed(out, indexCount, 1, 0, 0, 0)
-    gpu.GpuOpEndPass(out)
 }
 
 @export("scene_frame")
@@ -360,7 +256,7 @@ func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
     let side = wire.ReadU32LE(&mut input)
     let x = wire.ReadF32LE(&mut input)
     let y = wire.ReadF32LE(&mut input)
-    if side == 0 || side > 2048 || !trig.IsFiniteF32(x) || !trig.IsFiniteF32(y) {
+    if side == 0 || side > SolsticeMaxSide || !trig.IsFiniteF32(x) || !trig.IsFiniteF32(y) {
         return 0
     }
     if (x < 0.0f32 && x != -1.0f32) || x > 1.0f32 || (y < 0.0f32 && !(x == -1.0f32 && y == -1.0f32)) || y > 1.0f32 {
@@ -372,22 +268,23 @@ func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
     if tick >= 32768 * 65535 || (tick != 0 && previousSide != side) {
         return 0
     }
-    var bytes: usize = 16 + 2 * 24 + 2 * 160 + 8
+    var uploads = gpu.RenderBudget.{ writes: 2 }
     if tick == 0 {
-        bytes += 8 * 24 + 4 * 40 + 2 * 32 + 2 * 24
+        uploads = gpu.RenderBudget.{ meshes: 1, writes: 2 }
     }
-    if !gpu.GpuBeginFrameV2(out, bytes, (tick as u64) + 1, 1, 1, @embed_bytes("stream.digest")) {
+    if !BeginSolstice(out, tick, side, uploads) {
         return 0
     }
-    if tick == 0 && !resources(out, side) {
+    var slots: gpu.ResourceSlots
+    let s = AllocateSolstice(&mut slots)
+    if tick == 0 && !resources(out, &s, side) {
         return 0
     }
-    let view = ((1 + tick % 65535) << 16) | (32768 + tick / 65535)
-    gpu.GpuResSurfaceView(out, view)
-    uniforms(out, tick, x, y)
-    render(out, 1, shadowPipe, sunGroup, atlas + 1, 0)
-    render(out, 2, cameraPipe, cameraGroup, depth + 1, view)
-    let n = gpu.GpuOpSubmit(out)
+    if !uniforms(out, &s, tick, x, y) {
+        return 0
+    }
+    let mesh = gpu.Mesh.{ vertexCount: vertexCount, indexCount: indexCount, partCount: 1, index16: true }
+    let n = DrawSolstice(out, &s, tick, mesh)
     if n != 0 {
         var next = wire.NewByteWriter(state)
         wire.WriteU32LE(&mut next, tick + 1)

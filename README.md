@@ -9,7 +9,7 @@ shaders, typed host bindings and a plan for dispatching kernels and drawing.
 From the checkout with the [integrated Kuda compiler](docs/kuda.md#build-the-compiler), run
 
 ```sh
-bin/kuda run serve.kd -- meridian
+bin/kuda run examples/kuda/meridian/scene.sel
 ```
 
 Open [Meridian](http://127.0.0.1:8000/) in a WebGPU browser. Drag or use the
@@ -22,11 +22,13 @@ mesh and two PNG maps once. All eight materials share one indexed draw.
 The [hull shader](examples/kuda/meridian/hull.sel) samples a prefiltered
 HDR sky. A final antialiasing pass smooths the silhouette.
 
-Check the [shader imports](docs/kuda.md#import-typed-shaders) and GPU bindings
-without opening a browser or a GPU device.
+The [render graph](examples/kuda/meridian/scene.sel) builds the shadow map
+and HDR sky once. Each later frame draws the backdrop, ship and antialiasing
+pass. Check the [graph](docs/kuda.md#compile-a-render-graph), shader bindings
+and memory budget without opening a browser or a GPU device.
 
 ```sh
-bin/kuda selena --stream --check examples/kuda/meridian
+bin/kuda check examples/kuda/meridian/scene.sel
 ```
 
 To see a compiled stage with stock Kuda's native backend, run
@@ -38,7 +40,7 @@ kuda run --target=native adapter/kuda/compiler/native -- --wgsl examples/kuda/me
 ## Try Solstice
 
 ```sh
-kuda run serve.kd -- solstice
+bin/kuda run examples/kuda/solstice/scene.sel
 ```
 
 Open [Solstice](http://127.0.0.1:8000/) in a WebGPU browser. Drag across

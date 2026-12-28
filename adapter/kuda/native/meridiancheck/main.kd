@@ -8,13 +8,18 @@ import (
 
 // The default capture bakes lighting once and renders 33 views of the same mesh.
 // validate.Check verifies command lengths, lifetimes and all bulk ranges.
-const lightBlock: u32 = 0x10010
+// These indices describe image roles in this check, not KGPU handle slots.
+const atlas: usize = 0
 
-const cameraBlock: u32 = 0x10011
+const probe: usize = 1
 
-const vertices: u32 = 0x10012
+const color: usize = 2
 
-const indices: u32 = 0x10013
+const depth: usize = 3
+
+const paint: usize = 4
+
+const finish: usize = 5
 
 func word(b: []u8, p: usize) -> u32 {
     var w = wire.NewByteReader(b[p..])
@@ -22,8 +27,17 @@ func word(b: []u8, p: usize) -> u32 {
 }
 
 struct Capture {
+    lightBlock: u32,
+    cameraBlock: u32,
+    vertices: u32,
+    indices: u32,
     vertexBytes: u32,
     indexBytes: u32,
+    images: [6]u32,
+    views: [6]u32,
+    samplers: [2]u32,
+    programs: [6]u32,
+    groups: [6]u32,
     previous: [64]u8,
 }
 
@@ -32,8 +46,119 @@ struct Uploads {
     table: usize,
     view: usize,
     eye: usize,
-    maps: u32,
+    staging: [2]u32,
     copies: u32,
+}
+
+// A different allocation order must not change which texture is sampled.
+// Match shape, usage and transfer function, then follow each view to its image.
+func image(c: &mut Capture, b: []u8, p: usize) -> bool {
+    let formats = [7u32, 3u32, 3u32, 7u32, 8u32, 1u32]
+    let usages = [20u32, 20u32, 20u32, 16u32, 6u32, 6u32]
+    let widths = [1024u32, 256u32, 256u32, 256u32, 256u32, 256u32]
+    let heights = [1024u32, 768u32, 256u32, 256u32, 256u32, 256u32]
+    for i in 0..6 {
+        if word(b, p + 24) == formats[i] && word(b, p + 28) == usages[i] && word(b, p + 12) == widths[i] && word(b, p + 16) == heights[i] && c.images[i] == 0 {
+            c.images[i] = word(b, p + 8)
+            return true
+        }
+    }
+    return false
+}
+
+func entry(b: []u8, p: usize, slot: u32, kind: u32, handle: u32) -> bool {
+    return handle != 0 && word(b, p) == slot && word(b, p + 4) == kind && word(b, p + 8) == handle && word(b, p + 12) == 0
+}
+
+func group(c: &mut Capture, b: []u8, p: usize) -> bool {
+    let pipe = word(b, p + 12)
+    let n = word(b, p + 20)
+    let at = word(b, p + 24) as usize
+    var id: usize
+    for i in 1..6 {
+        if c.programs[i] == pipe {
+            id = i
+        }
+    }
+    if id == 0 || c.groups[id] != 0 {
+        return false
+    }
+    c.groups[id] = word(b, p + 8)
+    var uniformHandle = c.lightBlock
+    if id == 2 || id == 3 {
+        uniformHandle = c.cameraBlock
+    }
+    if !entry(b, at, 0, 1, uniformHandle) {
+        return false
+    }
+    if id == 2 {
+        if n != 8 || word(b, at + 16) != 592 || !entry(b, at + 24, 1, 4, c.views[atlas]) {
+            return false
+        }
+        // The depth view has no sampler. Each color pair uses repeat.
+        let maps = [paint, finish, probe]
+        for i in 0..3 {
+            let pos = at + 48 + 48 * i
+            let slot = 3 + 2 * (i as u32)
+            if !entry(b, pos, slot, 4, c.views[maps[i]]) || !entry(b, pos + 24, slot + 1, 5, c.samplers[1]) {
+                return false
+            }
+        }
+        return true
+    }
+    if id == 5 {
+        return n == 3 && entry(b, at + 24, 1, 4, c.views[color]) && entry(b, at + 48, 2, 5, c.samplers[0])
+    }
+    return n == 1
+}
+
+func resource(c: &mut Capture, b: []u8, p: usize, op: u32) -> bool {
+    let h = word(b, p + 8)
+    if op == 16 {
+        let size = word(b, p + 12)
+        let usage = word(b, p + 16)
+        if usage == 72 && size == 112 && c.lightBlock == 0 {
+            c.lightBlock = h
+        } else if usage == 72 && size == 592 && c.cameraBlock == 0 {
+            c.cameraBlock = h
+        } else if usage == 40 && c.vertices == 0 {
+            c.vertices = h
+        } else if usage == 24 && c.indices == 0 {
+            c.indices = h
+        } else {
+            return usage == 12 && size == 262144
+        }
+    } else if op == 18 {
+        let id = word(b, p + 20) as usize
+        if id == 0 || id >= c.programs.len || c.programs[id] != 0 {
+            return false
+        }
+        c.programs[id] = h
+    } else if op == 19 {
+        return group(c, b, p)
+    } else if op == 20 {
+        for i in 0..6 {
+            if c.images[i] == word(b, p + 12) && c.views[i] == 0 {
+                c.views[i] = h
+                return true
+            }
+        }
+        return false
+    } else if op == 21 {
+        return image(c, b, p)
+    } else if op == 22 {
+        let address = word(b, p + 24)
+        if address > 1 || c.samplers[address as usize] != 0 {
+            return false
+        }
+        for i in 0..3 {
+            if word(b, p + 12 + 4 * i) != 1 || word(b, p + 24 + 4 * i) != address {
+                return false
+            }
+        }
+        c.samplers[address as usize] = h
+    }
+    return true
 }
 
 func upload(c: &mut Capture, u: &mut Uploads, b: []u8, p: usize, cold: bool) -> bool {
@@ -41,7 +166,7 @@ func upload(c: &mut Capture, u: &mut Uploads, b: []u8, p: usize, cold: bool) -> 
     let offset = word(b, p + 12)
     let data = word(b, p + 16) as usize
     let size = word(b, p + 20)
-    if handle == cameraBlock {
+    if handle == c.cameraBlock {
         if cold && offset == 0 && size == 208 && u.view == 0 {
             u.view = data
             u.eye = data + 192
@@ -59,16 +184,16 @@ func upload(c: &mut Capture, u: &mut Uploads, b: []u8, p: usize, cold: bool) -> 
     if !cold || offset != 0 || size == 0 {
         return false
     }
-    if handle == lightBlock && u.light == 0 && size == 112 {
+    if handle == c.lightBlock && u.light == 0 && size == 112 {
         u.light = data
-    } else if handle == vertices && c.vertexBytes == 0 && size % 32 == 0 {
+    } else if handle == c.vertices && c.vertexBytes == 0 && size % 32 == 0 {
         c.vertexBytes = size
-    } else if handle == indices && c.indexBytes == 0 && size % 12 == 0 {
+    } else if handle == c.indices && c.indexBytes == 0 && size % 12 == 0 {
         c.indexBytes = size
-    } else if handle == 0x1001c && size == 262144 && u.maps == 0 {
-        u.maps = 1
-    } else if handle == 0x1001f && size == 262144 && u.maps == 1 {
-        u.maps = 2
+    } else if size == 262144 && u.staging[0] == 0 {
+        u.staging[0] = handle
+    } else if size == 262144 && u.staging[1] == 0 && u.staging[0] != handle {
+        u.staging[1] = handle
     } else {
         return false
     }
@@ -80,7 +205,7 @@ func checkViews(c: &mut Capture, u: &Uploads, b: []u8, cold: bool) -> bool {
         return false
     }
     if cold {
-        if u.light == 0 || u.table == 0 || u.maps != 2 || u.copies != 2 {
+        if u.light == 0 || u.table == 0 || u.copies != 2 {
             return false
         }
         // The first six ranges sample both maps. The last two use factors.
@@ -126,87 +251,92 @@ func frame(c: &mut Capture, b: []u8, cold: bool) -> bool {
         }
         passes = 2
     }
+    // Descriptor IDs in pass order: shadow, environment, sky, hull, resolve.
+    let stage = [0usize, 1usize, 4usize, 3usize, 2usize, 5usize]
     var surface: u32
-    var group: u32
+    var bound = false
     var draws: usize
-    var maps: u32
     var vertex = false
     var index = false
     var p: usize = 96
     let end = p + (word(b, 36) as usize)
     while p < end {
         let op = word(b, p)
-        if op == 48 {
+        if op < 24 {
+            if !cold || !resource(c, b, p, op) {
+                return false
+            }
+        } else if op == 48 {
             if !upload(c, &mut uploads, b, p, cold) {
                 return false
             }
         } else if op == 50 {
-            let staging = 0x1001cu32 + 3 * uploads.copies
-            if !cold || uploads.copies >= uploads.maps || word(b, p + 8) != staging || word(b, p + 12) != staging + 1 || word(b, p + 16) != 1024 || word(b, p + 20) != 256 || word(b, p + 24) != 256 {
+            let i = uploads.copies as usize
+            if !cold || i >= 2 || word(b, p + 8) != uploads.staging[i] || word(b, p + 12) != c.images[paint + i] || word(b, p + 16) != 1024 || word(b, p + 20) != 256 || word(b, p + 24) != 256 {
                 return false
             }
             uploads.copies += 1
-        } else if op == 21 {
-            if !cold {
-                return false
-            }
-            let id = word(b, p + 8)
-            let format = word(b, p + 24)
-            if id == 0x10018 && format == 3 && word(b, p + 12) == 256 && word(b, p + 16) == 768 {
-                maps += 1
-            } else if id == 0x1001d && format == 8 {
-                maps += 1
-            } else if id == 0x10020 && format == 1 {
-                maps += 1
-            }
         } else if op == 24 {
             surface = word(b, p + 8)
         } else if op == 32 {
             passes += 1
             let colors = word(b, p + 12)
             let addr = word(b, p + 16) as usize
-            let depth = word(b, p + 20)
+            let z = word(b, p + 20) as usize
+            if passes > 5 {
+                return false
+            }
             if passes == 1 {
-                if colors != 0 || depth == 0 {
+                if colors != 0 || z == 0 || word(b, z) != c.views[atlas] || word(b, z + 8) != 0 {
                     return false
                 }
             } else if passes == 2 {
-                if colors != 1 || word(b, addr) != 0x10019 || depth != 0 {
+                if colors != 1 || word(b, addr) != c.views[probe] || z != 0 || word(b, addr + 8) != 0 {
                     return false
                 }
             } else if passes == 5 {
-                if colors != 1 || word(b, addr) != surface || depth != 0 {
+                if colors != 1 || word(b, addr) != surface || z != 0 || word(b, addr + 8) != 0 {
                     return false
                 }
             } else {
                 // The sky clears the color target. The material pass loads it.
-                if colors != 1 || word(b, addr) != 0x1001b || word(b, addr + 8) != passes - 3 || (depth != 0) != (passes == 4) {
+                if colors != 1 || word(b, addr) != c.views[color] || word(b, addr + 8) != passes - 3 || (z != 0) != (passes == 4) {
+                    return false
+                }
+                if z != 0 && (word(b, z) != c.views[depth] || word(b, z + 8) != 0) {
                     return false
                 }
             }
             draws = 0
             vertex = false
             index = false
-            group = 0
+            bound = false
+        } else if op == 33 {
+            if word(b, p + 8) != c.programs[stage[passes as usize]] {
+                return false
+            }
         } else if op == 34 {
-            group = word(b, p + 12)
+            if bound || word(b, p + 12) != c.groups[stage[passes as usize]] {
+                return false
+            }
+            bound = true
         } else if op == 35 {
-            if vertex || word(b, p + 12) != vertices || word(b, p + 16) != 0 || word(b, p + 20) != c.vertexBytes {
+            if vertex || word(b, p + 12) != c.vertices || word(b, p + 16) != 0 || word(b, p + 20) != c.vertexBytes {
                 return false
             }
             vertex = true
         } else if op == 41 {
-            if index || word(b, p + 8) != indices || word(b, p + 12) != 1 || word(b, p + 16) != 0 || word(b, p + 20) != c.indexBytes {
+            if index || word(b, p + 8) != c.indices || word(b, p + 12) != 1 || word(b, p + 16) != 0 || word(b, p + 20) != c.indexBytes {
                 return false
             }
             index = true
         } else if op == 36 {
-            if !((passes == 2 && group == 0x1000c) || (passes == 3 && group == 0x10009) || (passes == 5 && group == 0x1000f)) || vertex || index || word(b, p + 8) != 3 || word(b, p + 12) != 1 {
+            if !bound || passes == 1 || passes == 4 || vertex || index || word(b, p + 8) != 3 || word(b, p + 12) != 1 || word(b, p + 16) != 0 || word(b, p + 20) != 0 {
                 return false
             }
             draws += 1
         } else if op == 42 {
-            if !((passes == 1 && group == 0x10003) || (passes == 4 && group == 0x10006)) || !vertex || !index || word(b, p + 8) != c.indexBytes / 4 || word(b, p + 12) != 1 || word(b, p + 16) != 0 || word(b, p + 20) != 0 || word(b, p + 24) != 0 {
+            if !bound || (passes != 1 && passes != 4) || !vertex || !index || word(b, p + 8) != c.indexBytes / 4 || word(b, p + 12) != 1 || word(b, p + 16) != 0 || word(b, p + 20) != 0 || word(b, p + 24) != 0 {
                 return false
             }
             draws += 1
@@ -214,12 +344,12 @@ func frame(c: &mut Capture, b: []u8, cold: bool) -> bool {
             if draws != 1 {
                 return false
             }
-        } else if op >= 32 && op != 33 && op != 40 {
+        } else if op >= 32 && op != 40 {
             return false
         }
         p += word(b, p + 4) as usize
     }
-    return passes == 5 && (!cold || maps == 3) && checkViews(c, &uploads, b, cold)
+    return passes == 5 && checkViews(c, &uploads, b, cold)
 }
 
 func different(a: []u8, i: usize, b: []u8, j: usize, threshold: u32) -> bool {

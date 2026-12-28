@@ -3,7 +3,10 @@ pkg check_standalone
 // kuda run adapter/kuda/standalone/check.kd -- bin/selena
 // Run a copied executable and shader away from the checkout. A blank
 // environment and unusable PATH rule out dependencies on external tools.
-import std.path
+import (
+    std.path
+    std.text
+)
 
 func join(mut buf: []mut u8, dir: str, file: str) -> str {
     let n = path.Join(dir.bytes(), file.bytes(), buf)
@@ -71,10 +74,8 @@ func overrideCheck(dir: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
 // Use the same generated shader package for a valid producer and a
 // deliberately mismatched depth binding. No GPU is required.
 func importCheck(dir: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
-    var pathBuf: [4096]u8
-    let manifest = "[package]\nname = \"test_scene\"\nversion = \"0.1.0\"\n[targets]\nenabled = [\"wasm32\"]\n"
     let shader = "material Receiver { param atlas: textureDepth2d surface(geo) -> color { return vec3(sampleShadow(atlas,geo.uv,0.5)) } }"
-    if fs.write_file(join(pathBuf[..], dir, "kuda.toml"), manifest.bytes()).err != 0 || fs.write_file(join(pathBuf[..], dir, "receiver.sel"), shader.bytes()).err != 0 {
+    if !fixture(dir, "receiver.sel", shader) {
         return false
     }
     let ok = """
@@ -93,10 +94,132 @@ func importCheck(dir: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
             return receiver.BindGroup.{ atlas: view }
         }
         """
-    let file = join(pathBuf[..], dir, "main.kd")
     var tmp: [4096]u8
     let args = [join(tmp[..], dir, "selena"), "--stream", "--check", dir]
-    return fs.write_file(file, ok.bytes()).err == 0 && expect(args[..], "") && fs.write_file(file, bad.bytes()).err == 0 && expect(args[..], "KD2015")
+    return fixture(dir, "main.kd", ok) && expect(args[..], "") && fixture(dir, "main.kd", bad) && expect(args[..], "KD2015")
+}
+
+func fixture(dir: str, name: str, src: str) -> bool uses /fs:rw {
+    var buf: [4096]u8
+    let result = fs.write_file(join(buf[..], dir, name), src.bytes())
+    return result.err == 0 && result.val == src.len
+}
+
+// Start each negative case from the same validated graph. Each replacement
+// must match exactly one edge or declaration.
+func rejectGraph(args: []str, dir: str, src: str, old: str, replacement: str, message: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let index = text.IndexOfSub(src.bytes(), old.bytes())
+    if index < 0 {
+        return false
+    }
+    let at = index as usize
+    let tail = str.slice(src, at + old.len, src.len)
+    var buf: [2048]u8
+    if str.contains(tail, old) || at + replacement.len + tail.len > buf.len {
+        return false
+    }
+    var n = text.Put(buf[..], 0, str.slice(src, 0, at).bytes())
+    n = text.Put(buf[..], n, replacement.bytes())
+    n = text.Put(buf[..], n, tail.bytes())
+    return fixture(dir, "scene.sel", str.from_bytes(buf[0..n])) && expect(args, message)
+}
+
+func streamChecks(dir: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let manifest = "[package]\nname = \"test_scene\"\nversion = \"0.1.0\"\n[targets]\nenabled = [\"wasm32\"]\n"
+    if !fixture(dir, "kuda.toml", manifest) || !importCheck(dir) {
+        return false
+    }
+    var exe: [4096]u8
+    let tool = join(exe[..], dir, "selena")
+    let meridian = [tool, "--check", "examples/kuda/meridian/scene.sel"]
+    if !expect(meridian[..], "") {
+        return false
+    }
+    // Limit repeated checks to two tiny screen shaders. Their uniforms are
+    // the same size, but a different field name makes a shared block invalid.
+    let main = """
+        pkg test_scene
+        import shader "fill.sel" as fill target rgba16float
+        import shader "tone.sel" as tone
+        import std.scene3d as gpu
+        func probe(view: gpu.ColorView) -> StudyInputs { return StudyInputs.{ input: view } }
+        """
+    let fill = """
+        material Fill kind screen {
+            render { blend opaque depth off }
+            param tint: vec4
+            param source: texture2d format rgba16float
+            surface(screen) -> color { return sample(source, screen.uv).rgb * tint.rgb }
+        }
+        """
+    let tone = """
+        material Tone kind screen {
+            render { blend opaque depth off }
+            param gain: vec4
+            param image: texture2d format rgba16float
+            surface(screen) -> color { return sample(image, screen.uv).rgb * gain.rgb }
+        }
+        """
+    // 512 x 512 x 8 bytes fits exactly in the declared 2 MiB.
+    let graph = """
+        @budget(vram = 2MiB, maxSide = 512, commands = 1024)
+        graph Study(size: uvec2) {
+            uniform palette: fill
+            uniform exposure: tone
+            external input: texture2d(rgba16float)
+            resource hdr: texture2d(rgba16float, size)
+            pass first = render fill(palette, source: input) -> color(hdr)
+            pass display = render tone(exposure, image: hdr) -> color(swapchain)
+        }
+        """
+    var pathBuf: [4096]u8
+    let entry = [tool, "--check", join(pathBuf[..], dir, "scene.sel")]
+    let project = [tool, "--stream", "--check", dir]
+    if !fixture(dir, "main.kd", main) || !fixture(dir, "fill.sel", fill) || !fixture(dir, "tone.sel", tone) || !fixture(dir, "scene.sel", graph) || !expect(project[..], "") {
+        return false
+    }
+    if !rejectGraph(entry[..], dir, graph, "render tone", "render missing", "expected imported shader alias") {
+        return false
+    }
+    if !rejectGraph(entry[..], dir, graph, "tone(exposure", "tone(palette", "incompatible uniform block") {
+        return false
+    }
+    if !rejectGraph(project[..], dir, graph, "texture2d(rgba16float)", "texture2d(rgba8unorm)", "texture type and format matching the input") {
+        return false
+    }
+    if !rejectGraph(project[..], dir, graph, ", image: hdr", "", "one input for each shader texture") {
+        return false
+    }
+    if !rejectGraph(entry[..], dir, graph, "commands = 1024", "commands = 256", "exceeds the command budget") {
+        return false
+    }
+    if !rejectGraph(entry[..], dir, graph, "2MiB", "1MiB", "physical targets exceed the memory budget") {
+        return false
+    }
+    // Three logical 2 MiB images fit in two allocations. Presentation is
+    // declared first, and the same shader consumes and produces each link.
+    let chain = """
+        @budget(vram = 4MiB, maxSide = 512)
+        graph Study(size: uvec2) {
+            uniform palette: fill
+            uniform exposure: tone
+            external input: texture2d(rgba16float)
+            resource a: texture2d(rgba16float, size)
+            resource b: texture2d(rgba16float, size)
+            resource c: texture2d(rgba16float, size)
+            pass display = render tone(exposure, image: c) -> color(swapchain)
+            pass high = render fill(palette, source: b) -> color(c)
+            pass mid = render fill(palette, source: a) -> color(b)
+            pass low = render fill(palette, source: input) -> color(a)
+        }
+        """
+    if !fixture(dir, "scene.sel", chain) || !expect(entry[..], "") {
+        return false
+    }
+    if !rejectGraph(entry[..], dir, chain, "source: a", "source: c", "dependency cycle") {
+        return false
+    }
+    return rejectGraph(entry[..], dir, chain, "4MiB", "3MiB", "physical targets exceed the memory budget")
 }
 
 func verify(dir: str, binary: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
@@ -125,7 +248,7 @@ func verify(dir: str, binary: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:w
         return false
     }
     let parent = "material A { param tint: color surface(geo) -> color { return tint } }\nmaterial B extends A { param tint: color }"
-    return reject(dir, parent, "line 2: expected distinct declaration name") && reject(dir, "material A extends {}", "identifier") && reject(dir, "material A {", "closing material brace") && overrideCheck(dir) && importCheck(dir)
+    return reject(dir, parent, "line 2: expected distinct declaration name") && reject(dir, "material A extends {}", "identifier") && reject(dir, "material A {", "closing material brace") && overrideCheck(dir) && streamChecks(dir)
 }
 
 func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo {
@@ -154,6 +277,6 @@ func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:w
     if !expect(clean[..], "") || !ok {
         return 1
     }
-    println("Standalone material selection, inheritance and shader import checks passed outside the checkout")
+    println("Standalone material selection, inheritance, shader import and render graph checks passed")
     return 0
 }

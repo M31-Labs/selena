@@ -1,0 +1,12 @@
+@budget(vram = 20MiB, commands = 1024)
+graph Solstice(size: uvec2) {
+    uniform light: shadow
+    uniform camera: dial
+
+    resource atlas: textureDepth2d(1024, 1024)
+    resource depth: textureDepth2d(size)
+
+    pass sun = render shadow(light) -> depth(atlas)
+    pass view = render dial(camera, atlas: atlas) -> color(swapchain), depth(depth)
+        clear(0.008, 0.026, 0.071, 1.0)
+}

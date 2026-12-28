@@ -5,6 +5,103 @@ or overlapping stacks through Kuda's `std.scene3d` GPU runtime. Switch modes
 in the browser to see how Kuda groups objects and how many bytes it sends
 each frame.
 
+## Compile a render graph
+
+From the Selena checkout with the [integrated SDK](#build-the-compiler),
+check the whole airship scene, open its preview or build a web bundle.
+
+```sh
+bin/kuda check examples/kuda/meridian/scene.sel
+bin/kuda run examples/kuda/meridian/scene.sel
+bin/kuda build examples/kuda/meridian/scene.sel -o dist/ship
+```
+
+Use `bin/kuda run examples/kuda/meridian/scene.sel -- check` for a one-shot
+HTTP check. To record native frames, build the same project with
+`bin/kuda selena --stream --native examples/kuda/meridian dist/recorder`.
+The [native replay guide](../adapter/kuda/native/README.md) explains the
+input packets and Vulkan player.
+
+Put `scene.sel` beside `main.kd`. The [Solstice producer](../examples/kuda/solstice/main.kd)
+imports `shadow.sel` as `shadow` and `observatory.sel` as `dial`.
+Its [graph](../examples/kuda/solstice/scene.sel) connects the two.
+
+```selena
+@budget(vram = 20MiB, commands = 1024)
+graph Solstice(size: uvec2) {
+    uniform light: shadow
+    uniform camera: dial
+
+    resource atlas: textureDepth2d(1024, 1024)
+    resource depth: textureDepth2d(size)
+
+    pass sun = render shadow(light) -> depth(atlas)
+    pass view = render dial(camera, atlas: atlas) -> color(swapchain), depth(depth)
+        clear(0.008, 0.026, 0.071, 1.0)
+}
+```
+
+The compiler orders passes by their inputs and keeps presentation last.
+Here `view` samples the depth texture written by `sun`. Both passes run
+on every frame because the sun moves. For fixed lighting, see
+[Meridian](../examples/kuda/meridian/scene.sel). Its `once` passes create a
+shadow map and sky on frame zero. Their textures stay live across frames.
+
+- Declare each uniform block and texture before using it. The first
+  argument of each shader names its uniform block. A shader can read a
+  prefix of another shader’s block when field names, types, array lengths
+  and byte offsets agree. The remaining arguments connect named shader
+  inputs to textures. A `post` pass uses `selScene` for its scene color.
+- Use `color(a, b)` for two outputs in location order. Each target has one
+  clear writer. One later pass may use `load(a)` to draw over its contents.
+  The optional `clear(r, g, b, a)` applies to all color attachments.
+  Color defaults to opaque black and depth to 1.
+- Use `texture2d(rgba16float, size)` or `textureDepth2d(size)` for
+  square targets that follow the surface. Fixed widths and heights can
+  differ. Dimensions range from 1 to 2,048 pixels. External textures
+  come from the producer, for example
+  `external paint: texture2d(rgba8unorm_srgb) repeat`. Color samplers
+  clamp by default. The producer supplies the declared format.
+- Passes using the same imported shader share one pipeline with separate
+  bind groups. Two temporary targets can share an allocation if their
+  formats and extents match and their lifetimes do not overlap. See the
+  [four-pass reuse test](../adapter/kuda/testdata/graph/scene.sel).
+
+### Read the budget
+
+`check` prints the order, first-frame and later command counts in bytes,
+and the target allocation at `maxSide` (default 2,048). The optional
+`vram` limit covers the physical offscreen textures. It excludes the
+swapchain, external assets, buffers and driver overhead. The optional
+`commands` limit counts KGPU command records in bytes. The compiler
+rejects a graph that already exceeds the limit. The generated frame
+function checks it again with the application's upload counts. The
+96-byte header and bulk data occupy separate space.
+
+For Meridian the graph needs 1,520 command bytes on frame zero. Two texture
+uploads, one mesh and three buffer writes bring it to 2,008 bytes. Later
+frames need 392 command bytes plus 48 for the two writes. The writes
+carry 80 bytes of camera data.
+
+### Use the generated Kuda functions
+
+1. Call `BeginMeridian(out, tick, side, uploads)` with a `gpu.RenderBudget`
+   containing just the application's `writes`, `meshes` and `textures`.
+2. Call `AllocateMeridian(&mut slots)` with the same starting cursor on
+   every frame. On frame zero, upload the external textures, pass their
+   views in `MeridianInputs` to `CreateMeridian`, and upload the mesh.
+3. Pack and write the uniforms that changed. Call
+   `DrawMeridian(out, &scene, tick, mesh)` to run the schedule and submit
+   the frame. A zero result signals failure. Start again at frame zero
+   with fresh resources after a resize.
+
+The compiler omits the input argument for graphs without external
+textures and the mesh argument for fullscreen graphs. The current graph
+profile supports up to 64 opaque render or post passes, 63 textures,
+four color attachments per pass and one shared indexed mesh. Use a
+[stream producer](#build-a-multi-pass-project) for compute, indirect draws,
+feedback, blending and custom vertex layouts.
+
 ## Compile directly to a shader stage
 
 With the integrated CLI, choose a language and a stage. The default is
@@ -86,8 +183,9 @@ bin/selena --stream examples/kuda/tideglass dist/tideglass
 ```
 
 The executable carries the Kuda support files and the optional browser
-runtime. Checking a source or emitting a native package needs no checkout,
-Go installation, JavaScript engine or external compiler. `--web`,
+runtime. Checking one shader or emitting its native package needs no checkout,
+Go installation, JavaScript engine or external compiler. Graph checks
+invoke Kuda to type-check the generated producer. `--web`,
 `--stream`, `--wasm` and `--scene` invoke Kuda for WASM. Use `KUDA` to select a
 compiler. `KUDA_CC` selects a backend for the host build driver. The GPU
 recorder and shader translator use `--target=native` independently.
@@ -128,7 +226,7 @@ the resources and upload only a 16-byte brush. The water stays on the GPU.
 
 ```kuda
 import shader "shadow.sel" as shadow
-import shader "hull.sel" as hull target rgba16float
+import shader "hull.sel" as hull
 ```
 
 Place these declarations after the package name in `main.kd`. The
@@ -136,17 +234,17 @@ Place these declarations after the package name in `main.kd`. The
 Check all the modules together or build a web project.
 
 ```sh
-bin/kuda selena --stream --check examples/kuda/meridian
-bin/kuda selena --stream examples/kuda/meridian dist/ship
+bin/kuda check examples/kuda/meridian/scene.sel
+bin/kuda build examples/kuda/meridian/scene.sel -o dist/ship
 ```
 
 The Selena stream compiler resolves each declaration to a Kuda package
-and runs Kuda's type checker. This import syntax belongs to `--stream`.
-Use the command above for projects with imports. Stock `kuda check` and
-`kuda fmt` do not parse the declarations directly. The stream compiler
-assigns descriptor IDs in import order and generates `gpu_plan` and
-`gpu_format`. Omit `target` for the surface or a depth-only pass.
-Use `target rgba16float` for a floating-point offscreen color target.
+and runs Kuda's type checker. The stream compiler assigns descriptor IDs
+in import order and generates `gpu_plan` and `gpu_format`. A graph infers
+each target format. For projects without a graph, use
+`bin/kuda selena --stream --check PROJECT` and add `target rgba16float`
+after an alias for floating-point offscreen color. Stock `kuda check` and
+`kuda fmt` do not parse `import shader` in a bare Kuda file.
 
 ```kuda
 var view = hull.Defaults()
@@ -198,7 +296,8 @@ and `step/scene.digest`. Render stages supply `render.wgsl`. The plan omits
 the shader text because Kuda sends the WGSL in the first frame. Pass
 `@embed_bytes("stream.digest")` to `GpuBeginFrameV2` to identify the
 whole set of compiled shaders. The digest covers names and plans in
-filename order, followed by the packed model bytes if present.
+filename order. Graph projects also include the shader import declarations
+in source order and the graph source. Packed model bytes come last.
 
 For embedded plans, export these functions from the producer for
 [`createStream`](../adapter/kuda/device.mjs).
@@ -218,7 +317,9 @@ reserved command area.
 
 Kuda also generates `gpu_frame_capacity()`. It starts with 64 KiB and
 adds the packed model size and 512 bytes for each material range.
-Both the recorder and browser reserve that space once.
+Graph projects add their first-frame header, aligned command region,
+shader code, bind groups and attachments. Both the recorder and browser
+reserve that space once. Frame capacity cannot exceed 64 MiB.
 
 The output directory contains `producer.wasm`, `app.mjs`, `device.mjs`,
 `kgpu.mjs` and `index.html`. Serve these together. For older single-shader
@@ -273,7 +374,8 @@ for the full command sequence.
 | `gpu.ReadMeshTexture(data, part.baseTexture)` | Read the width, height, 256-byte aligned row pitch and pixel offset. Width zero means missing or malformed. |
 | `gpu.GpuUploadMeshTexture(out, staging, texture, view, data, offset, srgb)` | Upload one map. Choose `true` for paint and `false` for metallic and roughness. Reserve 160 command bytes and the padded pixels. |
 | `gpu.WriteMeshBatch(dst, data)` | Pack three `vec4` rows per part. Each slot must reference one shared image or be absent. Zero parts indicates an incompatible batch. |
-| `gpu.GpuBindMesh(out, vertices, indices, mesh)` | Bind 32-byte vertices and unsigned 32-bit indices. Reserve 48 command bytes per pass. |
+| `gpu.GpuUploadIndexed16(out, vertices, indices, points, order)` | Upload procedural 32-byte vertices and little-endian 16-bit triangle indices. Use up to 65,536 vertices and a multiple of six indices for four-byte alignment. |
+| `gpu.GpuBindMesh(out, vertices, indices, mesh)` | Bind both buffers. Set `mesh.index16` for procedural 16-bit indices. KSM uses 32-bit indices. Reserve 48 command bytes per pass. |
 | `gpu.GpuDrawMeshPart(out, part)` | Draw one range. Reserve 32 command bytes. |
 
 KSM2 keeps the KSM1 header and 64-byte material rows. Each row stores
@@ -1041,6 +1143,9 @@ node adapter/kuda/testdata/gpucheck/run.mjs --mixed dist/capacity
 ```
 
 ## Choose an output
+
+These commands describe single materials. A [render graph](#compile-a-render-graph)
+uses the same entry commands to check, preview or build the whole scene.
 
 | Command | Result |
 |---|---|

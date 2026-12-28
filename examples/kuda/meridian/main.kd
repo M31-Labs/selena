@@ -1,9 +1,9 @@
 pkg meridian
 
 import shader "shadow.sel" as shadow
-import shader "hull.sel" as hull target rgba16float
-import shader "sky.sel" as sky target rgba16float
-import shader "environment.sel" as environment target rgba16float
+import shader "hull.sel" as hull
+import shader "sky.sel" as sky
+import shader "environment.sel" as environment
 import shader "resolve.sel" as resolve
 
 import (
@@ -14,90 +14,30 @@ import (
 
 const tau: f32 = 6.28318530718f32
 
-struct Scene {
-    sun: shadow.Pipeline,
-    ship: hull.Pipeline,
-    dusk: sky.Pipeline,
-    lighting: environment.Pipeline,
-    edges: resolve.Pipeline,
-    light: u32,
-    camera: u32,
-    vertices: u32,
-    indices: u32,
-    atlas: u32,
-    depth: u32,
-    probe: u32,
-    color: u32,
-    paint: u32,
-    finish: u32,
-    linear: u32,
-    clamped: u32,
-}
-
-// Both producers allocate slots in the same order. Programs reserve three
-// slots, render targets two, and staged uploads three.
-func scene() -> Scene {
-    var slots: gpu.ResourceSlots
-    var s: Scene
-    s.sun = shadow.Allocate(&mut slots)
-    s.ship = hull.Allocate(&mut slots)
-    s.dusk = sky.Allocate(&mut slots)
-    s.lighting = environment.Allocate(&mut slots)
-    s.edges = resolve.Allocate(&mut slots)
-    s.light = gpu.Reserve(&mut slots, 1)
-    s.camera = gpu.Reserve(&mut slots, 1)
-    s.vertices = gpu.Reserve(&mut slots, 1)
-    s.indices = gpu.Reserve(&mut slots, 1)
-    s.atlas = gpu.Reserve(&mut slots, 2)
-    s.depth = gpu.Reserve(&mut slots, 2)
-    s.probe = gpu.Reserve(&mut slots, 2)
-    s.color = gpu.Reserve(&mut slots, 2)
-    s.paint = gpu.Reserve(&mut slots, 3)
-    s.finish = gpu.Reserve(&mut slots, 3)
-    s.linear = gpu.Reserve(&mut slots, 1)
-    s.clamped = gpu.Reserve(&mut slots, 1)
-    return s
-}
-
-func resources(mut out: []mut u8, s: &Scene, side: u32, data: []u8) -> bool {
-    let light = gpu.GpuUniform(out, s.light, shadow.UniformBytes)
-    let frame = gpu.GpuUniform(out, s.camera, hull.UniformBytes)
-    let atlas = gpu.GpuDepthTarget(out, s.atlas, 1024, 1024, true)
-    gpu.GpuDepthTarget(out, s.depth, side, side, false)
-    let probe = gpu.GpuHDRTarget(out, s.probe, 256, 768)
-    let color = gpu.GpuHDRTarget(out, s.color, side, side)
-    let linear = gpu.GpuLinearSampler(out, s.linear, true)
-    let clamped = gpu.GpuLinearSampler(out, s.clamped, false)
+// Textures and material data come from the embedded model. The graph
+// owns the targets, shared uniform buffers, samplers and pipeline layouts.
+func resources(mut out: []mut u8, s: &Meridian, slots: &mut gpu.ResourceSlots, side: u32, data: []u8) -> bool {
     var materialsData: hull.UniformBlock
     let table = materialsData.bytes[0..hull.MaterialsBytes]
     let batch = gpu.WriteMeshBatch(table[..], data)
     if batch.partCount != 8 || batch.baseTexture == 0 || batch.surfaceTexture == 0 {
         return false
     }
-    if !gpu.GpuUploadMeshTexture(out, s.paint, s.paint + 1, s.paint + 2, data, batch.baseTexture, true) || !gpu.GpuUploadMeshTexture(out, s.finish, s.finish + 1, s.finish + 2, data, batch.surfaceTexture, false) {
+    let paint = gpu.Reserve(slots, 3)
+    let finish = gpu.Reserve(slots, 3)
+    if !gpu.GpuUploadMeshTexture(out, paint, paint + 1, paint + 2, data, batch.baseTexture, true) || !gpu.GpuUploadMeshTexture(out, finish, finish + 1, finish + 2, data, batch.surfaceTexture, false) {
         return false
     }
-    let materials = hull.BindGroup.{
-        uniforms: frame,
-        atlas: atlas,
-        paintMap: gpu.ColorView.{ handle: s.paint + 2 },
-        paintMapSampler: linear,
-        finishMap: gpu.ColorView.{ handle: s.finish + 2 },
-        finishMapSampler: linear,
-        skyMap: probe,
-        skyMapSampler: linear,
+    let inputs = MeridianInputs.{
+        paint: gpu.ColorView.{ handle: paint + 2 },
+        finish: gpu.ColorView.{ handle: finish + 2 },
     }
-    if !shadow.Create(out, s.sun, shadow.BindGroup.{ uniforms: light }) || !hull.Create(out, s.ship, materials) || !sky.Create(out, s.dusk, sky.BindGroup.{ uniforms: frame }) {
-        return false
-    }
-    if !environment.Create(out, s.lighting, environment.BindGroup.{ uniforms: light }) || !resolve.Create(out, s.edges, resolve.BindGroup.{ uniforms: light, selScene: color, selSceneSampler: clamped }) {
-        return false
-    }
+    if !CreateMeridian(out, s, side, inputs) { return false; }
     gpu.GpuOpWriteBuffer(out, s.camera, hull.MaterialsOffset as u32, table[..].as_bytes())
     return gpu.GpuUploadMesh(out, s.vertices, s.indices, data)
 }
 
-func camera(mut out: []mut u8, s: &Scene, mesh: gpu.Mesh, tick: u32, x: f32, y: f32) -> bool {
+func camera(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh, tick: u32, x: f32, y: f32) -> bool {
     let t = (tick % 1800) as f32 * (tau / 1800.0f32)
     var yaw = 0.43f32 + 0.94f32 * trig.SinF32(t)
     var pitch = 0.24f32 + 0.12f32 * trig.SinF32(2.0f32 * t)
@@ -148,7 +88,7 @@ func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
     let side = wire.ReadU32LE(&mut input)
     let x = wire.ReadF32LE(&mut input)
     let y = wire.ReadF32LE(&mut input)
-    if side == 0 || side > 2048 || !trig.IsFiniteF32(x) || !trig.IsFiniteF32(y) {
+    if side == 0 || side > MeridianMaxSide || !trig.IsFiniteF32(x) || !trig.IsFiniteF32(y) {
         return 0
     }
     if (x < 0.0f32 && x != -1.0f32) || x > 1.0f32 || (y < 0.0f32 && !(x == -1.0f32 && y == -1.0f32)) || y > 1.0f32 {
@@ -165,50 +105,22 @@ func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
     if mesh.partCount != 8 {
         return 0
     }
-    var budget = gpu.RenderBudget.{ writes: 2, fullscreen: 2, indexed: 1 }
+    var uploads = gpu.RenderBudget.{ writes: 2 }
     if tick == 0 {
-        budget = gpu.RenderBudget.{
-            programs: 5, uniforms: 2, targets: 4, samplers: 2,
-            textures: 2, meshes: 1, writes: 3, fullscreen: 3, indexed: 2,
-        }
+        uploads = gpu.RenderBudget.{ meshes: 1, textures: 2, writes: 3 }
     }
-    if !gpu.GpuBeginFrameV2(out, gpu.RenderCommands(budget), (tick as u64) + 1, 1, 1, @embed_bytes("stream.digest")) {
+    if !BeginMeridian(out, tick, side, uploads) {
         return 0
     }
-    let s = scene()
-    if tick == 0 && !resources(out, &s, side, data) {
+    var slots: gpu.ResourceSlots
+    let s = AllocateMeridian(&mut slots)
+    if tick == 0 && !resources(out, &s, &mut slots, side, data) {
         return 0
     }
-    let view = gpu.SurfaceHandle(tick)
-    gpu.GpuResSurfaceView(out, view)
     if !camera(out, &s, mesh, tick, x, y) {
         return 0
     }
-    var pass: u32 = 1
-    if tick == 0 {
-        let map = gpu.GpuAttachment(out, s.atlas + 1, true, false)
-        gpu.GpuOpBeginRenderPass(out, pass, 0, 0, map, 1)
-        gpu.GpuUseProgram(out, s.sun.handle)
-        if !gpu.GpuBindMesh(out, s.vertices, s.indices, mesh) {
-            return 0
-        }
-        gpu.GpuOpDrawIndexed(out, mesh.indexCount, 1, 0, 0, 0)
-        gpu.GpuOpEndPass(out)
-        gpu.GpuFullscreen(out, pass + 1, s.probe + 1, s.lighting.handle)
-        pass += 2
-    }
-    gpu.GpuFullscreen(out, pass, s.color + 1, s.dusk.handle)
-    let color = gpu.GpuAttachment(out, s.color + 1, false, true)
-    let z = gpu.GpuAttachment(out, s.depth + 1, true, false)
-    gpu.GpuOpBeginRenderPass(out, pass + 1, 1, color, z, 1)
-    gpu.GpuUseProgram(out, s.ship.handle)
-    if !gpu.GpuBindMesh(out, s.vertices, s.indices, mesh) {
-        return 0
-    }
-    gpu.GpuOpDrawIndexed(out, mesh.indexCount, 1, 0, 0, 0)
-    gpu.GpuOpEndPass(out)
-    gpu.GpuFullscreen(out, pass + 2, view, s.edges.handle)
-    let n = gpu.GpuOpSubmit(out)
+    let n = DrawMeridian(out, &s, tick, mesh)
     if n != 0 {
         var next = wire.NewByteWriter(state)
         wire.WriteU32LE(&mut next, tick + 1)

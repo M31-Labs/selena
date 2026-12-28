@@ -1,0 +1,20 @@
+// Declare the mesh before the sky. Loading color makes the sky run first.
+@budget(vram = 64MiB, commands = 2048, maxSide = 2048)
+graph Meridian(size: uvec2) {
+    uniform light: shadow
+    uniform camera: hull
+
+    resource atlas: textureDepth2d(1024, 1024)
+    resource depth: textureDepth2d(size)
+    resource probe: texture2d(rgba16float, 256, 768) repeat
+    resource color: texture2d(rgba16float, size)
+    external paint: texture2d(rgba8unorm_srgb) repeat
+    external finish: texture2d(rgba8unorm) repeat
+
+    pass sun = once render shadow(light) -> depth(atlas)
+    pass ship = render hull(camera, atlas: atlas, paintMap: paint,
+                            finishMap: finish, skyMap: probe) -> load(color), depth(depth)
+    pass dusk = render sky(camera) -> color(color)
+    pass lighting = once render environment(light) -> color(probe)
+    pass edges = post resolve(light, selScene: color) -> color(swapchain)
+}
