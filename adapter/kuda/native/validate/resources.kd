@@ -1,0 +1,233 @@
+pkg validate
+
+import std.text
+
+struct Descriptor {
+    flags: u32,
+    stride: u32,
+    format: u32,
+    targets: u32,
+    computeBindings: u32,
+    renderBindings: u32,
+}
+
+struct Slot {
+    layout: u64,
+    samples: [16]usize,
+    texture: usize,
+    descriptor: usize,
+    handle: u32,
+    kind: u32,
+    size: u32,
+    usage: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    initialized: bool,
+    compute: bool,
+}
+
+struct Stream {
+    table: [65]Descriptor,
+    slots: [256]Slot,
+    artifacts: [65]bool,
+}
+
+func entryName(name: []u8) -> bool {
+    for i in 0..name.len {
+        let c = name[i]
+        if c == 0 {
+            return i > 0 && zero(name[i..])
+        }
+        if !(c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (i > 0 && c >= 48 && c <= 57)) {
+            return false
+        }
+    }
+    return false
+}
+
+func descriptors(s: &mut Stream, rows: []u8) -> bool {
+    if rows.len == 0 || rows.len % 96 != 0 || rows.len > 64 * 96 {
+        return false
+    }
+    for i in 0..(rows.len / 96) {
+        let row = rows[(i * 96)..(i * 96 + 96)]
+        let d = Descriptor.{ flags: word(row, 4), stride: word(row, 8), format: word(row, 12), targets: word(row, 16), computeBindings: word(row, 20), renderBindings: word(row, 24) }
+        if word(row, 0) as usize != i + 1 || d.flags == 0 || d.flags > 3 || word(row, 28) != 0 {
+            return false
+        }
+        if (d.flags & 1) != 0 {
+            if d.computeBindings == 0 || d.computeBindings > 16 || !entryName(row[32..]) {
+                return false
+            }
+        } else if d.computeBindings != 0 || !zero(row[32..]) {
+            return false
+        }
+        if (d.flags & 2) != 0 {
+            if d.renderBindings == 0 || d.renderBindings > 16 || d.targets == 0 || d.targets > 4 {
+                return false
+            }
+            if (d.stride != 0 && d.stride != 16) || (d.format != 0 && d.format != 3) || (d.flags == 2 && d.format == 0 && d.targets != 1) {
+                return false
+            }
+        } else if d.renderBindings != 0 || d.targets != 0 || d.stride != 0 || d.format != 0 {
+            return false
+        }
+        s.table[i + 1] = d
+    }
+    return true
+}
+
+// Persistent slots are immutable in this profile. Match the entire handle,
+// including its generation. Slot zero is always invalid.
+func lookup(s: &Stream, handle: u32, kind: u32) -> usize {
+    let i = (handle & 65535) as usize
+    if i >= s.slots.len || s.slots[i].handle != handle || s.slots[i].kind != kind {
+        return 0
+    }
+    return i
+}
+
+func rangeOK(s: &Stream, handle: u32, usage: u32, offset: u32, size: u32) -> bool {
+    let i = lookup(s, handle, 16)
+    return i != 0 && (s.slots[i].usage & usage) != 0 && offset % 4 == 0 && size % 4 == 0 && size != 0 && offset <= s.slots[i].size && size <= s.slots[i].size - offset
+}
+
+func binding(s: &Stream, group: &mut Slot, item: []u8) -> bool {
+    let slot = word(item, 0)
+    let kind = word(item, 4)
+    let id = word(item, 8)
+    let offset = word(item, 12)
+    let size = word(item, 16)
+    if slot >= 16 || kind == 0 || kind > 5 || word(item, 20) != 0 {
+        return false
+    }
+    // Four bits per binding number, independent of declaration order.
+    // Read-only and writable storage use the same Vulkan descriptor type.
+    let shift = (slot * 4) as u64
+    if ((group.layout >> shift) & 15) != 0 {
+        return false
+    }
+    var ty = kind
+    if kind == 3 {
+        ty = 2
+    }
+    group.layout = group.layout | ((ty as u64) << shift)
+    if kind <= 3 {
+        var usage: u32 = 128
+        if kind == 1 {
+            usage = 64
+        }
+        return offset % 256 == 0 && rangeOK(s, id, usage, offset, size)
+    }
+    if offset != 0 || size != 0 {
+        return false
+    }
+    if kind == 5 {
+        return lookup(s, id, 22) != 0
+    }
+    let view = lookup(s, id, 20)
+    let image = s.slots[view].texture
+    group.samples[slot as usize] = image
+    return image != 0 && (s.slots[image].usage & 4) != 0
+}
+
+func bindGroup(s: &mut Stream, f: &mut Frame, b: []u8, w: []u32, group: &mut Slot) -> bool {
+    let pipe = lookup(s, w[1], 18)
+    if pipe == 0 || w[2] != 0 {
+        return false
+    }
+    let d = s.table[s.slots[pipe].descriptor]
+    group.compute = s.slots[pipe].compute
+    var count = d.renderBindings
+    if group.compute {
+        count = d.computeBindings
+    }
+    if count != w[3] || !claim(f, b, w[4], count * 24) {
+        return false
+    }
+    for i in 0..(count as usize) {
+        let p = (w[4] as usize) + i * 24
+        if !binding(s, group, b[p..(p + 24)]) {
+            return false
+        }
+    }
+    if s.slots[pipe].layout == 0 {
+        s.slots[pipe].layout = group.layout
+    }
+    return s.slots[pipe].layout == group.layout
+}
+
+func declare(s: &mut Stream, f: &mut Frame, b: []u8, id: u32, op: u32, w: []u32) -> bool {
+    if op == 24 {
+        if f.surface != 0 || w[0] != (id << 16 | 32768) {
+            return false
+        }
+        f.surface = w[0]
+        return true
+    }
+    let slot = (w[0] & 65535) as usize
+    if slot == 0 || slot >= s.slots.len || w[0] >> 16 == 0 || s.slots[slot].kind != 0 {
+        return false
+    }
+    var r = Slot.{ handle: w[0], kind: op }
+    if op == 16 {
+        r.size = w[1]
+        r.usage = w[2]
+        // COPY_SRC, COPY_DST, VERTEX, UNIFORM, STORAGE and INDIRECT.
+        if r.size == 0 || r.size % 4 != 0 || r.size > 16777216 || r.usage == 0 || (r.usage & 492) != r.usage {
+            return false
+        }
+    } else if op == 17 {
+        let artifact = w[1] as usize
+        if artifact == 0 || artifact >= s.artifacts.len || s.artifacts[artifact] || !claim(f, b, w[2], w[3]) {
+            return false
+        }
+        s.artifacts[artifact] = true
+        let p = w[2] as usize
+        if !text.ValidUTF8(b[p..(p + (w[3] as usize))]) {
+            return false
+        }
+    } else if op == 18 {
+        r.descriptor = w[3] as usize
+        r.compute = w[1] == 1
+        if w[1] > 1 || lookup(s, w[2], 17) == 0 || r.descriptor >= s.table.len {
+            return false
+        }
+        var flag: u32 = 2
+        if r.compute {
+            flag = 1
+        }
+        if (s.table[r.descriptor].flags & flag) == 0 {
+            return false
+        }
+    } else if op == 19 {
+        if !bindGroup(s, f, b, w, &mut r) {
+            return false
+        }
+    } else if op == 20 {
+        r.texture = lookup(s, w[1], 21)
+        if r.texture == 0 || w[2] != 1 || w[3] != s.slots[r.texture].format || w[4] != 0 || w[5] != 1 || w[6] != 0 || w[7] != 1 {
+            return false
+        }
+    } else if op == 21 {
+        r.width = w[1]
+        r.height = w[2]
+        r.format = w[4]
+        r.usage = w[5]
+        if r.width == 0 || r.height == 0 || r.width > 2048 || r.height > 2048 || w[3] != 1 || w[6] != 1 || w[7] != 1 {
+            return false
+        }
+        if (r.format != 3 && r.format != 10) || r.usage == 0 || (r.usage & 22) != r.usage {
+            return false
+        }
+    } else if op == 22 {
+        if w[1] > 1 || w[2] > 1 || w[3] > 1 || w[4] > 2 || w[5] > 2 || w[6] > 2 || w[7] != 0 || w[8] > 1 {
+            return false
+        }
+    } else {
+        return false
+    }
+    s.slots[slot] = r
+    return true
+}

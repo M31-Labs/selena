@@ -30,3 +30,8 @@
 /examples/kuda/tideglass/.kuda/
 /adapter/kuda/testdata/ripple/.kuda/
 /adapter/kuda/testdata/targets/.kuda/
+/examples/kuda/lantern/.kuda/
+/adapter/kuda/native/replay/.kuda/
+/adapter/kuda/native/validate/.kuda/
+/adapter/kuda/native/validate/testdata/.kuda/
+/adapter/kuda/native/lanterncheck/.kuda/

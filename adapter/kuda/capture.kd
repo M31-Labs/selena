@@ -1,0 +1,194 @@
+pkg capture
+
+// Native entry point for a stream producer. The caller supplies the exact
+// little-endian packets the browser would pass to scene_frame. No GPU or
+// shader translator is needed to record a trace.
+import (
+    std.json
+    std.text
+    std.wire
+)
+
+// The compiler emits compact JSON. Skip complete values so nested layout
+// names cannot be mistaken for top-level fields on either Kuda SDK.
+func descriptorField(data: []u8, key: []u8) -> []u8 {
+    if data.len < 2 || data[0] != 123 {
+        return b""
+    }
+    var pos: usize = 1
+    while pos < data.len && data[pos] == 34 {
+        let nameEnd = json.SkipValue(data, pos)
+        if nameEnd <= pos + 1 || nameEnd >= data.len || data[nameEnd] != 58 {
+            break
+        }
+        let end = json.SkipValue(data, nameEnd + 1)
+        if end <= nameEnd + 1 || end >= data.len {
+            break
+        }
+        if text.Equal(key, data[(pos + 1)..(nameEnd - 1)]) {
+            return data[(nameEnd + 1)..end]
+        }
+        pos = end + 1
+    }
+    return b""
+}
+
+func descriptorCount(array: []u8) -> u32 {
+    if array.len < 2 || array[0] != 91 || array[array.len - 1] != 93 {
+        return 0
+    }
+    var pos: usize = 1
+    var count: u32 = 0
+    while pos < array.len - 1 {
+        let end = json.SkipValue(array, pos)
+        if end <= pos || end >= array.len || (array[end] != 44 && array[end] != 93) {
+            return 0
+        }
+        count += 1
+        pos = end + 1
+    }
+    return count
+}
+
+func descriptorBindings(stage: []u8) -> u32 {
+    let groups = descriptorField(stage, b"groups")
+    if descriptorCount(groups) != 1 {
+        return 0
+    }
+    return descriptorCount(groups[1..(groups.len - 1)])
+}
+
+// Each row contains eight u32 fields and a 64-byte compute entry point.
+// Keep the two namespaces separate. A plan can have both stages.
+func descriptorRow(mut row: []mut u8, id: u32, data: []u8) -> bool {
+    let compute = descriptorField(data, b"compute")
+    let render = descriptorField(data, b"render")
+    var flags: u32 = 0
+    var stride: u32 = 0
+    var colors: u32 = 0
+    let format = Format(id)
+    for i in 0..row.len {
+        row[i] = 0
+    }
+    if compute.len > 0 {
+        let kernels = descriptorField(compute, b"kernels")
+        if descriptorCount(kernels) != 1 || descriptorBindings(compute) == 0 {
+            return false
+        }
+        let kernel = descriptorField(kernels[1..(kernels.len - 1)], b"name")
+        if kernel.len < 3 || kernel.len > 65 {
+            return false
+        }
+        for i in 1..(kernel.len - 1) {
+            row[31 + i] = kernel[i]
+        }
+        flags = 1
+    }
+    if render.len > 0 {
+        if !text.Equal(descriptorField(render, b"blend"), b"\"opaque\"") || !text.Equal(descriptorField(render, b"depthTest"), b"false") || !text.Equal(descriptorField(render, b"depthWrite"), b"false") || descriptorBindings(render) == 0 {
+            return false
+        }
+        let buffers = descriptorField(render, b"buffers")
+        if !text.Equal(buffers, b"[]") {
+            if descriptorCount(buffers) != 1 || text.IndexOfSub(buffers, b"\"arrayStride\":16,\"stepMode\":\"instance\"") < 0 || text.IndexOfSub(buffers, b"\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x4\"") < 0 {
+                return false
+            }
+            stride = 16
+        }
+        let outputs = descriptorField(render, b"outputs")
+        colors = 1
+        if outputs.len != 0 {
+            colors = descriptorCount(outputs)
+            if colors == 0 || colors > 4 {
+                return false
+            }
+            var pos: usize = 1
+            for i in 0..(colors as usize) {
+                let end = json.SkipValue(outputs, pos)
+                let field = outputs[pos..end]
+                let loc = descriptorField(field, b"location")
+                if !text.Equal(descriptorField(field, b"type"), b"\"vec4\"") || loc.len != 1 || loc[0] != 48 + (i as u8) {
+                    return false
+                }
+                pos = end + 1
+            }
+        }
+        flags += 2
+    }
+    if flags == 0 || (format != 0 && format != 3) {
+        return false
+    }
+    var writer = wire.NewByteWriter(row)
+    wire.WriteU32LE(&mut writer, id)
+    wire.WriteU32LE(&mut writer, flags)
+    wire.WriteU32LE(&mut writer, stride)
+    wire.WriteU32LE(&mut writer, format)
+    wire.WriteU32LE(&mut writer, colors)
+    wire.WriteU32LE(&mut writer, descriptorBindings(compute))
+    wire.WriteU32LE(&mut writer, descriptorBindings(render))
+    return wire.WriteU32LE(&mut writer, 0)
+}
+
+func recordFrames(packets: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+    if packets.len == 0 || packets.len % 12 != 0 || packets.len > 256 * 12 {
+        eprintln("expected 1 to 256 twelve-byte frame inputs")
+        return false
+    }
+    var table: [6144]u8
+    var used: usize = 0
+    for i in 1..66 {
+        let data = Plan(i as u32)
+        if data.len == 0 {
+            break
+        }
+        if i > 64 || !descriptorRow(table[used..(used + 96)], i as u32, data) {
+            eprintln("unsupported native pipeline descriptor {}", i)
+            return false
+        }
+        used += 96
+    }
+    if used == 0 || fs.exists("pipelines.bin") || fs.exists("frames.bin") {
+        eprintln("expected pipeline descriptors and a fresh capture directory")
+        return false
+    }
+    let save = fs.write_file("pipelines.bin", table[0..used])
+    if save.err != 0 || save.val != used {
+        return false
+    }
+    let file = fs.open_append("frames.bin")
+    if file.err != 0 {
+        return false
+    }
+    defer fs.close(file.val)
+    var state: [32]u8
+    var frame: [65536]u8
+    for i in 0..(packets.len / 12) {
+        let n = SceneFrame(state[..], packets[(12 * i)..(12 * i + 12)], frame[..]) as usize
+        if n == 0 || n > frame.len {
+            eprintln("Kuda rejected frame {}", i + 1)
+            return false
+        }
+        let saved = fs.append(file.val, frame[0..n])
+        if saved.err != 0 || saved.val != n {
+            return false
+        }
+    }
+    return true
+}
+
+func main() -> i32 uses /fs:rw, /io/stderr:wo, /env:ro {
+    if os.argc() != 2 {
+        eprintln("usage: producer inputs.bin")
+        return 2
+    }
+    let packets = fs.mmap_ro(os.argv(1))
+    if packets.err != 0 {
+        eprintln("cannot open {}", os.argv(1))
+        return 1
+    }
+    defer fs.munmap(packets.val)
+    if !recordFrames(packets.val) {
+        return 1
+    }
+    return 0
+}

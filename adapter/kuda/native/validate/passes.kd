@@ -1,0 +1,189 @@
+pkg validate
+
+struct Pass {
+    pipe: usize,
+    group: usize,
+    images: [4]usize,
+    kind: u32,
+    vertices: u32,
+    count: u32,
+    format: u32,
+    store: [4]bool,
+    executed: bool,
+}
+
+func attachments(s: &Stream, f: &mut Frame, b: []u8, w: []u32) -> bool {
+    if w[1] == 0 || w[1] > 4 || w[3] != 0 || w[4] != 1 || !claim(f, b, w[2], w[1] * 32) {
+        return false
+    }
+    f.pass.count = w[1]
+    var width: u32
+    var height: u32
+    for i in 0..(w[1] as usize) {
+        let p = (w[2] as usize) + i * 32
+        let id = word(b, p)
+        let load = word(b, p + 8)
+        let store = word(b, p + 12)
+        if word(b, p + 4) != 0 || load > 1 || store > 1 {
+            return false
+        }
+        for j in 0..4 {
+            if (word(b, p + 16 + j * 4) & 0x7f800000) == 0x7f800000 {
+                return false
+            }
+        }
+        if id == f.surface && id != 0 {
+            if w[1] != 1 || store != 0 || (load == 1 && !f.presented) {
+                return false
+            }
+            f.presented = true
+        } else {
+            let view = lookup(s, id, 20)
+            let image = s.slots[view].texture
+            let target = s.slots[image]
+            if image == 0 || target.format != 3 || (target.usage & 16) == 0 || (load == 1 && !target.initialized) {
+                return false
+            }
+            if i != 0 && (target.width != width || target.height != height) {
+                return false
+            }
+            for j in 0..i {
+                if f.pass.images[j] == image {
+                    return false
+                }
+            }
+            f.pass.images[i] = image
+            f.pass.store[i] = store == 0
+            f.pass.format = target.format
+            width = target.width
+            height = target.height
+        }
+    }
+    return true
+}
+
+func bind(s: &Stream, pass: &mut Pass, w: []u32) -> bool {
+    let group = lookup(s, w[1], 19)
+    if group == 0 || w[0] != 0 || w[2] != 0 || w[3] != 0 {
+        return false
+    }
+    if s.slots[group].compute != (pass.kind == 38) || s.slots[group].layout != s.slots[pass.pipe].layout {
+        return false
+    }
+    for i in 0..16 {
+        let image = s.slots[group].samples[i]
+        if image == 0 {
+            continue
+        }
+        if !s.slots[image].initialized {
+            return false
+        }
+        for j in 0..(pass.count as usize) {
+            if image == pass.images[j] {
+                return false
+            }
+        }
+    }
+    pass.group = group
+    return true
+}
+
+func copyTexture(s: &mut Stream, w: []u32) -> bool {
+    let src = lookup(s, w[0], 16)
+    let dst = lookup(s, w[1], 21)
+    let image = s.slots[dst]
+    if (s.slots[src].usage & 4) == 0 || (image.usage & 2) == 0 || image.format != 10 {
+        return false
+    }
+    if w[3] == 0 || w[3] > image.width || w[4] == 0 || w[4] > image.height {
+        return false
+    }
+    // Padding after the last row is optional. Check the pitch via division
+    // so even a malicious 32-bit pitch cannot wrap a size calculation.
+    let row = w[3] * 16
+    let size = s.slots[src].size
+    if w[2] % 256 != 0 || w[2] < row || row > size || w[4] - 1 > (size - row) / w[2] {
+        return false
+    }
+    s.slots[dst].initialized = true
+    return true
+}
+
+func command(s: &mut Stream, f: &mut Frame, b: []u8, op: u32, w: []u32) -> bool {
+    let active = f.pass.kind
+    if op == 48 {
+        return f.passes == 0 && rangeOK(s, w[0], 8, w[1], w[3]) && claim(f, b, w[2], w[3])
+    }
+    if op == 50 {
+        return active == 0 && copyTexture(s, w)
+    }
+    if op == 32 || op == 38 {
+        if active != 0 || w[0] != f.passes + 1 {
+            return false
+        }
+        f.passes += 1
+        f.pass = Pass.{ kind: op }
+        return op == 38 || attachments(s, f, b, w)
+    }
+    if active == 0 {
+        return false
+    }
+    if op == 37 {
+        if !f.pass.executed {
+            return false
+        }
+        for i in 0..(f.pass.count as usize) {
+            let image = f.pass.images[i]
+            if image != 0 {
+                s.slots[image].initialized = f.pass.store[i]
+            }
+        }
+        f.pass.kind = 0
+        return true
+    }
+    if op == 33 {
+        let i = lookup(s, w[0], 18)
+        if i == 0 || s.slots[i].layout == 0 || s.slots[i].compute != (active == 38) {
+            return false
+        }
+        let d = s.table[s.slots[i].descriptor]
+        if active == 32 && (d.format != f.pass.format || d.targets != f.pass.count) {
+            return false
+        }
+        f.pass.pipe = i
+        f.pass.group = 0
+        return true
+    }
+    if f.pass.pipe == 0 {
+        return false
+    }
+    if op == 34 {
+        return bind(s, &mut f.pass, w)
+    }
+    let stride = s.table[s.slots[f.pass.pipe].descriptor].stride
+    if op == 35 {
+        if active != 32 || w[0] != 0 || stride == 0 || !rangeOK(s, w[1], 32, w[2], w[3]) || w[3] % stride != 0 {
+            return false
+        }
+        f.pass.vertices = w[3] / stride
+        return true
+    }
+    if f.pass.group == 0 {
+        return false
+    }
+    f.pass.executed = true
+    if active == 38 {
+        return op == 39 && w[0] > 0 && w[0] <= 65535 && w[1] > 0 && w[1] <= 65535 && w[2] > 0 && w[2] <= 65535
+    }
+    if stride != 0 && f.pass.vertices == 0 {
+        return false
+    }
+    if op == 43 {
+        // GPU-generated counts become available only during execution.
+        return rangeOK(s, w[0], 256, w[1], 16)
+    }
+    if op != 36 || w[0] == 0 || w[1] == 0 || w[2] > 0xffffffff - w[0] || w[3] > 0xffffffff - w[1] {
+        return false
+    }
+    return stride == 0 || w[3] + w[1] <= f.pass.vertices
+}

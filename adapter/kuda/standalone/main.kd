@@ -35,7 +35,7 @@ func stage(dir: str, kuda: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     let compiler = ["find", "adapter/kuda/compiler", "-maxdepth", "1", "-name", "*.kd", "!", "-name", "assets.kd", "-exec", "cp", "{}", dir, ";"]
     let manifest = ["cp", "adapter/kuda/compiler/kuda.toml", dir]
     let library = ["cp", "adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", extensions]
-    let files = ["cp", "adapter/kuda/stdlib/selena.kd", "adapter/kuda/scene.kd", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", "adapter/kuda/scene.mjs", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", assets]
+    let files = ["cp", "adapter/kuda/capture.kd", "adapter/kuda/stdlib/selena.kd", "adapter/kuda/scene.kd", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", "adapter/kuda/scene.mjs", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", assets]
     let gpu = [kuda, "build", "--target=js", "--gpu-runtime", "--minify=false", "-o", player]
     if !run(compiler[..]) || !run(manifest[..]) || !run(library[..]) || !run(files[..]) || !run(gpu[..]) {
         return false
@@ -45,6 +45,7 @@ func stage(dir: str, kuda: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
 
         func bundledAsset(file: str) -> []u8 {
             if file == "commands.kd" { return @embed_bytes("assets/selena.kd") }
+            if file == "capture.kd" { return @embed_bytes("assets/capture.kd") }
             if file == "scene.kd" { return @embed_bytes("assets/scene.kd") }
             if file == "kgpu.mjs" { return @embed_bytes("assets/kgpu.mjs") }
             if file == "device.mjs" { return @embed_bytes("assets/device.mjs") }

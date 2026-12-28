@@ -1,10 +1,12 @@
 pkg selena_compiler
 
-import kgpu
-import std.crypto
-import std.path
-import std.sort
-import std.wire
+import (
+    kgpu
+    std.crypto
+    std.path
+    std.sort
+    std.wire
+)
 
 // The producer embeds WGSL separately for GpuResShader. Keep it out of
 // the descriptor table and pack the uniform defaults once at build time.
@@ -139,18 +141,28 @@ func streamShaders(src: str, app: str) -> bool uses /fs:rw, /proc:exec, /io/stde
 // has the same opcodes in std.scene3d and its emitted player.
 func streamRuntime(root: str, app: str, player: str) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
     let kuda = os.env("KUDA").unwrap_or("kuda")
-    let emitPlayer = [kuda, "build", "--target=js", "--gpu-runtime", "--minify=false", "-o", player]
-    if !runBuild(emitPlayer[..]) {
-        return false
-    }
-    let js = fs.mmap_ro(player)
-    if js.err != 0 {
-        return false
-    }
-    let integrated = str.contains(str.from_bytes(js.val), "case 50:")
-    fs.munmap(js.val)
-    if integrated {
-        return true
+    if player == "" {
+        let query = [kuda, "api", "std.scene3d.GpuOpCopyBufferToTexture"]
+        var info: [1024]u8
+        var count: usize = 0
+        let status = proc.run("/usr/bin/env", query[..], b"", info[..], &mut count, 10000)
+        if status.err == 0 && status.val == 0 {
+            return true
+        }
+    } else {
+        let emitPlayer = [kuda, "build", "--target=js", "--gpu-runtime", "--minify=false", "-o", player]
+        if !runBuild(emitPlayer[..]) {
+            return false
+        }
+        let js = fs.mmap_ro(player)
+        if js.err != 0 {
+            return false
+        }
+        let integrated = str.contains(str.from_bytes(js.val), "case 50:")
+        fs.munmap(js.val)
+        if integrated {
+            return true
+        }
     }
     var buf: [4096]u8
     var tmp: [4096]u8
@@ -164,19 +176,59 @@ func streamRuntime(root: str, app: str, player: str) -> bool uses /env:ro, /fs:r
         eprintln("cannot load the Kuda Scene3D writer")
         return false
     }
-    if !emit(writer, "scene.kd", data[0..n]) || !kgpu.ExtendWriter(source) || !kgpu.ExtendPlayer(player) {
+    if !emit(writer, "scene.kd", data[0..n]) || !kgpu.ExtendWriter(source) || (player != "" && !kgpu.ExtendPlayer(player)) {
         return false
     }
-    if !kgpu.Edit(source, "pkg x.scene3d", "pkg kgpu_writer") || !emit(writer, "kuda.toml", b"[package]\nname = \"kgpu_writer\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"wasm32\"]\n") {
+    if !kgpu.Edit(source, "pkg x.scene3d", "pkg kgpu_writer") || !emit(writer, "kuda.toml", b"[package]\nname = \"kgpu_writer\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"bin\", \"wasm32\"]\n") {
         return false
     }
-    if !kgpu.Edit(joined(tmp[..], app, "main.kd"), "import std.scene3d as gpu", "import kgpu_writer as gpu") {
+    // Kuda 0.14 groups imports. The alias is the same in both forms.
+    if !kgpu.Edit(joined(tmp[..], app, "main.kd"), "std.scene3d as gpu", "kgpu_writer as gpu") {
         return false
     }
     return kgpu.Edit(joined(tmp[..], app, "kuda.toml"), "[targets]", "[dependencies]\nkgpu_writer = { path = \"../writer\" }\n\n[targets]")
 }
 
-func stageStream(root: str, src: str, output: str, assets: str) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+// Use the project's own producer functions on the host. Do not load
+// a WebAssembly runtime, emit a JS module, or depend on a browser SDK.
+func nativeStream(app: str, assets: str, root: str, output: str) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+    var pathBuf: [4096]u8
+    let data = fs.mmap_ro(joined(pathBuf[..], app, "main.kd"))
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    var lexer: Parser
+    lexer.src = str.from_bytes(data.val)
+    advance(&mut lexer)
+    if !take(&mut lexer, "pkg") {
+        return false
+    }
+    let pkgName = name(&mut lexer)
+    if pkgName == "" || pkgName.len > 128 {
+        return false
+    }
+    var buf: [512]u8
+    var manifest = Code.{ data: buf[..], n: 0 }
+    put(&mut manifest, "[package]\nname = \"")
+    put(&mut manifest, pkgName)
+    put(&mut manifest, "\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"bin\"]\n")
+    if !emit(app, "kuda.toml", buf[0..manifest.n]) || !asset(app, "capture.kd", joined(pathBuf[..], assets, "capture.kd")) {
+        return false
+    }
+    if !kgpu.Edit(joined(pathBuf[..], app, "capture.kd"), "pkg capture", kgpu.Cat(buf[..], "pkg ", pkgName)) || !streamRuntime(root, app, "") {
+        return false
+    }
+    let exe = joined(pathBuf[..], root, "record")
+    let build = [os.env("KUDA").unwrap_or("kuda"), "build", "--target=bin", "--no-cache", "--cc", os.env("KUDA_CC").unwrap_or("gcc"), "-o", exe, app]
+    var dest: [4096]u8
+    let create = ["mkdir", output]
+    let publish = ["cp", exe, joined(dest[..], output, "producer")]
+    let parent = str.from_bytes(path.Dirname(output.bytes()))
+    return runBuild(build[..]) && !fs.exists(output) && fs.mkdir_all(parent).err == 0 && runBuild(create[..]) && runBuild(publish[..])
+}
+
+func stageStream(root: str, src: str, output: str, assets: str, native: bool) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
     var a: [4096]u8
     var b: [4096]u8
     var c: [4096]u8
@@ -185,13 +237,22 @@ func stageStream(root: str, src: str, output: str, assets: str) -> bool uses /en
     if fs.mkdir_all(app).err != 0 || fs.mkdir_all(web).err != 0 {
         return false
     }
-    if !copyInput(app, "main.kd", joined(c[..], src, "main.kd")) || !copyInput(app, "kuda.toml", joined(c[..], src, "kuda.toml")) {
+    if !copyInput(app, "main.kd", joined(c[..], src, "main.kd")) {
+        return false
+    }
+    if !streamShaders(src, app) {
+        return false
+    }
+    if native {
+        return nativeStream(app, assets, root, output)
+    }
+    if !copyInput(app, "kuda.toml", joined(c[..], src, "kuda.toml")) {
         return false
     }
     if !copyInput(web, "app.mjs", joined(c[..], src, "app.mjs")) || !copyInput(web, "index.html", joined(c[..], src, "index.html")) {
         return false
     }
-    if !streamShaders(src, app) || !streamRuntime(root, app, joined(c[..], web, "kgpu.mjs")) {
+    if !streamRuntime(root, app, joined(c[..], web, "kgpu.mjs")) {
         return false
     }
     if !asset(web, "device.mjs", joined(c[..], assets, "device.mjs")) {
@@ -211,7 +272,7 @@ func stageStream(root: str, src: str, output: str, assets: str) -> bool uses /en
     return runBuild(create[..]) && runBuild(publish[..])
 }
 
-func buildStream(src: str, output: str, assets: str) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+func buildStream(src: str, output: str, assets: str, native: bool) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
     if src.len > 4000 || str.starts_with(src, "-") || src == "!" || src == "(" || str.starts_with(output, "-") {
         return false
     }
@@ -220,6 +281,6 @@ func buildStream(src: str, output: str, assets: str) -> bool uses /env:ro, /fs:r
     if root == "" {
         return false
     }
-    let ok = stageStream(root, src, output, assets)
+    let ok = stageStream(root, src, output, assets, native)
     return cleanup(root) && ok
 }

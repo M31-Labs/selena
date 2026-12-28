@@ -1,0 +1,159 @@
+pkg check_validate
+
+// kuda run adapter/kuda/native/validate/testdata -- DIR/frames.bin DIR/pipelines.bin
+// Use a real capture. Recompute CRC32C after each edit so malformed
+// commands exercise resource and pass validation, not checksum rejection.
+import (
+    std.crypto
+    validate
+)
+
+func get(b: []u8, p: usize) -> u32 {
+    return (b[p] as u32) | ((b[p + 1] as u32) << 8) | ((b[p + 2] as u32) << 16) | ((b[p + 3] as u32) << 24)
+}
+
+func put(mut b: []mut u8, p: usize, value: u32) {
+    for i in 0..4 {
+        b[p + i] = (value >> ((i * 8) as u32)) as u8
+    }
+}
+
+func reject(mut data: []mut u8, table: []u8, frame: usize, pos: usize, value: u32) -> bool uses /io/stderr:wo {
+    let old = get(data.as_bytes(), pos)
+    let crc = get(data.as_bytes(), frame + 56)
+    let n = get(data.as_bytes(), frame + 8) as usize
+    put(data, pos, value)
+    put(data, frame + 56, 0)
+    let changed = crypto.Crc32cBytes(data[frame..(frame + n)].as_bytes())
+    put(data, frame + 56, changed)
+    let failed = validate.Validate(data.as_bytes(), table, 256) == 0
+    put(data, pos, old)
+    put(data, frame + 56, crc)
+    if !failed {
+        eprintln("accepted mutation at byte {}", pos)
+    }
+    return failed
+}
+
+func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
+    let count = validate.Validate(frames, lines, 256)
+    if count == 0 || validate.Validate(frames[0..(frames.len - 1)], lines, 256) != 0 || validate.Validate(frames, lines, 0) != 0 {
+        return false
+    }
+    var table: [6144]u8
+    for i in 0..lines.len {
+        table[i] = lines[i]
+    }
+    for at in 0..8 {
+        put(table[..], at * 4, 0xffffffff)
+        if validate.Validate(frames, table[0..lines.len].as_bytes(), 256) != 0 {
+            return false
+        }
+        put(table[..], at * 4, get(lines, at * 4))
+    }
+    let n = get(frames, 8) as usize
+    var total = n
+    if count > 1 {
+        total += get(frames, n + 8) as usize
+    }
+    var scratch: [131072]u8
+    if total > scratch.len {
+        return false
+    }
+    for i in 0..total {
+        scratch[i] = frames[i]
+    }
+    let b = scratch[0..total]
+    b[56] = b[56] ^ 1
+    if validate.Validate(b.as_bytes(), lines, 256) != 0 {
+        return false
+    }
+    b[56] = b[56] ^ 1
+    if total > n && (!reject(b, lines, n, n + 16, 1) || !reject(b, lines, n, n + 64, get(frames, 64) ^ 1)) {
+        return false
+    }
+    let header = [0usize, 4, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 60]
+    for i in 0..header.len {
+        if !reject(b, lines, 0, header[i], 0xffffffff) {
+            return false
+        }
+    }
+    let end = 96 + (get(frames, 36) as usize)
+    var p: usize = 96
+    var artifact: u32
+    while p < end {
+        let op = get(frames, p)
+        if !reject(b, lines, 0, p + 4, 0) {
+            return false
+        }
+        if op == 17 {
+            if artifact != 0 && !reject(b, lines, 0, p + 12, artifact) {
+                return false
+            }
+            artifact = get(frames, p + 12)
+        } else if op == 16 || op == 20 || op == 21 || op == 22 {
+            if !reject(b, lines, 0, p + 12, 0xffffffff) {
+                return false
+            }
+        } else if op == 18 {
+            if !reject(b, lines, 0, p + 16, get(frames, p + 16) ^ 65536) {
+                return false
+            }
+        } else if op == 19 {
+            let entry = get(frames, p + 24) as usize
+            if !reject(b, lines, 0, entry + 4, 0) || !reject(b, lines, 0, entry + 16, 0xffffffff) {
+                return false
+            }
+            if get(frames, p + 20) > 1 && !reject(b, lines, 0, entry + 24, get(frames, entry)) {
+                return false
+            }
+        } else if op == 50 {
+            if !reject(b, lines, 0, p + 16, 256) || !reject(b, lines, 0, p + 16, 0xffffff00) || !reject(b, lines, 0, p + 24, 0) {
+                return false
+            }
+        } else if op == 43 {
+            if !reject(b, lines, 0, p + 12, 2) || !reject(b, lines, 0, p + 12, 0xfffffffc) {
+                return false
+            }
+        } else if op == 48 {
+            if !reject(b, lines, 0, p + 16, get(frames, 40)) || !reject(b, lines, 0, p + 12, 0xfffffffc) {
+                return false
+            }
+        } else if op == 34 || op == 35 {
+            if !reject(b, lines, 0, p + 12, get(frames, p + 12) ^ 65536) || !reject(b, lines, 0, p + 16, 2) {
+                return false
+            }
+        } else if op == 33 {
+            if !reject(b, lines, 0, p + 8, get(frames, p + 8) ^ 65536) {
+                return false
+            }
+        } else if op == 32 || op == 38 || op == 39 || op == 24 {
+            if !reject(b, lines, 0, p + 8, 0) {
+                return false
+            }
+        }
+        p += get(frames, p + 4) as usize
+    }
+    return validate.Validate(b.as_bytes(), lines, 256) != 0
+}
+
+func main() -> i32 uses /env:ro, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 3 {
+        return 2
+    }
+    let frames = fs.mmap_ro(os.argv(1))
+    if frames.err != 0 {
+        return 1
+    }
+    defer fs.munmap(frames.val)
+    let table = fs.mmap_ro(os.argv(2))
+    if table.err != 0 {
+        return 1
+    }
+    defer fs.munmap(table.val)
+    if !check(frames.val, table.val) {
+        return 1
+    }
+    println("Native KGPU preflight rejected corrupted frames and pipelines")
+    return 0
+}

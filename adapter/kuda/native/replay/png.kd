@@ -1,0 +1,116 @@
+pkg replay
+
+import std.wire
+
+// Stream one scanline per IDAT chunk. Stored DEFLATE blocks avoid an
+// external image tool and bound scratch memory independently of height.
+func writeBytes(fd: i32, data: []u8) -> bool uses /fs:rw {
+    let r = fs.append(fd, data)
+    return r.err == 0 && r.val == data.len
+}
+
+func chunk(fd: i32, kind: []u8, payload: []u8, table: []u32) -> bool uses /fs:rw {
+    var header: [8]u8
+    var tail: [4]u8
+    var length = wire.NewByteWriter(header[..])
+    wire.WriteU32BE(&mut length, payload.len as u32)
+    var crc: u32 = 0xffffffff
+    for i in 0..4 {
+        header[4 + i] = kind[i]
+        crc = (crc >> 8) ^ table[((crc ^ (kind[i] as u32)) & 255) as usize]
+    }
+    for i in 0..payload.len {
+        crc = (crc >> 8) ^ table[((crc ^ (payload[i] as u32)) & 255) as usize]
+    }
+    var checksum = wire.NewByteWriter(tail[..])
+    wire.WriteU32BE(&mut checksum, crc ^ 0xffffffff)
+    return writeBytes(fd, header[..].as_bytes()) && writeBytes(fd, payload) && writeBytes(fd, tail[..].as_bytes())
+}
+
+func png(fd: i32, pixels: []u8, side: u32) -> bool uses /fs:rw {
+    let pitch = (side as usize) * 4
+    if side == 0 || side > 2048 || pixels.len != pitch * (side as usize) {
+        return false
+    }
+    var crc: [256]u32
+    for i in 0..256 {
+        var c = i as u32
+        for j in 0..8 {
+            if (c & 1) == 1 {
+                c = (c >> 1) ^ 0xedb88320
+            } else {
+                c = c >> 1
+            }
+        }
+        crc[i] = c
+    }
+    let signature: [8]u8 = [137, 80, 78, 71, 13, 10, 26, 10]
+    var header: [13]u8
+    var writer = wire.NewByteWriter(header[..])
+    wire.WriteU32BE(&mut writer, side)
+    wire.WriteU32BE(&mut writer, side)
+    header[8] = 8
+    header[9] = 6
+    if !writeBytes(fd, signature[..]) || !chunk(fd, b"IHDR", header[..].as_bytes(), crc[..]) {
+        return false
+    }
+    var row: [8204]u8
+    var a: u32 = 1
+    var b: u32 = 0
+    for y in 0..(side as usize) {
+        var pos: usize = 0
+        if y == 0 {
+            row[0] = 120
+            row[1] = 1
+            pos = 2
+        }
+        let last = y + 1 == (side as usize)
+        row[pos] = 0
+        if last {
+            row[pos] = 1
+        }
+        var size = wire.NewByteWriter(row[(pos + 1)..(pos + 5)])
+        wire.WriteU16LE(&mut size, (pitch + 1) as u16)
+        wire.WriteU16LE(&mut size, (65534 - pitch) as u16)
+        pos += 5
+        row[pos] = 0
+        b = (b + a) % 65521
+        for x in 0..pitch {
+            let value = pixels[y * pitch + x]
+            row[pos + 1 + x] = value
+            a = (a + (value as u32)) % 65521
+            b = (b + a) % 65521
+        }
+        pos += pitch + 1
+        if last {
+            var adler = wire.NewByteWriter(row[pos..(pos + 4)])
+            wire.WriteU32BE(&mut adler, (b << 16) | a)
+            pos += 4
+        }
+        if !chunk(fd, b"IDAT", row[0..pos].as_bytes(), crc[..]) {
+            return false
+        }
+    }
+    return chunk(fd, b"IEND", b"", crc[..])
+}
+
+func exportFrame(dir: str, first: bool, side: u32) -> bool uses /fs:rw {
+    var buf: [4096]u8
+    var raw = "last.rgba"
+    var file = "last.png"
+    if first {
+        raw = "first.rgba"
+        file = "first.png"
+    }
+    let data = fs.mmap_ro(join(buf[..], dir, raw))
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    let out = fs.open_append(join(buf[..], dir, file))
+    if out.err != 0 {
+        return false
+    }
+    defer fs.close(out.val)
+    return png(out.val, data.val, side)
+}

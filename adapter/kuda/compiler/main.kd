@@ -1,7 +1,9 @@
 pkg selena_compiler
 
-import std.crypto
-import std.path
+import (
+    std.crypto
+    std.path
+)
 
 func emit(dir: str, file: str, data: []u8) -> bool uses /fs:rw, /io/stderr:wo {
     var buf: [4096]u8
@@ -272,6 +274,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
     var check = false
     var wasm = false
     var stream = false
+    var native = false
     var output = ""
     var input = ""
     var material = ""
@@ -287,6 +290,8 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
             web = true
         } else if flags && flag == "--check" {
             check = true
+        } else if flags && flag == "--native" {
+            native = true
         } else if flags && flag == "--stream" {
             stream = true
         } else if flags && flag == "--wasm" {
@@ -322,8 +327,8 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
         }
         pos += 1
     }
-    if input == "" || (stream && (scene || web || wasm || check || material != "")) || (check && (scene || web || wasm || output != "")) || (wasm && (web || scene)) || (!check && output == "") {
-        eprintln("usage: kuda selena [--material NAME] [--web] [--scene] INPUT.sel NEW-DIR | --check INPUT.sel | --wasm INPUT.sel OUTPUT.wasm | --stream PROJECT NEW-DIR")
+    if input == "" || (native && !stream) || (stream && (scene || web || wasm || check || material != "")) || (check && (scene || web || wasm || output != "")) || (wasm && (web || scene)) || (!check && output == "") {
+        eprintln("usage: kuda selena [--material NAME] [--web] [--scene] INPUT.sel NEW-DIR | --check INPUT.sel | --wasm INPUT.sel OUTPUT.wasm | --stream [--native] PROJECT NEW-DIR")
         return 2
     }
     let dir = output
@@ -334,7 +339,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
         return 1
     }
     if stream {
-        if !buildStream(input, output, assets) {
+        if !buildStream(input, output, assets, native) {
             eprintln("could not build KGPU stream for {}", input)
             return 1
         }

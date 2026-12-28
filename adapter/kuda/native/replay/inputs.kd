@@ -1,0 +1,58 @@
+pkg replay
+
+import std.wire
+
+// The same sequence is used for hardware readbacks in the browser.
+// A single press at tick 1 is followed by 31 idle frames.
+func defaultInputs(file: str, option: str) -> bool uses /fs:rw {
+    var side: u32 = 256
+    if option != "" {
+        if !str.starts_with(option, "--size=") || option.len > 11 {
+            return false
+        }
+        side = 0
+        for i in 7..option.len {
+            if option[i] < 48 || option[i] > 57 {
+                return false
+            }
+            side = side * 10 + ((option[i] - 48) as u32)
+        }
+        if side == 0 || side > 2048 {
+            return false
+        }
+    }
+    var data: [396]u8
+    var writer = wire.NewByteWriter(data[..])
+    for tick in 0..33 {
+        var x = -1.0f32
+        if tick == 1 {
+            x = 0.25f32
+        }
+        wire.WriteU32LE(&mut writer, side)
+        wire.WriteF32LE(&mut writer, x)
+        wire.WriteF32LE(&mut writer, 0.5f32)
+    }
+    let saved = fs.write_file(file, data[..])
+    return saved.err == 0 && saved.val == data.len
+}
+
+func word(data: []u8, offset: usize) -> u32 {
+    var reader = wire.NewByteReader(data[offset..])
+    return wire.ReadU32LE(&mut reader)
+}
+
+func inputSide(packets: []u8) -> u32 {
+    if packets.len == 0 || packets.len % 12 != 0 || packets.len > 256 * 12 {
+        return 0
+    }
+    let side = word(packets, 0)
+    if side == 0 || side > 2048 {
+        return 0
+    }
+    for i in 1..(packets.len / 12) {
+        if word(packets, 12 * i) != side {
+            return 0
+        }
+    }
+    return side
+}

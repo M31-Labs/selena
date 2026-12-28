@@ -12,6 +12,16 @@ const files = new Map([
 ]);
 const mime = {".js":"text/javascript", ".mjs":"text/javascript", ".json":"application/json", ".wasm":"application/wasm"};
 const args = process.argv.slice(2);
+const pairs = [];
+for (let i; (i = args.indexOf("--replay")) >= 0;) {
+  const [, web, native] = args.splice(i,3);
+  if (!web || !native) throw new Error("--replay needs a web bundle and a native capture directory");
+  const root = "/replay/" + pairs.length + "/";
+  for (const file of ["producer.wasm","device.mjs","kgpu.mjs"]) files.set(root+file, path.join(web,file));
+  for (const file of ["inputs.bin","frames.bin","indirect.bin","first.rgba","last.rgba"]) files.set(root+file, path.join(native,file));
+  pairs.push(root);
+}
+if (pairs.length) files.set("/compare.mjs",new URL("./compare.mjs",import.meta.url));
 const bench = args.indexOf("--bench");
 if (bench >= 0) args.splice(bench,1);
 const compileOnly = args.indexOf("--compile-only");
@@ -23,8 +33,8 @@ const scene = sceneFlag < 0 ? null : args.splice(sceneFlag,2)[1];
 const cullFlag = args.indexOf("--cull");
 const cull = cullFlag < 0 ? null : args.splice(cullFlag,2)[1];
 const plans = args[0];
-if ((compileOnly >= 0 && !plans) || (bench >= 0 && !mixed) || !process.env.GPU_CHROME_ENDPOINT || args.length > 1 || !(plans || mixed || scene || cull) || (cullFlag >= 0 && !cull)) {
-  throw new Error("set GPU_CHROME_ENDPOINT and supply plans.json, --mixed DIR, --scene DIR or --cull examples/kuda");
+if ((compileOnly >= 0 && !plans) || (bench >= 0 && !mixed) || !process.env.GPU_CHROME_ENDPOINT || args.length > 1 || !(plans || mixed || scene || cull || pairs.length) || (cullFlag >= 0 && !cull)) {
+  throw new Error("set GPU_CHROME_ENDPOINT and supply plans.json, --mixed DIR, --scene DIR --cull examples/kuda or --replay WEB-DIR NATIVE-DIR");
 }
 if (plans) files.set("/plans.json", plans);
 function addFixture(dir, prefix = "") {
@@ -58,13 +68,13 @@ const server = http.createServer((req, res) => {
     res.writeHead(404);
     return res.end();
   }
-  res.writeHead(200, {"Content-Type":mime[path.extname(req.url)]});
+  res.writeHead(200, {"Content-Type":mime[path.extname(req.url)] ?? "application/octet-stream"});
   res.end(fs.readFileSync(file));
 });
 
 // This function runs in Chrome. Test a front-lit and a back-lit surface,
 // then compile every supplied plan with the device used for the readback.
-async function checkGPU(hasPlans, hasMixed, benchmark, hasScene, hasCull, compileOnly) {
+async function checkGPU(hasPlans, hasMixed, benchmark, hasScene, hasCull, compileOnly, pairs) {
   const {createDevicePipeline, requiredFeatures, requiredLimits} = await import("/runtime.mjs");
   const adapter = await navigator.gpu.requestAdapter({powerPreference:"high-performance"});
   if (!adapter) throw new Error("no WebGPU adapter");
@@ -165,6 +175,11 @@ async function checkGPU(hasPlans, hasMixed, benchmark, hasScene, hasCull, compil
       }
       if (!compileOnly && !result.surface) throw new Error("missing PBR probe");
     }
+    if (pairs.length) {
+      result.replay = [];
+      const {compare} = await import("/compare.mjs");
+      for (const root of pairs) result.replay.push(await compare(device,new URL(root,location.href)));
+    }
     if (hasScene) result.scene = await (await import("/scene/probe.mjs")).checkScene(device);
     if (hasCull) result.cull = await (await import("/culling/probe.mjs")).checkCulling(device);
     if (hasMixed) {
@@ -208,7 +223,7 @@ try {
     if (r.result.value === url) break;
     await new Promise(resolve => setTimeout(resolve, 40));
   }
-  const expression = "(" + checkGPU.toString() + ")(..." + JSON.stringify([!!plans,!!mixed,bench >= 0,!!scene,!!cull,compileOnly >= 0]) + ")";
+  const expression = "(" + checkGPU.toString() + ")(..." + JSON.stringify([!!plans,!!mixed,bench >= 0,!!scene,!!cull,compileOnly >= 0,pairs]) + ")";
   const {result, exceptionDetails} = await send("Runtime.evaluate", {expression, awaitPromise:true, returnByValue:true}, sessionId);
   if (exceptionDetails) throw new Error(exceptionDetails.exception?.description || exceptionDetails.text);
   console.log(JSON.stringify(result.value));

@@ -1,0 +1,271 @@
+pkg replay
+
+import (
+    std.path
+    std.text
+    validate
+)
+
+func join(mut buf: []mut u8, dir: str, name: str) -> str {
+    let end = path.Join(dir.bytes(), name.bytes(), buf)
+    return str.from_bytes(buf[0..end])
+}
+
+func run(args: []str) -> bool uses /proc:exec, /io/stderr:wo {
+    var log: [16384]u8
+    var n: usize = 0
+    let status = proc.run("/usr/bin/env", args, b"", log[..], &mut n, 120000)
+    if status.err != 0 || status.val != 0 {
+        eprintln("{} {} failed (status {}, errno {})", args[0], args[1], status.val, status.err)
+        eprint(str.from_bytes(log[0..n]))
+        return false
+    }
+    return true
+}
+
+func temporary(mut tmp: []mut u8) -> str uses /proc:exec, /env:ro {
+    var buf: [4096]u8
+    let pattern = join(buf[..], os.env("TMPDIR").unwrap_or("/tmp"), "selena-replay.XXXXXXXX")
+    if !str.starts_with(pattern, "/") || pattern.len > 4000 {
+        return ""
+    }
+    var n: usize = 0
+    let args = ["mktemp", "-d", pattern]
+    let r = proc.run("/usr/bin/env", args[..], b"", tmp, &mut n, 5000)
+    if r.err != 0 || r.val != 0 || n != pattern.len + 1 || tmp[n - 1] != 10 {
+        return ""
+    }
+    let dir = str.from_bytes(tmp[0..(n - 1)])
+    if !str.starts_with(dir, str.slice(pattern, 0, pattern.len - 8)) || str.contains(str.slice(dir, dir.len - 8, dir.len), "/") {
+        return ""
+    }
+    return dir
+}
+
+func cleanup(dir: str) uses /proc:exec, /io/stderr:wo {
+    let args = ["rm", "-rf", dir]
+    if !run(args[..]) {
+        eprintln("could not remove {}", dir)
+    }
+}
+
+func build(kuda: str, source: str, binary: str) -> bool uses /proc:exec, /io/stderr:wo, /env:ro {
+    let args = [kuda, "build", "--no-cache", "--target=bin", "--cc", os.env("KUDA_CC").unwrap_or("gcc"), "-o", binary, source]
+    return run(args[..])
+}
+
+func copyFile(src: str, dest: str) -> bool uses /fs:rw {
+    let data = fs.mmap_ro(src)
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    let written = fs.write_file(dest, data.val)
+    return written.err == 0 && written.val == data.val.len
+}
+
+func record(work: str, kuda: str, project: str, trace: str, input: str) -> bool uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo {
+    var a: [4096]u8
+    var b: [4096]u8
+    var compiler = os.env("SELENA").unwrap_or("")
+    if compiler == "" {
+        compiler = join(a[..], work, "selena")
+        if !build(kuda, "adapter/kuda/compiler", compiler) {
+            return false
+        }
+    }
+    let compile = [compiler, "--stream", "--native", project, trace]
+    if !run(compile[..]) {
+        return false
+    }
+    let file = join(b[..], trace, "inputs.bin")
+    if input == "" || str.starts_with(input, "--") {
+        if !defaultInputs(file, input) {
+            eprintln("expected --size=1 through --size=2048 or a readable packet file")
+            return false
+        }
+    } else if !copyFile(input, file) {
+        eprintln("cannot read packets from {}", input)
+        return false
+    }
+    let capture = ["-C", trace, "./producer", "inputs.bin"]
+    return run(capture[..])
+}
+
+func importTrace(source: str, trace: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var a: [4096]u8
+    var b: [4096]u8
+    if fs.mkdir_all(trace).err != 0 {
+        return false
+    }
+    let files = ["frames.bin", "pipelines.bin", "inputs.bin"]
+    for i in 0..files.len {
+        if !copyFile(join(a[..], source, files[i]), join(b[..], trace, files[i])) {
+            eprintln("cannot load {}/{}", source, files[i])
+            return false
+        }
+    }
+    return true
+}
+
+func fileName(mut buf: []mut u8, id: u32, suffix: str) -> str {
+    let n = text.FmtU64(id as u64, buf)
+    for i in 0..suffix.len {
+        buf[n + i] = suffix[i]
+    }
+    return str.from_bytes(buf[0..(n + suffix.len)])
+}
+
+// Only translate the shader bytes that the producer actually submitted.
+// Never load shader paths or precompiled driver code from the input trace.
+func module(trace: str, id: u32, source: []u8) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var a: [32]u8
+    var b: [32]u8
+    var pathBuf: [4096]u8
+    let shader = fileName(a[..], id, ".wgsl")
+    let binary = fileName(b[..], id, ".spv")
+    let file = join(pathBuf[..], trace, shader)
+    if id == 0 || id > 64 || fs.exists(file) {
+        eprintln("invalid or duplicate shader artifact {}", id)
+        return false
+    }
+    let saved = fs.write_file(file, source)
+    if saved.err != 0 || saved.val != source.len {
+        return false
+    }
+    let compile = ["-C", trace, "naga", "--spirv-version", "1.3", shader, binary]
+    let check = ["-C", trace, "spirv-val", "--target-env", "vulkan1.1", binary]
+    return run(compile[..]) && run(check[..])
+}
+
+// The Kuda validator checks all record boundaries and resource lifetimes
+// before the first compiler or driver call.
+func modules(trace: str, frames: []u8, count: usize) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var base: usize = 0
+    for tick in 0..count {
+        if base + 96 > frames.len {
+            return false
+        }
+        let size = word(frames, base + 8) as usize
+        let end = base + 96 + (word(frames, base + 36) as usize)
+        if size < 96 || base + size > frames.len || end > base + size {
+            return false
+        }
+        var p = base + 96
+        while p < end {
+            let step = word(frames, p + 4) as usize
+            if step < 8 || p + step > end {
+                return false
+            }
+            if word(frames, p) == 17 {
+                let id = word(frames, p + 12)
+                let src = base + (word(frames, p + 16) as usize)
+                let limit = src + (word(frames, p + 20) as usize)
+                if limit > base + size || !module(trace, id, frames[src..limit]) {
+                    return false
+                }
+            }
+            p += step
+        }
+        base += size
+    }
+    return base == frames.len
+}
+
+func replay(work: str, trace: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo, /env:ro {
+    var a: [4096]u8
+    var b: [4096]u8
+    var c: [4096]u8
+    var d: [4096]u8
+    var width: [16]u8
+    let inputs = fs.mmap_ro(join(a[..], trace, "inputs.bin"))
+    if inputs.err != 0 {
+        return false
+    }
+    defer fs.munmap(inputs.val)
+    let side = inputSide(inputs.val)
+    if side == 0 {
+        eprintln("expected 1 to 256 packets with a fixed side between 1 and 2048")
+        return false
+    }
+    let size = fileName(width[..], side, "")
+    let table = fs.mmap_ro(join(c[..], trace, "pipelines.bin"))
+    if table.err != 0 {
+        return false
+    }
+    defer fs.munmap(table.val)
+    let frames = fs.mmap_ro(join(b[..], trace, "frames.bin"))
+    if frames.err != 0 {
+        return false
+    }
+    defer fs.munmap(frames.val)
+    let count = inputs.val.len / 12
+    if (validate.Check(frames.val, table.val, side) as usize) != count || !modules(trace, frames.val, count) {
+        eprintln("shader compilation failed or input count differs from trace")
+        return false
+    }
+    let player = join(d[..], work, "player")
+    let compile = [os.env("CC").unwrap_or("cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "adapter/kuda/native/vulkan/player.c", "-lvulkan", "-o", player]
+    let execute = ["-C", trace, player, size]
+    if !run(compile[..]) || !run(execute[..]) {
+        return false
+    }
+    if !exportFrame(trace, true, side) || !exportFrame(trace, false, side) {
+        return false
+    }
+    println("Vulkan replayed {} frames ({} KGPU bytes) at {} x {}", count, frames.val.len, side, side)
+    return true
+}
+
+func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    let argc = os.argc()
+    let recorded = argc > 1 && os.argv(1) == "--trace"
+    if argc < 3 || argc > 4 || (recorded && argc != 4) {
+        eprintln("usage: kuda run adapter/kuda/native/replay -- tide|lantern|PROJECT NEW-DIR [--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR")
+        return 2
+    }
+    let source = os.argv(1)
+    var project = source
+    if source == "tide" {
+        project = "examples/kuda/tideglass"
+    } else if source == "lantern" {
+        project = "examples/kuda/lantern"
+    }
+    var output = os.argv(2)
+    var input = ""
+    if recorded {
+        output = os.argv(3)
+    } else if argc == 4 {
+        input = os.argv(3)
+    }
+    if output == "" || output.len > 4000 || fs.exists(output) || str.starts_with(output, "-") {
+        eprintln("choose a fresh output directory")
+        return 1
+    }
+    var tmp: [4096]u8
+    var buf: [4096]u8
+    let work = temporary(tmp[..])
+    if work == "" {
+        return 1
+    }
+    defer cleanup(work)
+    let trace = join(buf[..], work, "trace")
+    let kuda = os.env("KUDA").unwrap_or("kuda")
+    if recorded {
+        if !importTrace(os.argv(2), trace) {
+            return 1
+        }
+    } else if !record(work, kuda, project, trace, input) {
+        return 1
+    }
+    if !replay(work, trace) {
+        return 1
+    }
+    let parent = str.from_bytes(path.Dirname(output.bytes()))
+    let publish = ["cp", "-R", trace, output]
+    if fs.mkdir_all(parent).err != 0 || fs.exists(output) || !run(publish[..]) {
+        return 1
+    }
+    println("Wrote {}/first.png and {}/last.png", output, output)
+    return 0
+}

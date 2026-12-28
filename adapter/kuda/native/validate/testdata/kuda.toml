@@ -1,0 +1,9 @@
+[package]
+name = "check_validate"
+version = "0.1.0"
+
+[dependencies]
+validate = { path = ".." }
+
+[targets]
+enabled = ["bin"]

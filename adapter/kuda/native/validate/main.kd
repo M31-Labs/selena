@@ -1,0 +1,232 @@
+pkg validate
+
+// Validate the complete native replay before opening a GPU device.
+import (
+    std.crypto
+    std.text
+)
+
+func word(b: []u8, i: usize) -> u32 {
+    return (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
+}
+
+func zero(data: []u8) -> bool {
+    for i in 0..data.len {
+        if data[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+func checksum(b: []u8) -> u32 {
+    let crc = crypto.Crc32cBytes(b[0..56])
+    return crypto.Crc32cUpdate(crypto.Crc32cUpdate(crc, b"\x00\x00\x00\x00"), b[60..])
+}
+
+func words(op: u32) -> usize {
+    if op == 37 || op == 40 {
+        return 0
+    }
+    if op == 24 || op == 33 || op == 38 {
+        return 1
+    }
+    if op == 43 {
+        return 2
+    }
+    if op == 16 || op == 39 {
+        return 3
+    }
+    if op == 17 || op == 18 || op == 34 || op == 35 || op == 36 || op == 48 {
+        return 4
+    }
+    if op == 19 || op == 32 || op == 50 {
+        return 5
+    }
+    if op == 20 || op == 21 {
+        return 8
+    }
+    if op == 22 {
+        return 9
+    }
+    return 10
+}
+
+struct Frame {
+    pass: Pass,
+    bulk: usize,
+    surface: u32,
+    passes: u32,
+    resources: u32,
+    // One bit per aligned 16-byte block in a frame of at most 64 MiB.
+    used: [131072]u32,
+    presented: bool,
+}
+
+// Spans are absolute frame offsets. The order of bulk data is independent
+// of command order. Reject aliasing, out-of-range spans and hidden padding.
+func claim(f: &mut Frame, data: []u8, offset: u32, length: u32) -> bool {
+    let p = offset as usize
+    let n = length as usize
+    if n == 0 || p < f.bulk || p % 16 != 0 || p > data.len || n > data.len - p {
+        return false
+    }
+    let end = (p + n + 15) / 16
+    if !zero(data[(p + n)..(16 * end)]) {
+        return false
+    }
+    for i in (p / 16)..end {
+        let mask = 1u32 << ((i % 32) as u32)
+        if (f.used[i / 32] & mask) != 0 {
+            return false
+        }
+        f.used[i / 32] = f.used[i / 32] | mask
+    }
+    return true
+}
+
+struct Location {
+    offset: usize,
+    frame: u32,
+    opcode: u32,
+}
+
+func frame(s: &mut Stream, b: []u8, id: u32, location: &mut Location) -> bool {
+    if word(b, 0) != 0x5550474b || word(b, 4) != 0x00600002 || word(b, 12) != 1 || word(b, 16) != id || word(b, 20) != 0 || word(b, 24) != 1 || word(b, 32) != 96 || word(b, 60) != 0 || word(b, 56) != checksum(b) {
+        return false
+    }
+    let commands = word(b, 36) as usize
+    let bulk = word(b, 40) as usize
+    if commands > b.len - 96 || commands % 8 != 0 || bulk != (111 + commands) / 16 * 16 || bulk > b.len || word(b, 44) as usize != b.len - bulk {
+        return false
+    }
+    let end = 96 + commands
+    if !zero(b[end..bulk]) || word(b, 28) > 65536 || word(b, 48) > 4096 {
+        return false
+    }
+    var f: Frame
+    f.bulk = bulk
+    var count: u32
+    var p: usize = 96
+    while p < end {
+        let op = word(b, p)
+        let n = words(op)
+        let size = (15 + 4 * n) / 8 * 8
+        location.offset = p
+        location.opcode = op
+        if n > 9 || size > end - p || word(b, p + 4) as usize != size || !zero(b[(p + 8 + 4 * n)..(p + size)]) {
+            return false
+        }
+        var w: [9]u32
+        for i in 0..n {
+            w[i] = word(b, p + 8 + 4 * i)
+        }
+        var ok = false
+        if op < 32 {
+            f.resources += 1
+            ok = f.passes == 0 && declare(s, &mut f, b, id, op, w[..])
+        } else if op == 40 {
+            ok = p + size == end && f.pass.kind == 0 && f.presented
+        } else {
+            ok = p + size < end && command(s, &mut f, b, op, w[..])
+        }
+        if !ok {
+            return false
+        }
+        count += 1
+        p += size
+    }
+    if location.opcode != 40 || count != word(b, 28) || f.passes != word(b, 48) || f.resources != word(b, 52) {
+        return false
+    }
+    for i in (bulk / 16)..(b.len / 16) {
+        if (f.used[i / 32] & (1u32 << ((i % 32) as u32))) == 0 && !zero(b[(16 * i)..(16 * i + 16)]) {
+            return false
+        }
+    }
+    return true
+}
+
+// This replay profile has one epoch and a new surface handle per frame.
+// Return the number of frames, or zero on the first invalid record.
+func Validate(frames: []u8, pipelines: []u8, side: u32) -> u32 {
+    var location: Location
+    return inspect(frames, pipelines, side, &mut location)
+}
+
+func inspect(frames: []u8, pipelines: []u8, side: u32, location: &mut Location) -> u32 {
+    var s: Stream
+    if side == 0 || side > 2048 || !descriptors(&mut s, pipelines) {
+        return 0
+    }
+    var at: usize
+    var id: u32
+    while at < frames.len {
+        location.frame = id + 1
+        location.offset = 0
+        location.opcode = 0
+        if id >= 256 || frames.len - at < 96 {
+            return 0
+        }
+        let size = word(frames, at + 8) as usize
+        if size < 96 || size > 67108864 || size % 16 != 0 || size > frames.len - at {
+            return 0
+        }
+        id += 1
+        if !text.Equal(frames[64..96], frames[(at + 64)..(at + 96)]) || !frame(&mut s, frames[at..(at + size)], id, location) {
+            return 0
+        }
+        at += size
+    }
+    return id
+}
+
+// Keep failure locations available to both the replay and standalone CLI.
+func Check(frames: []u8, pipes: []u8, side: u32) -> u32 uses /io/stderr:wo {
+    var location: Location
+    let count = inspect(frames, pipes, side, &mut location)
+    if count == 0 {
+        if location.frame == 0 {
+            eprintln("empty stream, invalid surface size or invalid pipeline table")
+        } else {
+            eprintln("invalid KGPU frame {} near offset {} (opcode {})", location.frame, location.offset, location.opcode)
+        }
+    }
+    return count
+}
+
+func main() -> i32 uses /env:ro, /fs:ro, /io/stderr:wo, /io/stdout:wo {
+    if os.argc() != 4 {
+        eprintln("usage: validate <frames.bin> <pipelines.bin> <side>")
+        return 2
+    }
+    let size = os.argv(3)
+    if size.len == 0 || size.len > 4 {
+        return 2
+    }
+    var side: u32
+    for i in 0..size.len {
+        if size[i] < 48 || size[i] > 57 {
+            return 2
+        }
+        side = side * 10 + ((size[i] - 48) as u32)
+    }
+    let frames = fs.mmap_ro(os.argv(1))
+    if frames.err != 0 {
+        eprintln("cannot read {}", os.argv(1))
+        return 1
+    }
+    defer fs.munmap(frames.val)
+    let pipes = fs.mmap_ro(os.argv(2))
+    if pipes.err != 0 {
+        eprintln("cannot read {}", os.argv(2))
+        return 1
+    }
+    defer fs.munmap(pipes.val)
+    let count = Check(frames.val, pipes.val, side)
+    if count == 0 {
+        return 1
+    }
+    println("Validated {} KGPU frames", count)
+    return 0
+}
