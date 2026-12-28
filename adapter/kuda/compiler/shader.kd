@@ -82,6 +82,24 @@ func typeName(t: str, metal: bool) -> str {
         if t == "vec2" || t == "vec2f" {
             return "float2"
         }
+        if t == "vec2i" {
+            return "int2"
+        }
+        if t == "vec3i" {
+            return "int3"
+        }
+        if t == "vec4i" {
+            return "int4"
+        }
+        if t == "vec2u" {
+            return "uint2"
+        }
+        if t == "vec3u" {
+            return "uint3"
+        }
+        if t == "vec4u" {
+            return "uint4"
+        }
         if t == "dpdx" {
             return "dfdx"
         }
