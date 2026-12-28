@@ -154,7 +154,7 @@ func graphSignature(mut dst: []mut u8, s: &Shader) -> usize {
         wire.WriteBytes(&mut w, f.ty.bytes())
         wire.WriteBytes(&mut w, f.format.bytes())
     }
-    // Every block starts with the same 112 bytes of transform matrices.
+    // Every render block starts with 112 bytes of transform matrices.
     // Include only the named fields after those and omit trailing padding.
     wire.WriteU16LE(&mut w, s.uniformBytes as u16)
     wire.WriteU8(&mut w, s.paramCount as u8)
@@ -212,7 +212,13 @@ func decodeGraphSignature(sig: &mut GraphSignature, r: &mut wire.ByteReader) -> 
     }
     sig.uniformBytes = wire.ReadU16LE(r) as usize
     let start = r.pos + 1
-    if !readGraphMembers(r, sig.uniformBytes) {
+    if sig.kind == "compute" {
+        // Bare compute stages have no render parameters. Decode the
+        // actual compute layout below before comparing graph uniforms.
+        if wire.ReadU8(r) != 0 {
+            return false
+        }
+    } else if !readGraphMembers(r, sig.uniformBytes) {
         return false
     }
     sig.layout = r.data[start..r.pos]
@@ -241,6 +247,13 @@ func decodeGraphSignature(sig: &mut GraphSignature, r: &mut wire.ByteReader) -> 
             }
             sig.computeLayout = r.data[fields..r.pos]
         }
+    }
+    if sig.kind == "compute" {
+        if sig.computeBytes != 0 && sig.uniformBytes != sig.computeBytes {
+            return false
+        }
+        sig.uniformBytes = sig.computeBytes
+        sig.layout = sig.computeLayout
     }
     return r.err == wire.CursorError.Ok && r.pos == r.data.len
 }
@@ -281,7 +294,7 @@ func graphTexture(tex: &Field, format: str) -> bool {
 func checkComputeShader(g: &mut Graph, index: usize, sig: &GraphSignature) -> bool {
     var p = g.passes[index]
     if sig.dispatches != 1 || sig.kernel != p.kernel || sig.kind == "feedback" {
-        return graphPassError(g, "matching compute kernel in a combined shader", index)
+        return graphPassError(g, "matching compute kernel", index)
     }
     let frame = sig.buffers[0]
     if frame.kind != "uniform" || frame.array || frame.id != p.uniformField || sig.computeBytes == 0 {

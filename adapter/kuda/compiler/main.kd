@@ -63,7 +63,21 @@ func translate(p: &mut Parser, compute: &mut Code, render: &mut Code, kernel: &m
             return false
         }
     }
-    if !materialBlock(p, render, vertex, compute, kernel) {
+    if p.shader.dispatches > 0 && p.tok == "" {
+        if p.problem != "" {
+            return false
+        }
+        if p.requested != "" {
+            p.tok = p.requested
+            return diagnose(p, "declared material for --material")
+        }
+        p.shader.kind = "compute"
+        // A standalone kernel owns only its declared bindings. Slot zero
+        // may be storage, or a uniform unrelated to a render transform.
+        if p.shader.bindings > 0 && p.shader.buffers[0].kind == "uniform" {
+            p.shader.uniformBytes = p.shader.buffers[0].minimum
+        }
+    } else if !materialBlock(p, render, vertex, compute, kernel) {
         return diagnose(p, "end of source")
     }
     if compute.n >= compute.data.len || render.n >= render.data.len || kernel.n >= kernel.data.len || vertex.n >= vertex.data.len {
@@ -144,7 +158,7 @@ func compile(src: str, material: str, dir: str, assets: str, options: OutputOpti
     if !standaloneAPI(dir, &wgsl.shader) || !emit(dir, "plan.json", pb[0..json.n]) || !emit(dir, "pipeline.kd", kb[0..bindings.n]) {
         return false
     }
-    if !feedback {
+    if render.n > 0 {
         if !emit(dir, "render.wgsl", rb[0..render.n]) || !emit(dir, "render.metal", vb[0..vertex.n]) {
             return false
         }

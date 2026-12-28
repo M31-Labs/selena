@@ -244,7 +244,9 @@ func emitBindings(out: &mut Code, name: str, suffix: str, fields: []GroupField) 
 func bindGroups(out: &mut Code, s: &Shader, name: str) {
     var fields: [17]GroupField
     var suffix = ""
-    if s.kind != "feedback" {
+    if s.kind == "compute" {
+        suffix = "Compute"
+    } else if s.kind != "feedback" {
         let n = renderFields(fields[..], s)
         emitBindings(out, name, "", fields[0..n])
         suffix = "Compute"

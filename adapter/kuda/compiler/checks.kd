@@ -42,6 +42,74 @@ func integerBufferChecks() -> bool {
     return str.contains(source, "const device int2* coords") && str.contains(source, "device uint4* bins")
 }
 
+func standaloneComputeCheck(src: str, size: usize, frame: str) -> bool {
+    var p: Parser
+    p.src = src
+    var wgsl: [2048]u8
+    var metal: [2048]u8
+    var compute = Code.{ data: wgsl[..] }
+    var kernel = Code.{ data: metal[..] }
+    var unused: [2]u8
+    var render = Code.{ data: unused[0..1] }
+    var vertex = Code.{ data: unused[1..2] }
+    if !translate(&mut p, &mut compute, &mut render, &mut kernel, &mut vertex) {
+        return false
+    }
+    if p.shader.kind != "compute" || p.shader.uniformBytes != size || render.n != 0 || vertex.n != 0 || compute.n == 0 || kernel.n == 0 {
+        return false
+    }
+    var data: [8192]u8
+    var out = Code.{ data: data[..] }
+    plan(&mut out, &p.shader, wgsl[0..compute.n], b"")
+    let json = str.from_bytes(data[0..out.n])
+    if str.contains(json, "\"render\":") || !str.contains(json, "\"entryPoints\":{\"compute\":\"assign\"}") {
+        return false
+    }
+    if size == 0 {
+        if !str.contains(json, "\"uniformBlock\":{\"size\":0,\"fields\":[]}") {
+            return false
+        }
+    } else {
+        if !str.contains(json, "\"name\":\"eye\",\"type\":\"vec4\",\"offset\":112,\"size\":16") {
+            return false
+        }
+        let n = graphSignature(data[..], &p.shader)
+        var sig: GraphSignature
+        if !readGraphSignature(&mut sig, data[0..n]) || sig.kernel != "assign" || sig.computeBytes != size || !computeUniformPrefix(data[0..n], data[0..n]) {
+            return false
+        }
+    }
+    out.n = 0
+    bindGroups(&mut out, &p.shader, "")
+    let api = str.from_bytes(data[0..out.n])
+    if !str.contains(api, "struct ComputeBindGroup") || str.contains(api, "struct BindGroup") {
+        return false
+    }
+    out.n = 0
+    pipeline(&mut out, &p.shader, false)
+    let code = str.from_bytes(data[0..out.n])
+    return str.contains(code, frame) && str.contains(code, "DispatchGrid(") && !str.contains(code, "Draw(") && !str.contains(code, "UniformsMvpOffset")
+}
+
+func standaloneComputeChecks() -> bool {
+    let camera = """
+        compute {
+            struct Frame { mvp: mat4; normalMatrix: mat3; eye: vec4; }
+            @group(0) @binding(0) uniform frame: Frame;
+            @group(0) @binding(1) storage read_write rows: [64]vec4;
+            @workgroup(64) kernel assign(gid: global_invocation_id) { rows[gid.x] = frame.eye; }
+        }
+        """
+    let storage = """
+        compute {
+            @group(0) @binding(0) storage read_write rows: [64]u32;
+            @workgroup(64) kernel assign(gid: global_invocation_id) { rows[gid.x] = gid.x; }
+            @workgroup(32) kernel clear(gid: global_invocation_id) { rows[gid.x] = 0u; }
+        }
+        """
+    return standaloneComputeCheck(camera, 128, "FrameBytes: usize = 20") && standaloneComputeCheck(storage, 0, "FrameBytes: usize = 40")
+}
+
 func depthKernelCheck(metal: bool) -> bool {
     var p: Parser
     p.shader.metal = metal
@@ -182,6 +250,10 @@ func selfTest() -> bool uses /io/stderr:wo {
     }
     if !integerBufferChecks() {
         eprintln("integer vector storage parameters need Metal vector types")
+        return false
+    }
+    if !standaloneComputeChecks() {
+        eprintln("standalone compute requires only declared resources and dispatches")
         return false
     }
     if !depthReadChecks() {

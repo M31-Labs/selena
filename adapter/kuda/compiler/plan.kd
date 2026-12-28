@@ -99,6 +99,36 @@ func textures(out: &mut Code, s: &Shader, layout: bool) {
     }
 }
 
+// A standalone kernel has no implicit transform fields. Reflect its
+// declared uniform at slot zero, if present, using compute alignment.
+func computePlanFields(out: &mut Code, s: &Shader) {
+    if s.uniformBytes == 0 || s.computeUniform.count > s.computeUniform.fields.len {
+        return
+    }
+    var layouts: [1]BindingLayout
+    var first = true
+    for i in 0..s.computeUniform.count {
+        let f = s.computeUniform.fields[i]
+        let row = bufferLayout(layouts[0..0], Buffer.{ ty: f.ty, count: f.count, array: f.array })
+        if row.bytes == 0 {
+            continue
+        }
+        if !first {
+            put(out, ",")
+        }
+        first = false
+        graphText(out, "{\"name\":\"", f.id, "\",")
+        graphText(out, "\"type\":\"", f.ty, "\",")
+        graphNumber(out, "\"offset\":", f.offset, ",")
+        graphNumber(out, "\"size\":", row.bytes, "")
+        if f.array && f.count != 0 {
+            graphNumber(out, ",\"arrayLength\":", f.count, "")
+            graphNumber(out, ",\"arrayStride\":", row.bytes / f.count, "")
+        }
+        put(out, "}")
+    }
+}
+
 func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
     put(out, "{\"schema\":\"selena.kuda.v1\",")
     if s.dispatches > 0 {
@@ -134,7 +164,7 @@ func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
         }
         put(out, "]]},")
     }
-    if s.kind != "feedback" {
+    if s.kind != "feedback" && s.kind != "compute" {
         put(out, "\"render\":{\"source\":")
         source(out, render)
         put(out, ",\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\",\"buffers\":[")
@@ -148,7 +178,9 @@ func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
     put(out, "\",\"kind\":\"")
     put(out, s.kind)
     put(out, "\",\"entryPoints\":{")
-    if s.kind == "feedback" {
+    if s.kind == "compute" {
+        graphText(out, "\"compute\":\"", s.kernels[0], "\"}")
+    } else if s.kind == "feedback" {
         put(out, "\"compute\":\"feedbackMain\"}")
     } else {
         put(out, "\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\"}")
@@ -160,7 +192,12 @@ func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
     }
     put(out, ",\"uniformBlock\":{\"size\":")
     number(out, s.uniformBytes)
-    put(out, ",\"fields\":[{\"name\":\"mvp\",\"type\":\"mat4\",\"offset\":0,\"size\":64},{\"name\":\"normalMatrix\",\"type\":\"mat3\",\"offset\":64,\"size\":48}")
+    put(out, ",\"fields\":[")
+    if s.kind == "compute" {
+        computePlanFields(out, s)
+    } else {
+        put(out, "{\"name\":\"mvp\",\"type\":\"mat4\",\"offset\":0,\"size\":64},{\"name\":\"normalMatrix\",\"type\":\"mat3\",\"offset\":64,\"size\":48}")
+    }
     for i in 0..s.paramCount {
         let f = s.params[i]
         put(out, ",{\"name\":\"")
@@ -218,7 +255,12 @@ func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
     }
     put(out, "],\"textures\":[")
     textures(out, s, true)
-    put(out, "],\"wgsl\":{\"group\":0,\"binding\":0},\"metal\":{\"buffer\":0},\"instanceAttributes\":[")
+    if s.uniformBytes > 0 {
+        put(out, "],\"wgsl\":{\"group\":0,\"binding\":0},\"metal\":{\"buffer\":0}")
+    } else {
+        put(out, "]")
+    }
+    put(out, ",\"instanceAttributes\":[")
     for i in 0..s.instanceCount {
         let f = s.instances[i]
         if i > 0 {
@@ -253,7 +295,10 @@ func pipeline(out: &mut Code, s: &Shader, portable: bool) {
     }
     put(out, "const UniformsByteSize: usize = ")
     number(out, s.uniformBytes)
-    put(out, "\nconst UniformsMvpOffset: usize = 0\nconst UniformsNormalMatrixOffset: usize = 64\n")
+    put(out, "\n")
+    if s.kind != "compute" {
+        put(out, "const UniformsMvpOffset: usize = 0\nconst UniformsNormalMatrixOffset: usize = 64\n")
+    }
     for i in 0..s.paramCount {
         let f = s.params[i]
         put(out, "const Uniforms")
@@ -268,8 +313,8 @@ func pipeline(out: &mut Code, s: &Shader, portable: bool) {
         put(out, "\n")
     }
     put(out, "const FrameBytes: usize = ")
-    if s.kind == "feedback" {
-        number(out, 20)
+    if s.kind == "feedback" || s.kind == "compute" {
+        number(out, s.dispatches * 20)
     } else {
         number(out, (s.dispatches + 1) * 20)
     }
@@ -332,6 +377,10 @@ func pipeline(out: &mut Code, s: &Shader, portable: bool) {
         put(out, ", width, height, layers, ")
         number(out, s.widths[i])
         put(out, ", 1, 1)\n    if pos == 0 { return 0 }\n")
+    }
+    if s.kind == "compute" {
+        put(out, "    return pos\n}\n\nfunc ComputeSource() -> []u8 { return @embed_bytes(\"compute.wgsl\") }\n")
+        return
     }
     put(out, "    return ")
     put(out, prefix)

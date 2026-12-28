@@ -2,6 +2,10 @@ pkg selena_compiler
 
 import kgpu
 
+// Bare kernels use the same Compute suffix as combined shaders.
+// Feedback keeps its existing unsuffixed API.
+const standaloneComputeStage: u8 = 2
+
 // Emit the same host ABI for standalone packages and stream imports.
 // Imports get their own namespace and can use shorter names (hull.Pack).
 func shaderAPI(dir: str, s: &Shader, stage: bool) -> bool uses /fs:rw, /io/stderr:wo {
@@ -12,12 +16,18 @@ func shaderAPI(dir: str, s: &Shader, stage: bool) -> bool uses /fs:rw, /io/stder
         name = s.material
         put(&mut out, "pkg bindings\n\nimport (\n    std.scene3d as gpu\n    std.wire\n)\n\n")
     }
-    put(&mut out, "struct ")
-    put(&mut out, name)
-    put(&mut out, "UniformBlock { bytes: [")
-    number(&mut out, s.uniformBytes)
-    put(&mut out, "]u8, }\n\n")
-    uniformBindings(&mut out, s, name)
+    if s.uniformBytes != 0 {
+        put(&mut out, "struct ")
+        put(&mut out, name)
+        put(&mut out, "UniformBlock { bytes: [")
+        number(&mut out, s.uniformBytes)
+        put(&mut out, "]u8, }\n\n")
+    }
+    if s.kind == "compute" {
+        graphNumber(&mut out, "const UniformBytes: usize = ", s.uniformBytes, "\n")
+    } else {
+        uniformBindings(&mut out, s, name)
+    }
     put(&mut out, "\n")
     bindGroups(&mut out, s, name)
     if out.n >= buf.len {
@@ -25,13 +35,19 @@ func shaderAPI(dir: str, s: &Shader, stage: bool) -> bool uses /fs:rw, /io/stder
         return false
     }
     if stage {
-        let render = s.kind != "feedback"
+        let render = s.kind != "feedback" && s.kind != "compute"
         let depthOnly = hasTargets(s) && s.targets.colors == 0
         var flags = [0u8, 0u8, 0u8]
         if render {
             flags[0] = 1
         }
-        if s.dispatches > 0 {
+        if s.kind == "compute" {
+            if s.bindings == 0 {
+                eprintln("KGPU compute imports require at least one binding")
+                return false
+            }
+            flags[1] = standaloneComputeStage
+        } else if s.dispatches > 0 {
             flags[1] = 1
         }
         if depthOnly || s.targets.integer {
@@ -48,14 +64,14 @@ func standaloneAPI(dir: str, s: &Shader) -> bool uses /fs:rw, /io/stderr:wo {
     return folder != "" && fs.mkdir_all(folder).err == 0 && shaderAPI(folder, s, false)
 }
 
-func shaderPipeline(out: &mut Code, compute: bool, both: bool, artifact: usize) {
+func shaderPipeline(out: &mut Code, compute: bool, qualified: bool, artifact: usize) {
     var file = "render"
     var suffix = ""
     var op = "GpuResPipeline"
     if compute {
         file = "compute"
         op = "GpuResComputePipeline"
-        if both {
+        if qualified {
             suffix = "Compute"
         }
     }
@@ -106,11 +122,11 @@ func shaderPackage(app: str, item: &ShaderImport, id: usize, computeId: usize, s
         return false
     }
     defer fs.munmap(flags.val)
-    if flags.val.len != 3 {
+    if flags.val.len != 3 || flags.val[1] > standaloneComputeStage {
         return false
     }
     let render = flags.val[0] == 1
-    let compute = flags.val[1] == 1
+    let compute = flags.val[1] != 0
     if item.target != "" && (item.target != "rgba16float" || !render || flags.val[2] != 0) {
         eprintln("expected a floating-point color shader for target rgba16float in {}", item.file)
         return false
@@ -144,7 +160,7 @@ func shaderPackage(app: str, item: &ShaderImport, id: usize, computeId: usize, s
         shaderPipeline(&mut out, false, compute, id)
     }
     if compute {
-        shaderPipeline(&mut out, true, render, computeId)
+        shaderPipeline(&mut out, true, render || flags.val[1] == standaloneComputeStage, computeId)
     }
     return out.n < buf.len && emit(dir, "bindings.kd", buf[0..out.n])
 }
