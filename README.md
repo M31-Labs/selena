@@ -13,8 +13,9 @@ kuda run serve.kd -- tide
 ```
 
 Open [Tideglass](http://127.0.0.1:8000/) in a WebGPU browser and drag across
-the mosaic. [Kuda](examples/kuda/tideglass/main.kd) supplies brush strokes
-and pass order. Three Selena materials do the rest.
+the mosaic. [Kuda](examples/kuda/tideglass/main.kd) records one GPU command
+stream per frame. It allocates the buffers and textures on the first frame,
+then reuses them across three Selena passes.
 
 1. [Ripple](examples/kuda/tideglass/step.sel) advances 65,536 water cells on the GPU.
 2. [Tideglass](examples/kuda/tideglass/water.sel) refracts the compass and writes separate HDR color and highlight textures.
@@ -23,6 +24,8 @@ and pass order. Three Selena materials do the rest.
 The standalone compiler and native shader packages work without Go or
 JavaScript on the host. A browser still needs JavaScript to reach WebGPU,
 the canvas and pointer events. The GPU keeps the water state between frames.
+Each later frame carries 592 bytes of commands and data, including one
+16-byte brush update.
 
 ## Build a standalone Selena compiler
 
@@ -30,11 +33,13 @@ the canvas and pointer events. The GPU keeps the water state between frames.
 kuda run adapter/kuda/standalone/main.kd -- bin/selena
 bin/selena --check examples/scene-lit.sel
 bin/selena --material Tinted testdata/conformance/extends.sel dist/tinted
+bin/selena --stream examples/kuda/tideglass dist/tideglass
 ```
 
 Use fresh output paths. The binary includes its assets and can compile
 `.sel` files outside the checkout with no other executables on PATH.
-Add `--web` for browser modules and WASM. Building WASM needs Kuda.
+Use `--web` for one shader or `--stream` for a multi-pass project like
+Tideglass. Both commands use Kuda to build WASM.
 See the [shader guide](docs/kuda.md) for the supported stages and bindings.
 
 ## Try Opal with stock Kuda

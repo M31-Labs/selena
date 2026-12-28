@@ -2,5 +2,8 @@
 name = "selena_compiler"
 version = "0.1.0"
 
+[dependencies]
+kgpu = { path = "kgpu" }
+
 [targets]
 enabled = ["bin"]

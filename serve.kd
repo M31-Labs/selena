@@ -74,14 +74,21 @@ func studyAsset(path: []u8, mode: str) -> str {
         return "index.html"
     }
     if mode == "tide" {
-        if text.Equal(path, b"/water.wasm") {
-            return "water.wasm"
+        if text.Equal(path, b"/kgpu.mjs") {
+            return "kgpu.mjs"
         }
-        if text.Equal(path, b"/finish.wasm") {
-            return "finish.wasm"
+    } else {
+        if text.Equal(path, b"/selena.mjs") {
+            return "selena.mjs"
+        }
+        if text.Equal(path, b"/selena.wasm") {
+            return "selena.wasm"
+        }
+        if text.Equal(path, b"/plan.json") {
+            return "plan.json"
         }
     }
-    let files = ["app.mjs", "device.mjs", "selena.mjs", "producer.wasm", "selena.wasm", "plan.json"]
+    let files = ["app.mjs", "device.mjs", "producer.wasm"]
     if path.len > 1 && path[0] == 47 {
         for i in 0..files.len {
             if text.Equal(path[1..path.len], files[i].bytes()) {
@@ -266,8 +273,8 @@ func handle(client: i32, root: str, mode: str) uses /fs:ro, /net/tcp:rw {
             name = pulseAsset(path)
         } else if mode == "opal" || mode == "tide" {
             name = studyAsset(path, mode)
-            if name == "index.html" || name == "app.mjs" {
-                sendFile(client, studySource(mode), name, msg.method == 5)
+            if mode == "opal" && (name == "index.html" || name == "app.mjs") {
+                sendFile(client, "examples/kuda/opal", name, msg.method == 5)
                 return
             }
         } else {
@@ -280,7 +287,8 @@ func handle(client: i32, root: str, mode: str) uses /fs:ro, /net/tcp:rw {
 }
 
 // Exercise the same listener, parser and asset paths as the browser on a
-// temporary loopback port. No separate server process is needed.
+// temporary loopback port. The reply buffer must hold Tideglass's WASM
+// producer with its three embedded shaders, plans and the HTTP headers.
 func probe(root: str, mode: str, listener: i32, addr: str, path: str, code: usize, mime: []u8) -> bool uses /net/tcp:rw, /fs:ro {
     let client = net.dial_timeout(addr, 2000)
     if client.err != 0 {
@@ -302,7 +310,7 @@ func probe(root: str, mode: str, listener: i32, addr: str, path: str, code: usiz
         return false
     }
     handle(peer.val, root, mode)
-    var reply: [65536]u8
+    var reply: [131072]u8
     var used: usize = 0
     while used < reply.len {
         let read = net.read_timeout(client.val, reply[used..reply.len], 2000)
@@ -356,13 +364,17 @@ func verify(root: str, mode: str) -> bool uses /net/tcp:rw, /fs:ro {
         modules[1] = "/cull/kgpu.mjs"
         modules[2] = "/cull/device.mjs"
         wasm = "/app.wasm"
-    } else if mode == "opal" || mode == "tide" {
+    } else if mode == "tide" {
+        modules[0] = "/app.mjs"
+        modules[1] = "/kgpu.mjs"
+        wasm = "/producer.wasm"
+        if !probe(root, mode, server.val, addr, "/plan.json", 404, b"text/plain") {
+            return false
+        }
+    } else if mode == "opal" {
         modules[0] = "/app.mjs"
         modules[1] = "/selena.mjs"
         wasm = "/producer.wasm"
-        if mode == "tide" && (!probe(root, mode, server.val, addr, "/water.wasm", 200, b"application/wasm") || !probe(root, mode, server.val, addr, "/finish.wasm", 200, b"application/wasm")) {
-            return false
-        }
         if !probe(root, mode, server.val, addr, "/selena.wasm", 200, b"application/wasm") || !probe(root, mode, server.val, addr, "/plan.json?check", 200, b"application/json") {
             return false
         }
@@ -393,31 +405,24 @@ func child(mut buf: []mut u8, parent: str, name: str) -> str {
     return str.from_bytes(buf[0..n])
 }
 
+func buildStudy(mode: str, compiler: str, root: str, kuda: str) -> bool uses /proc:exec, /io/stdout:wo {
+    if mode == "tide" {
+        let stream = [compiler, "--stream", "examples/kuda/tideglass", root]
+        return runBuild(stream[..])
+    }
+    var target: [4096]u8
+    let shader = ["KUDA_SELENA_STDLIB=0", compiler, "--web", "examples/kuda/opal.sel", root]
+    let producer = [kuda, "build", "--no-cache", "--target=wasm32", "-o", child(target[..], root, "producer.wasm"), "examples/kuda/opal"]
+    return runBuild(shader[..]) && runBuild(producer[..])
+}
+
 // Compile from source with the user's Kuda on PATH. Keep all generated
 // files under a fresh private directory, separate from the demo sources.
-func studySource(mode: str) -> str {
-    if mode == "tide" {
-        return "examples/kuda/tideglass"
-    }
-    return "examples/kuda/opal"
-}
-
-func renderStages(root: str, compiler: str) -> bool uses /proc:exec, /io/stdout:wo {
-    var target: [4096]u8
-    let water = ["KUDA_SELENA_STDLIB=0", compiler, "--wasm", "examples/kuda/tideglass/water.sel", child(target[..], root, "water.wasm")]
-    if !runBuild(water[..]) {
-        return false
-    }
-    let finish = ["KUDA_SELENA_STDLIB=0", compiler, "--wasm", "examples/kuda/tideglass/finish.sel", child(target[..], root, "finish.wasm")]
-    return runBuild(finish[..])
-}
-
 func study(mode: str, check: bool) -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro {
     var spec: [2048]u8
     var tmp: [2048]u8
     var a: [4096]u8
     var b: [4096]u8
-    var c: [4096]u8
     let pattern = child(spec[..], os.env("TMPDIR").unwrap_or("/tmp"), "selena-study.XXXXXXXX")
     if !str.starts_with(pattern, "/") || pattern.len + 1 >= tmp.len {
         return 1
@@ -435,17 +440,10 @@ func study(mode: str, check: bool) -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:r
     }
     let compiler = child(a[..], work, "selena")
     let root = child(b[..], work, mode)
-    let wasm = child(c[..], root, "producer.wasm")
     let kuda = os.env("KUDA").unwrap_or("kuda")
     let build = [kuda, "build", "--no-cache", "--target=bin", "--cc", os.env("KUDA_CC").unwrap_or("auto"), "-o", compiler, "adapter/kuda/compiler"]
-    var entry = "examples/kuda/opal.sel"
-    if mode == "tide" {
-        entry = "examples/kuda/tideglass/step.sel"
-    }
-    let shader = ["KUDA_SELENA_STDLIB=0", compiler, "--web", entry, root]
-    let producer = [kuda, "build", "--no-cache", "--target=wasm32", "-o", wasm, studySource(mode)]
     var status: i32 = 1
-    if runBuild(build[..]) && runBuild(shader[..]) && (mode != "tide" || renderStages(root, compiler)) && runBuild(producer[..]) {
+    if runBuild(build[..]) && buildStudy(mode, compiler, root, kuda) {
         status = serve(root, mode, check)
     }
     let clean = ["rm", "-rf", work]

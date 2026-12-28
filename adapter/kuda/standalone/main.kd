@@ -24,17 +24,20 @@ func stage(dir: str, kuda: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     var a: [4096]u8
     var b: [4096]u8
     var c: [4096]u8
+    var d: [4096]u8
     let assets = join(a[..], dir, "assets")
     let player = join(b[..], assets, "kgpu.mjs")
     let file = join(c[..], dir, "assets.kd")
-    if fs.mkdir_all(assets).err != 0 {
+    let extensions = join(d[..], dir, "kgpu")
+    if fs.mkdir_all(assets).err != 0 || fs.mkdir_all(extensions).err != 0 {
         return false
     }
     let compiler = ["find", "adapter/kuda/compiler", "-maxdepth", "1", "-name", "*.kd", "!", "-name", "assets.kd", "-exec", "cp", "{}", dir, ";"]
     let manifest = ["cp", "adapter/kuda/compiler/kuda.toml", dir]
+    let library = ["cp", "adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", extensions]
     let files = ["cp", "adapter/kuda/stdlib/selena.kd", "adapter/kuda/scene.kd", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", "adapter/kuda/scene.mjs", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", assets]
     let gpu = [kuda, "build", "--target=js", "--gpu-runtime", "--minify=false", "-o", player]
-    if !run(compiler[..]) || !run(manifest[..]) || !run(files[..]) || !run(gpu[..]) {
+    if !run(compiler[..]) || !run(manifest[..]) || !run(library[..]) || !run(files[..]) || !run(gpu[..]) {
         return false
     }
     let module = """

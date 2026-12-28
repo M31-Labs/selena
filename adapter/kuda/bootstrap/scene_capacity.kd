@@ -1,5 +1,7 @@
 pkg bootstrap
 
+import kgpu
+
 // Keep the two 1 KiB banks for existing callers. With 16 KiB of state,
 // each dynamic bank and mesh metadata bank can hold 256 object records.
 // Instance, vertex and index handles need distinct 256-slot ranges.
@@ -8,85 +10,85 @@ func sceneCapacity(project: str) -> bool uses /fs:rw, /io/stderr:wo {
     var js: [4096]u8
     let scene = join(kd[..], project, "x/scene3d.kd")
     let loader = join(js[..], project, "emit/js/scene3d.go")
-    if !edit(scene, "objects > 64 { return 0; }", "objects > 256 { return 0; }") {
+    if !kgpu.Edit(scene, "objects > 64 { return 0; }", "objects > 256 { return 0; }") {
         return false
     }
-    if !edit(scene, "obj > 64 || obj > word", "obj > 256 || obj > word") {
+    if !kgpu.Edit(scene, "obj > 64 || obj > word", "obj > 256 || obj > word") {
         return false
     }
-    if !edit(scene, "obj > 64 { return 0; }", "obj > 256 { return 0; }") {
+    if !kgpu.Edit(scene, "obj > 64 { return 0; }", "obj > 256 { return 0; }") {
         return false
     }
-    if !edit(scene, "const vertexBase: u32 = 0x10051", "const vertexBase: u32 = 0x10111") {
+    if !kgpu.Edit(scene, "const vertexBase: u32 = 0x10051", "const vertexBase: u32 = 0x10111") {
         return false
     }
-    if !edit(scene, "const meshIndexBase: u32 = 0x10091", "const meshIndexBase: u32 = 0x10211") {
+    if !kgpu.Edit(scene, "const meshIndexBase: u32 = 0x10091", "const meshIndexBase: u32 = 0x10211") {
         return false
     }
-    if !edit(scene, "func applySceneRecords(", "func sceneBankSize(bytes: usize) -> usize {\n    if bytes >= 16384 { return 4096; }\n    return 1024\n}\n\nfunc applySceneRecords(") {
+    if !kgpu.Edit(scene, "func applySceneRecords(", "func sceneBankSize(bytes: usize) -> usize {\n    if bytes >= 16384 { return 4096; }\n    return 1024\n}\n\nfunc applySceneRecords(") {
         return false
     }
-    if !edit(scene, "    if objects == 0 || objects > 64 || cam > 1", "    let bank = sceneBankSize(state.len)\n    if objects > 64 && bank < 4096 { return false; }\n    if objects == 0 || objects > 256 || cam > 1") {
+    if !kgpu.Edit(scene, "    if objects == 0 || objects > 64 || cam > 1", "    let bank = sceneBankSize(state.len)\n    if objects > 64 && bank < 4096 { return false; }\n    if objects == 0 || objects > 256 || cam > 1") {
         return false
     }
-    if !edit(scene, "0..1024 { state[1024+i] = state[i]; }", "0..bank { state[bank+i] = state[i]; }") {
+    if !kgpu.Edit(scene, "0..1024 { state[1024+i] = state[i]; }", "0..bank { state[bank+i] = state[i]; }") {
         return false
     }
-    if !edit(scene, "put(state, 1024, serial", "put(state, bank, serial") {
+    if !kgpu.Edit(scene, "put(state, 1024, serial", "put(state, bank, serial") {
         return false
     }
-    if !edit(scene, "blit(state, 1032, packet", "blit(state, bank+8, packet") {
+    if !kgpu.Edit(scene, "blit(state, 1032, packet", "blit(state, bank+8, packet") {
         return false
     }
-    if !edit(scene, "put(state, 1048, version", "put(state, bank+24, version") {
+    if !kgpu.Edit(scene, "put(state, 1048, version", "put(state, bank+24, version") {
         return false
     }
-    if !edit(scene, "put(state, 1024+slot+8", "put(state, bank+slot+8") {
+    if !kgpu.Edit(scene, "put(state, 1024+slot+8", "put(state, bank+slot+8") {
         return false
     }
-    if !edit(scene, "put(state, 1024+slot,", "put(state, bank+slot,") {
+    if !kgpu.Edit(scene, "put(state, 1024+slot,", "put(state, bank+slot,") {
         return false
     }
-    if !edit(scene, "put(state, 1028+slot,", "put(state, bank+4+slot,") {
+    if !kgpu.Edit(scene, "put(state, 1028+slot,", "put(state, bank+4+slot,") {
         return false
     }
-    if !edit(scene, "stageMeshDrawCounts(state[1024..2048]", "stageMeshDrawCounts(state[bank..(2*bank)]") {
+    if !kgpu.Edit(scene, "stageMeshDrawCounts(state[1024..2048]", "stageMeshDrawCounts(state[bank..(2*bank)]") {
         return false
     }
-    if !edit(scene, "if !SceneApplyWire(state, packet) { return 0; }\n    let old = state.as_bytes()\n    let next = old[1024usize..2048usize]", "if !SceneApplyWire(state, packet) { return 0; }\n    let bank = sceneBankSize(state.len)\n    let old = state.as_bytes()\n    let next = old[bank..(2*bank)]") {
+    if !kgpu.Edit(scene, "if !SceneApplyWire(state, packet) { return 0; }\n    let old = state.as_bytes()\n    let next = old[1024usize..2048usize]", "if !SceneApplyWire(state, packet) { return 0; }\n    let bank = sceneBankSize(state.len)\n    let old = state.as_bytes()\n    let next = old[bank..(2*bank)]") {
         return false
     }
-    if !edit(scene, "if state.len < 4096 || !applySceneRecords(state, packet, 2) { return 0; }\n    let old = state.as_bytes()\n    let next = old[1024usize..2048usize]", "if state.len < 4096 || !applySceneRecords(state, packet, 2) { return 0; }\n    let bank = sceneBankSize(state.len)\n    let old = state.as_bytes()\n    let next = old[bank..(2*bank)]") {
+    if !kgpu.Edit(scene, "if state.len < 4096 || !applySceneRecords(state, packet, 2) { return 0; }\n    let old = state.as_bytes()\n    let next = old[1024usize..2048usize]", "if state.len < 4096 || !applySceneRecords(state, packet, 2) { return 0; }\n    let bank = sceneBankSize(state.len)\n    let old = state.as_bytes()\n    let next = old[bank..(2*bank)]") {
         return false
     }
-    if !edit(scene, "if n != 0 { for i in 0..1024 { state[i] = state[1024+i]; } }", "if n != 0 { for i in 0..bank { state[i] = state[bank+i]; } }") {
+    if !kgpu.Edit(scene, "if n != 0 { for i in 0..1024 { state[i] = state[1024+i]; } }", "if n != 0 { for i in 0..bank { state[i] = state[bank+i]; } }") {
         return false
     }
-    if !edit(scene, "var base: usize = 2048", "var base: usize = 2*bank") {
+    if !kgpu.Edit(scene, "var base: usize = 2048", "var base: usize = 2*bank") {
         return false
     }
-    if !edit(scene, "base = 3072", "base = 3*bank") {
+    if !kgpu.Edit(scene, "base = 3072", "base = 3*bank") {
         return false
     }
-    if !edit(scene, "stageMeshes(state[3072..4096]", "stageMeshes(state[(3*bank)..(4*bank)]") {
+    if !kgpu.Edit(scene, "stageMeshes(state[3072..4096]", "stageMeshes(state[(3*bank)..(4*bank)]") {
         return false
     }
-    if !edit(scene, "old[base..(base+1024)]", "old[base..(base+bank)]") {
+    if !kgpu.Edit(scene, "old[base..(base+1024)]", "old[base..(base+bank)]") {
         return false
     }
-    if !edit(scene, "for i in 0..1024 { state[i] = state[1024+i]; }", "for i in 0..bank { state[i] = state[bank+i]; }") {
+    if !kgpu.Edit(scene, "for i in 0..1024 { state[i] = state[1024+i]; }", "for i in 0..bank { state[i] = state[bank+i]; }") {
         return false
     }
-    if !edit(scene, "state[2048+i] = state[3072+i]", "state[2*bank+i] = state[3*bank+i]") {
+    if !kgpu.Edit(scene, "state[2048+i] = state[3072+i]", "state[2*bank+i] = state[3*bank+i]") {
         return false
     }
-    if !edit(loader, "slice(base,4096), staged = slice(base+4096,4096)", "slice(base,16384), staged = slice(base+16384,16384)") {
+    if !kgpu.Edit(loader, "slice(base,4096), staged = slice(base+4096,4096)", "slice(base,16384), staged = slice(base+16384,16384)") {
         return false
     }
-    if !edit(loader, "copyWithin(base+4096,base,base+4096)", "copyWithin(base+16384,base,base+16384)") {
+    if !kgpu.Edit(loader, "copyWithin(base+4096,base,base+4096)", "copyWithin(base+16384,base,base+16384)") {
         return false
     }
-    if !edit(loader, "copyWithin(base,base+4096,base+8192)", "copyWithin(base,base+16384,base+32768)") {
+    if !kgpu.Edit(loader, "copyWithin(base,base+4096,base+8192)", "copyWithin(base,base+16384,base+32768)") {
         return false
     }
     return true

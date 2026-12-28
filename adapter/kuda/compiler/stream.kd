@@ -1,0 +1,225 @@
+pkg selena_compiler
+
+import kgpu
+import std.crypto
+import std.path
+import std.sort
+import std.wire
+
+// The producer embeds WGSL separately for GpuResShader. Keep it out of
+// the descriptor table and pack the uniform defaults once at build time.
+func streamInputs(dir: str, s: &Shader, render: []u8, digest: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+    var table: [32768]u8
+    var json = Code.{ data: table[..], n: 0 }
+    plan(&mut json, s, b"", b"")
+    if json.n >= table.len || !emit(dir, "plan.json", table[0..json.n]) {
+        return false
+    }
+    var defaults: [16384]u8
+    if s.uniformBytes > defaults.len {
+        return false
+    }
+    for i in 0..s.uniformBytes {
+        defaults[i] = 0
+    }
+    for i in 0..s.paramCount {
+        let f = s.params[i]
+        if !f.initialized {
+            continue
+        }
+        for j in 0..widthOf(f.ty) {
+            let at = componentOffset(&f, j)
+            var out = wire.NewByteWriter(defaults[at..s.uniformBytes])
+            if !wire.WriteF32LE(&mut out, f.value[j]) {
+                return false
+            }
+        }
+    }
+    if render.len != 0 && !emit(dir, "render.wgsl", render) {
+        return false
+    }
+    return emit(dir, "defaults.bin", defaults[0..s.uniformBytes]) && emit(dir, "scene.digest", digest)
+}
+
+// Enumerating the same project on another filesystem must not change
+// the frame identity. Hash the name and full plan of every shader in order.
+struct FileOrder {
+}
+
+func (self: &FileOrder) less(a: str, b: str) -> bool {
+    for i in 0..a.len {
+        if i == b.len {
+            return false
+        }
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    return a.len < b.len
+}
+
+func streamShader(file: str, app: str, identity: &mut crypto.Sha256State) -> bool uses /fs:rw, /io/stderr:wo {
+    let name = path.Basename(file.bytes())
+    if name.len <= 4 {
+        return false
+    }
+    let stem = str.from_bytes(name[0..(name.len - 4)])
+    for i in 0..stem.len {
+        if !letter(stem[i]) && !digit(stem[i]) && stem[i] != 45 {
+            eprintln("invalid shader file name {}", file)
+            return false
+        }
+    }
+    var buf: [4096]u8
+    let data = fs.mmap_ro(file)
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    let dir = joined(buf[..], app, stem)
+    var options: OutputOptions
+    options.stream = true
+    if !compile(str.from_bytes(data.val), "", dir, "", options) {
+        return false
+    }
+    var tmp: [4096]u8
+    let digest = fs.mmap_ro(joined(tmp[..], dir, "scene.digest"))
+    if digest.err != 0 {
+        return false
+    }
+    defer fs.munmap(digest.val)
+    crypto.Sha256Update(identity, name)
+    crypto.Sha256Update(identity, digest.val)
+    return true
+}
+
+func streamShaders(src: str, app: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var files: [32768]u8
+    var n: usize = 0
+    let find = ["find", src, "-maxdepth", "1", "-type", "f", "-name", "*.sel", "-print0"]
+    let r = proc.run("/usr/bin/env", find[..], b"", files[..], &mut n, 10000)
+    if r.err != 0 || r.val != 0 || n == 0 || n >= files.len {
+        eprintln("expected .sel files in {}", src)
+        return false
+    }
+    var names: [64]str
+    var count: usize = 0
+    var start: usize = 0
+    for i in 0..n {
+        if files[i] == 0 {
+            if count == names.len {
+                eprintln("expected at most 64 stream shaders")
+                return false
+            }
+            names[count] = str.from_bytes(files[start..i])
+            count += 1
+            start = i + 1
+        }
+    }
+    if start != n {
+        return false
+    }
+    var order: FileOrder
+    sort.SortBy(&order, names[0..count])
+    var identity: crypto.Sha256State
+    crypto.Sha256Init(&mut identity)
+    for i in 0..count {
+        if !streamShader(names[i], app, &mut identity) {
+            eprintln("could not compile {}", names[i])
+            return false
+        }
+    }
+    var digest: crypto.Sha256Digest
+    crypto.Sha256Final(&mut identity, &mut digest)
+    return emit(app, "stream.digest", digest.bytes[..])
+}
+
+// Stock Kuda exposes the writer as x.scene3d. Extend that SDK's own source
+// and player together in the temporary project. The integrated CLI already
+// has the same opcodes in std.scene3d and its emitted player.
+func streamRuntime(root: str, app: str, player: str) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+    let kuda = os.env("KUDA").unwrap_or("kuda")
+    let emitPlayer = [kuda, "build", "--target=js", "--gpu-runtime", "--minify=false", "-o", player]
+    if !runBuild(emitPlayer[..]) {
+        return false
+    }
+    let js = fs.mmap_ro(player)
+    if js.err != 0 {
+        return false
+    }
+    let integrated = str.contains(str.from_bytes(js.val), "case 50:")
+    fs.munmap(js.val)
+    if integrated {
+        return true
+    }
+    var buf: [4096]u8
+    var tmp: [4096]u8
+    let writer = joined(buf[..], root, "writer")
+    let source = joined(tmp[..], writer, "scene.kd")
+    var data: [65536]u8
+    var n: usize = 0
+    let api = [kuda, "api", "--source", "x.scene3d"]
+    let read = proc.run("/usr/bin/env", api[..], b"", data[..], &mut n, 10000)
+    if read.err != 0 || read.val != 0 || n == 0 || n >= data.len || fs.mkdir_all(writer).err != 0 {
+        eprintln("cannot load the Kuda Scene3D writer")
+        return false
+    }
+    if !emit(writer, "scene.kd", data[0..n]) || !kgpu.ExtendWriter(source) || !kgpu.ExtendPlayer(player) {
+        return false
+    }
+    if !kgpu.Edit(source, "pkg x.scene3d", "pkg kgpu_writer") || !emit(writer, "kuda.toml", b"[package]\nname = \"kgpu_writer\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"wasm32\"]\n") {
+        return false
+    }
+    if !kgpu.Edit(joined(tmp[..], app, "main.kd"), "import std.scene3d as gpu", "import kgpu_writer as gpu") {
+        return false
+    }
+    return kgpu.Edit(joined(tmp[..], app, "kuda.toml"), "[targets]", "[dependencies]\nkgpu_writer = { path = \"../writer\" }\n\n[targets]")
+}
+
+func stageStream(root: str, src: str, output: str, assets: str) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+    var a: [4096]u8
+    var b: [4096]u8
+    var c: [4096]u8
+    let app = joined(a[..], root, "producer")
+    let web = joined(b[..], root, "web")
+    if fs.mkdir_all(app).err != 0 || fs.mkdir_all(web).err != 0 {
+        return false
+    }
+    if !copyInput(app, "main.kd", joined(c[..], src, "main.kd")) || !copyInput(app, "kuda.toml", joined(c[..], src, "kuda.toml")) {
+        return false
+    }
+    if !copyInput(web, "app.mjs", joined(c[..], src, "app.mjs")) || !copyInput(web, "index.html", joined(c[..], src, "index.html")) {
+        return false
+    }
+    if !streamShaders(src, app) || !streamRuntime(root, app, joined(c[..], web, "kgpu.mjs")) {
+        return false
+    }
+    if !asset(web, "device.mjs", joined(c[..], assets, "device.mjs")) {
+        return false
+    }
+    // Build outside the distribution so SDK receipts stay private.
+    let wasm = joined(c[..], root, "producer.wasm")
+    if !buildModule(app, wasm) || !copyInput(web, "producer.wasm", wasm) {
+        return false
+    }
+    let parent = str.from_bytes(path.Dirname(output.bytes()))
+    if fs.exists(output) || fs.mkdir_all(parent).err != 0 {
+        return false
+    }
+    let create = ["mkdir", output]
+    let publish = ["cp", "-R", kgpu.Cat(c[..], web, "/."), output]
+    return runBuild(create[..]) && runBuild(publish[..])
+}
+
+func buildStream(src: str, output: str, assets: str) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+    if src.len > 4000 || str.starts_with(src, "-") || src == "!" || src == "(" || str.starts_with(output, "-") {
+        return false
+    }
+    var work: [4096]u8
+    let root = workspace(work[..])
+    if root == "" {
+        return false
+    }
+    let ok = stageStream(root, src, output, assets)
+    return cleanup(root) && ok
+}

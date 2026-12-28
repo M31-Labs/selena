@@ -1,0 +1,191 @@
+pkg kgpu
+
+import std.text
+
+func Cat(mut buf: []mut u8, a: str, b: str) -> str {
+    if a.len + b.len > buf.len {
+        return ""
+    }
+    for i in 0..a.len {
+        buf[i] = a[i]
+    }
+    for i in 0..b.len {
+        buf[a.len + i] = b[i]
+    }
+    return str.from_bytes(buf[0..(a.len + b.len)])
+}
+
+// Each upstream insertion must match exactly once. Bound the replacement
+// and check the write before attempting another edit to this private copy.
+func Edit(file: str, old: str, replacement: str) -> bool uses /fs:rw, /io/stderr:wo {
+    arena scratch(128KiB) {
+        let loaded = fs.read_file(scratch, file)
+        if loaded.err != 0 {
+            return false
+        }
+        let data = loaded.val
+        let found = text.IndexOfSub(data, old.bytes())
+        if found < 0 {
+            eprintln("missing insertion point in {} near {}", file, old)
+            return false
+        }
+        let at = found as usize
+        let suffix = data[(at + old.len)..data.len]
+        if text.IndexOfSub(suffix, old.bytes()) >= 0 {
+            eprintln("ambiguous insertion point in {} near {}", file, old)
+            return false
+        }
+        var out: [65536]u8
+        var builder = text.NewStringBuilder(out[..])
+        if !text.AppendStr(&mut builder, str.from_bytes(data[0..at])) || !text.AppendStr(&mut builder, replacement) || !text.AppendStr(&mut builder, str.from_bytes(suffix)) {
+            return false
+        }
+        let updated = text.BuilderString(&builder)
+        let wrote = fs.write_file(file, updated.bytes())
+        return wrote.err == 0 && wrote.val == updated.len
+    }
+    return false
+}
+
+func extensionOps() -> str {
+    return """
+        // KGPU v2 extensions. Pipeline kind 0 and every existing opcode retain
+        // their original wire layout. A compute pass shares the pass ID sequence.
+        func GpuResComputePipeline(mut b: []mut u8, handle: u32, shader: u32, descriptor: u32) {
+            record(b, 0x12, 4, handle, 1, shader, descriptor, 0)
+        }
+
+        func GpuOpBeginComputePass(mut b: []mut u8, pass_id: u32) {
+            record(b, 0x26, 1, pass_id, 0, 0, 0, 0)
+        }
+
+        func GpuOpDispatch(mut b: []mut u8, x: u32, y: u32, z: u32) {
+            record(b, 0x27, 3, x, y, z, 0, 0)
+        }
+
+        func GpuOpDrawIndirect(mut b: []mut u8, handle: u32, offset: u32) {
+            record(b, 0x2b, 2, handle, offset, 0, 0, 0)
+        }
+
+        func GpuOpDrawIndexedIndirect(mut b: []mut u8, handle: u32, offset: u32) {
+            record(b, 0x2c, 2, handle, offset, 0, 0, 0)
+        }
+
+        func GpuOpDispatchIndirect(mut b: []mut u8, handle: u32, offset: u32) {
+            record(b, 0x2d, 2, handle, offset, 0, 0, 0)
+        }
+
+        // Copy an rgba32float rectangle from offset zero between passes.
+        // bytesPerRow includes any padding needed for 256-byte alignment.
+        func GpuOpCopyBufferToTexture(mut b: []mut u8, source: u32, destination: u32, bytesPerRow: u32, width: u32, height: u32) {
+            record(b, 0x32, 5, source, destination, bytesPerRow, width, height)
+        }
+        """
+}
+
+func ExtendWriter(scene: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var buf: [4096]u8
+    let ops = Cat(buf[..], extensionOps(), "\n\nfunc GpuOpEndPass(")
+    if ops == "" {
+        return false
+    }
+    if !Edit(scene, "func GpuOpEndPass(", ops) {
+        return false
+    }
+    return Edit(scene, "if op == 0x20 { put(b, 48,", "if op == 0x20 || op == 0x26 { put(b, 48,")
+}
+
+// The stock player and the pinned compiler's emitter share these instructions.
+// Require a single match for each edit so a wire change fails the build.
+func ExtendPlayer(player: str) -> bool uses /fs:rw, /io/stderr:wo {
+    if !Edit(player, "49:9,53:4", "49:9,50:5,53:4") {
+        return false
+    }
+    if !Edit(player, "\"bgra8unorm-srgb\"],dimensions=", "\"bgra8unorm-srgb\",\"rgba32float\"],dimensions=") {
+        return false
+    }
+    if !Edit(player, "37:0,40:0,41:4,42:5", "37:0,38:1,39:3,40:0,41:4,42:5,43:2,44:2,45:2") {
+        return false
+    }
+    if !Edit(player, "if(op===32){if(pass||w[0]!==++passes)throw Error(\"invalid KGPU pass\");pass=true;", "if(op===18&&w[1]>1)throw Error(\"invalid KGPU pipeline kind\");if(op===38){if(pass||w[0]!==++passes)throw Error(\"invalid KGPU compute pass\");pass=38}else if(op===32){if(pass||w[0]!==++passes)throw Error(\"invalid KGPU pass\");pass=32;") {
+        return false
+    }
+    if !Edit(player, "if(op===37)pass=false", "if(op===37)pass=false;else if(op!==33&&op!==34&&((op===39||op===45)!==(pass===38)))throw Error(\"wrong KGPU pass kind\");if(op>=43&&op<=45&&(!w[0]||w[1]%4))throw Error(\"invalid indirect offset\")") {
+        return false
+    }
+    if !Edit(player, "let records=[],passes=0", "let copies=false,records=[],passes=0") {
+        return false
+    }
+    let copy = """
+        else if(op===50){
+          let [src,dst,pitch,width,height]=w;
+          if(pass||!(src&65535)||!(src>>>16)||!(dst&65535)||!(dst>>>16)||!((src^dst)&65535)||
+             !width||!height||pitch%256||pitch<width*16||pitch*(height-1)+width*16>4294967295)
+            throw Error("invalid KGPU buffer to texture copy");
+          copies=true
+        }else if(op<32||op>=48){
+        """
+    if !Edit(player, "else if(op<32||op>=48){", copy) {
+        return false
+    }
+    // Decode checks resources declared in the packet. Replay also checks
+    // retained resources before a reset can destroy them or any writes run.
+    // The final row needs only its texel bytes, without trailing padding.
+    let preflight = """
+        let checkCopies;
+        if(copies){
+          checkCopies=(live,generations,limits)=>{
+            let created=new Map,slots=new Set,retired=new Set;
+            for(let {op,w} of records){
+              let [h,dst,pitch,width,height]=w;
+              if(op<32&&op!==23){
+                let slot=h&65535,prev=generations?.get(slot)||0;
+                if(!slot||(h>>>16)<=prev||slots.has(slot)||live?.has(prev*65536+slot))
+                  throw Error("stale KGPU handle");
+                slots.add(slot);
+                created.set(h,{op,w})
+              }
+              if(op===23)retired.add(h);
+              if(op!==50)continue;
+              let src=created.get(h)||live?.get(h),tex=created.get(dst)||live?.get(dst);
+              if(retired.has(h)||retired.has(dst)||(!src&&(live||slots.has(h&65535)))||
+                 (!tex&&(live||slots.has(dst&65535))))throw Error("missing KGPU copy resource");
+              if(src){
+                let [,size,usage]=src.w;
+                if(src.op!==16||!(usage&4)||(usage&~1023)||(usage&3)&&usage!==6||
+                   size<pitch*(height-1)+width*16||size>limits?.maxBufferSize)
+                  throw Error("invalid KGPU copy buffer")
+              }
+              if(tex){
+                let [,x,y,layers,format,usage,mips,samples]=tex.w;
+                if(tex.op!==21||format!==10||!(usage&2)||(usage&~31)||x<width||y<height||!layers||!mips||
+                   samples!==1||mips>1+Math.floor(Math.log2(Math.max(x,y)))||
+                   x>limits?.maxTextureDimension2D||y>limits?.maxTextureDimension2D||
+                   layers>limits?.maxTextureArrayLayers)throw Error("invalid KGPU copy texture")
+              }
+            }
+          };
+          checkCopies()
+        }
+        return{records,...(checkCopies?{checkCopies}:{}),surface,id:
+        """
+    if !Edit(player, "return{records,surface,id:", preflight) {
+        return false
+    }
+    if !Edit(player, "if(!device){ready||=", "try{frame.checkCopies?.(change?new Map:live,change?undefined:generations,device?.limits)}catch{return -22}if(!device){ready||=") {
+        return false
+    }
+    if !Edit(player, "function surfaceView(){if(!context)", "function surfaceView(){if(C.gpuSurfaceView)return C.gpuSurfaceView();if(!context)") {
+        return false
+    }
+    if !Edit(player, "case 18:if(a)throw Error(\"expected render pipeline\");object=pipeline(get(b),c);break;", "case 18:if(a===1){let desc=C.gpuComputePipelines?.[c];if(!desc)throw Error(\"unknown KGPU compute descriptor\");object=device.createComputePipeline(desc(device,get(b)))}else object=pipeline(get(b),c);break;") {
+        return false
+    }
+    if !Edit(player, "case 32:{encoder||=device.createCommandEncoder();", "case 38:encoder||=device.createCommandEncoder();pass=encoder.beginComputePass();break;case 39:pass.dispatchWorkgroups(h,a,b);break;case 43:pass.drawIndirect(get(h),a);break;case 44:pass.drawIndexedIndirect(get(h),a);break;case 45:pass.dispatchWorkgroupsIndirect(get(h),a);break;case 32:{encoder||=device.createCommandEncoder();") {
+        return false
+    }
+    if !Edit(player, "case 32:{encoder||=device.createCommandEncoder();", "case 50:encoder||=device.createCommandEncoder();encoder.copyBufferToTexture({buffer:get(h),offset:0,bytesPerRow:b,rowsPerImage:d},{texture:get(a)},[c,d,1]);break;case 32:{encoder||=device.createCommandEncoder();") {
+        return false
+    }
+    return Edit(player, "if(object)live.set(h,{object})", "if(object){live.set(h,{object,op,w});if(op===16)C.onGPUBuffer?.(h,object)}")
+}

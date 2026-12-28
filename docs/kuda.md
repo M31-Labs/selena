@@ -55,12 +55,13 @@ kuda run adapter/kuda/standalone/main.kd -- bin/selena
 kuda run adapter/kuda/standalone/check.kd -- bin/selena
 bin/selena --material Base testdata/conformance/extends.sel dist/base
 bin/selena --web examples/kuda/tideglass/step.sel dist/waves
+bin/selena --stream examples/kuda/tideglass dist/tideglass
 ```
 
 The executable carries the Kuda support files and the optional browser
 runtime. Checking a source or emitting a native package needs no checkout,
 Go installation, JavaScript engine or external compiler. `--web`,
-`--wasm` and `--scene` invoke Kuda for WASM. Use `KUDA` to select a
+`--stream`, `--wasm` and `--scene` invoke Kuda for WASM. Use `KUDA` to select a
 compiler and `KUDA_CC` to select a native backend such as GCC.
 
 A file may define several materials. The compiler selects the last one by
@@ -76,10 +77,12 @@ kuda run serve.kd -- tide
 
 Open [Tideglass](http://127.0.0.1:8000/) and drag on the water.
 Use `kuda run serve.kd -- tide check` for a one-shot HTTP check.
-The [Kuda frame producer](../examples/kuda/tideglass/main.kd) selects
-the buffers, brush values and pass order. The browser binds GPU resources,
-records commands and presents the canvas. It uploads a 16-byte brush per
-frame. The water state stays on the GPU.
+The [Kuda frame producer](../examples/kuda/tideglass/main.kd) records
+resource creation, bindings, brush updates, the texture copy and both
+render passes in one KGPU stream. The browser sends the canvas size and
+pointer coordinates to WASM and replays the stream on WebGPU. The first
+frame includes the shaders and uniform defaults. Subsequent frames reuse
+the resources and upload only a 16-byte brush. The water stays on the GPU.
 
 1. [Ripple](../examples/kuda/tideglass/step.sel) reads a cell and its four
    neighbors with `state(dx, dy)`. Signed offsets clamp at the grid edges.
@@ -92,6 +95,44 @@ frame. The water state stays on the GPU.
    `sceneColor(post.uv)` and scales its bloom taps with `sceneSize()`.
    Bind the scene as `selScene` and its sampler as `sam_selScene`. For
    explicit mip levels use `sceneColorLevel(uv, lod)`.
+
+### Build a multi-pass project
+
+```sh
+bin/kuda selena --stream examples/kuda/tideglass dist/water
+```
+
+Give `--stream` a project directory and a fresh output directory. The project
+contains a WASM `kuda.toml`, a `main.kd` with `import std.scene3d as gpu`,
+`app.mjs`, `index.html` and 1 to 64 `.sel` files. Use letters, digits,
+underscores and hyphens for shader names. Each `.sel` file gives the
+producer a directory of build inputs. For example, `step.sel` supplies
+`@embed_bytes("step/compute.wgsl")`, `step/plan.json`, `step/defaults.bin`
+and `step/scene.digest`. Render stages supply `render.wgsl`. The plan omits
+the shader text because Kuda sends the WGSL in the first frame. Pass
+`@embed_bytes("stream.digest")` to `GpuBeginFrameV2` to identify the
+whole set of compiled shaders. The digest covers names and plans in
+filename order, regardless of filesystem order.
+
+Export these functions from the producer for
+[`createStream`](../adapter/kuda/device.mjs).
+
+| WASM export | Contract |
+|---|---|
+| `gpu_plan(id)` | Return the embedded plan bytes. Use consecutive IDs from 1 through 64 and an empty slice after the last ID. Each compute descriptor selects one kernel. |
+| `gpu_format(id)` | Return a KGPU color format ID for the render targets. Zero selects the canvas format and 3 selects `rgba16float`. |
+| `scene_frame(state, input, out)` | Write a KGPU v2 frame and return its length. The host supplies 32 persistent state bytes, up to 32 input bytes and a 64 KiB output buffer. Return zero to reject the input. |
+
+The output directory contains `producer.wasm`, `app.mjs`, `device.mjs`,
+`kgpu.mjs` and `index.html`. Serve these together. For older single-shader
+clients, import `createDevicePipeline` from `selena.mjs`. The shared
+`device.mjs` now contains only the descriptor helpers and stream host.
+
+Stock Kuda extends a private copy of the SDK writer and player during
+the build.
+The integrated CLI already provides both extensions.
+
+### Feedback bindings
 
 A `kind feedback` package emits a single 20-byte dispatch record and no
 draw. Set width and height to positive cell counts and layers to one.
@@ -233,7 +274,7 @@ pinned module and Go dependencies, and a fresh output path. If you have
 `ftlc`, run the Kuda bootstrap from the Selena checkout.
 
 ```sh
-kuda run adapter/kuda/bootstrap/main.kd -- bin/kuda
+kuda run adapter/kuda/bootstrap -- bin/kuda
 ```
 
 On Linux without `ftlc`, compile the same package with GCC.
@@ -564,6 +605,14 @@ Buffer offsets below count bytes and must be multiples of four.
 | `GpuOpDrawIndirect` | 43 | Argument buffer handle and offset |
 | `GpuOpDrawIndexedIndirect` | 44 | Argument buffer handle and offset |
 | `GpuOpDispatchIndirect` | 45 | Argument buffer handle and offset |
+| `GpuOpCopyBufferToTexture` | 50 | Buffer handle, texture handle, bytes per row, width and height |
+
+Place the copy between passes. It reads from buffer offset zero into the
+origin of a single-sample `rgba32float` texture (format 10). Give the
+source `COPY_SRC` usage and the destination `COPY_DST` usage. Round the
+row pitch up to a multiple of 256 bytes. The last row only needs
+`width × 16` bytes. The player checks handles, usage, extents and buffer
+bounds before it creates resources or writes to the queue.
 
 The integrated CLI includes `kgpu.mjs` in `kuda selena --web` packages. Register
 `gpuComputePipelines[id]` as a descriptor factory taking the GPU device and
@@ -646,11 +695,18 @@ They have no window system or general scene loader.
 
 ## Check browser output
 
-Build the standalone command first. With a WebGPU-enabled Chrome debugging
-session in `GPU_CHROME_ENDPOINT`, run the two pixel and numeric checks.
+Build the standalone command first. Check the producer and the generated
+player with a simulated WebGPU device.
 
 ```sh
 kuda run adapter/kuda/testdata/gpucheck/build.kd -- dist/gpu
+node adapter/kuda/testdata/gpucheck/stream.mjs dist/gpu/tide
+```
+
+With a WebGPU-enabled Chrome debugging session in `GPU_CHROME_ENDPOINT`,
+run the two hardware checks.
+
+```sh
 node adapter/kuda/testdata/gpucheck/run.mjs --mixed dist/gpu/ripple
 node adapter/kuda/testdata/gpucheck/run.mjs --mixed dist/gpu/tide
 ```
@@ -777,8 +833,7 @@ with a configured WebGPU context on the same device and a fresh color view
 for each draw.
 
 ```js
-import {loadSelena, requiredFeatures, requiredLimits} from "./pulse/selena.mjs";
-import {createDevicePipeline} from "./pulse/device.mjs";
+import {createDevicePipeline, loadSelena, requiredFeatures, requiredLimits} from "./pulse/selena.mjs";
 
 const shader = await loadSelena();
 const adapter = await navigator.gpu.requestAdapter();

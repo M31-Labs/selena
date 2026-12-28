@@ -6,7 +6,10 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
-const files = new Map([["/device.mjs", new URL("../../device.mjs", import.meta.url)]]);
+const files = new Map([
+  ["/device.mjs", new URL("../../device.mjs", import.meta.url)],
+  ["/runtime.mjs", new URL("../../runtime.mjs", import.meta.url)],
+]);
 const mime = {".js":"text/javascript", ".mjs":"text/javascript", ".json":"application/json", ".wasm":"application/wasm"};
 const args = process.argv.slice(2);
 const bench = args.indexOf("--bench");
@@ -62,7 +65,7 @@ const server = http.createServer((req, res) => {
 // This function runs in Chrome. Test a front-lit and a back-lit surface,
 // then compile every supplied plan with the device used for the readback.
 async function checkGPU(hasPlans, hasMixed, benchmark, hasScene, hasCull, compileOnly) {
-  const {createDevicePipeline, requiredFeatures, requiredLimits} = await import("/device.mjs");
+  const {createDevicePipeline, requiredFeatures, requiredLimits} = await import("/runtime.mjs");
   const adapter = await navigator.gpu.requestAdapter({powerPreference:"high-performance"});
   if (!adapter) throw new Error("no WebGPU adapter");
   const plans = hasPlans ? await (await fetch("/plans.json")).json() : [];

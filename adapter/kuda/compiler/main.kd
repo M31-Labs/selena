@@ -27,6 +27,10 @@ func asset(dir: str, file: str, src: str) -> bool uses /fs:rw, /io/stderr:wo {
     if bundled.len > 0 {
         return emit(dir, file, bundled)
     }
+    return copyInput(dir, file, src)
+}
+
+func copyInput(dir: str, file: str, src: str) -> bool uses /fs:rw, /io/stderr:wo {
     let data = fs.mmap_ro(src)
     if data.err != 0 {
         eprintln("cannot read {}", src)
@@ -65,7 +69,14 @@ func translate(p: &mut Parser, compute: &mut Code, render: &mut Code, kernel: &m
     return true
 }
 
-func compile(src: str, material: str, dir: str, assets: str, scene: bool, web: bool, portable: bool) -> bool uses /fs:rw, /io/stderr:wo {
+struct OutputOptions {
+    scene: bool,
+    web: bool,
+    portable: bool,
+    stream: bool,
+}
+
+func compile(src: str, material: str, dir: str, assets: str, options: OutputOptions) -> bool uses /fs:rw, /io/stderr:wo {
     var cb: [24576]u8
     var rb: [32768]u8
     var mb: [24576]u8
@@ -82,7 +93,7 @@ func compile(src: str, material: str, dir: str, assets: str, scene: bool, web: b
         return false
     }
     let feedback = wgsl.shader.kind == "feedback"
-    if scene && (feedback || !sceneProfile(&wgsl.shader)) {
+    if options.scene && (feedback || !sceneProfile(&wgsl.shader)) {
         eprintln("ScenePaint needs one vec4 instance, one default tint and no compute or textures")
         return false
     }
@@ -91,7 +102,9 @@ func compile(src: str, material: str, dir: str, assets: str, scene: bool, web: b
     var json = Code.{ data: pb[..], n: 0 }
     var bindings = Code.{ data: kb[..], n: 0 }
     plan(&mut json, &wgsl.shader, cb[0..compute.n], rb[0..render.n])
-    pipeline(&mut bindings, &wgsl.shader, portable)
+    if !options.stream {
+        pipeline(&mut bindings, &wgsl.shader, options.portable)
+    }
     if json.n >= pb.len || bindings.n >= kb.len {
         eprintln("shader plan exceeds output capacity")
         return false
@@ -108,20 +121,23 @@ func compile(src: str, material: str, dir: str, assets: str, scene: bool, web: b
         return false
     }
     if compute.n > 0 {
-        if !emit(dir, "compute.wgsl", cb[0..compute.n]) || !emit(dir, "compute.metal", mb[0..kernel.n]) {
+        if !emit(dir, "compute.wgsl", cb[0..compute.n]) || (!options.stream && !emit(dir, "compute.metal", mb[0..kernel.n])) {
             return false
         }
     }
+    if options.stream {
+        return streamInputs(dir, &wgsl.shader, rb[0..render.n], digest[..])
+    }
     var buf: [4096]u8
-    if portable && !portableFile(dir, "commands.kd", joined(buf[..], assets, "stdlib/selena.kd"), "selena") {
+    if options.portable && !portableFile(dir, "commands.kd", joined(buf[..], assets, "stdlib/selena.kd"), "selena") {
         return false
     }
-    if web || scene {
+    if options.web || options.scene {
         let player = joined(buf[..], assets, "kgpu.mjs")
         if (bundledAsset("kgpu.mjs").len > 0 || fs.exists(player)) && !asset(dir, "kgpu.mjs", player) {
             return false
         }
-        if scene && !asset(dir, "scene.mjs", joined(buf[..], assets, "scene.mjs")) {
+        if options.scene && !asset(dir, "scene.mjs", joined(buf[..], assets, "scene.mjs")) {
             return false
         }
         if !asset(dir, "device.mjs", joined(buf[..], assets, "device.mjs")) || !asset(dir, "selena.mjs", joined(buf[..], assets, "runtime.mjs")) {
@@ -204,30 +220,43 @@ func buildScene(dir: str, shader: str, sources: str, assets: str, portable: bool
     return asset(dir, "scene.js", joined(pathBuf[..], web, "scene.js")) && asset(dir, "scene.wasm", joined(pathBuf[..], web, "scene.wasm")) && asset(dir, "index.html", joined(pathBuf[..], sources, "index.html"))
 }
 
-// Only the single-file WASM command needs a temporary package. Restrict
-// cleanup to the exact directory returned by mktemp.
-func wasmFile(src: str, material: str, output: str, assets: str, portable: bool) -> bool uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
+// Only clean up the directory returned by mktemp in the supplied buffer.
+func workspace(mut work: []mut u8) -> str uses /env:ro, /proc:exec {
     var patternBuf: [4096]u8
-    var pathBuf: [4096]u8
-    var work: [4096]u8
     let pattern = joined(patternBuf[..], os.env("TMPDIR").unwrap_or("/tmp"), "selena-module.XXXXXXXX")
     if !str.starts_with(pattern, "/") || pattern.len > 4000 {
-        return false
+        return ""
     }
     let create = ["mktemp", "-d", pattern]
     var n: usize = 0
-    let made = proc.run("/usr/bin/env", create[..], b"", work[..], &mut n, 5000)
+    let made = proc.run("/usr/bin/env", create[..], b"", work, &mut n, 5000)
     if made.err != 0 || made.val != 0 || n != pattern.len + 1 || work[n - 1] != 10 {
-        return false
+        return ""
     }
     let root = str.from_bytes(work[0..(n - 1)])
     if !str.starts_with(root, str.slice(pattern, 0, pattern.len - 8)) || str.contains(str.slice(root, root.len - 8, root.len), "/") {
+        return ""
+    }
+    return root
+}
+
+func cleanup(root: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let clean = ["rm", "-rf", root]
+    return runBuild(clean[..])
+}
+
+func wasmFile(src: str, material: str, output: str, assets: str, portable: bool) -> bool uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
+    var work: [4096]u8
+    var pathBuf: [4096]u8
+    let root = workspace(work[..])
+    if root == "" {
         return false
     }
     let pkgdir = joined(pathBuf[..], root, "shader")
-    let ok = compile(src, material, pkgdir, assets, false, false, portable) && buildModule(pkgdir, output)
-    let clean = ["rm", "-rf", root]
-    return runBuild(clean[..]) && ok
+    var options: OutputOptions
+    options.portable = portable
+    let ok = compile(src, material, pkgdir, assets, options) && buildModule(pkgdir, output)
+    return cleanup(root) && ok
 }
 
 func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
@@ -242,6 +271,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
     var web = false
     var check = false
     var wasm = false
+    var stream = false
     var output = ""
     var input = ""
     var material = ""
@@ -257,6 +287,8 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
             web = true
         } else if flags && flag == "--check" {
             check = true
+        } else if flags && flag == "--stream" {
+            stream = true
         } else if flags && flag == "--wasm" {
             wasm = true
         } else if flags && (flag == "--material" || str.starts_with(flag, "--material=")) {
@@ -290,8 +322,8 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
         }
         pos += 1
     }
-    if input == "" || (check && (scene || web || wasm || output != "")) || (wasm && (web || scene)) || (!check && output == "") {
-        eprintln("usage: kuda selena [--material NAME] [--web] [--scene] INPUT.sel NEW-DIR | --check INPUT.sel | --wasm INPUT.sel OUTPUT.wasm")
+    if input == "" || (stream && (scene || web || wasm || check || material != "")) || (check && (scene || web || wasm || output != "")) || (wasm && (web || scene)) || (!check && output == "") {
+        eprintln("usage: kuda selena [--material NAME] [--web] [--scene] INPUT.sel NEW-DIR | --check INPUT.sel | --wasm INPUT.sel OUTPUT.wasm | --stream PROJECT NEW-DIR")
         return 2
     }
     let dir = output
@@ -300,6 +332,13 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
     if dir.len > 4000 || assets.len > 4000 || sources.len > 4000 || (!check && fs.exists(dir)) {
         eprintln("choose a new output directory: {}", dir)
         return 1
+    }
+    if stream {
+        if !buildStream(input, output, assets) {
+            eprintln("could not build KGPU stream for {}", input)
+            return 1
+        }
+        return 0
     }
     let data = fs.mmap_ro(input)
     if data.err != 0 {
@@ -318,7 +357,8 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
     if scene {
         shader = joined(buf[..], dir, "scene-shader")
     }
-    if !compile(str.from_bytes(data.val), material, shader, assets, scene, web, portable) {
+    let options = OutputOptions.{ scene: scene, web: web, portable: portable, stream: false }
+    if !compile(str.from_bytes(data.val), material, shader, assets, options) {
         return 1
     }
     if web && !buildWeb(shader) {

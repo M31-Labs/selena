@@ -1,38 +1,242 @@
 pkg tideglass
 
 import std.math as trig
+import std.scene3d as gpu
+import std.wire
+
+// Persistent resources use generation one. Consecutive pairs let the
+// simulation reverse its source and destination without rebuilding groups.
+const stepShader: u32 = 0x10001
+
+const waterShader: u32 = 0x10002
+
+const finishShader: u32 = 0x10003
+
+const stepPipe: u32 = 0x10004
+
+const waterPipe: u32 = 0x10005
+
+const finishPipe: u32 = 0x10006
+
+const stepUniforms: u32 = 0x10007
+
+const waterUniforms: u32 = 0x10008
+
+const finishUniforms: u32 = 0x10009
+
+const grid: u32 = 0x1000a
+
+const heights: u32 = 0x1000b
+
+const waves: u32 = 0x1000d
+
+const radiance: u32 = 0x1000f
+
+const glow: u32 = 0x10011
+
+const linear: u32 = 0x10013
+
+const stepGroup: u32 = 0x10014
+
+const waterGroup: u32 = 0x10016
+
+const finishGroup: u32 = 0x10017
+
+const resolution: u32 = 256
+
+const pitch: u32 = resolution * 16
+
+const stateBytes: u32 = pitch * resolution
 
 @export("resolution")
 func Resolution() -> u32 {
-    return 256
+    return resolution
 }
 
-// One frame writes a 16-byte brush, then four pass indices. The two
-// simulation passes share a shader and exchange input and output buffers.
-// A negative x coordinate means there is no pointer input.
-@export("frame")
-func Frame(mut brush: []mut f32, mut passes: []mut u8, tick: u32, x: f32, y: f32) -> bool {
-    if brush.len < 4 || passes.len < 4 {
-        return false
+@export("gpu_plan")
+func Plan(id: u32) -> []u8 {
+    if id == 1 {
+        return @embed_bytes("step/plan.json")
     }
-    brush[0] = x
-    brush[1] = y
-    brush[2] = 49.0f32
-    brush[3] = 0.014f32
+    if id == 2 {
+        return @embed_bytes("water/plan.json")
+    }
+    if id == 3 {
+        return @embed_bytes("finish/plan.json")
+    }
+    return b""
+}
+
+@export("gpu_format")
+func Format(id: u32) -> u32 {
+    if id == 2 {
+        return 3
+    }
+    return 0
+}
+
+// Each entry is binding, kind, resource, offset, byte length, dynamic.
+func entry(mut entries: []mut u8, slot: u32, kind: u32, resource: u32, size: u32) {
+    var writer = wire.NewByteWriter(entries[((slot as usize) * 24)..])
+    wire.WriteU32LE(&mut writer, slot)
+    wire.WriteU32LE(&mut writer, kind)
+    wire.WriteU32LE(&mut writer, resource)
+    wire.WriteU32LE(&mut writer, 0)
+    wire.WriteU32LE(&mut writer, size)
+    wire.WriteU32LE(&mut writer, 0)
+}
+
+func resources(mut out: []mut u8, side: u32) {
+    gpu.GpuResShader(out, stepShader, 1, @embed_bytes("step/compute.wgsl"))
+    gpu.GpuResShader(out, waterShader, 2, @embed_bytes("water/render.wgsl"))
+    gpu.GpuResShader(out, finishShader, 3, @embed_bytes("finish/render.wgsl"))
+    gpu.GpuResComputePipeline(out, stepPipe, stepShader, 1)
+    gpu.GpuResPipeline(out, waterPipe, waterShader, 2)
+    gpu.GpuResPipeline(out, finishPipe, finishShader, 3)
+    let step = @embed_bytes("step/defaults.bin")
+    let water = @embed_bytes("water/defaults.bin")
+    let finish = @embed_bytes("finish/defaults.bin")
+    gpu.GpuResBuffer(out, stepUniforms, step.len as u32, 72)
+    gpu.GpuResBuffer(out, waterUniforms, water.len as u32, 72)
+    gpu.GpuResBuffer(out, finishUniforms, finish.len as u32, 72)
+    gpu.GpuResBuffer(out, grid, 16, 72)
+    gpu.GpuResBuffer(out, heights, stateBytes, 132)
+    gpu.GpuResBuffer(out, heights + 1, stateBytes, 132)
+    gpu.GpuResTexture(out, waves, resolution, resolution, 10, 6)
+    gpu.GpuResTextureView(out, waves + 1, waves, 10)
+    gpu.GpuResTexture(out, radiance, side, side, 3, 20)
+    gpu.GpuResTextureView(out, radiance + 1, radiance, 3)
+    gpu.GpuResTexture(out, glow, side, side, 3, 20)
+    gpu.GpuResTextureView(out, glow + 1, glow, 3)
+    gpu.GpuResSampler(out, linear, 1, 0)
+    var entries: [120]u8
+    entry(entries[..], 0, 1, stepUniforms, step.len as u32)
+    entry(entries[..], 1, 1, grid, 16)
+    for i in 0..2 {
+        let pair = i as u32
+        entry(entries[..], 2, 2, heights + pair, stateBytes)
+        entry(entries[..], 3, 3, heights + 1 - pair, stateBytes)
+        let addr = gpu.GpuBulk(out, entries[0..96].as_bytes())
+        gpu.GpuResBindGroup(out, stepGroup + pair, stepPipe, 0, 4, addr)
+    }
+    entry(entries[..], 0, 1, waterUniforms, water.len as u32)
+    entry(entries[..], 1, 4, waves + 1, 0)
+    let surface = gpu.GpuBulk(out, entries[0..48].as_bytes())
+    gpu.GpuResBindGroup(out, waterGroup, waterPipe, 0, 2, surface)
+    entry(entries[..], 0, 1, finishUniforms, finish.len as u32)
+    entry(entries[..], 1, 4, glow + 1, 0)
+    entry(entries[..], 2, 5, linear, 0)
+    entry(entries[..], 3, 4, radiance + 1, 0)
+    entry(entries[..], 4, 5, linear, 0)
+    let post = gpu.GpuBulk(out, entries[..].as_bytes())
+    gpu.GpuResBindGroup(out, finishGroup, finishPipe, 0, 5, post)
+    var dims: [16]u8
+    var writer = wire.NewByteWriter(dims[..])
+    wire.WriteU32LE(&mut writer, resolution)
+    wire.WriteU32LE(&mut writer, resolution)
+    wire.WriteU32LE(&mut writer, resolution * resolution)
+    wire.WriteU32LE(&mut writer, 0)
+    gpu.GpuOpWriteBuffer(out, grid, 0, dims[..].as_bytes())
+    gpu.GpuOpWriteBuffer(out, stepUniforms, 0, step)
+    gpu.GpuOpWriteBuffer(out, waterUniforms, 0, water)
+    gpu.GpuOpWriteBuffer(out, finishUniforms, 0, finish)
+}
+
+func impulse(mut out: []mut u8, tick: u32, x: f32, y: f32) {
+    var u = x
+    var v = y
+    var scale = 49.0f32
+    var strength = 0.014f32
     if x < 0.0f32 {
-        brush[3] = 0.0f32
+        strength = 0.0f32
         if tick % 37 == 0 {
             let a = trig.SinCosF32(((tick / 37) % 233) as f32 * 2.39996323f32)
-            brush[0] = 0.5f32 + a.cos * 0.31f32
-            brush[1] = 0.5f32 + a.sin * 0.34f32
-            brush[2] = 58.0f32
-            brush[3] = 0.042f32
+            u = 0.5f32 + a.cos * 0.31f32
+            v = 0.5f32 + a.sin * 0.34f32
+            scale = 58.0f32
+            strength = 0.042f32
         }
     }
-    let pair = (tick % 2) as u8
-    passes[0] = pair
-    passes[1] = 2 + pair
-    passes[2] = 4
-    passes[3] = 5
-    return true
+    var brush: [16]u8
+    var writer = wire.NewByteWriter(brush[..])
+    wire.WriteF32LE(&mut writer, u)
+    wire.WriteF32LE(&mut writer, v)
+    wire.WriteF32LE(&mut writer, scale)
+    wire.WriteF32LE(&mut writer, strength)
+    gpu.GpuOpWriteBuffer(out, stepUniforms, 112, brush[..].as_bytes())
+}
+
+func fullscreen(mut out: []mut u8, pass: u32, pipeline: u32, group: u32, first: u32, second: u32) {
+    var colors: [64]u8
+    for i in 0..64 {
+        colors[i] = 0
+    }
+    var a = wire.NewByteWriter(colors[0..32])
+    wire.WriteU32LE(&mut a, first)
+    var count: u32 = 1
+    if second != 0 {
+        var b = wire.NewByteWriter(colors[32..64])
+        wire.WriteU32LE(&mut b, second)
+        count = 2
+    }
+    let addr = gpu.GpuBulk(out, colors[0..((count as usize) * 32)].as_bytes())
+    gpu.GpuOpBeginRenderPass(out, pass, count, addr, 0, 1)
+    gpu.GpuOpSetPipeline(out, pipeline)
+    gpu.GpuOpSetBindGroup(out, 0, group, 0, 0)
+    gpu.GpuOpDraw(out, 3, 1, 0, 0)
+    gpu.GpuOpEndPass(out)
+}
+
+// State starts zeroed. A packet gives the fixed canvas side and pointer
+// UV. x = -1 selects the idle brush. Commit only after sealing the frame.
+@export("scene_frame")
+func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len < 32 || packet.len != 12 {
+        return 0
+    }
+    var input = wire.NewByteReader(packet)
+    let side = wire.ReadU32LE(&mut input)
+    let x = wire.ReadF32LE(&mut input)
+    let y = wire.ReadF32LE(&mut input)
+    if side == 0 || side > 8192 || !trig.IsFiniteF32(x) || !trig.IsFiniteF32(y) {
+        return 0
+    }
+    if (x < 0.0f32 && x != -1.0f32) || x > 1.0f32 || (y < 0.0f32 && !(x == -1.0f32 && y == -1.0f32)) || y > 1.0f32 {
+        return 0
+    }
+    var current = wire.NewByteReader(state.as_bytes())
+    let tick = wire.ReadU32LE(&mut current)
+    let previousSide = wire.ReadU32LE(&mut current)
+    if tick >= 32768 * 65535 || (tick != 0 && previousSide != side) {
+        return 0
+    }
+    var bytes: usize = 16 + 24 + 88 + 32 + 2 * 104 + 8
+    if tick == 0 {
+        bytes += 6 * 24 + 6 * 24 + 6 * 40 + 48 + 4 * 32 + 4 * 24
+    }
+    if !gpu.GpuBeginFrameV2(out, bytes, (tick as u64) + 1, 1, 1, @embed_bytes("stream.digest")) {
+        return 0
+    }
+    if tick == 0 {
+        resources(out, side)
+    }
+    let view = ((1 + tick % 65535) << 16) | (32768 + tick / 65535)
+    gpu.GpuResSurfaceView(out, view)
+    impulse(out, tick, x, y)
+    let pair = tick % 2
+    gpu.GpuOpBeginComputePass(out, 1)
+    gpu.GpuOpSetPipeline(out, stepPipe)
+    gpu.GpuOpSetBindGroup(out, 0, stepGroup + pair, 0, 0)
+    gpu.GpuOpDispatch(out, resolution / 8, resolution / 8, 1)
+    gpu.GpuOpEndPass(out)
+    gpu.GpuOpCopyBufferToTexture(out, heights + 1 - pair, waves, pitch, resolution, resolution)
+    fullscreen(out, 2, waterPipe, waterGroup, radiance + 1, glow + 1)
+    fullscreen(out, 3, finishPipe, finishGroup, view, 0)
+    let n = gpu.GpuOpSubmit(out)
+    if n != 0 {
+        var next = wire.NewByteWriter(state)
+        wire.WriteU32LE(&mut next, tick + 1)
+        wire.WriteU32LE(&mut next, side)
+    }
+    return n
 }

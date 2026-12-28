@@ -1,7 +1,8 @@
 pkg bootstrap
 
 // Run from the Selena root with a Kuda compiler that supports proc.run.
-// kuda run adapter/kuda/bootstrap/main.kd -- bin/kuda
+// kuda run adapter/kuda/bootstrap -- bin/kuda
+import kgpu
 import std.crypto
 import std.json
 import std.path
@@ -47,19 +48,6 @@ func capture(args: []str, mut buf: []mut u8) -> str uses /proc:exec, /io/stderr:
     return str.from_bytes(buf[0..n])
 }
 
-func cat(mut buf: []mut u8, a: str, b: str) -> str {
-    if a.len + b.len > buf.len {
-        return ""
-    }
-    for i in 0..a.len {
-        buf[i] = a[i]
-    }
-    for i in 0..b.len {
-        buf[a.len + i] = b[i]
-    }
-    return str.from_bytes(buf[0..(a.len + b.len)])
-}
-
 func join(mut buf: []mut u8, dir: str, file: str) -> str {
     let n = path.Join(dir.bytes(), file.bytes(), buf)
     return str.from_bytes(buf[0..n])
@@ -70,7 +58,7 @@ func temporary(mut buf: []mut u8, parent: str, directory: bool) -> str uses /pro
     var prefix: [4096]u8
     var pattern: [4096]u8
     let base = join(prefix[..], parent, ".selena-compiler.")
-    let spec = cat(pattern[..], base, "XXXXXXXX")
+    let spec = kgpu.Cat(pattern[..], base, "XXXXXXXX")
     if base.len == 0 || spec.len == 0 || !str.starts_with(base, "/") {
         return ""
     }
@@ -214,48 +202,19 @@ func stage(root: str, project: str, dest: str, state: &mut crypto.Sha256State) -
     let scene = join(sceneBuf[..], runtime, "scene")
     var compilerBuf: [4096]u8
     let packageDir = join(compilerBuf[..], runtime, "compiler")
-    let compiler = ["cp", "adapter/kuda/compiler/kuda.toml", "adapter/kuda/compiler/main.kd", "adapter/kuda/compiler/tokens.kd", "adapter/kuda/compiler/shader.kd", "adapter/kuda/compiler/stages.kd", "adapter/kuda/compiler/plan.kd", "adapter/kuda/compiler/surface.kd", "adapter/kuda/compiler/checks.kd", "adapter/kuda/compiler/portable.kd", "adapter/kuda/compiler/expressions.kd", "adapter/kuda/compiler/materials.kd", "adapter/kuda/compiler/functions.kd", "adapter/kuda/compiler/parameters.kd", "adapter/kuda/compiler/assets.kd", "adapter/kuda/compiler/feedback.kd", "adapter/kuda/compiler/outputs.kd", "adapter/kuda/compiler/textures.kd", "adapter/kuda/compiler/points.kd", "adapter/kuda/compiler/values.kd", "adapter/kuda/compiler/selection.kd", packageDir]
+    var gpuBuf: [4096]u8
+    let gpuDir = join(gpuBuf[..], packageDir, "kgpu")
+    let compiler = ["cp", "adapter/kuda/compiler/kuda.toml", "adapter/kuda/compiler/main.kd", "adapter/kuda/compiler/tokens.kd", "adapter/kuda/compiler/shader.kd", "adapter/kuda/compiler/stages.kd", "adapter/kuda/compiler/plan.kd", "adapter/kuda/compiler/surface.kd", "adapter/kuda/compiler/checks.kd", "adapter/kuda/compiler/portable.kd", "adapter/kuda/compiler/expressions.kd", "adapter/kuda/compiler/materials.kd", "adapter/kuda/compiler/functions.kd", "adapter/kuda/compiler/parameters.kd", "adapter/kuda/compiler/assets.kd", "adapter/kuda/compiler/feedback.kd", "adapter/kuda/compiler/outputs.kd", "adapter/kuda/compiler/textures.kd", "adapter/kuda/compiler/points.kd", "adapter/kuda/compiler/values.kd", "adapter/kuda/compiler/selection.kd", "adapter/kuda/compiler/stream.kd", packageDir]
+    let extensions = ["cp", "adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", gpuDir]
     let assets = ["cp", "adapter/kuda/scene.kd", "adapter/kuda/scene.mjs", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", runtime]
     let producer = ["cp", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", scene]
     if runtime.len == 0 || scene.len == 0 || fs.exists(runtime) || !run(install[..]) || !run(preview[..]) {
         return false
     }
-    if fs.mkdir_all(scene).err != 0 || fs.mkdir_all(packageDir).err != 0 || !run(compiler[..]) || !run(assets[..]) || !run(producer[..]) {
+    if fs.mkdir_all(scene).err != 0 || fs.mkdir_all(gpuDir).err != 0 || !run(compiler[..]) || !run(extensions[..]) || !run(assets[..]) || !run(producer[..]) {
         return false
     }
-    return hashCopies(state, compiler[..]) && hashCopies(state, assets[..]) && hashCopies(state, producer[..])
-}
-
-// Each upstream insertion must match exactly once. Bound the replacement
-// and check the write before attempting another edit to this private copy.
-func edit(file: str, old: str, replacement: str) -> bool uses /fs:rw, /io/stderr:wo {
-    arena scratch(128KiB) {
-        let loaded = fs.read_file(scratch, file)
-        if loaded.err != 0 {
-            return false
-        }
-        let data = loaded.val
-        let found = text.IndexOfSub(data, old.bytes())
-        if found < 0 {
-            eprintln("missing insertion point in {} near {}", file, old)
-            return false
-        }
-        let at = found as usize
-        let suffix = data[(at + old.len)..data.len]
-        if text.IndexOfSub(suffix, old.bytes()) >= 0 {
-            eprintln("ambiguous insertion point in {} near {}", file, old)
-            return false
-        }
-        var out: [65536]u8
-        var builder = text.NewStringBuilder(out[..])
-        if !text.AppendStr(&mut builder, str.from_bytes(data[0..at])) || !text.AppendStr(&mut builder, replacement) || !text.AppendStr(&mut builder, str.from_bytes(suffix)) {
-            return false
-        }
-        let updated = text.BuilderString(&builder)
-        let wrote = fs.write_file(file, updated.bytes())
-        return wrote.err == 0 && wrote.val == updated.len
-    }
-    return false
+    return hashCopies(state, compiler[..]) && hashCopies(state, extensions[..]) && hashCopies(state, assets[..]) && hashCopies(state, producer[..])
 }
 
 // Use the existing import-privacy pass for the new wasm32 modules. Give
@@ -266,12 +225,12 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
     }
     var stdlibBuf: [4096]u8
     let stdlib = join(stdlibBuf[..], project, "stdlib/stdlib.go")
-    if !edit(stdlib, "\"sci\",", "\"scene3d\",\n\t\"sci\",\n\t\"selena\",") {
+    if !kgpu.Edit(stdlib, "\"sci\",", "\"scene3d\",\n\t\"sci\",\n\t\"selena\",") {
         return false
     }
     var resolverBuf: [4096]u8
     let resolver = join(resolverBuf[..], project, "pkg/resolver.go")
-    if !edit(resolver, "if target == ir.TargetGoPkg && lp.IsStd {", "if lp.IsStd && (target == ir.TargetGoPkg || (target == ir.TargetWasm32 && (lp.Name == \"std.selena\" || lp.Name == \"std.scene3d\"))) {") {
+    if !kgpu.Edit(resolver, "if target == ir.TargetGoPkg && lp.IsStd {", "if lp.IsStd && (target == ir.TargetGoPkg || (target == ir.TargetWasm32 && (lp.Name == \"std.selena\" || lp.Name == \"std.scene3d\"))) {") {
         return false
     }
     let privateKey = """
@@ -283,7 +242,7 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
                 extraKey += "|private-std.scene3d"
             }
         """
-    if !edit(resolver, "extraKey := proj.EntryPackage", privateKey) {
+    if !kgpu.Edit(resolver, "extraKey := proj.EntryPackage", privateKey) {
         return false
     }
     var mainFileBuf: [4096]u8
@@ -293,7 +252,7 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
                 exitCode, err = cmdSelena(rest)
             case "build":
         """
-    if !edit(mainFile, "case \"build\":", shader) {
+    if !kgpu.Edit(mainFile, "case \"build\":", shader) {
         return false
     }
     let usage = """
@@ -303,6 +262,8 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
                                   Run until exit or interruption. Set a duration to opt into a deadline
           selena [--material NAME] [--web] [--scene] <file.sel> <new-directory>
                                   Compile an instanced material and compute kernels with the Kuda front end
+          selena --stream <project> <new-directory>
+                                  Build a KGPU command stream and browser player
           shader -o dir [-web] [-scene] [--material NAME] <file.sel>
                                   Compile Selena kernels and materials into a Kuda package, optionally with WebAssembly
           check <file.sel>
@@ -311,7 +272,7 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
                                   Emit a package (.kuda directory) or freestanding module (.wasm file)
           build [--target=
         """
-    if !edit(mainFile, "  build [--target=", usage) {
+    if !kgpu.Edit(mainFile, "  build [--target=", usage) {
         return false
     }
     var buildFileBuf: [4096]u8
@@ -350,7 +311,7 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
 
             *optLevel = defaultOptLevel
         """
-    if !edit(buildFile, "pos, _, err := parseInterspersedMulti(fs, args)\n\tif err != nil {\n\t\treturn err\n\t}\n\n\t*optLevel = defaultOptLevel", buildDispatch) {
+    if !kgpu.Edit(buildFile, "pos, _, err := parseInterspersedMulti(fs, args)\n\tif err != nil {\n\t\treturn err\n\t}\n\n\t*optLevel = defaultOptLevel", buildDispatch) {
         return false
     }
     var checkFileBuf: [4096]u8
@@ -367,7 +328,7 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
             }
             target := "."
         """
-    if !edit(checkFile, "pos, _, err := parseInterspersedMulti(fs, args)\n\tif err != nil {\n\t\treturn 2, err\n\t}\n\ttarget := \".\"", checkDispatch) {
+    if !kgpu.Edit(checkFile, "pos, _, err := parseInterspersedMulti(fs, args)\n\tif err != nil {\n\t\treturn 2, err\n\t}\n\ttarget := \".\"", checkDispatch) {
         return false
     }
     return true
@@ -379,14 +340,15 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
 func sceneRunner(project: str) -> bool uses /fs:rw, /io/stderr:wo {
     var buf: [4096]u8
     let file = join(buf[..], project, "cmd/kuda/cmd_run.go")
-    if !edit(file, "import (", "import (\n\t\"embed\"\n\temitjs \"github.com/odvcencio/kuda/emit/js\"\n\t\"os/signal\"\n\t\"syscall\"") {
+    if !kgpu.Edit(file, "import (", "import (\n\t\"embed\"\n\temitjs \"github.com/odvcencio/kuda/emit/js\"\n\t\"os/signal\"\n\t\"syscall\"") {
         return false
     }
     let embedded = """
         //go:embed selena_preview.kd
         var selenaPreview []byte
 
-        //go:embed selena_src/compiler/*.kd selena_src/compiler/kuda.toml selena_src/*.kd selena_src/*.mjs selena_src/scene/*
+        //go:embed selena_src/compiler/*.kd selena_src/compiler/kuda.toml selena_src/compiler/kgpu/*.kd selena_src/compiler/kgpu/kuda.toml
+        //go:embed selena_src/*.kd selena_src/*.mjs selena_src/scene/*
         var selenaPackage embed.FS
 
         func isSelenaSource(path string) bool {
@@ -415,7 +377,7 @@ func sceneRunner(project: str) -> bool uses /fs:rw, /io/stderr:wo {
 
         func cmdRun(args
         """
-    if !edit(file, "func cmdRun(args", embedded) {
+    if !kgpu.Edit(file, "func cmdRun(args", embedded) {
         return false
     }
     let route = """
@@ -432,7 +394,7 @@ func sceneRunner(project: str) -> bool uses /fs:rw, /io/stderr:wo {
             }
             target, ok := ir.ParseTarget(*targetName)
         """
-    if !edit(file, "inFile, progArgs, err := parseInterspersed(fs, args)\n\tif err != nil {\n\t\treturn 2, err\n\t}\n\ttarget, ok := ir.ParseTarget(*targetName)", route) {
+    if !kgpu.Edit(file, "inFile, progArgs, err := parseInterspersed(fs, args)\n\tif err != nil {\n\t\treturn 2, err\n\t}\n\ttarget, ok := ir.ParseTarget(*targetName)", route) {
         return false
     }
     let launch = """
@@ -456,7 +418,7 @@ func sceneRunner(project: str) -> bool uses /fs:rw, /io/stderr:wo {
                 return code, err
             }
         """
-    return edit(file, "ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)\n\tdefer cancel()", launch)
+    return kgpu.Edit(file, "ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)\n\tdefer cancel()", launch)
 }
 
 // Stock run requires ftlc even on hosts where build supports Clang or GCC.
@@ -478,7 +440,7 @@ func nativeScripts(project: str) -> bool uses /fs:rw, /io/stderr:wo {
                             while (sigtimedwait(&pset, NULL, &zts) > 0) {}
         #endif
         """
-    if !edit(procFile, "struct timespec zts = { 0, 0 };\n                    while (sigtimedwait(&pset, NULL, &zts) > 0) {}", drain) {
+    if !kgpu.Edit(procFile, "struct timespec zts = { 0, 0 };\n                    while (sigtimedwait(&pset, NULL, &zts) > 0) {}", drain) {
         return false
     }
     var buf: [4096]u8
@@ -488,7 +450,7 @@ func nativeScripts(project: str) -> bool uses /fs:rw, /io/stderr:wo {
             compiler, _ := c23.FindFTLC()
             fmt.Fprintf(h, "%s\\x00%s\\x00%s\\x00", releaseRevision, compiler, os.Getenv("FTLC"))
         """
-    if !edit(file, "h := sha256.New()", key) {
+    if !kgpu.Edit(file, "h := sha256.New()", key) {
         return false
     }
     let native = """
@@ -508,16 +470,16 @@ func nativeScripts(project: str) -> bool uses /fs:rw, /io/stderr:wo {
                 }); err != nil { return 1, err }
             }
         """
-    return edit(file, "if _, berr := c23.Build(ctx, mod, bopts); berr != nil {\n\t\treturn 1, berr\n\t}", native)
+    return kgpu.Edit(file, "if _, berr := c23.Build(ctx, mod, bopts); berr != nil {\n\t\treturn 1, berr\n\t}", native)
 }
 
 func build(project: str, binary: str, digest: str) -> bool uses /proc:exec, /io/stderr:wo {
     var prefixBuf: [128]u8
     var suffixBuf: [128]u8
     var flagsBuf: [256]u8
-    let prefix = cat(prefixBuf[..], "-X main.releaseRevision=", revision)
-    let suffix = cat(suffixBuf[..], "+selena.", str.slice(digest, 0, 12))
-    let flags = cat(flagsBuf[..], prefix, suffix)
+    let prefix = kgpu.Cat(prefixBuf[..], "-X main.releaseRevision=", revision)
+    let suffix = kgpu.Cat(suffixBuf[..], "+selena.", str.slice(digest, 0, 12))
+    let flags = kgpu.Cat(flagsBuf[..], prefix, suffix)
     let args = ["CGO_ENABLED=0", "GOWORK=off", "go", "-C", project, "build", "-mod=readonly", "-trimpath", "-ldflags", flags, "-o", binary, "./cmd/kuda"]
     return run(args[..])
 }
@@ -556,13 +518,14 @@ func probes(root: str, binary: str) -> bool uses /proc:exec, /io/stderr:wo, /fs:
 
         @export("compute")
         func Compute(mut out: []mut u8, digest: []u8) -> u32 {
-            if !scene3d.GpuBeginFrameV2(out, 72, 1, 1, 1, digest) {
+            if !scene3d.GpuBeginFrameV2(out, 104, 1, 1, 1, digest) {
                 return 0
             }
             scene3d.GpuOpBeginComputePass(out, 1)
             scene3d.GpuOpSetPipeline(out, 0x10002)
             scene3d.GpuOpDispatch(out, 1, 1, 1)
             scene3d.GpuOpEndPass(out)
+            scene3d.GpuOpCopyBufferToTexture(out, 0x10003, 0x10004, 256, 16, 1)
             return scene3d.GpuOpSubmit(out)
         }
         """
@@ -626,7 +589,7 @@ func symlink(file: str) -> bool uses /proc:exec {
 
 func main() -> i32 uses /proc:exec, /io/stderr:wo, /io/stdout:wo, /fs:rw, /env:ro {
     if os.argc() != 2 || os.argv(1).len == 0 || str.starts_with(os.argv(1), "-") || !fs.exists(source) {
-        eprintln("usage from Selena root: kuda run adapter/kuda/bootstrap/main.kd -- <new-output-file>")
+        eprintln("usage from Selena root: kuda run adapter/kuda/bootstrap -- <new-output-file>")
         return 2
     }
     var cwdBuf: [4096]u8

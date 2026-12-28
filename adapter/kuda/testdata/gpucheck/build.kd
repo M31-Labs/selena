@@ -49,25 +49,9 @@ func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
         return 1
     }
     let tide = join(a[..], root, "tide")
-    let step = [compiler, "--web", "examples/kuda/tideglass/step.sel", tide]
-    if !run(step[..]) {
-        return 1
-    }
-    let water = [compiler, "--wasm", "examples/kuda/tideglass/water.sel", join(b[..], tide, "water.wasm")]
-    if !run(water[..]) {
-        return 1
-    }
-    let finish = [compiler, "--wasm", "examples/kuda/tideglass/finish.sel", join(b[..], tide, "finish.wasm")]
-    if !run(finish[..]) {
-        return 1
-    }
-    let producer = [kuda, "build", "--no-cache", "--target=wasm32", "-o", join(b[..], tide, "producer.wasm"), "examples/kuda/tideglass"]
-    if !run(producer[..]) {
-        return 1
-    }
-    let page = ["cp", "examples/kuda/tideglass/app.mjs", "examples/kuda/tideglass/index.html", tide]
+    let stream = [compiler, "--stream", "examples/kuda/tideglass", tide]
     let readback = ["cp", "adapter/kuda/testdata/gpucheck/tideglass.mjs", join(b[..], tide, "mixed.mjs")]
-    if !run(page[..]) || !run(readback[..]) {
+    if !run(stream[..]) || !run(readback[..]) {
         return 1
     }
     return 0

@@ -1,67 +1,11 @@
 pkg bootstrap
 
-// Apply to the pinned x.scene3d source and its canonical browser emitter.
-// Match individual instructions so an upstream wire change fails the build.
+import kgpu
+
 func gpuStream(project: str) -> bool uses /fs:rw, /io/stderr:wo {
     var kd: [4096]u8
     var js: [4096]u8
     let scene = join(kd[..], project, "x/scene3d.kd")
     let player = join(js[..], project, "emit/js/gpu_v2_mir.go")
-    let ops = """
-        // KGPU v2 extensions. Pipeline kind 0 and every existing opcode retain
-        // their original wire layout. A compute pass shares the pass ID sequence.
-        func GpuResComputePipeline(mut b: []mut u8, handle: u32, shader: u32, descriptor: u32) {
-            record(b, 0x12, 4, handle, 1, shader, descriptor, 0)
-        }
-
-        func GpuOpBeginComputePass(mut b: []mut u8, pass_id: u32) {
-            record(b, 0x26, 1, pass_id, 0, 0, 0, 0)
-        }
-
-        func GpuOpDispatch(mut b: []mut u8, x: u32, y: u32, z: u32) {
-            record(b, 0x27, 3, x, y, z, 0, 0)
-        }
-
-        func GpuOpDrawIndirect(mut b: []mut u8, handle: u32, offset: u32) {
-            record(b, 0x2b, 2, handle, offset, 0, 0, 0)
-        }
-
-        func GpuOpDrawIndexedIndirect(mut b: []mut u8, handle: u32, offset: u32) {
-            record(b, 0x2c, 2, handle, offset, 0, 0, 0)
-        }
-
-        func GpuOpDispatchIndirect(mut b: []mut u8, handle: u32, offset: u32) {
-            record(b, 0x2d, 2, handle, offset, 0, 0, 0)
-        }
-
-        func GpuOpEndPass(
-        """
-    if !edit(scene, "func GpuOpEndPass(", ops) {
-        return false
-    }
-    if !edit(scene, "if op == 0x20 { put(b, 48,", "if op == 0x20 || op == 0x26 { put(b, 48,") {
-        return false
-    }
-    if !edit(player, "37:0,40:0,41:4,42:5", "37:0,38:1,39:3,40:0,41:4,42:5,43:2,44:2,45:2") {
-        return false
-    }
-    if !edit(player, "if(op===32){if(pass||w[0]!==++passes)throw Error(\"invalid KGPU pass\");pass=true;", "if(op===18&&w[1]>1)throw Error(\"invalid KGPU pipeline kind\");if(op===38){if(pass||w[0]!==++passes)throw Error(\"invalid KGPU compute pass\");pass=38}else if(op===32){if(pass||w[0]!==++passes)throw Error(\"invalid KGPU pass\");pass=32;") {
-        return false
-    }
-    if !edit(player, "if(op===37)pass=false", "if(op===37)pass=false;else if(op!==33&&op!==34&&((op===39||op===45)!==(pass===38)))throw Error(\"wrong KGPU pass kind\");if(op>=43&&op<=45&&(!w[0]||w[1]%4))throw Error(\"invalid indirect offset\")") {
-        return false
-    }
-    if !edit(player, "function surfaceView(){if(!context)", "function surfaceView(){if(C.gpuSurfaceView)return C.gpuSurfaceView();if(!context)") {
-        return false
-    }
-    if !edit(player, "case 18:if(a)throw Error(\"expected render pipeline\");object=pipeline(get(b),c);break;", "case 18:if(a===1){let desc=C.gpuComputePipelines?.[c];if(!desc)throw Error(\"unknown KGPU compute descriptor\");object=device.createComputePipeline(desc(device,get(b)))}else object=pipeline(get(b),c);break;") {
-        return false
-    }
-    if !edit(player, "case 32:{encoder||=device.createCommandEncoder();", "case 38:encoder||=device.createCommandEncoder();pass=encoder.beginComputePass();break;case 39:pass.dispatchWorkgroups(h,a,b);break;case 43:pass.drawIndirect(get(h),a);break;case 44:pass.drawIndexedIndirect(get(h),a);break;case 45:pass.dispatchWorkgroupsIndirect(get(h),a);break;case 32:{encoder||=device.createCommandEncoder();") {
-        return false
-    }
-    if !edit(player, "if(object)live.set(h,{object})", "if(object){live.set(h,{object});if(op===16)C.onGPUBuffer?.(h,object)}") {
-        return false
-    }
-    return true
+    return kgpu.ExtendWriter(scene) && kgpu.ExtendPlayer(player)
 }

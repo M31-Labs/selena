@@ -1,5 +1,5 @@
-// WebGPU execution for Selena compute and render plans. The application owns all GPU
-// resources, command encoders, submission, presentation and device recovery.
+// Shared WebGPU descriptors and KGPU playback. The host supplies a
+// presentation surface and a device. Kuda owns the stream and its resources.
 const VERTEX = 1, FRAGMENT = 2, COMPUTE = 4;
 const bufferKinds = new Set(["uniform", "storage", "read-only-storage"]);
 const rgbFeature = "rg11b10ufloat-renderable";
@@ -34,16 +34,13 @@ export function requiredLimits(...plans) {
   return limits;
 }
 
-function uint(value, name, max = 0xffffffff) {
+export function uint(value, name, max = 0xffffffff) {
   if (!Number.isInteger(value) || value < 0 || value > max) throw new RangeError("invalid " + name);
   return value;
 }
 
-function resource(resources, name) {
-  if (typeof name !== "string" || !name || !Object.hasOwn(resources, name) || !resources[name]) {
-    throw new Error("missing GPU resource " + name);
-  }
-  return resources[name];
+export function isBufferBinding(kind) {
+  return bufferKinds.has(kind);
 }
 
 function layoutEntry({name, binding, kind, format, visibility: stage}, visibility) {
@@ -56,7 +53,7 @@ function layoutEntry({name, binding, kind, format, visibility: stage}, visibilit
   // Writable storage is forbidden in a vertex stage.
   if (kind === "storage" || kind === "storage-texture") entry.visibility &= ~VERTEX;
   if (!entry.visibility) throw new Error("writable storage in vertex stage: " + name);
-  if (bufferKinds.has(kind)) return {...entry, buffer: {type: kind}};
+  if (isBufferBinding(kind)) return {...entry, buffer: {type: kind}};
   switch (kind) {
     case "texture": return {...entry, texture: {}};
     case "texture-depth": return {...entry, texture: {sampleType: "depth"}};
@@ -86,6 +83,10 @@ function pipelineLayout(device, stage, visibility) {
     return device.createBindGroupLayout({entries});
   });
   return device.createPipelineLayout({bindGroupLayouts});
+}
+
+export function computeLayout(device, stage) {
+  return pipelineLayout(device, stage, COMPUTE);
 }
 
 function colorTarget(format, blend = "opaque") {
@@ -172,253 +173,41 @@ export function renderDescriptor(device, render, module, {
   return desc;
 }
 
-// Pop before awaiting anything. Multiple pipelines can compile concurrently
-// without taking errors from another application's validation scope.
-function checked(device, operation) {
-  device.pushErrorScope("validation");
-  let result;
-  try {
-    result = operation();
-  } catch (e) {
-    device.popErrorScope().catch(() => {});
-    throw e;
-  }
-  return Promise.all([result, device.popErrorScope()]).then(([value, error]) => {
-    if (error) throw new Error(error.message);
-    return value;
-  });
-}
-
-async function compile(device, stage, options, compute) {
-  const module = await checked(device, () => device.createShaderModule({code: stage.source}));
-  const info = await module.getCompilationInfo();
-  const errors = info.messages.filter(m => m.type === "error");
-  if (errors.length) throw new Error(errors.map(m => m.lineNum + ":" + m.linePos + " " + m.message).join("\n"));
-  if (!compute) {
-    return [await checked(device, () => device.createRenderPipelineAsync(renderDescriptor(device, stage, module, options)))];
-  }
-  if (!stage.kernels?.length) throw new Error("compute requires a kernel");
-  return checked(device, () => {
-    const layout = pipelineLayout(device, stage, COMPUTE);
-    return Promise.all(stage.kernels.map(({name}) =>
-      device.createComputePipelineAsync({layout, compute: {module, entryPoint: name}})));
-  });
-}
-
-// Keep a single set per stage. Rebinding a resized texture or a swapped
-// simulation buffer invalidates only groups that reference that object.
-function bindGroups(device, stage, pipeline) {
-  const groups = (stage.groups ?? []).map((entries, i) => ({
-    entries: entries ?? [], layout: pipeline.getBindGroupLayout(i),
-  }));
-  return (resources, pending) => groups.map(g => {
-    const values = g.entries.map(e => resource(resources, e.name));
-    if (!g.group || values.some((value, i) => value !== g.values[i])) {
-      const entries = g.entries.map(({binding, kind}, i) => ({
-        binding, resource: bufferKinds.has(kind) ? {buffer: values[i]} : values[i],
-      }));
-      // An invalid WebGPU group is still an object. Publish it in the cache
-      // only after this batch's device validation has succeeded.
-      const group = device.createBindGroup({layout: g.layout, entries});
-      pending.push({g, group, values});
-      return group;
+// The producer exports one compact descriptor per pipeline ID. WGSL travels
+// once, in the first KGPU frame. Layouts are resolved only at creation.
+function streamDescriptors({memory, plan, gpu_plan, gpu_format}, surface) {
+  const gpuPipelines = {}, gpuComputePipelines = {};
+  const formats = [surface, "rgba8unorm", "bgra8unorm", "rgba16float", "r32uint",
+    "depth24plus", "depth24plus-stencil8", "depth32float", "rgba8unorm-srgb",
+    "bgra8unorm-srgb", "rgba32float"];
+  const decoder = new TextDecoder();
+  for (let id = 1; ; ++id) {
+    const packed = gpu_plan ? gpu_plan(id) : plan();
+    const size = Number(packed >> 32n);
+    if (!size && id > 1) break;
+    if (!size || id > 64) throw new Error("Invalid KGPU pipeline table");
+    const bytes = new Uint8Array(memory.buffer, Number(packed & 0xffffffffn), size);
+    const {schema, compute, render} = JSON.parse(decoder.decode(bytes));
+    if (schema !== "selena.kuda.v1" || (!render && !compute)) throw new Error("Invalid Selena pipeline plan");
+    if (render) {
+      const format = gpu_plan ? formats[gpu_format(id)] : surface;
+      if (!format) throw new Error("Unknown KGPU target format");
+      gpuPipelines[id] = (d,module) => renderDescriptor(d,render,module,{format});
     }
-    return g.group;
-  });
-}
-
-function validateCommand(command, resources, kernels, render, limit) {
-  const c = command;
-  const draw = c.draw === true;
-  if (draw === (c.kernel !== undefined)) throw new Error("expected one draw or dispatch");
-  if (draw) {
-    if (!render) throw new Error("draw requires a render pipeline");
-    if (c.index !== undefined) {
-      resource(resources, c.index);
-      if (!["uint16", "uint32"].includes(c.indexFormat ?? "uint32")) throw new Error("invalid index format");
+    if (compute) {
+      if (gpu_plan && compute.kernels.length !== 1) throw new Error("Expected one kernel per KGPU descriptor");
+      let layout;
+      compute.kernels.forEach(({name}, index) => {
+        gpuComputePipelines[gpu_plan ? id : index] = (d,module) => ({
+          layout: layout || (layout = computeLayout(d,compute)),
+          compute: {module,entryPoint:name},
+        });
+      });
     }
-  } else {
-    uint(c.kernel, "kernel index", kernels.length - 1);
+    // Single-plan modules use render ID 1 and zero-based kernel indices.
+    if (!gpu_plan) break;
   }
-  if (c.indirect !== undefined) {
-    const args = resource(resources, c.indirect);
-    const offset = uint(c.offset ?? 0, "indirect offset", Number.MAX_SAFE_INTEGER);
-    const bytes = draw ? (c.index === undefined ? 16 : 20) : 12;
-    if (offset % 4 || offset > args.size - bytes) throw new Error("invalid indirect argument range");
-  } else if (draw) {
-    uint(c.vertices, "vertex or index count");
-    uint(c.instances ?? 1, "instance count");
-  } else {
-    uint(c.x, "x workgroups", limit);
-    uint(c.y ?? 1, "y workgroups", limit);
-    uint(c.z ?? 1, "z workgroups", limit);
-  }
-}
-
-// Resolve resource names and copy scalar arguments once. A prepared batch
-// remains usable after its caller reuses the command and resource objects.
-function operation(c, resources, kernels, render, limit) {
-  validateCommand(c, resources, kernels, render, limit);
-  const indirect = c.indirect === undefined ? null : resources[c.indirect];
-  if (c.draw === true) {
-    return {
-      index: c.index === undefined ? null : resources[c.index],
-      indexFormat: c.indexFormat ?? "uint32", indirect, offset: c.offset ?? 0,
-      vertices: c.vertices, instances: c.instances ?? 1,
-    };
-  }
-  return {
-    pipeline: kernels[c.kernel], indirect, offset: c.offset ?? 0,
-    x: c.x, y: c.y ?? 1, z: c.z ?? 1,
-  };
-}
-
-function draw(pass, op) {
-  if (op.index) pass.setIndexBuffer(op.index, op.indexFormat);
-  if (op.indirect) {
-    if (op.index) pass.drawIndexedIndirect(op.indirect, op.offset);
-    else pass.drawIndirect(op.indirect, op.offset);
-  } else if (op.index) pass.drawIndexed(op.vertices, op.instances);
-  else pass.draw(op.vertices, op.instances);
-}
-
-// A compute dispatch between draws requires a fresh render pass. Reuse the
-// descriptor dictionaries across frames, picking up new swapchain views and
-// clearing optional fields omitted by the current pass.
-function copyFields(dest, src) {
-  for (const key in dest) if (!Object.hasOwn(src, key)) dest[key] = undefined;
-  return Object.assign(dest, src);
-}
-
-function splitPass(first, last) {
-  const out = {}, colors = [], depth = {};
-  return desc => {
-    copyFields(out, desc);
-    out.colorAttachments = colors;
-    colors.length = desc.colorAttachments.length;
-    for (let i = 0; i < colors.length; i++) {
-      const src = desc.colorAttachments[i];
-      if (!src) { colors[i] = null; continue; }
-      const color = colors[i] = copyFields(colors[i] ?? {}, src);
-      if (!first) color.loadOp = "load";
-      if (!last) color.storeOp = "store";
-    }
-    if (desc.depthStencilAttachment) {
-      out.depthStencilAttachment = copyFields(depth, desc.depthStencilAttachment);
-      if (!first && depth.depthLoadOp) depth.depthLoadOp = "load";
-      if (!first && depth.stencilLoadOp) depth.stencilLoadOp = "load";
-      if (!last && depth.depthStoreOp) depth.depthStoreOp = "store";
-      if (!last && depth.stencilStoreOp) depth.stencilStoreOp = "store";
-    }
-    return out;
-  };
-}
-
-// Compile once. commands use dispatch counts in workgroups and draw counts in
-// vertices (indices when index is set). Indirect argument offsets are in bytes.
-// encode records synchronously. Await its result for device validation before
-// submitting. The caller should also scope validation around encoder.finish().
-export async function createDevicePipeline(device, plan, options = {}) {
-  const {compute, render} = plan;
-  if (!compute && !render) throw new Error("empty GPU plan");
-  for (const [key, count] of Object.entries(requiredLimits(plan))) {
-    if (count > device.limits[key]) {
-      throw new Error("shader needs " + key + " = " + count + ", device has " + device.limits[key] +
-        ". Pass requiredLimits(plan) to adapter.requestDevice when supported.");
-    }
-  }
-  const [kernels, [raster]] = await Promise.all([
-    compute ? compile(device, compute, options, true) : [],
-    render ? compile(device, render, options, false) : [],
-  ]);
-  const computeGroups = compute && bindGroups(device, compute, kernels[0]);
-  const renderGroups = render && bindGroups(device, render, raster);
-  const limit = device.limits.maxComputeWorkgroupsPerDimension;
-
-  function batch(commands, resources, pending) {
-    const runs = [];
-    let run, firstDraw, lastDraw, needsCompute = false;
-    for (const c of commands) {
-      const op = operation(c, resources, kernels, render, limit);
-      const drawing = c.draw === true;
-      if (!run || run.drawing !== drawing) {
-        run = {drawing, ops: [], split: null};
-        runs.push(run);
-        if (drawing) {
-          if (!firstDraw) firstDraw = run;
-          lastDraw = run;
-        } else needsCompute = true;
-      }
-      run.ops.push(op);
-    }
-    if (firstDraw !== lastDraw) {
-      for (const r of runs) {
-        if (r.drawing) r.split = splitPass(r === firstDraw, r === lastDraw);
-      }
-    }
-    const vertices = firstDraw && (render.buffers ?? []).map(b => resource(resources, b.name));
-    const computeBinds = needsCompute && computeGroups(resources, pending);
-    const renderBinds = firstDraw && renderGroups(resources, pending);
-
-    function record(encoder, pass) {
-      if (firstDraw && !pass) throw new Error("missing render pass");
-      for (let i = 0; i < runs.length; ++i) {
-        const r = runs[i];
-        const p = r.drawing ? encoder.beginRenderPass(r.split ? r.split(pass) : pass) : encoder.beginComputePass();
-        try {
-          if (r.drawing) {
-            p.setPipeline(raster);
-            for (let j = 0; j < vertices.length; ++j) p.setVertexBuffer(j, vertices[j]);
-          }
-          const groups = r.drawing ? renderBinds : computeBinds;
-          for (let j = 0; j < groups.length; ++j) p.setBindGroup(j, groups[j]);
-          for (let j = 0; j < r.ops.length; ++j) {
-            const op = r.ops[j];
-            if (r.drawing) draw(p, op);
-            else {
-              p.setPipeline(op.pipeline);
-              if (op.indirect) p.dispatchWorkgroupsIndirect(op.indirect, op.offset);
-              else p.dispatchWorkgroups(op.x, op.y, op.z);
-            }
-          }
-        } finally {
-          p.end();
-        }
-      }
-    }
-    return {record};
-  }
-
-  function checkedBatch(commands, resources, execute) {
-    const pending = [];
-    const result = checked(device, () => {
-      const replay = batch(commands, resources, pending);
-      return execute ? execute(replay) : replay;
-    });
-    if (!pending.length) return result;
-    return result.then(value => {
-      for (const {g, group, values} of pending) {
-        g.group = group;
-        g.values = values;
-      }
-      return value;
-    });
-  }
-
-  // Await once for command and bind-group validation. record(encoder, pass)
-  // then runs synchronously without building commands or waiting on the GPU.
-  // Bound resources must stay alive through submission. Update their contents
-  // in place or prepare again to change identities, counts or command order.
-  // Pass attachments remain dynamic. Scope recording and finish() together
-  // on the caller's device when per-frame error reporting is needed.
-  async function prepare(commands, resources) {
-    return checkedBatch(commands, resources);
-  }
-
-  function encode(encoder, commands, resources, pass) {
-    return checkedBatch(commands, resources, replay => replay.record(encoder, pass));
-  }
-  return {encode, prepare};
+  return {gpuPipelines, gpuComputePipelines};
 }
 
 // Connect a Kuda scene_frame producer to the compiler's KGPU v2 player.
@@ -426,34 +215,34 @@ export async function createDevicePipeline(device, plan, options = {}) {
 // The host supplies a surface view and resolves descriptor IDs from the plan.
 export async function createStream(createGPUPlayer, device, format, wasm, onGPUBuffer) {
   const {instance} = await WebAssembly.instantiate(wasm, {});
-  const {memory, plan, scene_frame} = instance.exports;
-  const packed = plan();
-  const bytes = new Uint8Array(memory.buffer, Number(packed & 0xffffffffn), Number(packed >> 32n));
-  const {compute, render} = JSON.parse(new TextDecoder().decode(bytes));
+  const {memory, scene_frame} = instance.exports;
+  const descriptors = streamDescriptors(instance.exports, format);
   const state = memory.grow(2) * 65536;
   const input = state + 32, output = state + 64;
+  // The producer advances speculatively. A rejected first frame must
+  // retry resource creation, and a failed update must not flip buffers.
+  const committed = new Uint8Array(32);
   const slice = (p,n) => BigInt(p) | (BigInt(n) << 32n);
-  let currentView, layout, failure;
+  let currentView, failure;
   const player = createGPUPlayer({
     gpuDevice: device, gpuFormat: format, onGPUBuffer,
     onGPUError(error) { failure = error; },
     gpuSurfaceView() { return currentView; },
-    gpuPipelines: {1: (d,module) => renderDescriptor(d,render,module,{format})},
-    gpuComputePipelines: compute.kernels.map(({name}) => (d,module) => ({
-      layout: layout || (layout = pipelineLayout(d,compute,COMPUTE)),
-      compute: {module,entryPoint:name},
-    })),
+    ...descriptors,
   });
   function draw(view, packet = new Uint8Array()) {
     if (failure) throw failure;
     if (!view || packet.length > 32) throw new Error("Invalid KGPU frame input");
-    new Uint8Array(memory.buffer,input,packet.length).set(packet);
+    const args = new Uint8Array(memory.buffer,state,64);
+    args.set(committed);
+    args.set(packet,32);
     const n = scene_frame(slice(state,32),slice(input,packet.length),slice(output,65536));
     if (!n || n > 65536) throw new Error("Kuda rejected the frame");
     currentView = view;
     try {
       const result = player.replay(new Uint8Array(memory.buffer,output,n));
       if (result !== n) throw failure ?? new Error("KGPU replay failed ("+result+")");
+      committed.set(new Uint8Array(memory.buffer,state,32));
       return n;
     } finally {
       currentView = undefined;

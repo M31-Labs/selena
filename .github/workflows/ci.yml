@@ -73,15 +73,27 @@ jobs:
           KUDA_CC=gcc kuda run adapter/kuda/standalone/main.kd -- bin/selena
           kuda run adapter/kuda/standalone/check.kd -- bin/selena
           kuda run adapter/kuda/testdata/gpucheck/build.kd -- "$RUNNER_TEMP/gpu"
-          test -s "$RUNNER_TEMP/gpu/tide/water.wasm"
+          KUDA="$RUNNER_TEMP/kuda" bin/selena --stream examples/kuda/tideglass "$RUNNER_TEMP/stock-stream"
+          for file in app.mjs index.html device.mjs kgpu.mjs producer.wasm; do
+            test -s "$RUNNER_TEMP/gpu/tide/$file"
+            test -s "$RUNNER_TEMP/stock-stream/$file"
+          done
+          test "$(find "$RUNNER_TEMP/stock-stream" -type f | wc -l)" -eq 5
+          if bin/selena --stream examples/kuda/tideglass "$RUNNER_TEMP/stock-stream"; then
+            echo "Selena overwrote an existing stream directory."
+            exit 1
+          fi
+          node adapter/kuda/testdata/gpucheck/stream.mjs "$RUNNER_TEMP/stock-stream"
+          node adapter/kuda/testdata/gpucheck/stream.mjs "$RUNNER_TEMP/gpu/tide"
           test -s "$RUNNER_TEMP/gpu/ripple/reference.wasm"
           mkdir "$RUNNER_TEMP/targets"
           kuda run adapter/kuda/testdata/targets -- "$PWD/bin/selena" "$RUNNER_TEMP/targets"
           kuda api std.scene3d.GpuOpDrawIndirect
+          kuda api std.scene3d.GpuOpCopyBufferToTexture
           kuda run adapter/kuda/testdata/lighting
           kuda run serve.kd -- opal check
           kuda run serve.kd -- tide check
-          kuda selena examples/kuda/tideglass/step.sel "$RUNNER_TEMP/feedback"
+          kuda selena testdata/conformance/water-step.sel "$RUNNER_TEMP/feedback"
           test -s "$RUNNER_TEMP/feedback/compute.wgsl"
           test ! -e "$RUNNER_TEMP/feedback/render.wgsl"
           test -z "$(find "$RUNNER_TEMP/feedback" -name '*.mjs' -print -quit)"

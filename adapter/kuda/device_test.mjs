@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {createDevicePipeline, renderDescriptor, requiredFeatures, requiredLimits} from "./device.mjs";
+import {createDevicePipeline} from "./runtime.mjs";
+import {renderDescriptor, requiredFeatures, requiredLimits} from "./device.mjs";
 
 // A recording WebGPU device isolates command order and resource identity.
 // Actual WGSL compilation and rendering are covered by the GPU integration.
