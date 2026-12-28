@@ -139,6 +139,19 @@ func graphBatches(out: &mut Code, g: &Graph, index: usize) {
         slot = 1
         draw = "GpuOpDrawIndexedIndirect"
     }
+    // Large shared-material draws differ only by buffer offsets. Generate
+    // one loop so a meshlet graph cannot exhaust the producer source budget.
+    if p.indirectCount > p.materials.len {
+        graphNumber(out, "    for u_batch in 0..", p.indirectCount, " {\n")
+        graphNumber(out, "        gpu.GpuOpSetVertexBuffer(out, ", slot, ", s.")
+        graphText(out, "", poses.id, ", (u_batch as u32) * ")
+        number(out, stride)
+        graphNumber(out, ", ", stride, ")\n")
+        graphText(out, "        gpu.", draw, "(out, s.")
+        graphText(out, "", g.buffers[p.arguments].id, ", (u_batch as u32) * ")
+        graphNumber(out, "", indirectWords(p.indexed) * 4, ")\n    }\n")
+        return
+    }
     for k in 0..p.indirectCount {
         if k != 0 && p.materialCount > 1 {
             put(out, "    gpu.GpuOpSetBindGroup(out, 0, s.")
