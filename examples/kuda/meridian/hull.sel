@@ -19,7 +19,7 @@ compute {
 
     @workgroup(64) kernel classify(gid: global_invocation_id) {
         shared ranks: [64]u32;
-        shared solid: [1]u32;
+        shared solid: [3]u32;
         let i = gid.x;
         let pose = fleet[i];
         let center = vec4f(pose.xyz + bounds[0].xyz * pose.w, 1.0);
@@ -51,7 +51,7 @@ compute {
             // The low two bits hold the previous destination plus one.
             // Reset on culling so a returning ship starts at the right size.
             var prior = 0u;
-            if inView && frame.eye.w > 0.0 { prior = history[i]; }
+            if inView && (u32(frame.eye.w) & 1u) != 0u { prior = history[i]; }
             var gates = detail.yz;
             if prior != 0u {
                 let last = prior & 3u;
@@ -62,6 +62,11 @@ compute {
             var tier = 0u;
             if diameter < gates.x { tier = 1u; }
             if diameter < gates.y { tier = 2u; }
+            // Camera carriers keep their full mesh across policy changes.
+            // The orthographic sun still chooses its own detail levels.
+            if i > 0u && i < 3u && dot(rows[3].xyz, rows[3].xyz) > 0.0 {
+                tier = 0u;
+            }
 
             // Phase 0, 8 and 16 are solid near, medium and far draws.
             // Move one step even on reversal. A large jump crosses medium.
@@ -79,20 +84,21 @@ compute {
         }
         history[i] = nextState;
 
-        // The prepass is valid only while the original exhibit is drawn
-        // at its identity pose. Keep every other ship during a hero fade.
-        if i == 0u {
-            solid[0] = 0u;
-            if keep == 1u && inView && all(pose == vec4f(0.0, 0.0, 0.0, 1.0)) {
-                solid[0] = 1u;
-            }
+        // Require each contributing pose to be fully opaque and present
+        // in the visible pass, including during a camera cut or LOD fade.
+        let header = u32(pyramid[0]);
+        let count = header >> 12u;
+        if i < 3u {
+            solid[i] = 0u;
+            if i >= count || (keep == 1u && inView) { solid[i] = 1u; }
         }
         barrier;
 
-        // Hidden ships have already advanced their fades. Skip the exhibit,
-        // the sun (zero extent), and both submission controls.
-        let side = pyramid[0];
-        if keep != 0u && i != 0u && solid[0] != 0u && side > 0.0 && detail.w == 0.0 {
+        // Hidden ships have already advanced their fades. A zero extent
+        // means there is no depth hierarchy for this view.
+        let side = float(header & 4095u);
+        let ready = (solid[0] & solid[1] & solid[2]) != 0u;
+        if keep != 0u && i >= count && ready && side > 0.0 && detail.w == 0.0 {
             let clip = frame.mvp * center;
             let front = clip.w - radius * length(rows[3].xyz);
             if front > 0.0001 && clip.z > radius * length(n.xyz) {

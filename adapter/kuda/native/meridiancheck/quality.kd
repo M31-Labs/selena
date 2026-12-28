@@ -138,11 +138,12 @@ func compareDepth(dir: str, base: &Capture, off: &Capture, first: []u8, last: []
         removed += delta
     }
     var buf: [4096]u8
-    if removed == 0 || (base.side == 256 && (!sameFile(file(buf[..], dir, "first.rgba"), first) || !sameFile(file(buf[..], dir, "last.rgba"), last))) {
+    if (removed == 0 && base.prepasses[0] != 33) || (base.side == 256 && (!sameFile(file(buf[..], dir, "first.rgba"), first) || !sameFile(file(buf[..], dir, "last.rgba"), last))) {
         return false
     }
     println("Hi-Z removed {} camera instance submissions and {} color-pass triangles with byte-identical endpoint images", removed, triangles)
-    println("Both replays submitted {} additional depth-prepass triangles", 33 * (base.indexCounts[0] / 3))
+    let submitted = base.prepasses[1] + 2 * base.prepasses[2] + 3 * base.prepasses[3]
+    println("Both replays submitted {} additional depth-prepass triangles", submitted * (base.indexCounts[0] / 3))
     return true
 }
 

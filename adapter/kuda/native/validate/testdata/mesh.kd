@@ -44,13 +44,22 @@ func cachedFleet(mut b: []mut u8, table: []u8, next: usize) -> bool {
 }
 
 // Each detail level gets a pose range and a 20-byte draw record.
-// Locate the storage entries by handle, independent of allocation order.
+// The depth and bypass groups share their output buffers. Only mutate
+// entries in a group actually dispatched before this draw.
 func writable(b: []u8, handle: u32, draw: usize) -> usize {
     var p: usize = 96
+    var group: u32
     while p < draw {
-        if get(b, p) == 19 {
-            let addr = get(b, p + 24) as usize
-            for i in 0..(get(b, p + 20) as usize) {
+        let op = get(b, p)
+        if op == 34 {
+            group = get(b, p + 12)
+        } else if op == 39 {
+            let binding = declaration(b, 19, group)
+            if binding == 0 {
+                return 0
+            }
+            let addr = get(b, binding + 24) as usize
+            for i in 0..(get(b, binding + 20) as usize) {
                 let entry = addr + i * 24
                 if get(b, entry + 4) == 3 && get(b, entry + 8) == handle {
                     return entry
@@ -74,6 +83,7 @@ func checkFleet(mut b: []mut u8, table: []u8, vertices: usize, instances: usize,
     let poses = writable(b.as_bytes(), get(b.as_bytes(), instances + 12), draw)
     let args = writable(b.as_bytes(), get(b.as_bytes(), draw + 8), draw)
     if poses == 0 || args == 0 || poses == args {
+        eprintln("Expected separate pose and argument writes before draw at byte {}", draw)
         return false
     }
     // A read-only binding, or a write range missing the last word, does

@@ -94,6 +94,33 @@ func copyFormats(mut b: []mut u8, table: []u8, copy: usize) -> bool uses /io/std
     return true
 }
 
+// Persistent pipeline slots survive frame boundaries. An adaptive capture
+// can declare an instanced depth pipeline but never bind its second stream.
+// Scan every validated frame, including those after a cold bypass.
+func instanceStreams(frames: []u8) -> [65]bool {
+    var descriptors: [256]usize
+    var used: [65]bool
+    var frame: usize
+    while frame < frames.len {
+        var p = frame + 96
+        let end = p + (get(frames, frame + 36) as usize)
+        var current: usize
+        while p < end {
+            let op = get(frames, p)
+            if op == 18 {
+                descriptors[(get(frames, p + 8) & 65535) as usize] = get(frames, p + 20) as usize
+            } else if op == 33 {
+                current = descriptors[(get(frames, p + 8) & 65535) as usize]
+            } else if op == 35 && get(frames, p + 8) == 1 {
+                used[current] = true
+            }
+            p += get(frames, p + 4) as usize
+        }
+        frame += get(frames, frame + 8) as usize
+    }
+    return used
+}
+
 func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
     let count = validate.Validate(frames, lines, 256)
     if count == 0 || validate.Validate(frames[0..(frames.len - 1)], lines, 256) != 0 || validate.Validate(frames, lines, 0) != 0 {
@@ -110,13 +137,19 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
         }
         put(table[..], at * 4, get(lines, at * 4))
     }
+    let streams = instanceStreams(frames)
     for i in 0..(lines.len / 96) {
         let row = i * 96
         let flags = get(lines, row + 4)
         if (flags & 4) != 0 {
             // Slot 1 cannot be bound under an ordinary mesh descriptor.
             put(table[..], row + 4, flags & 3)
-            if validate.Validate(frames, table[0..lines.len].as_bytes(), 256) != 0 {
+            var expected = count
+            if streams[i + 1] {
+                expected = 0
+            }
+            if validate.Validate(frames, table[0..lines.len].as_bytes(), 256) != expected {
+                eprintln("Unexpected validation result after clearing the instance flag on pipeline {}", i + 1)
                 return false
             }
             put(table[..], row + 4, flags)

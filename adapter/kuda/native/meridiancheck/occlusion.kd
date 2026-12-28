@@ -15,6 +15,7 @@ struct Point {
 
 struct Hero {
     vertices: [4241]Point,
+    plinth: [4241]bool,
     indices: [13512]u32,
 }
 
@@ -27,10 +28,13 @@ func loadHero(mesh: &mut Hero, b: []u8, vertices: usize, indices: usize) -> bool
         let x = wire.ReadF32LE(&mut r)
         let y = wire.ReadF32LE(&mut r)
         let z = wire.ReadF32LE(&mut r)
-        if !numeric.IsFiniteF32(x) || !numeric.IsFiniteF32(y) || !numeric.IsFiniteF32(z) {
+        var uv = wire.NewByteReader(b[(vertices + i * 32 + 24)..])
+        let u = wire.ReadF32LE(&mut uv)
+        if !numeric.IsFiniteF32(x) || !numeric.IsFiniteF32(y) || !numeric.IsFiniteF32(z) || !numeric.IsFiniteF32(u) {
             return false
         }
         mesh.vertices[i] = Point.{ x: x, y: y, z: z }
+        mesh.plinth[i] = u >= 1.0f32
     }
     for i in 0..mesh.indices.len {
         let v = word(b, indices + i * 4)
@@ -49,13 +53,15 @@ struct Pixel {
 }
 
 struct Screen {
-    vertices: [4241]Pixel,
+    vertices: [12723]Pixel,
+    count: usize,
 }
 
 struct DepthGuards {
     edge: usize,
     near: usize,
     corner: bool,
+    hiddenBy: [3]u32,
 }
 
 func clip(m: []f32, row: usize, p: Point) -> f32 {
@@ -70,9 +76,18 @@ func subpixel(v: f32) -> i64 {
     return (256.0f32 * v + 0.5f32) as i64
 }
 
-func projectHero(out: &mut Screen, mesh: &Hero, m: []f32, side: f32) -> bool {
+func projectPose(out: &mut Screen, mesh: &Hero, pose: Sphere, m: []f32, side: f32) -> bool {
+    if out.count >= 3 || pose.radius <= 0 {
+        return false
+    }
+    let first = out.count * mesh.vertices.len
     for i in 0..mesh.vertices.len {
-        let p = mesh.vertices[i]
+        let local = mesh.vertices[i]
+        var scale = pose.radius
+        if scale < 1 && mesh.plinth[i] {
+            scale = 0
+        }
+        let p = Point.{ x: pose.x + local.x * scale, y: pose.y + local.y * scale, z: pose.z + local.z * scale }
         let w = clip(m, 3, p)
         if w <= 0 || !numeric.IsFiniteF32(w) {
             return false
@@ -83,8 +98,9 @@ func projectHero(out: &mut Screen, mesh: &Hero, m: []f32, side: f32) -> bool {
         if !(math.abs(x) < 65536 && math.abs(y) < 65536 && z >= 0 && z <= 1) {
             return false
         }
-        out.vertices[i] = Pixel.{ x: subpixel(x), y: subpixel(y), z: z }
+        out.vertices[first + i] = Pixel.{ x: subpixel(x), y: subpixel(y), z: z }
     }
+    out.count += 1
     return true
 }
 
@@ -113,59 +129,64 @@ func inside(a: Pixel, b: Pixel, distance: i64) -> bool {
 // A maximum-depth test succeeds iff every sample in the covered tiles
 // has at least one fragment closer than the candidate's nearest depth.
 // Test that predicate directly, independently of the GPU reduction tree.
-func covered(mesh: &Hero, screen: &Screen, x0: i64, y0: i64, x1: i64, y1: i64, nearest: f32) -> bool {
+// Accumulate coverage in draw order. The result is the smallest prefix
+// of the occluder list that covers every pixel, or zero for a hole.
+func covered(mesh: &Hero, screen: &Screen, x0: i64, y0: i64, x1: i64, y1: i64, nearest: f32) -> usize {
     var hit: [4096]bool
     var needed = (x1 - x0 + 1) * (y1 - y0 + 1)
-    for i in 0..(mesh.indices.len / 3) {
-        let a = screen.vertices[mesh.indices[3 * i] as usize]
-        var b = screen.vertices[mesh.indices[3 * i + 1] as usize]
-        var c = screen.vertices[mesh.indices[3 * i + 2] as usize]
-        let left = larger(x0, smaller(a.x, smaller(b.x, c.x)) / 256)
-        let right = smaller(x1, larger(a.x, larger(b.x, c.x)) / 256)
-        let top = larger(y0, smaller(a.y, smaller(b.y, c.y)) / 256)
-        let bottom = smaller(y1, larger(a.y, larger(b.y, c.y)) / 256)
-        if left > right || top > bottom {
-            continue
-        }
-        var area = edge(a, b, c.x, c.y)
-        if area == 0 {
-            continue
-        }
-        if area < 0 {
-            let swap = b
-            b = c
-            c = swap
-            area = -area
-        }
-        var y = top
-        while y <= bottom {
-            let sy = y * 256 + 128
-            var x = left
-            while x <= right {
-                let sx = x * 256 + 128
-                let id = ((y - y0) * 64 + (x - x0)) as usize
-                x += 1
-                if hit[id] {
-                    continue
-                }
-                let ab = edge(a, b, sx, sy)
-                let bc = edge(b, c, sx, sy)
-                let ca = edge(c, a, sx, sy)
-                if inside(a, b, ab) && inside(b, c, bc) && inside(c, a, ca) {
-                    let z = ((ab as f32) * c.z + (bc as f32) * a.z + (ca as f32) * b.z) / (area as f32)
-                    if z + 0.0001f32 < nearest {
-                        hit[id] = true
-                        needed -= 1
-                        if needed == 0 {
-                            return true
+    for pose in 0..screen.count {
+        let first = pose * mesh.vertices.len
+        for i in 0..(mesh.indices.len / 3) {
+            let a = screen.vertices[first + (mesh.indices[3 * i] as usize)]
+            var b = screen.vertices[first + (mesh.indices[3 * i + 1] as usize)]
+            var c = screen.vertices[first + (mesh.indices[3 * i + 2] as usize)]
+            let left = larger(x0, smaller(a.x, smaller(b.x, c.x)) / 256)
+            let right = smaller(x1, larger(a.x, larger(b.x, c.x)) / 256)
+            let top = larger(y0, smaller(a.y, smaller(b.y, c.y)) / 256)
+            let bottom = smaller(y1, larger(a.y, larger(b.y, c.y)) / 256)
+            if left > right || top > bottom {
+                continue
+            }
+            var area = edge(a, b, c.x, c.y)
+            if area == 0 {
+                continue
+            }
+            if area < 0 {
+                let swap = b
+                b = c
+                c = swap
+                area = -area
+            }
+            var y = top
+            while y <= bottom {
+                let sy = y * 256 + 128
+                var x = left
+                while x <= right {
+                    let sx = x * 256 + 128
+                    let id = ((y - y0) * 64 + (x - x0)) as usize
+                    x += 1
+                    if hit[id] {
+                        continue
+                    }
+                    let ab = edge(a, b, sx, sy)
+                    let bc = edge(b, c, sx, sy)
+                    let ca = edge(c, a, sx, sy)
+                    if inside(a, b, ab) && inside(b, c, bc) && inside(c, a, ca) {
+                        let z = ((ab as f32) * c.z + (bc as f32) * a.z + (ca as f32) * b.z) / (area as f32)
+                        if z + 0.0001f32 < nearest {
+                            hit[id] = true
+                            needed -= 1
+                            if needed == 0 {
+                                return pose + 1
+                            }
                         }
                     }
                 }
+                y += 1
             }
-            y += 1
         }
     }
-    return false
+    return 0
 }
 
 func extent(m: []f32, k: usize, ndc: f32) -> f32 {
@@ -176,14 +197,24 @@ func extent(m: []f32, k: usize, ndc: f32) -> f32 {
 }
 
 // Keep the scene and motion intact except for the last escort. Position
-// its sphere across both the first camera's near and right clip planes.
+// its sphere across the near and right clip planes of the first view
+// that actually runs the prepass.
 func writeGuard(c: &Capture, mut frames: []mut u8) -> bool {
+    var tick: usize
+    var start: usize
+    while tick < c.schedule.len && c.schedule[tick] == 0 {
+        start += word(frames.as_bytes(), start + 8) as usize
+        tick += 1
+    }
+    if tick == c.schedule.len {
+        return false
+    }
     var m: [16]f32
-    var r = wire.NewByteReader(frames[c.viewOffsets[0]..].as_bytes())
+    var r = wire.NewByteReader(frames[(start + c.viewOffsets[tick])..].as_bytes())
     for i in 0..16 {
         m[i] = wire.ReadF32LE(&mut r)
     }
-    let row = sphere(frames.as_bytes(), c.eyeOffsets[0])
+    let row = sphere(frames.as_bytes(), start + c.eyeOffsets[tick])
     let eye = Point.{ x: row.x, y: row.y, z: row.z }
     let forward = extent(m[..], 3, 0)
     let depthScale = extent(m[..], 2, 0)
@@ -246,16 +277,25 @@ func occluded(mesh: &Hero, screen: &Screen, m: []f32, s: Sphere, side: f32, guar
     let top = tileOrigin(py - dy, side)
     let right = smaller((side as i64) - 1, tileOrigin(px + dx, side) + 3)
     let bottom = smaller((side as i64) - 1, tileOrigin(py + dy, side) + 3)
+    var prefix: usize
     var row = top
     while row <= bottom {
         var column = left
         while column <= right {
-            if !covered(mesh, screen, column, row, smaller(right, column + 63), smaller(bottom, row + 63), nearest) {
+            let required = covered(mesh, screen, column, row, smaller(right, column + 63), smaller(bottom, row + 63), nearest)
+            if required == 0 {
                 return false
+            }
+            if required > prefix {
+                prefix = required
             }
             column += 64
         }
         row += 64
     }
+    if prefix == 0 {
+        return false
+    }
+    guards.hiddenBy[prefix - 1] += 1
     return true
 }

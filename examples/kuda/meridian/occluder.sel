@@ -5,6 +5,9 @@ compute {
     struct Frame {
         mvp: mat4;
         normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
     }
     @group(0) @binding(0) uniform frame: Frame;
     @group(0) @binding(1) textureDepth2d occlusionMap;
@@ -17,7 +20,11 @@ compute {
         let blockX = gid.x >> 6u;
         let x = blockX * 8u + (lane & 7u);
         let y = gid.y * 8u + (lane >> 3u);
-        if x == 0u && y == 0u { pyramid[0] = float(dims.x); }
+        // The low 12 bits hold the side. Record how many poses contributed
+        // so classification never rejects a ship against its own depth.
+        if x == 0u && y == 0u {
+            pyramid[0] = float(dims.x + ((u32(frame.eye.w) >> 1u) << 12u));
+        }
 
         // load clamps partial tiles at the right and bottom edges.
         var farthest = 0.0;
@@ -51,10 +58,16 @@ compute {
     }
 }
 
-// Pose zero is the full-size exhibit. Use the same mesh and projection
-// as the visible pass and capture the actual rasterized fragment depth.
+// Use the exact same transform and plinth rule as the visible pass.
 material Occluder {
+    instance pose : vec4
     depth z : float
+
+    vertex(geo) -> vec4 {
+        var local = geo.position
+        if pose.w < 1.0 && geo.uv.x >= 1.0 { local = vec3(0.0) }
+        return mvp * vec4f(pose.xyz + local * pose.w, 1.0)
+    }
 
     surface(geo) -> Fragment {
         return Fragment(geo.fragCoord.z)

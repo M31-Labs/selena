@@ -31,14 +31,14 @@ graph Meridian(size: uvec2) {
     pass sun = once render shadow(light) indirect(casters, shadowDraw, 3) -> depth(atlas)
     pass lighting = once render environment(light) -> color(probe)
 
-    // Render only the original exhibit, without the two reduced index lists.
-    // The ship pass can reuse its depth allocation once reduction finishes.
-    pass silhouette = render occluder(camera) indexed(13512) -> depth(occlusion)
-    pass buildDepth = compute occluder.reduce(frame: camera, occlusionMap: occlusion,
+    // Draw the full-detail prefix for the exhibit and up to two carriers.
+    // A zero count omits both passes and binds a zero extent in cullView.
+    pass silhouette = when(occluders) render occluder(camera) indexed(13512, fleet, 3) -> depth(occlusion)
+    pass buildDepth = when(occluders) compute occluder.reduce(frame: camera, occlusionMap: occlusion,
         pyramid: pyramid) dispatch(tiles(32), tiles(32), 1)
     pass cullView = compute hull.classify(frame: camera, fleet: fleet,
         bounds: bounds, levels: levels, instances: visible, args: shipDraw,
-        history: viewHistory, pyramid: pyramid) dispatch(1, 1, 1)
+        history: viewHistory, pyramid: pyramid or noDepth) dispatch(1, 1, 1)
     pass dusk = render sky(camera) -> color(color)
     pass ship = render hull(camera, atlas: atlas, paintMap: paint,
                             finishMap: finish, skyMap: probe)
