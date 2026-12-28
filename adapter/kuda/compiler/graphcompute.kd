@@ -117,16 +117,24 @@ func graphBatches(out: &mut Code, g: &Graph, index: usize) {
     let p = g.passes[index]
     let poses = g.buffers[p.instances]
     let stride = poses.bytes / p.indirectCount
+    var slot: usize
+    var draw = "GpuOpDrawIndirect"
+    if p.indexed {
+        slot = 1
+        draw = "GpuOpDrawIndexedIndirect"
+    }
     for k in 0..p.indirectCount {
         if k != 0 && p.materialCount > 1 {
             put(out, "    gpu.GpuOpSetBindGroup(out, 0, s.")
             graphGroupName(out, index, k)
             put(out, ", 0, 0)\n")
         }
-        graphText(out, "    gpu.GpuOpSetVertexBuffer(out, 0, s.", poses.id, ", ")
+        graphNumber(out, "    gpu.GpuOpSetVertexBuffer(out, ", slot, ", s.")
+        graphText(out, "", poses.id, ", ")
         number(out, k * stride)
         graphNumber(out, ", ", stride, ")\n")
-        graphText(out, "    gpu.GpuOpDrawIndirect(out, s.", g.buffers[p.arguments].id, ", ")
-        graphNumber(out, "", k * 16, ")\n")
+        graphText(out, "    gpu.", draw, "(out, s.")
+        graphText(out, "", g.buffers[p.arguments].id, ", ")
+        graphNumber(out, "", k * indirectWords(p.indexed) * 4, ")\n")
     }
 }

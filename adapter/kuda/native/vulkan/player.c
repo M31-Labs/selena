@@ -493,16 +493,21 @@ static void graphics(Pipeline *p, const Pass *pass) {
          .module = p->shader, .pName = "fragmentMain"},
     };
     int mesh = p->info->stride == 32;
-    VkVertexInputBindingDescription binding = {.stride = p->info->stride,
-        .inputRate = mesh ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE};
+    int instancedMesh = (p->info->flags & 4) != 0;
+    REQUIRE(!instancedMesh || (mesh && p->info->depth));
+    VkVertexInputBindingDescription bindings[] = {
+        {.binding = 0, .stride = p->info->stride, .inputRate = mesh ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE},
+        {.binding = 1, .stride = 16, .inputRate = VK_VERTEX_INPUT_RATE_INSTANCE},
+    };
     VkVertexInputAttributeDescription attributes[] = {
         {.location = 0, .format = mesh ? VK_FORMAT_R32G32B32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT},
         {.location = 1, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12},
         {.location = 2, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 24},
+        {.location = 3, .binding = 1, .format = VK_FORMAT_R32G32B32A32_SFLOAT},
     };
     VkPipelineVertexInputStateCreateInfo input = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-        .vertexBindingDescriptionCount = binding.stride != 0, .pVertexBindingDescriptions = &binding,
-        .vertexAttributeDescriptionCount = mesh ? 3 : binding.stride != 0, .pVertexAttributeDescriptions = attributes};
+        .vertexBindingDescriptionCount = instancedMesh ? 2 : p->info->stride != 0, .pVertexBindingDescriptions = bindings,
+        .vertexAttributeDescriptionCount = mesh ? 3 + instancedMesh : p->info->stride != 0, .pVertexAttributeDescriptions = attributes};
     VkPipelineInputAssemblyStateCreateInfo assembly = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
     VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -671,8 +676,9 @@ static void replay(const uint32_t *frame, FILE *indirect) {
         case 35: {
             Buffer *b = &get(w[1], BUFFER)->buffer;
             VkDeviceSize offset = w[2];
-            REQUIRE(!w[0] && offset < b->size && w[3] <= b->size - offset);
-            vkCmdBindVertexBuffers(cmd, 0, 1, &b->handle, &offset);
+            REQUIRE(pipeline && (w[0] == 0 || (w[0] == 1 && (pipeline->info->flags & 4))));
+            REQUIRE(offset < b->size && w[3] <= b->size - offset);
+            vkCmdBindVertexBuffers(cmd, w[0], 1, &b->handle, &offset);
             break;
         }
         case 36:

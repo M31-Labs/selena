@@ -2,6 +2,90 @@ pkg check_validate
 
 import validate
 
+func firstBatch(b: []u8, frame: usize) -> [2]usize {
+    var fields: [2]usize
+    let end = frame + 96 + (get(b, frame + 36) as usize)
+    var p = frame + 96
+    while p < end {
+        if get(b, p) == 35 && get(b, p + 8) == 1 {
+            fields[0] = p + 12
+        } else if get(b, p) == 44 {
+            fields[1] = p + 8
+            break
+        }
+        p += get(b, p + 4) as usize
+    }
+    return fields
+}
+
+// A cold compute pass may supply both streams to a later frame without
+// another dispatch. Reuse the shadow batch for the warm camera draw.
+func cachedFleet(mut b: []mut u8, table: []u8, next: usize) -> bool {
+    let cold = firstBatch(b.as_bytes(), 0)
+    if cold[0] == 0 || cold[1] == 0 {
+        return true
+    }
+    let warm = firstBatch(b.as_bytes(), next)
+    if warm[0] == 0 || warm[1] == 0 {
+        return false
+    }
+    var old: [2]u32
+    for i in 0..2 {
+        old[i] = get(b.as_bytes(), warm[i])
+        put(b, warm[i], get(b.as_bytes(), cold[i]))
+    }
+    refresh(b, next)
+    let ok = validate.Validate(b.as_bytes(), table, 256) == 2
+    for i in 0..2 {
+        put(b, warm[i], old[i])
+    }
+    refresh(b, next)
+    return ok
+}
+
+// The fleet classifier writes one instance stream and one 20-byte record
+// for each camera. Locate the storage entries by handle, not allocation order.
+func writable(b: []u8, handle: u32, draw: usize) -> usize {
+    var p: usize = 96
+    while p < draw {
+        if get(b, p) == 19 {
+            let addr = get(b, p + 24) as usize
+            for i in 0..(get(b, p + 20) as usize) {
+                let entry = addr + i * 24
+                if get(b, entry + 4) == 3 && get(b, entry + 8) == handle {
+                    return entry
+                }
+            }
+        }
+        p += get(b, p + 4) as usize
+    }
+    return 0
+}
+
+func checkFleet(mut b: []mut u8, table: []u8, vertices: usize, instances: usize, draw: usize) -> bool uses /io/stderr:wo {
+    if vertices == 0 || instances == 0 {
+        return false
+    }
+    // Neither vertex stream can substitute for the other. All immutable
+    // indices must fit slot 0 even when the draw count is GPU-produced.
+    if !reject(b, table, 0, vertices + 8, 1) || !reject(b, table, 0, instances + 8, 0) || !reject(b, table, 0, vertices + 20, 32) || !reject(b, table, 0, instances + 20, 12) {
+        return false
+    }
+    let poses = writable(b.as_bytes(), get(b.as_bytes(), instances + 12), draw)
+    let args = writable(b.as_bytes(), get(b.as_bytes(), draw + 8), draw)
+    if poses == 0 || args == 0 || poses == args {
+        return false
+    }
+    // A read-only binding, or a write range missing the last word, does
+    // not produce the entire slice even when the allocation is large enough.
+    let bytes = get(b.as_bytes(), instances + 20)
+    if !reject(b, table, 0, poses + 4, 2) || !reject(b, table, 0, poses + 16, bytes - 4) || !reject(b, table, 0, args + 4, 2) || !reject(b, table, 0, args + 16, 16) {
+        return false
+    }
+    // DrawIndirect has the same command size but only consumes four words.
+    return reject(b, table, 0, draw, 43) && reject(b, table, 0, draw + 12, 4)
+}
+
 // Solstice and Meridian draw one static mesh from both cameras.
 // Exercise alternate index formats on the first frame only.
 func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
@@ -9,6 +93,13 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
     var upload: usize
     var binding: usize
     var draw: usize
+    var indirect: usize
+    var capacity: u32
+    var compute = false
+    var firstGroup: usize
+    var secondGroup: usize
+    var vertices: usize
+    var instances: usize
     var light: usize
     var cameraImage: usize
     var camera: usize
@@ -25,6 +116,28 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
             binding = p
         } else if op == 42 && draw == 0 {
             draw = p
+        } else if op == 38 || op == 37 {
+            compute = op == 38
+        } else if op == 34 && compute {
+            if firstGroup == 0 {
+                firstGroup = p + 12
+            } else {
+                secondGroup = p + 12
+            }
+        } else if op == 35 {
+            if get(b.as_bytes(), p + 8) == 0 {
+                vertices = p
+            } else {
+                instances = p
+            }
+        } else if op == 44 {
+            if !checkFleet(b, table, vertices, instances, p) {
+                return false
+            }
+            indirect = p
+            capacity = get(b.as_bytes(), instances + 20) / 16
+            vertices = 0
+            instances = 0
         } else if op == 21 && get(b.as_bytes(), p + 24) == 7 && get(b.as_bytes(), p + 28) == 20 {
             light = p
         } else if op == 21 && get(b.as_bytes(), p + 24) == 7 && get(b.as_bytes(), p + 28) == 16 {
@@ -41,7 +154,7 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
     if shadow == 0 {
         return true
     }
-    if light == 0 || camera == 0 || index == 0 || upload == 0 || binding == 0 || draw == 0 {
+    if light == 0 || camera == 0 || index == 0 || upload == 0 || binding == 0 || (draw == 0 && indirect == 0) {
         return false
     }
     // Change the actual depth extent. A later fullscreen resolve can
@@ -60,6 +173,30 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
     let view = get(b.as_bytes(), shadow)
     if validate.Validate(b.as_bytes(), table, 256) != 1 || !reject(b, table, 0, camera, view) {
         return false
+    }
+    if indirect != 0 {
+        // Both groups exist and share a layout. Binding the shadow group
+        // twice leaves the camera's storage buffers without a dispatch.
+        if firstGroup == 0 || secondGroup == 0 || !reject(b, table, 0, secondGroup, get(b.as_bytes(), firstGroup)) {
+            return false
+        }
+        // Force a host-supplied record for the last draw. Even with STORAGE
+        // usage, the index upload never had a GPU writer. Check instance
+        // count and firstInstance against the actual slot 1 binding.
+        let bytes = get(b.as_bytes(), index + 12)
+        if bytes < 20 {
+            return false
+        }
+        let record = upload + (bytes as usize) - 20
+        let args = [3u32, 1, 0, 0, 0]
+        for i in 0..5 {
+            put(b, record + i * 4, args[i])
+        }
+        put(b, index + 16, get(b.as_bytes(), index + 16) | 256 | 128)
+        put(b, indirect + 8, get(b.as_bytes(), index + 8))
+        put(b, indirect + 12, bytes - 20)
+        refresh(b, 0)
+        return validate.Validate(b.as_bytes(), table, 256) == 1 && reject(b, table, 0, record + 4, capacity + 1) && reject(b, table, 0, record + 16, capacity)
     }
     // uint32 indices 1,2,3 with baseVertex -1 reference vertices 0,1,2.
     put(b, binding + 12, 1)

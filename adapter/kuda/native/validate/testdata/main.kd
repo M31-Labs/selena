@@ -111,7 +111,22 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
         put(table[..], at * 4, get(lines, at * 4))
     }
     for i in 0..(lines.len / 96) {
-        let at = i * 96 + 28
+        let row = i * 96
+        let flags = get(lines, row + 4)
+        if (flags & 4) != 0 {
+            // Slot 1 cannot be bound under an ordinary mesh descriptor.
+            put(table[..], row + 4, flags & 3)
+            if validate.Validate(frames, table[0..lines.len].as_bytes(), 256) != 0 {
+                return false
+            }
+            put(table[..], row + 4, flags)
+            put(table[..], row + 8, 16)
+            if validate.Validate(frames, table[0..lines.len].as_bytes(), 256) != 0 {
+                return false
+            }
+            put(table[..], row + 8, 32)
+        }
+        let at = row + 28
         if get(lines, at) == 0 {
             continue
         }
@@ -141,7 +156,7 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
         return false
     }
     b[56] = b[56] ^ 1
-    if total > n && (!reject(b, lines, n, n + 16, 1) || !reject(b, lines, n, n + 64, get(frames, 64) ^ 1)) {
+    if total > n && (!reject(b, lines, n, n + 16, 1) || !reject(b, lines, n, n + 64, get(frames, 64) ^ 1) || !cachedFleet(b, lines, n)) {
         return false
     }
     let header = [0usize, 4, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 60]

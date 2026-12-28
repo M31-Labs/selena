@@ -8,6 +8,7 @@ struct GraphDependencies {
     layer: [64]usize,
     bufferWriter: [64]usize,
     bufferReads: u64,
+    indexedArgs: u64,
     needs: [64]u64,
 }
 
@@ -171,6 +172,14 @@ func bufferEdge(g: &mut Graph, deps: &mut GraphDependencies, i: usize, id: usize
     return true
 }
 
+// Indexed draws have a signed baseVertex before firstInstance.
+func indirectWords(indexed: bool) -> usize {
+    if indexed {
+        return 5
+    }
+    return 4
+}
+
 func indirectEdges(g: &mut Graph, deps: &mut GraphDependencies, i: usize) -> bool {
     let p = g.passes[i]
     let batches = p.indirectCount
@@ -182,11 +191,24 @@ func indirectEdges(g: &mut Graph, deps: &mut GraphDependencies, i: usize) -> boo
     }
     let instances = g.buffers[p.instances]
     let arguments = g.buffers[p.arguments]
-    if instances.upload || instances.ty != "vec4" || instances.count % batches != 0 {
+    if instances.upload || instances.ty != "vec4" || instances.count % batches != 0 || instances.bytes % 16 != 0 || instances.count != instances.bytes / 16 {
         return graphBufferError(g, "indirect instances require equal batches of computed vec4 values", p.instances)
     }
-    if arguments.upload || arguments.ty != "u32" || arguments.count != batches * 4 {
+    let words = batches * indirectWords(p.indexed)
+    if arguments.upload || arguments.ty != "u32" || arguments.count != words || arguments.bytes != words * 4 {
+        if p.indexed {
+            return graphBufferError(g, "indexed indirect arguments require five computed u32 values per batch", p.arguments)
+        }
         return graphBufferError(g, "indirect arguments require four computed u32 values per batch", p.arguments)
+    }
+    // Twenty words fit either four indexed or five plain records. A single
+    // computed buffer must keep the same layout for every consumer.
+    let bit = 1u64 << (p.arguments as u64)
+    if arguments.indirect && ((deps.indexedArgs & bit) != 0) != p.indexed {
+        return graphBufferError(g, "conflicting indirect argument layouts", p.arguments)
+    }
+    if p.indexed {
+        deps.indexedArgs = deps.indexedArgs | bit
     }
     g.buffers[p.instances].instance = true
     g.buffers[p.arguments].indirect = true
@@ -645,7 +667,37 @@ func bufferChecks() -> bool {
         return false
     }
     g.passes[1].indirectCount = 2
-    return scheduleGraph(&mut g)
+    if !scheduleGraph(&mut g) {
+        return false
+    }
+    // The same two draws need two additional words when indexed.
+    g.budget = 0
+    g.passes[1].indexed = true
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.buffers[2].count = 10
+    g.buffers[2].bytes = 40
+    if !scheduleGraph(&mut g) || g.bufferBytes != 296 {
+        return false
+    }
+    // Sharing records is valid, reinterpreting the same bytes is not.
+    g.buffers[1].count = 20
+    g.buffers[1].bytes = 320
+    g.buffers[2].count = 20
+    g.buffers[2].bytes = 80
+    g.passes[1].indirectCount = 4
+    g.passes[0].instances = 1
+    g.passes[0].arguments = 2
+    g.passes[0].materialCount = 1
+    g.passes[0].indirectCount = 4
+    g.passes[0].indexed = true
+    if !scheduleGraph(&mut g) {
+        return false
+    }
+    g.passes[0].indexed = false
+    g.passes[0].indirectCount = 5
+    return scheduleRejected(&mut g)
 }
 
 func scheduleChecks() -> bool {

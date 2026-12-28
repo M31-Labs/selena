@@ -352,10 +352,12 @@ func graphDrawPass(out: &mut Code, g: &Graph, i: usize) {
     }
     put(out, ", 1)\n")
     graphUseProgram(out, g, index)
+    if p.indexed {
+        put(out, "    if !gpu.GpuBindMesh(out, s.vertices, s.indices, mesh) { return 0; }\n")
+    }
     if p.indirectCount != 0 {
         graphBatches(out, g, index)
     } else if p.indexed {
-        put(out, "    if !gpu.GpuBindMesh(out, s.vertices, s.indices, mesh) { return 0; }\n")
         put(out, "    gpu.GpuOpDrawIndexed(out, mesh.indexCount, 1, 0, 0, 0)\n")
     } else {
         put(out, "    gpu.GpuOpDraw(out, 3, 1, 0, 0)\n")

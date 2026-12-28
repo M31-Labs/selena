@@ -112,8 +112,38 @@ func graphSlots(g: &Graph) -> usize {
     return total
 }
 
-// Each shader program contributes its WGSL, a group per material, and one
-// 32-byte bulk record per attachment. The writer aligns each to 16 bytes.
+// Choose owners by declaration order. A scheduled pass may use the second
+// bind group before the first one, and one import can supply both stages.
+func graphProgram(g: &mut Graph, mut programs: []mut usize, i: usize, shader: usize) -> bool {
+    var program = shader
+    if g.passes[i].kind == "compute" {
+        program += 64
+    }
+    let first = programs[program] == 0
+    if first {
+        programs[program] = i + 1
+        g.programCount += 1
+    }
+    g.passes[i].pipeline = programs[program] - 1
+    return first
+}
+
+// One group per material and one 32-byte record per attachment. Mesh
+// bindings and indirect draws carry handles and offsets in commands only.
+func graphPassBytes(p: &GraphPass) -> usize {
+    var count = p.inputCount + 1
+    for i in 0..p.inputCount {
+        if p.inputs[i].sampler != 0 {
+            count += 1
+        }
+    }
+    var records = p.colorCount
+    if p.depth != 0 {
+        records += 1
+    }
+    return p.materialCount * bindingRound(count * 24, 16) + 32 * records
+}
+
 func graphPayload(app: str, file: str, p: &GraphPass, first: bool) -> usize uses /fs:ro {
     var pathBuf: [4096]u8
     var tmp: [4096]u8
@@ -130,17 +160,7 @@ func graphPayload(app: str, file: str, p: &GraphPass, first: bool) -> usize uses
         code = bindingRound(data.val.len, 16)
         fs.munmap(data.val)
     }
-    var count = p.inputCount + 1
-    for i in 0..p.inputCount {
-        if p.inputs[i].sampler != 0 {
-            count += 1
-        }
-    }
-    var records = p.colorCount
-    if p.depth != 0 {
-        records += 1
-    }
-    return code + p.materialCount * bindingRound(count * 24, 16) + 32 * records
+    return code + graphPassBytes(p)
 }
 
 func graphCommands(g: &Graph, first: bool) -> usize {
@@ -159,7 +179,11 @@ func graphCommands(g: &Graph, first: bool) -> usize {
             if p.kind == "compute" {
                 budget.compute += 1
             } else if p.indirectCount != 0 {
-                budget.indirectPasses += 1
+                if p.indexed {
+                    budget.indexedIndirectPasses += 1
+                } else {
+                    budget.indirectPasses += 1
+                }
                 budget.indirectDraws += p.indirectCount as u16
                 budget.materialSwitches += (p.materialCount - 1) as u16
             } else if p.indexed {
@@ -170,6 +194,20 @@ func graphCommands(g: &Graph, first: bool) -> usize {
         }
     }
     return kgpu.RenderCommands(budget)
+}
+
+// Reserve a full write of each upload array, then align the entire
+// command region. A 24-byte write can move the start of bulk data by 32.
+func graphFrameBytes(g: &Graph) -> usize {
+    var commands = 96 + g.firstCommands
+    var bulk = g.bulkBytes
+    for i in 0..g.bufferCount {
+        if g.buffers[i].upload {
+            commands += 24
+            bulk += bindingRound(g.buffers[i].bytes, 16)
+        }
+    }
+    return bindingRound(commands, 16) + bulk
 }
 
 func validateGraph(g: &mut Graph, imports: []ShaderImport, mut formats: []mut u8) -> bool {
@@ -237,6 +275,86 @@ func validateGraph(g: &mut Graph, imports: []ShaderImport, mut formats: []mut u8
         return graphSizeError(g, "graph exceeds the command budget before application uploads")
     }
     return graphSlots(g) <= 255 || graphSizeError(g, "graph needs more than 255 persistent KGPU slots")
+}
+
+// The light runs once, before the camera. Both dispatches use hull's
+// kernel with different groups. The camera also uses hull's render stage.
+func graphBatchChecks() -> bool {
+    var parser: Parser
+    parser.src = """
+        graph Fleet(size: uvec2) {
+            uniform light: shadow
+            uniform camera: hull
+            uniform paint: hull
+            buffer rows: upload(vec4, 8)
+            buffer poses: storage(vec4, 16)
+            buffer draws: storage(u32, 10)
+            buffer casters: storage(vec4, 16)
+            buffer spans: storage(u32, 10)
+            resource atlas: textureDepth2d(64, 64)
+            resource hdr: texture2d(rgba16float, size)
+            resource z: textureDepth2d(size)
+            pass view = compute hull.cull(frame: camera, rows: rows, instances: poses, args: draws) dispatch(1, 1, 1)
+            pass ship = render hull(camera, paint, atlas: atlas) indirect(poses, draws, 2) -> load(hdr), depth(z)
+            pass dusk = render sky(camera) -> color(hdr)
+            pass sun = once render shadow(light) indirect(casters, spans, 2) -> depth(atlas)
+            pass project = once compute hull.cull(frame: light, rows: rows, instances: casters, args: spans) dispatch(1, 1, 1)
+            pass present = render display(camera, image: hdr) -> color(swapchain)
+        }
+        """
+    var g: Graph
+    if !graphBlock(&mut parser, &mut g) {
+        return false
+    }
+    let imports = [ShaderImport.{ alias: "hull" }, ShaderImport.{ alias: "shadow" }, ShaderImport.{ alias: "sky" }, ShaderImport.{ alias: "display" }]
+    var programs: [128]usize
+    var formats: [4]u8
+    // Supply the binding slots and access modes from the stage signatures.
+    g.passes[1].indexed = true
+    g.passes[1].inputs[0].slot = 1
+    g.passes[3].indexed = true
+    g.passes[5].inputs[0].slot = 1
+    g.passes[5].inputs[0].sampler = 2
+    for i in 0..g.passCount {
+        let shader = graphImport(imports[..], g.passes[i].shader)
+        if shader == imports.len || graphProgram(&mut g, programs[..], i, shader) != (i != 4) {
+            return false
+        }
+        if g.passes[i].kind == "compute" {
+            for j in 0..3 {
+                g.passes[i].inputs[j].slot = j + 1
+                g.passes[i].inputs[j].writable = j != 0
+            }
+        }
+        g.bulkBytes += graphPassBytes(&g.passes[i])
+    }
+    if !validateGraph(&mut g, imports[..], formats[..]) || formats[0] != 7 || !g.usesMesh || g.programCount != 5 || g.passes[4].pipeline != 0 {
+        return false
+    }
+    let order = [4usize, 3usize, 0usize, 2usize, 1usize, 5usize]
+    for i in 0..order.len {
+        if g.order[i] != order[i] {
+            return false
+        }
+    }
+    if g.onceCount != 2 || graphSlots(&g) != 34 || g.firstCommands != 1792 || g.nextCommands != 552 || g.bulkBytes != 592 || graphFrameBytes(&g) != 2640 {
+        return false
+    }
+    var data: [8192]u8
+    var out = Code.{ data: data[..] }
+    graphCreate(&mut out, &g, false)
+    graphDraw(&mut out, &g)
+    let src = str.from_bytes(data[0..out.n])
+    if !str.contains(src, "hull.CreateCompute(out, s.view, hull.ComputeBindGroup.{ frame: block1") || !str.contains(src, "hull.BindCompute(out, s.u_group4, s.view, hull.ComputeBindGroup.{ frame: block0") {
+        return false
+    }
+    if !str.contains(src, "GpuOpSetPipeline(out, s.view.handle)\n    gpu.GpuOpSetBindGroup(out, 0, s.u_group4") || !str.contains(src, "GpuUseProgram(out, s.view.handle)") {
+        return false
+    }
+    if !str.contains(src, "GpuBindMesh(out, s.vertices, s.indices, mesh)") || !str.contains(src, "GpuOpSetVertexBuffer(out, 1, s.casters, 0, 128)") {
+        return false
+    }
+    return str.contains(src, "GpuOpSetBindGroup(out, 0, s.u_group1_1, 0, 0)\n    gpu.GpuOpSetVertexBuffer(out, 1, s.poses, 128, 128)\n    gpu.GpuOpDrawIndexedIndirect(out, s.draws, 20)")
 }
 
 func graphSummary(g: &Graph) uses /io/stderr:wo {
@@ -320,18 +438,8 @@ func linkGraph(app: str, pkgName: str, imports: []ShaderImport, mut formats: []m
         if g.problem != "" {
             break
         }
-        var program = shader
-        if p.kind == "compute" {
-            program += 64
-        }
-        // KGPU requires one shader record for each artifact ID. Later
-        // uses keep their own group and share the first pass's pipeline.
-        if programs[program] == 0 {
-            programs[program] = i + 1
-            g.programCount += 1
-        }
-        g.passes[i].pipeline = programs[program] - 1
-        let bytes = graphPayload(app, imports[shader].file, &g.passes[i], programs[program] == i + 1)
+        let first = graphProgram(&mut g, programs[..], i, shader)
+        let bytes = graphPayload(app, imports[shader].file, &g.passes[i], first)
         if bytes == 0 {
             return false
         }
@@ -347,14 +455,7 @@ func linkGraph(app: str, pkgName: str, imports: []ShaderImport, mut formats: []m
         }
         return false
     }
-    // Reserve a full write of each upload array even when it exceeds
-    // the producer's initial scratch capacity. GPU outputs never cross it.
-    for i in 0..g.bufferCount {
-        if g.buffers[i].upload {
-            *capacity += 24 + bindingRound(g.buffers[i].bytes, 16)
-        }
-    }
-    *capacity += bindingRound(96 + g.firstCommands, 16) + g.bulkBytes
+    *capacity += graphFrameBytes(&g)
     if check {
         graphSummary(&g)
     }

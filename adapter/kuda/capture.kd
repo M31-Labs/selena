@@ -58,26 +58,24 @@ func descriptorBindings(stage: []u8) -> u32 {
     return descriptorCount(groups[1..(groups.len - 1)])
 }
 
-// A Vulkan layout may be inferred from the stride only for these two
-// exact Selena profiles. Reject custom attributes with the same byte size.
-func streamStride(buffers: []u8) -> u32 {
-    if text.Equal(buffers, b"[]") {
-        return 0
-    }
-    if descriptorCount(buffers) != 1 {
-        return 0xffffffff
-    }
-    let buffer = buffers[1..(buffers.len - 1)]
+// Strides alone do not identify the shader inputs. The instance vec4
+// occupies location 0 by itself or location 3 after mesh position/normal/UV.
+func streamStride(buffer: []u8, second: bool) -> u32 {
     let stride = descriptorField(buffer, b"arrayStride")
     let mode = descriptorField(buffer, b"stepMode")
     let attrs = descriptorField(buffer, b"attributes")
-    if text.Equal(stride, b"16") && text.Equal(mode, b"\"instance\"") && text.Equal(attrs, b"[{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x4\"}]") {
-        return 16
+    if text.Equal(stride, b"16") && text.Equal(mode, b"\"instance\"") {
+        if second && text.Equal(attrs, b"[{\"shaderLocation\":3,\"offset\":0,\"format\":\"float32x4\"}]") {
+            return 16
+        }
+        if !second && text.Equal(attrs, b"[{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x4\"}]") {
+            return 16
+        }
     }
-    if text.Equal(stride, b"32") && text.Equal(mode, b"\"vertex\"") && text.Equal(attrs, b"[{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x3\"},{\"shaderLocation\":1,\"offset\":12,\"format\":\"float32x3\"},{\"shaderLocation\":2,\"offset\":24,\"format\":\"float32x2\"}]") {
+    if !second && text.Equal(stride, b"32") && text.Equal(mode, b"\"vertex\"") && text.Equal(attrs, b"[{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x3\"},{\"shaderLocation\":1,\"offset\":12,\"format\":\"float32x3\"},{\"shaderLocation\":2,\"offset\":24,\"format\":\"float32x2\"}]") {
         return 32
     }
-    return 0xffffffff
+    return 0
 }
 
 // Each row contains eight u32 fields and a 64-byte compute entry point.
@@ -123,9 +121,23 @@ func descriptorRow(mut row: []mut u8, id: u32, data: []u8) -> bool {
         } else if !text.Equal(write, b"false") {
             return false
         }
-        stride = streamStride(descriptorField(render, b"buffers"))
-        if stride == 0xffffffff {
-            return false
+        let buffers = descriptorField(render, b"buffers")
+        if !text.Equal(buffers, b"[]") {
+            let count = descriptorCount(buffers)
+            if count == 0 || count > 2 {
+                return false
+            }
+            let end = json.SkipValue(buffers, 1)
+            stride = streamStride(buffers[1..end], false)
+            if stride == 0 {
+                return false
+            }
+            if count == 2 {
+                if depth == 0 || stride != 32 || streamStride(buffers[(end + 1)..(buffers.len - 1)], true) != 16 {
+                    return false
+                }
+                flags += 4
+            }
         }
         let outputs = descriptorField(render, b"outputs")
         colors = 1

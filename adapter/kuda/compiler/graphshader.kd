@@ -27,7 +27,10 @@ struct GraphSignature {
 
 func graphVertices(s: &Shader) -> str {
     if s.instanceCount != 0 {
-        if s.custom && !s.mesh && s.instanceCount == 1 && s.instances[0].ty == "vec4" && s.stride == 16 {
+        if s.custom && s.instanceCount == 1 && s.instances[0].ty == "vec4" && s.instances[0].offset == 0 && s.stride == 16 {
+            if s.mesh {
+                return "indexed-instances"
+            }
             return "instances"
         }
         return "unsupported"
@@ -339,13 +342,17 @@ func checkGraphShader(g: &mut Graph, index: usize, signature: []u8) -> bool {
         return graphPassError(g, "screen or mesh render shader", index)
     }
     if p.indirectCount != 0 {
-        if sig.vertices != "instances" || sig.depth != "off" {
-            return graphPassError(g, "one vec4 instance stream and depth off for indirect draws", index)
+        if sig.vertices == "indexed-instances" {
+            if sig.kind != "mesh" || (sig.depth != "write" && sig.depth != "test") {
+                return graphPassError(g, "indexed indirect draws require a mesh with depth write or test", index)
+            }
+        } else if sig.vertices != "instances" || sig.depth != "off" {
+            return graphPassError(g, "one vec4 instance stream for indirect draws and depth off without a mesh", index)
         }
     } else if sig.vertices != "indexed" && sig.vertices != "fullscreen" {
         return graphPassError(g, "indexed mesh or fullscreen shader for direct draws", index)
     }
-    p.indexed = sig.vertices == "indexed"
+    p.indexed = sig.vertices == "indexed" || sig.vertices == "indexed-instances"
     if sig.blend != "opaque" {
         return graphPassError(g, "opaque blending", index)
     }
@@ -554,6 +561,58 @@ func graphComputeChecks() -> bool {
     return graphShaderCase(&g, &s, false)
 }
 
+func graphIndexedChecks() -> bool {
+    var g = Graph.{ passCount: 1, resourceCount: 3 }
+    g.resources[0].format = "surface"
+    g.resources[1].format = "rgba16float"
+    g.resources[2].format = "depth32float"
+    g.passes[0] = GraphPass.{ kind: "render", colorCount: 1, depth: 2, indirectCount: 2, load: true }
+    g.passes[0].colors[0] = 1
+    var s = Shader.{ kind: "mesh", custom: true, mesh: true, uniformBytes: 112, instanceCount: 1, stride: 16 }
+    s.instances[0].ty = "vec4"
+    if !graphShaderCase(&g, &s, true) {
+        return false
+    }
+    s.targets.depth = "test"
+    if !graphShaderCase(&g, &s, true) {
+        return false
+    }
+    s.targets.depth = "off"
+    g.passes[0].depth = 0
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.passes[0].depth = 2
+    g.passes[0].colorCount = 0
+    g.passes[0].load = false
+    s.targets = Targets.{ count: 1, writesDepth: true }
+    s.targets.fields[0] = Target.{ ty: "float", depth: true }
+    if !graphShaderCase(&g, &s, true) {
+        return false
+    }
+    g.passes[0].indirectCount = 0
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.passes[0].indirectCount = 2
+    s.stride = 32
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    s.stride = 16
+    s.instances[0].ty = "vec4u"
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    s.instances[0].ty = "vec4"
+    s.instanceCount = 2
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    s.instanceCount = 0
+    return graphShaderCase(&g, &s, false)
+}
+
 func graphShaderChecks() -> bool {
     var data: [1024]u8
     var g = Graph.{ passCount: 1, resourceCount: 6 }
@@ -651,5 +710,5 @@ func graphShaderChecks() -> bool {
     }
     s.textures[7].ty = "texture2d"
     g.passes[0].inputs[7].resource = 1
-    return graphShaderCase(&g, &s, false) && graphUniformChecks() && graphComputeChecks()
+    return graphShaderCase(&g, &s, false) && graphUniformChecks() && graphComputeChecks() && graphIndexedChecks() && graphBatchChecks()
 }
