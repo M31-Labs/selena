@@ -1,0 +1,170 @@
+// Dispatch one workgroup per index range. Each meshlet owns 1024 instance
+// slots and one indexed indirect command, including on empty frames.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read fleet: [3072]vec4;
+    @group(0) @binding(2) storage read history: [1024]u32;
+    @group(0) @binding(3) storage read clusters: [128]vec4;
+    @group(0) @binding(4) storage read_write instances: [65536]vec4;
+    @group(0) @binding(5) storage read_write args: [320]u32;
+    @group(0) @binding(6) storage read pyramid: []float;
+    @group(0) @binding(7) storage read sourceArgs: [240]u32;
+
+    @workgroup(64) kernel cullClusters(gid: global_invocation_id) {
+        shared masks: [64]u32;
+        shared counts: [64]u32;
+        shared sums: [8]u32;
+        let lane = gid.x & 63u;
+        let batch = gid.x >> 6u;
+        let sphere = clusters[2u * batch];
+        let draw = clusters[2u * batch + 1u];
+        let tier = u32(draw.z);
+        let flags = u32(draw.w);
+        // A negative first radius disables only the per-meshlet tests.
+        let cull = clusters[0].w > 0.0;
+        let fullRadius = abs(sphere.w);
+        var smallRadius = fullRadius;
+        if flags == 2u {
+            // The vertex shader collapses the stand to the local origin
+            // on small ships. Enclose both endpoints for mixed triangles.
+            smallRadius = max(fullRadius, length(sphere.xyz) + 0.00001);
+        }
+
+        // A disabled prepass binds just one zero. Recheck every contributing
+        // ship before reading deeper levels, even when its meshlets are empty.
+        let header = u32(pyramid[0]);
+        let occluders = header >> 12u;
+        let side = float(header & 4095u);
+        var depthReady = cull && occluders > 0u && occluders <= 3u && side > 0.0 && side <= 2048.0;
+        if depthReady {
+            for (var j: u32 = 0u; j < occluders; j = j + 1u) {
+                let state = history[j];
+                if state == 0u || state > 3u { depthReady = false; }
+            }
+        }
+
+        let rows = transpose(frame.mvp);
+        let l = rows[3] + rows[0];
+        let r = rows[3] - rows[0];
+        let b = rows[3] + rows[1];
+        let t = rows[3] - rows[1];
+        let n = rows[2];
+        let f = rows[3] - rows[2];
+        // Each source page has three 64-pose ranges, already compacted
+        // and tagged by the ship classifier. Walk just this meshlet's tier.
+        var mask = 0u;
+        for (var page: u32 = 0u; page < 16u; page = page + 1u) {
+            let source = page * 3u + tier;
+            if lane >= sourceArgs[source * 5u + 1u] { continue; }
+            if !cull {
+                mask = mask | (1u << page);
+                continue;
+            }
+            let pose = fleet[source * 64u + lane];
+            var scale = pose.w;
+            if abs(scale) > 1.0 { scale = 2.0 * fract(abs(scale)); }
+            var radius = fullRadius;
+            if scale < 1.0 {
+                if flags == 1u { continue; }
+                radius = smallRadius;
+            }
+            radius = radius * scale;
+            let center = vec4f(pose.xyz + sphere.xyz * scale, 1.0);
+            if dot(l, center) < -radius * length(l.xyz) ||
+               dot(r, center) < -radius * length(r.xyz) ||
+               dot(b, center) < -radius * length(b.xyz) ||
+               dot(t, center) < -radius * length(t.xyz) ||
+               dot(n, center) < -radius * length(n.xyz) ||
+               dot(f, center) < -radius * length(f.xyz) { continue; }
+
+            // Match the whole-ship test's half-pixel border, depth bias and
+            // near-plane exception. No occluder tests against its own depth.
+            var hidden = false;
+            if depthReady && (source != 0u || lane >= occluders) {
+                let clip = frame.mvp * center;
+                let front = clip.w - radius * length(rows[3].xyz);
+                if front > 0.0001 && clip.z > radius * length(n.xyz) {
+                    let ndc = clip.xyz / clip.w;
+                    let extent = vec3f(length(rows[0].xyz - ndc.x * rows[3].xyz),
+                                       length(rows[1].xyz - ndc.y * rows[3].xyz),
+                                       length(rows[2].xyz - ndc.z * rows[3].xyz)) * (radius / front);
+                    let closest = ndc.z - extent.z;
+                    let pixel = (vec2f(0.5) + ndc.xy * vec2f(0.5, -0.5)) * side;
+                    let pad = extent.xy * (0.5 * side) + vec2f(0.5);
+                    let lo = vec2u(clamp(pixel - pad, vec2f(0.0), vec2f(side - 1.0)));
+                    let hi = vec2u(clamp(pixel + pad, vec2f(0.0), vec2f(side - 1.0)));
+                    // Select the finest level whose cells are at least as
+                    // wide as the padded box. Its corners cover every cell
+                    // (at most 2x2). Leave oversized bounds visible.
+                    let width = max(hi.x - lo.x, hi.y - lo.y);
+                    if width <= 32u {
+                        var shift = 2u;
+                        var base = 1u;
+                        if width > 4u { shift = 3u; base = 262145u; }
+                        if width > 8u { shift = 4u; base = 327681u; }
+                        if width > 16u { shift = 5u; base = 344065u; }
+                        let pitch = 2048u >> shift;
+                        let top = base + (lo.y >> shift) * pitch;
+                        let bottom = base + (hi.y >> shift) * pitch;
+                        let left = lo.x >> shift;
+                        let right = hi.x >> shift;
+                        let d0 = max(pyramid[top + left], pyramid[top + right]);
+                        let d1 = max(pyramid[bottom + left], pyramid[bottom + right]);
+                        hidden = max(d0, d1) + 0.0001 < closest;
+                    }
+                }
+            }
+            if !hidden { mask = mask | (1u << page); }
+        }
+        masks[lane] = mask;
+        barrier;
+
+        // Transpose the masks so each lane owns 16 consecutive poses.
+        // Two short exclusive scans give stable offsets without atomics.
+        let start = (lane & 3u) * 16u;
+        let bit = lane >> 2u;
+        var bits = 0u;
+        var count = 0u;
+        for (var j: u32 = 0u; j < 16u; j = j + 1u) {
+            let keep = (masks[start + j] >> bit) & 1u;
+            bits = bits | (keep << j);
+            count = count + keep;
+        }
+        counts[lane] = count;
+        barrier;
+        let block = lane >> 3u;
+        var rank = 0u;
+        for (var j: u32 = block * 8u; j < lane; j = j + 1u) {
+            rank = rank + counts[j];
+        }
+        if (lane & 7u) == 7u { sums[block] = rank + count; }
+        barrier;
+        for (var j: u32 = 0u; j < block; j = j + 1u) {
+            rank = rank + sums[j];
+        }
+        if lane == 63u {
+            let command = batch * 5u;
+            args[command] = u32(draw.y);
+            args[command + 1u] = rank + count;
+            args[command + 2u] = u32(draw.x);
+            args[command + 3u] = 0u;
+            args[command + 4u] = 0u;
+        }
+        for (var j: u32 = 0u; j < 16u; j = j + 1u) {
+            if (bits & (1u << j)) != 0u {
+                // Copy both halves of a fade verbatim, including the
+                // signed Bayer step in the original pose's fourth lane.
+                let source = bit * 3u + tier;
+                instances[batch * 1024u + rank] = fleet[source * 64u + start + j];
+                rank = rank + 1u;
+            }
+        }
+    }
+}

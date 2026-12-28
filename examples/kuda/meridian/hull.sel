@@ -9,18 +9,20 @@ compute {
         eye: vec4;
     }
     @group(0) @binding(0) uniform frame: Frame;
-    @group(0) @binding(1) storage read fleet: [64]vec4;
+    @group(0) @binding(1) storage read fleet: []vec4;
     @group(0) @binding(2) storage read bounds: [2]vec4;
     @group(0) @binding(3) storage read levels: [3]u32;
-    @group(0) @binding(4) storage read_write instances: [192]vec4;
-    @group(0) @binding(5) storage read_write args: [15]u32;
-    @group(0) @binding(6) storage read_write history: [64]u32;
+    @group(0) @binding(4) storage read_write instances: []vec4;
+    @group(0) @binding(5) storage read_write args: []u32;
+    @group(0) @binding(6) storage read_write history: []u32;
     @group(0) @binding(7) storage read pyramid: []float;
 
     @workgroup(64) kernel classify(gid: global_invocation_id) {
         shared ranks: [64]u32;
         shared solid: [3]u32;
         let i = gid.x;
+        let lane = i & 63u;
+        let page = i >> 6u;
         let pose = fleet[i];
         let center = vec4f(pose.xyz + bounds[0].xyz * pose.w, 1.0);
         let radius = bounds[0].w * pose.w;
@@ -88,9 +90,12 @@ compute {
         // in the visible pass, including during a camera cut or LOD fade.
         let header = u32(pyramid[0]);
         let count = header >> 12u;
-        if i < 3u {
-            solid[i] = 0u;
-            if i >= count || (keep == 1u && inView) { solid[i] = 1u; }
+        // Only the first workgroup owns all three carriers. Later groups
+        // leave depth rejection to the meshlet dispatch, which can safely
+        // read the completed carrier history across workgroups.
+        if lane < 3u {
+            solid[lane] = 0u;
+            if page == 0u && (i >= count || (keep == 1u && inView)) { solid[lane] = 1u; }
         }
         barrier;
 
@@ -141,18 +146,19 @@ compute {
 
         // Three packed counters share a single prefix scan. With 64 lanes
         // no byte can carry into its neighbour. Keep source order per level.
-        ranks[i] = keep;
+        ranks[lane] = keep;
         barrier;
         for (var k: u32 = 1u; k < 64u; k = k * 2u) {
             var add = 0u;
-            if i >= k { add = ranks[i - k]; }
+            if lane >= k { add = ranks[lane - k]; }
             barrier;
-            ranks[i] = ranks[i] + add;
+            ranks[lane] = ranks[lane] + add;
             barrier;
         }
-        let fine = ranks[i] & 255u;
-        let medium = (ranks[i] >> 8u) & 255u;
-        let coarse = ranks[i] >> 16u;
+        let fine = ranks[lane] & 255u;
+        let medium = (ranks[lane] >> 8u) & 255u;
+        let coarse = ranks[lane] >> 16u;
+        let start = page * 192u;
         // Only blended pairs carry a signed step. Fleet scales lie in (0,1],
         // so half the scale always fits in the fractional part of either tag.
         var finer = pose;
@@ -163,31 +169,32 @@ compute {
             finer.w = -tag;
             rougher.w = tag;
         }
-        if (keep & 1u) != 0u { instances[fine - 1u] = finer; }
+        if (keep & 1u) != 0u { instances[start + fine - 1u] = finer; }
         if (keep & 256u) != 0u {
             var middle = finer;
             if phase < 8u { middle = rougher; }
-            instances[64u + medium - 1u] = middle;
+            instances[start + 64u + medium - 1u] = middle;
         }
-        if (keep & 65536u) != 0u { instances[128u + coarse - 1u] = rougher; }
-        if i == 63u {
+        if (keep & 65536u) != 0u { instances[start + 128u + coarse - 1u] = rougher; }
+        if lane == 63u {
             // Publish complete indexed draws even when a batch is empty.
             // Slot 1 binds each pose range, so firstInstance stays zero.
-            args[0] = levels[0];
-            args[1] = fine;
-            args[2] = 0u;
-            args[3] = 0u;
-            args[4] = 0u;
-            args[5] = levels[1];
-            args[6] = medium;
-            args[7] = levels[0];
-            args[8] = 0u;
-            args[9] = 0u;
-            args[10] = levels[2];
-            args[11] = coarse;
-            args[12] = levels[0] + levels[1];
-            args[13] = 0u;
-            args[14] = 0u;
+            let offset = page * 15u;
+            args[offset] = levels[0];
+            args[offset + 1u] = fine;
+            args[offset + 2u] = 0u;
+            args[offset + 3u] = 0u;
+            args[offset + 4u] = 0u;
+            args[offset + 5u] = levels[1];
+            args[offset + 6u] = medium;
+            args[offset + 7u] = levels[0];
+            args[offset + 8u] = 0u;
+            args[offset + 9u] = 0u;
+            args[offset + 10u] = levels[2];
+            args[offset + 11u] = coarse;
+            args[offset + 12u] = levels[0] + levels[1];
+            args[offset + 13u] = 0u;
+            args[offset + 14u] = 0u;
         }
     }
 }
