@@ -47,7 +47,7 @@ func display(m: &mut Mesh) {
 func crest(m: &mut Mesh, sign: f32) {
     let n = v(0, 0, sign)
     if m.material == gold {
-        rod(m, v(0.45, 0, 0.965f32 * sign), v(0.45, 0, 1.068f32 * sign), 0.367, 0.327, 20)
+        brace(m, v(0.45, 0, 0.965f32 * sign), v(0.45, 0, 1.068f32 * sign), 0.367, 0.327, 20, 10, 0)
         let hub = point(m, v(0.45, 0, 1.095f32 * sign), n)
         for i in 0..16 {
             let a = trig.SinCosF32(tau * (i as f32) / 16.0f32)
@@ -61,6 +61,9 @@ func crest(m: &mut Mesh, sign: f32) {
         }
         for i in 0..16 {
             triangle(m, hub, hub + 1 + i, hub + 1 + (i + 1) % 16)
+        }
+        for i in 0..8 {
+            face(&mut m.medium, hub, hub + 1 + 2 * i, hub + 1 + (2 * i + 2) % 16)
         }
     }
     if m.material == navy || m.material == gold {
@@ -81,6 +84,13 @@ func crest(m: &mut Mesh, sign: f32) {
                 triangle(m, hub, hub + 1 + i, hub + 1 + k)
             } else {
                 quad(m, hub + 2 * i, hub + 2 * i + 1, hub + 2 * k + 1, hub + 2 * k)
+            }
+        }
+        if m.material == gold {
+            band(&mut m.medium, hub, 20, 10)
+        } else {
+            for i in 0..10 {
+                face(&mut m.medium, hub, hub + 1 + 2 * i, hub + 1 + (2 * i + 2) % 20)
             }
         }
     }

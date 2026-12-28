@@ -1,0 +1,160 @@
+pkg meridian
+
+import (
+    std.math as trig
+    std.wire
+)
+
+// Indices remain local to the current material until its final vertex
+// range is known. All three levels share positions, normals and UVs.
+struct Detail {
+    order: [4500]u16,
+    used: usize,
+}
+
+func face(level: &mut Detail, a: usize, b: usize, c: usize) {
+    assert(level.used + 3 <= level.order.len && a < 65536 && b < 65536 && c < 65536)
+    level.order[level.used] = a as u16
+    level.order[level.used + 1] = b as u16
+    level.order[level.used + 2] = c as u16
+    level.used += 3
+}
+
+func retain(m: &mut Mesh, start: usize, distant: bool) {
+    assert(start % 3 == 0 && m.used % 3 == 0 && start <= m.used)
+    for i in (start / 3)..(m.used / 3) {
+        let a = m.order[i * 3] as usize
+        let b = m.order[i * 3 + 1] as usize
+        let c = m.order[i * 3 + 2] as usize
+        face(&mut m.medium, a, b, c)
+        if distant {
+            face(&mut m.far, a, b, c)
+        }
+    }
+}
+
+// Sample both rims together to keep tapered rods, trim and rings closed.
+func band(level: &mut Detail, base: usize, sides: usize, kept: usize) {
+    assert(kept == 0 || (kept >= 3 && sides % kept == 0))
+    for i in 0..kept {
+        let a = base + 2 * (i * sides / kept)
+        let b = base + 2 * (((i + 1) % kept) * sides / kept)
+        face(level, a, a + 1, b + 1)
+        face(level, a, b + 1, b)
+    }
+}
+
+func brace(m: &mut Mesh, a: V, b: V, ra: f32, rb: f32, sides: usize, medium: usize, far: usize) {
+    let base = m.count
+    rod(m, a, b, ra, rb, sides)
+    band(&mut m.medium, base, sides, medium)
+    band(&mut m.far, base, sides, far)
+}
+
+// All cells meeting a pole use its single shared vertex.
+func shellCorner(cached: []usize, rings: usize, steps: usize, row: usize, column: usize) -> usize {
+    var slot = row * steps
+    if row != 0 && row != rings {
+        slot += column
+    }
+    assert(cached[slot] != 0)
+    return cached[slot] - 1
+}
+
+func shellGrid(level: &mut Detail, cached: []usize, material: usize, rings: usize, steps: usize, rows: []usize, columns: []usize) {
+    assert(rows[0] == 0 && rows[rows.len - 1] == rings && columns[0] == 0)
+    for i in 0..(rows.len - 1) {
+        let a = rows[i]
+        let b = rows[i + 1]
+        for j in 0..columns.len {
+            let left = columns[j]
+            let right = columns[(j + 1) % columns.len]
+            var end = right
+            if right == 0 {
+                end = steps
+            }
+            assert(a < b && left < end && end <= steps)
+            if steps == sectors {
+                if hullMaterial(a, left) != material {
+                    continue
+                }
+                // No reduced patch may bridge a change of enamel or trim.
+                for r in a..b {
+                    for c in left..end {
+                        assert(hullMaterial(r, c) == material)
+                    }
+                }
+            }
+            let u = shellCorner(cached, rings, steps, a, right)
+            let v = shellCorner(cached, rings, steps, b, left)
+            if a != 0 {
+                face(level, shellCorner(cached, rings, steps, a, left), u, v)
+            }
+            if b != rings {
+                face(level, u, shellCorner(cached, rings, steps, b, right), v)
+            }
+        }
+    }
+}
+
+// The two envelope grids keep the material seams and mirrored angular
+// samples. Pods retain their equator and tips. Only medium keeps the hubs.
+func shellLevels(m: &mut Mesh, cached: []usize, rings: usize, steps: usize, hull: bool) {
+    if hull {
+        assert(rings == 18 && steps == sectors)
+        let rows: [15]usize = [0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 14, 15, 16, 17, 18]
+        var columns: [24]usize
+        for i in 0..columns.len {
+            columns[i] = 2 * i
+        }
+        let farRows: [10]usize = [0, 2, 3, 4, 7, 10, 13, 14, 15, 18]
+        let farColumns: [12]usize = [0, 4, 6, 12, 16, 18, 24, 30, 32, 36, 42, 44]
+        shellGrid(&mut m.medium, cached, m.material, rings, steps, rows[..], columns[..])
+        shellGrid(&mut m.far, cached, m.material, rings, steps, farRows[..], farColumns[..])
+    } else if rings == 6 && steps == 10 {
+        let rows: [5]usize = [0, 1, 3, 5, 6]
+        let farRows: [3]usize = [0, 3, 6]
+        let columns: [5]usize = [0, 2, 4, 6, 8]
+        shellGrid(&mut m.medium, cached, m.material, rings, steps, rows[..], columns[..])
+        shellGrid(&mut m.far, cached, m.material, rings, steps, farRows[..], columns[..])
+    } else {
+        assert(rings == 4 && steps == 8)
+        let rows: [3]usize = [0, 2, 4]
+        let columns: [4]usize = [0, 2, 4, 6]
+        shellGrid(&mut m.medium, cached, m.material, rings, steps, rows[..], columns[..])
+    }
+}
+
+func shipVertex(m: &Mesh, i: usize) -> bool {
+    return i < m.count && (i < m.standStart || i >= m.standEnd)
+}
+
+// The importer concatenates the eight material ranges in glTF order.
+// Check every local triangle before adding its global vertex offset.
+func writeDetail(w: &mut wire.ByteWriter, m: &Mesh, level: &Detail, base: usize) -> bool {
+    if level.used % 3 != 0 || level.used > m.used || base + m.count > 0xffffffff {
+        return false
+    }
+    for i in 0..(level.used / 3) {
+        let a = level.order[i * 3] as usize
+        var b = level.order[i * 3 + 1] as usize
+        var c = level.order[i * 3 + 2] as usize
+        if !shipVertex(m, a) || !shipVertex(m, b) || !shipVertex(m, c) {
+            return false
+        }
+        let normal = cross(minus(m.p[b], m.p[a]), minus(m.p[c], m.p[a]))
+        let facing = dot(normal, m.n[a])
+        if !trig.IsFiniteF32(facing) || facing == 0 || dot(normal, m.n[b]) * facing <= 0 || dot(normal, m.n[c]) * facing <= 0 {
+            return false
+        }
+        if facing < 0 {
+            let t = b
+            b = c
+            c = t
+        }
+        if !wire.WriteU32LE(w, (base + a) as u32) || !wire.WriteU32LE(w, (base + b) as u32) || !wire.WriteU32LE(w, (base + c) as u32) {
+            return false
+        }
+    }
+    return true
+}

@@ -20,7 +20,7 @@ func store(w: &mut wire.ByteWriter, p: V) -> bool {
     return wire.WriteF32LE(w, p.x) && wire.WriteF32LE(w, p.y) && wire.WriteF32LE(w, p.z)
 }
 
-func pack(w: &mut wire.ByteWriter, part: &mut Part, material: usize) -> bool {
+func pack(w: &mut wire.ByteWriter, part: &mut Part, material: usize, base: usize, medium: &mut wire.ByteWriter, far: &mut wire.ByteWriter) -> bool {
     var m: Mesh
     m.material = material
     model(&mut m)
@@ -67,7 +67,7 @@ func pack(w: &mut wire.ByteWriter, part: &mut Part, material: usize) -> bool {
     if w.pos % 4 != 0 && !wire.WriteU16LE(w, 0) {
         return false
     }
-    return m.count != 0 && m.used % 3 == 0
+    return m.count != 0 && m.used % 3 == 0 && writeDetail(medium, &m, &m.medium, base) && writeDetail(far, &m, &m.far, base)
 }
 
 func number(b: &mut text.StringBuilder, n: usize) {
@@ -196,10 +196,15 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo {
     var doc: [32768]u8
     var parts: [8]Part
     var stream = wire.NewByteWriter(raw[..])
+    // Reserve 12 bytes per triangle after the two u32 index counts.
+    var levels: [24008]u8
+    let split: usize = 8 + 1500 * 12
+    var medium = wire.NewByteWriter(levels[8..split])
+    var far = wire.NewByteWriter(levels[split..])
     var vertices: usize
     var indices: usize
     for i in 0..parts.len {
-        if !pack(&mut stream, &mut parts[i], i) {
+        if !pack(&mut stream, &mut parts[i], i, vertices, &mut medium, &mut far) {
             return 1
         }
         vertices += parts[i].count
@@ -210,6 +215,18 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo {
     if expanded > 220 * 1024 {
         return 1
     }
+    if medium.pos < 700 * 12 || medium.pos > 1500 * 12 || far.pos < 200 * 12 || far.pos > 500 * 12 || medium.pos >= 4 * indices {
+        return 1
+    }
+    let size = 8 + medium.pos + far.pos
+    var header = wire.NewByteWriter(levels[0..8])
+    if !wire.WriteU32LE(&mut header, (medium.pos / 4) as u32) || !wire.WriteU32LE(&mut header, (far.pos / 4) as u32) {
+        return 1
+    }
+    for i in 0..far.pos {
+        levels[8 + medium.pos + i] = levels[split + i]
+    }
+    println("{} medium triangles, {} far triangles, {} index bytes including header", medium.pos / 12, far.pos / 12, size)
     var json = text.NewStringBuilder(doc[..])
     describe(&mut json, parts[..], stream.pos)
     if json.Remaining() < 1024 {
@@ -220,7 +237,8 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo {
     }
     let data = fs.write_file("examples/kuda/meridian/scene.bin", raw[0..stream.pos])
     let meta = fs.write_file("examples/kuda/meridian/scene.gltf", json.Bytes())
-    if data.err != 0 || data.val != stream.pos || meta.err != 0 || meta.val != json.Len() {
+    let detail = fs.write_file("examples/kuda/meridian/levels.bin", levels[0..size])
+    if data.err != 0 || data.val != stream.pos || meta.err != 0 || meta.val != json.Len() || detail.err != 0 || detail.val != size {
         return 1
     }
     return 0

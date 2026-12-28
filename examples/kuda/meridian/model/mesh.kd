@@ -63,6 +63,8 @@ struct Mesh {
     p: [4608]V,
     n: [4608]V,
     order: [20000]u16,
+    medium: Detail,
+    far: Detail,
     count: usize,
     used: usize,
 }
@@ -150,6 +152,23 @@ func section(m: &mut Mesh, center: V, size: V, t: f32, angle: f32, bulge: f32, l
     return point(m, plus(center, plus(p, scale(n, lift))), n)
 }
 
+func hullMaterial(row: usize, column: usize) -> usize {
+    if row < 3 || row >= 15 {
+        return copper
+    }
+    if row == 3 || row == 13 {
+        return scarlet
+    }
+    let strip = column * 24 / sectors
+    if strip == 8 || strip == 15 || strip == 2 || strip == 21 {
+        return linen
+    }
+    if strip >= 9 && strip <= 14 {
+        return navy
+    }
+    return teal
+}
+
 func shell(m: &mut Mesh, center: V, radius: V, rings: usize, steps: usize, hull: bool) {
     var cached: [1024]usize
     var bulge = 0.0f32
@@ -158,24 +177,8 @@ func shell(m: &mut Mesh, center: V, radius: V, rings: usize, steps: usize, hull:
     }
     for i in 0..rings {
         for j in 0..steps {
-            if hull {
-                var color = teal
-                let strip = j * 24 / steps
-                if strip == 8 || strip == 15 || strip == 2 || strip == 21 {
-                    color = linen
-                }
-                if strip >= 9 && strip <= 14 {
-                    color = navy
-                }
-                if i == 3 || i == 13 {
-                    color = scarlet
-                }
-                if i < 3 || i >= 15 {
-                    color = copper
-                }
-                if m.material != color {
-                    continue
-                }
+            if hull && m.material != hullMaterial(i, j) {
+                continue
             }
             var corners: [4]usize
             for k in 0..4 {
@@ -200,4 +203,5 @@ func shell(m: &mut Mesh, center: V, radius: V, rings: usize, steps: usize, hull:
             }
         }
     }
+    shellLevels(m, cached[..], rings, steps, hull)
 }
