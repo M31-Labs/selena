@@ -221,6 +221,11 @@ func validateGraph(g: &mut Graph, imports: []ShaderImport, mut formats: []mut u8
         }
         if p.kind == "compute" {
             formats[shader] = formats[shader] | graphComputeFlag
+            for j in 0..p.inputCount {
+                if p.inputs[j].texture {
+                    inputs[p.inputs[j].resource] = true
+                }
+            }
             continue
         }
         // One Plan / Format entry is shared by all uses of an import.

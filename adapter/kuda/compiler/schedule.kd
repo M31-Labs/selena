@@ -73,6 +73,12 @@ func computeWriters(g: &mut Graph, deps: &mut GraphDependencies, i: usize) -> bo
     var writes = false
     for j in 0..p.inputCount {
         let id = p.inputs[j].resource
+        if p.inputs[j].texture {
+            if id == 0 || id >= g.resourceCount || g.resources[id].format != "depth32float" || p.inputs[j].writable {
+                return graphPassError(g, "read-only compute depth input", i)
+            }
+            continue
+        }
         if id >= g.bufferCount {
             return graphPassError(g, "unknown compute buffer", i)
         }
@@ -240,19 +246,17 @@ func graphEdges(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
     }
     for i in 0..g.passCount {
         let p = g.passes[i]
-        if p.kind == "compute" {
-            for j in 0..p.inputCount {
-                if !p.inputs[j].writable && !bufferEdge(g, deps, i, p.inputs[j].resource) {
-                    return false
-                }
-            }
-            continue
-        }
         if p.indirectCount != 0 && !indirectEdges(g, deps, i) {
             return false
         }
         for j in 0..p.inputCount {
             let id = p.inputs[j].resource
+            if p.kind == "compute" && !p.inputs[j].texture {
+                if !p.inputs[j].writable && !bufferEdge(g, deps, i, id) {
+                    return false
+                }
+                continue
+            }
             if id == 0 || id >= g.resourceCount {
                 return graphPassError(g, "expected a texture input other than the surface", i)
             }
@@ -314,11 +318,10 @@ func allocateGraph(g: &mut Graph, deps: &GraphDependencies) -> bool {
     var last: [64]usize
     for at in 0..g.passCount {
         let p = g.passes[g.order[at]]
-        if p.kind == "compute" {
-            continue
-        }
         for j in 0..p.inputCount {
-            last[p.inputs[j].resource] = at
+            if p.kind != "compute" || p.inputs[j].texture {
+                last[p.inputs[j].resource] = at
+            }
         }
         for j in 0..p.colorCount {
             last[p.colors[j]] = at

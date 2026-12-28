@@ -146,6 +146,9 @@ func computeFields(mut fields: []mut GroupField, s: &Shader) {
         } else if b.kind == "storage" {
             field.ty = "StorageBuffer"
             field.kind = 3
+        } else if b.kind == "texture-depth" {
+            field.ty = "DepthView"
+            field.kind = 4
         }
         // Feedback injects its four buffers after parsing compute declarations.
         if s.kind == "feedback" {

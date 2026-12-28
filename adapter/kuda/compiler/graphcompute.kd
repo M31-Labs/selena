@@ -88,9 +88,13 @@ func graphComputeInputs(out: &mut Code, g: &Graph, p: &GraphPass) {
     graphNumber(out, ": block", p.uniformIndex, "")
     for j in 0..p.inputCount {
         let edge = p.inputs[j]
-        let b = g.buffers[edge.resource]
         put(out, ", ")
         fieldName(out, GroupField.{ id: edge.field, slot: edge.slot })
+        if edge.texture {
+            graphTextureInput(out, g.resources[edge.resource])
+            continue
+        }
+        let b = g.buffers[edge.resource]
         put(out, ": gpu.")
         if !edge.writable {
             put(out, "ReadOnly")
@@ -106,7 +110,12 @@ func graphDispatch(out: &mut Code, g: &Graph, index: usize) {
     graphUseProgram(out, g, index)
     put(out, "    gpu.GpuOpDispatch(out")
     for axis in 0..3 {
-        graphNumber(out, ", ", p.dispatch[axis], "")
+        if p.tiled[axis] {
+            graphNumber(out, ", (side + ", p.dispatch[axis] - 1, ") / ")
+            number(out, p.dispatch[axis])
+        } else {
+            graphNumber(out, ", ", p.dispatch[axis], "")
+        }
     }
     put(out, ")\n    gpu.GpuOpEndPass(out)\n")
 }

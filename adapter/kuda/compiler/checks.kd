@@ -42,6 +42,84 @@ func integerBufferChecks() -> bool {
     return str.contains(source, "const device int2* coords") && str.contains(source, "device uint4* bins")
 }
 
+func depthKernelCheck(metal: bool) -> bool {
+    var p: Parser
+    p.shader.metal = metal
+    p.src = """
+        {
+            @group(0) @binding(0) uniform gain: float;
+            @group(0) @binding(1) textureDepth2d depth;
+            @group(0) @binding(2) storage read_write result: [64]float;
+            @workgroup(64) kernel reduce(gid: global_invocation_id) {
+                let x = min(gid.x, size(depth).x - 1u);
+                result[gid.x] = gain * load(depth, x, min(i32(gid.y), 1i));
+            }
+        }
+        """
+    advance(&mut p)
+    var src: [2048]u8
+    var kernel = Code.{ data: src[..] }
+    if !computeBlock(&mut p, &mut kernel) || p.shader.bindings != 3 || p.shader.textureCount != 0 || p.shader.buffers[1].minimum != 0 {
+        return false
+    }
+    let code = str.from_bytes(src[0..kernel.n])
+    if metal {
+        let slots = str.contains(code, "depth2d<float> depth [[texture(1)]]") && str.contains(code, "result [[buffer(2)]]")
+        let read = str.contains(code, "uint2(depth.get_width(), depth.get_height())") && str.contains(code, "depth.read(uint2(clamp(")
+        return slots && read && !str.contains(code, "1i") && !str.contains(code, "sampler")
+    }
+    if !str.contains(code, "@binding(1) var depth: texture_depth_2d;") || !str.contains(code, "textureDimensions(depth, 0)") || !str.contains(code, "textureLoad(depth, clamp(") {
+        return false
+    }
+    // The stream bindings.inc and standalone host API share this writer.
+    var data: [8192]u8
+    var out = Code.{ data: data[..] }
+    bindGroups(&mut out, &p.shader, "")
+    let bindings = str.from_bytes(data[0..out.n])
+    let view = str.contains(bindings, "depth: gpu.DepthView") && str.contains(bindings, "1u32, 4u32, group.depth.handle, 0u32, 0u32, 0u32")
+    if !view || !str.contains(bindings, "group.result.size < 256") || str.contains(bindings, "depth.size") || str.contains(bindings, "Sampler") {
+        return false
+    }
+    out.n = 0
+    plan(&mut out, &p.shader, src[0..kernel.n], b"")
+    let json = str.from_bytes(data[0..out.n])
+    return str.contains(json, "{\"name\":\"depth\",\"binding\":1,\"kind\":\"texture-depth\"}") && str.contains(json, "\"textures\":[]")
+}
+
+func depthReadChecks() -> bool {
+    if !depthKernelCheck(false) || !depthKernelCheck(true) {
+        return false
+    }
+    let writable = "{ @group(0) @binding(0) storage read_write depth: textureDepth2d; @workgroup(1) kernel k(gid: global_invocation_id) {} }"
+    let duplicate = "{ @group(0) @binding(0) textureDepth2d depth; @group(0) @binding(1) textureDepth2d depth; @workgroup(1) kernel k(gid: global_invocation_id) {} }"
+    let invalid = [writable, duplicate]
+    for i in 0..invalid.len {
+        var p: Parser
+        p.src = invalid[i]
+        advance(&mut p)
+        var buf: [512]u8
+        var out = Code.{ data: buf[..] }
+        if computeBlock(&mut p, &mut out) || p.problem == "" {
+            return false
+        }
+    }
+    let bad = ["size(depth, 1); }", "load(depth, x); }", "load(depth, , y); }", "load(depth, x, y, 0); }", "load(buf, x, y); }", "size(unknown); }", "depth[0] = 1.0; }", "textureStore(depth, p, 0.0); }"]
+    for i in 0..bad.len {
+        var p: Parser
+        p.src = bad[i]
+        p.shader.buffers[0] = Buffer.{ id: "depth", kind: "texture-depth", ty: "textureDepth2d" }
+        p.shader.buffers[1] = Buffer.{ id: "buf", kind: "storage", ty: "float" }
+        p.shader.bindings = 2
+        advance(&mut p)
+        var buf: [512]u8
+        var out = Code.{ data: buf[..] }
+        if body(&mut p, &mut out, "compute") || p.problem == "" {
+            return false
+        }
+    }
+    return true
+}
+
 func valueChecks() -> bool {
     let pixel = "material A { surface(geo) -> color { return geo.fragCoord.xyz } }"
     let inVertex = "material A { vertex(geo) -> vec4 { return geo.fragCoord } surface(geo) -> color { return vec3(0.0) } }"
@@ -104,6 +182,10 @@ func selfTest() -> bool uses /io/stderr:wo {
     }
     if !integerBufferChecks() {
         eprintln("integer vector storage parameters need Metal vector types")
+        return false
+    }
+    if !depthReadChecks() {
+        eprintln("compute depth textures need read-only texels, dimensions and typed views")
         return false
     }
     if !valueChecks() {

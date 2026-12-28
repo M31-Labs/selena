@@ -288,23 +288,31 @@ func checkComputeShader(g: &mut Graph, index: usize, sig: &GraphSignature) -> bo
         return graphPassError(g, "binding zero uniform with transform matrices or reserved: [7]vec4", index)
     }
     if sig.bindings != p.inputCount + 1 {
-        return graphPassError(g, "one input per storage buffer", index)
+        return graphPassError(g, "one input per storage buffer or depth texture", index)
     }
     var used: [8]bool
     for i in 1..sig.bindings {
         let b = sig.buffers[i]
-        if !b.array || (b.kind != "storage" && b.kind != "read-only-storage") {
-            return graphPassError(g, "storage arrays after the compute uniform", index)
-        }
         var j: usize
         while j < p.inputCount && p.inputs[j].field != b.id {
             j += 1
         }
         if j == p.inputCount || used[j] {
-            return graphPassError(g, "distinct matching storage field names", index)
+            return graphPassError(g, "distinct matching compute field names", index)
         }
         used[j] = true
         let id = p.inputs[j].resource
+        p.inputs[j].slot = i
+        p.inputs[j].writable = b.kind == "storage"
+        if p.inputs[j].texture {
+            if b.kind != "texture-depth" || b.ty != "textureDepth2d" || b.array || id == 0 || id >= g.resourceCount || g.resources[id].format != "depth32float" {
+                return graphPassError(g, "matching depth texture input", index)
+            }
+            continue
+        }
+        if !b.array || (b.kind != "storage" && b.kind != "read-only-storage") {
+            return graphPassError(g, "expected a storage array for the graph buffer", index)
+        }
         if id >= g.bufferCount {
             return graphPassError(g, "declared graph buffer", index)
         }
@@ -312,8 +320,6 @@ func checkComputeShader(g: &mut Graph, index: usize, sig: &GraphSignature) -> bo
         if source.ty != b.ty || source.count == 0 || (b.count != 0 && b.count != source.count) {
             return graphPassError(g, "storage array with matching element type and count", index)
         }
-        p.inputs[j].slot = i
-        p.inputs[j].writable = b.kind == "storage"
     }
     g.passes[index] = p
     return true
@@ -353,6 +359,9 @@ func checkGraphShader(g: &mut Graph, index: usize, signature: []u8) -> bool {
         return graphPassError(g, "indexed mesh or fullscreen shader for direct draws", index)
     }
     p.indexed = sig.vertices == "indexed" || sig.vertices == "indexed-instances"
+    if p.indexCount != 0 && (sig.kind != "mesh" || sig.vertices != "indexed" || p.indirectCount != 0) {
+        return graphPassError(g, "indexed count requires a direct mesh draw", index)
+    }
     if sig.blend != "opaque" {
         return graphPassError(g, "opaque blending", index)
     }
@@ -537,6 +546,24 @@ func graphComputeChecks() -> bool {
         return false
     }
     g.passes[0].kernel = "classify"
+    // A depth view and an array are never interchangeable, even with
+    // identical field names and numeric resource indices.
+    g.resourceCount = 2
+    g.resources[1].format = "depth32float"
+    g.passes[0].inputs[1].texture = true
+    g.passes[0].inputs[1].resource = 1
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    s.buffers[1] = Buffer.{ id: "rows", kind: "texture-depth", ty: "textureDepth2d" }
+    if !graphShaderCase(&g, &s, true) {
+        return false
+    }
+    g.passes[0].inputs[1].texture = false
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.passes[0].inputs[1].texture = true
     s.computeUniform.fields[0].count = 6
     if !graphShaderCase(&g, &s, false) {
         return false

@@ -161,6 +161,10 @@ func field(out: &mut Code, item: Buffer, metal: bool) {
 
 func declaration(p: &mut Parser, item: &mut Buffer) -> bool {
     item.id = name(p)
+    if item.kind == "texture-depth" {
+        item.ty = "textureDepth2d"
+        return need(p, ";") && p.problem == ""
+    }
     if !need(p, ":") {
         return false
     }
@@ -173,6 +177,9 @@ func declaration(p: &mut Parser, item: &mut Buffer) -> bool {
         }
     }
     item.ty = name(p)
+    if textureType(item.ty) {
+        return diagnose(p, "textureDepth2d NAME as a standalone compute binding")
+    }
     return need(p, ";") && p.problem == ""
 }
 
@@ -198,6 +205,14 @@ func kernelHead(out: &mut Code, s: &Shader, id: str, gid: str, width: usize) {
     put(out, "(")
     for i in 0..s.bindings {
         let b = s.buffers[i]
+        if b.kind == "texture-depth" {
+            put(out, "depth2d<float> ")
+            put(out, b.id)
+            put(out, " [[texture(")
+            number(out, i)
+            put(out, ")]], ")
+            continue
+        }
         if b.kind == "uniform" {
             put(out, "constant ")
         } else if b.kind == "read-only-storage" {
@@ -230,16 +245,84 @@ func kernelHead(out: &mut Code, s: &Shader, id: str, gid: str, width: usize) {
     put(out, " [[thread_position_in_grid]]) {\n")
 }
 
+func computeDepthSlot(s: &Shader, id: str) -> usize {
+    for i in 0..s.bindings {
+        if s.buffers[i].kind == "texture-depth" && s.buffers[i].id == id {
+            return i
+        }
+    }
+    return s.bindings
+}
+
+// Keep each coordinate in the normal compute token stream. The call's
+// parenthesis depth distinguishes its comma from e.g. min(x, width).
+struct DepthRead {
+    slot: usize,
+    parens: usize,
+    second: bool,
+    present: bool,
+}
+
+func depthReadStart(out: &mut Code, id: str, metal: bool) {
+    if metal {
+        put(out, id)
+        put(out, ".read(uint2(clamp(int2(int(")
+    } else {
+        put(out, "textureLoad(")
+        put(out, id)
+        put(out, ", clamp(vec2i(i32(")
+    }
+}
+
+func depthReadEnd(out: &mut Code, id: str, metal: bool) {
+    if metal {
+        put(out, ")), int2(0), int2(")
+        dimensions(out, id, true)
+        put(out, ") - int2(1))), 0)")
+    } else {
+        put(out, ")), vec2i(0), vec2i(")
+        dimensions(out, id, false)
+        put(out, ") - vec2i(1)), 0)")
+    }
+}
+
 // Compute blocks and the internal lighting prelude use explicit semicolons.
 func body(p: &mut Parser, out: &mut Code, stage: str) -> bool {
     var depth: usize = 1
     var parens: usize = 0
+    var reads: [16]DepthRead
+    var active: usize
     var member = false
     var condition = false
     while p.tok != "" && p.problem == "" {
         let t = p.tok
         let qualified = member
         member = t == "."
+        if active > 0 {
+            let i = active - 1
+            if t == "{" || t == "}" || t == ";" {
+                return diagnose(p, "load(depth, x, y)")
+            }
+            if reads[i].parens == parens && (t == "," || t == ")") {
+                if !reads[i].present || reads[i].second != (t == ")") {
+                    return diagnose(p, "load(depth, x, y)")
+                }
+                if t == "," {
+                    put(out, "), ")
+                    put(out, typeName("i32", p.shader.metal))
+                    put(out, "(")
+                    reads[i].second = true
+                    reads[i].present = false
+                } else {
+                    depthReadEnd(out, p.shader.buffers[reads[i].slot].id, p.shader.metal)
+                    active -= 1
+                    parens -= 1
+                }
+                advance(p)
+                continue
+            }
+            reads[i].present = true
+        }
         if take(p, "}") {
             depth -= 1
             put(out, "}\n")
@@ -270,6 +353,28 @@ func body(p: &mut Parser, out: &mut Code, stage: str) -> bool {
                 return diagnose(p, "member name")
             }
             put(out, t)
+        } else if stage == "compute" && (t == "size" || t == "load") && take(p, "(") {
+            let id = name(p)
+            let slot = computeDepthSlot(&p.shader, id)
+            if slot == p.shader.bindings {
+                return diagnose(p, "textureDepth2d compute binding")
+            }
+            if t == "size" {
+                if !need(p, ")") {
+                    return false
+                }
+                dimensions(out, id, p.shader.metal)
+            } else {
+                if active == reads.len || !take(p, ",") {
+                    return diagnose(p, "load(depth, x, y)")
+                }
+                parens += 1
+                reads[active] = DepthRead.{ slot: slot, parens: parens }
+                active += 1
+                depthReadStart(out, id, p.shader.metal)
+            }
+        } else if stage == "compute" && computeDepthSlot(&p.shader, t) < p.shader.bindings {
+            return diagnose(p, "size(depth) or load(depth, x, y) for a read-only depth texture")
         } else if p.shader.metal && t == "if" {
             put(out, "if (")
             condition = true
@@ -298,6 +403,9 @@ func body(p: &mut Parser, out: &mut Code, stage: str) -> bool {
             } else {
                 put(out, "workgroupBarrier()")
             }
+        } else if p.shader.metal && digit(t[0]) && t[t.len - 1] == 105 {
+            // WGSL's signed integer suffix is not an MSL suffix.
+            put(out, str.slice(t, 0, t.len - 1))
         } else if t[0] < 32 || t[0] > 126 || t == "@" || t == "#" || t == "\\" || t == "\"" {
             return diagnose(p, "shader expression")
         } else {

@@ -170,6 +170,14 @@ func graphTargets(out: &mut Code, g: &Graph) {
     }
 }
 
+func graphTextureInput(out: &mut Code, r: GraphResource) {
+    if r.external {
+        graphText(out, ": inputs.", r.id, "")
+    } else {
+        graphNumber(out, ": view", r.physical, "")
+    }
+}
+
 func graphRenderInputs(out: &mut Code, g: &Graph, p: &GraphPass, material: usize) {
     graphNumber(out, "uniforms: block", material, "")
     for j in 0..p.inputCount {
@@ -177,11 +185,7 @@ func graphRenderInputs(out: &mut Code, g: &Graph, p: &GraphPass, material: usize
         let r = g.resources[edge.resource]
         put(out, ", ")
         fieldName(out, graphField(p, j, false))
-        if r.external {
-            graphText(out, ": inputs.", r.id, "")
-        } else {
-            graphNumber(out, ": view", r.physical, "")
-        }
+        graphTextureInput(out, r)
         if edge.sampler != 0 {
             put(out, ", ")
             fieldName(out, graphField(p, j, true))
@@ -357,6 +361,8 @@ func graphDrawPass(out: &mut Code, g: &Graph, i: usize) {
     }
     if p.indirectCount != 0 {
         graphBatches(out, g, index)
+    } else if p.indexCount != 0 {
+        graphNumber(out, "    gpu.GpuOpDrawIndexed(out, ", p.indexCount, ", 1, 0, 0, 0)\n")
     } else if p.indexed {
         put(out, "    gpu.GpuOpDrawIndexed(out, mesh.indexCount, 1, 0, 0, 0)\n")
     } else {
@@ -371,7 +377,23 @@ func graphDraw(out: &mut Code, g: &Graph) {
     if g.usesMesh {
         put(out, ", mesh: gpu.Mesh")
     }
-    put(out, ") -> u32 {\n    let surface = gpu.SurfaceHandle(tick)\n    gpu.GpuResSurfaceView(out, surface)\n    var pass: u32 = 1\n")
+    if g.usesTiles {
+        put(out, ", side: u32")
+    }
+    put(out, ") -> u32 {\n")
+    if g.usesTiles {
+        graphText(out, "    if side == 0 || side > ", g.id, "MaxSide { return 0; }\n")
+    }
+    var required: usize
+    for i in 0..g.passCount {
+        if g.passes[i].indexCount > required {
+            required = g.passes[i].indexCount
+        }
+    }
+    if required != 0 {
+        graphNumber(out, "    if mesh.indexCount < ", required, " { return 0; }\n")
+    }
+    put(out, "    let surface = gpu.SurfaceHandle(tick)\n    gpu.GpuResSurfaceView(out, surface)\n    var pass: u32 = 1\n")
     if g.onceCount != 0 {
         put(out, "    if tick == 0 {\n")
     }

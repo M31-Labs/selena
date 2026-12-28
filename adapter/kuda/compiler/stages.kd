@@ -64,7 +64,9 @@ func computeBlock(p: &mut Parser, out: &mut Code) -> bool {
             var item: Buffer
             var qualifier = "uniform"
             item.kind = "uniform"
-            if !take(p, "uniform") {
+            if take(p, "textureDepth2d") {
+                item.kind = "texture-depth"
+            } else if !take(p, "uniform") {
                 if !need(p, "storage") {
                     return false
                 }
@@ -92,10 +94,17 @@ func computeBlock(p: &mut Parser, out: &mut Code) -> bool {
             if !p.shader.metal {
                 put(out, "@group(0) @binding(")
                 number(out, p.shader.bindings)
-                put(out, ") var<")
-                put(out, qualifier)
-                put(out, "> ")
-                field(out, item, false)
+                put(out, ") var")
+                if item.kind == "texture-depth" {
+                    put(out, " ")
+                    put(out, item.id)
+                    put(out, ": texture_depth_2d")
+                } else {
+                    put(out, "<")
+                    put(out, qualifier)
+                    put(out, "> ")
+                    field(out, item, false)
+                }
                 put(out, ";\n")
             }
             p.shader.buffers[p.shader.bindings] = item
@@ -154,6 +163,9 @@ func computeBlock(p: &mut Parser, out: &mut Code) -> bool {
     }
     // Resolve after all declarations, including structs below their binding.
     for i in 0..p.shader.bindings {
+        if p.shader.buffers[i].kind == "texture-depth" {
+            continue
+        }
         let layout = bufferLayout(layouts[0..layoutCount], p.shader.buffers[i])
         p.shader.buffers[i].minimum = layout.bytes
     }

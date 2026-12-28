@@ -29,6 +29,7 @@ struct GraphInput {
     slot: usize,
     sampler: usize,
     writable: bool,
+    texture: bool,
 }
 
 struct GraphPass {
@@ -39,6 +40,7 @@ struct GraphPass {
     uniformField: str,
     uniformIndex: usize,
     dispatch: [3]usize,
+    indexCount: usize,
     indirectCount: usize,
     instances: usize,
     arguments: usize,
@@ -51,6 +53,7 @@ struct GraphPass {
     colorCount: usize,
     depth: usize,
     clear: [4]f32,
+    tiled: [3]bool,
     hasClear: bool,
     once: bool,
     indexed: bool,
@@ -86,6 +89,7 @@ struct Graph {
     nextCommands: usize,
     bulkBytes: usize,
     usesMesh: bool,
+    usesTiles: bool,
     usesRepeat: bool,
     usesClamp: bool,
     problem: str,
@@ -377,13 +381,25 @@ func graphPass(p: &mut Parser, g: &mut Graph) -> bool {
                 return diagnose(p, "a single source per shader input")
             }
         }
-        var resource: usize
+        // Buffers and textures share a name space but have independent indices.
+        var texture = !compute
         if compute {
+            for i in 1..g.resourceCount {
+                if g.resources[i].id == p.tok {
+                    texture = true
+                }
+            }
+        }
+        var resource: usize
+        if !texture {
             resource = graphBufferRef(p, g)
         } else {
             resource = graphRef(p, g)
+            if compute && g.resources[resource].format != "depth32float" {
+                return diagnose(p, "a depth texture or storage buffer for compute")
+            }
         }
-        stage.inputs[stage.inputCount] = GraphInput.{ field: field, resource: resource }
+        stage.inputs[stage.inputCount] = GraphInput.{ field: field, resource: resource, texture: texture }
         stage.inputCount += 1
     }
     if !need(p, ")") {
@@ -397,7 +413,19 @@ func graphPass(p: &mut Parser, g: &mut Graph) -> bool {
             if i != 0 && !need(p, ",") {
                 return false
             }
-            stage.dispatch[i] = size(p)
+            if take(p, "tiles") {
+                if i == 2 || !need(p, "(") {
+                    return diagnose(p, "tiles(size) on the X or Y axis")
+                }
+                stage.tiled[i] = true
+                g.usesTiles = true
+                stage.dispatch[i] = size(p)
+                if stage.dispatch[i] == 0 || stage.dispatch[i] > 2048 || !need(p, ")") {
+                    return diagnose(p, "a tile size in 1..2048")
+                }
+            } else {
+                stage.dispatch[i] = size(p)
+            }
         }
         if p.problem != "" || !need(p, ")") {
             return false
@@ -421,6 +449,14 @@ func graphPass(p: &mut Parser, g: &mut Graph) -> bool {
             }
         } else if stage.materialCount != 1 {
             return diagnose(p, "indirect draws for multiple materials")
+        } else if take(p, "indexed") {
+            if stage.kind != "render" || !need(p, "(") {
+                return diagnose(p, "an indexed render pass")
+            }
+            stage.indexCount = size(p)
+            if stage.indexCount == 0 || stage.indexCount % 3 != 0 || !need(p, ")") {
+                return diagnose(p, "a positive index count divisible by three")
+            }
         }
         if !need(p, "->") {
             return false
@@ -559,7 +595,59 @@ func parseGraph(src: str, g: &mut Graph) -> bool uses /io/stderr:wo {
     return true
 }
 
+// Reverse the first two declarations. The reducer must wait for the
+// depth writer even when the texture and a buffer have the same index.
+func depthGraphChecks() -> bool {
+    var p: Parser
+    p.src = """
+        graph Depth(size:uvec2) {
+            uniform view:mesh
+            resource z:textureDepth2d(size)
+            resource later:textureDepth2d(size)
+            buffer data:upload(float,1)
+            buffer state:history(float,1)
+            pass reduce=compute mesh.reduce(frame:view, depth:z, src:data, dst:state) dispatch(tiles(32),tiles(16),1)
+            pass prepass=render mesh(view) indexed(6) -> depth(z)
+            pass draw=render mesh(view) -> depth(later)
+            pass end=render sky(view) -> color(swapchain)
+        }
+        """
+    var g: Graph
+    if !graphBlock(&mut p, &mut g) || !g.usesTiles || g.passes[1].indexCount != 6 {
+        return false
+    }
+    let stage = g.passes[0]
+    if !stage.inputs[0].texture || stage.inputs[1].texture || !stage.tiled[0] || stage.dispatch[1] != 16 || stage.tiled[2] {
+        return false
+    }
+    g.passes[0].inputs[2].writable = true
+    if !scheduleGraph(&mut g) || g.order[0] != 1 || g.order[1] != 0 || !g.resources[1].sampled || g.targetCount != 1 {
+        return false
+    }
+    g.passes[0].once = true
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[0].once = false
+    g.passes[0].inputs[0].writable = true
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    let invalid = ["p=compute mesh.reduce(frame:view) dispatch(tiles(0),1,1)", "p=compute mesh.reduce(frame:view) dispatch(1,1,tiles(2))", "p=render mesh(view) indexed(4) -> depth(z)", "p=render mesh(view) indexed(0) -> depth(z)", "p=post mesh(view) indexed(3) -> depth(z)"]
+    for i in 0..invalid.len {
+        var bad = Parser.{ src: invalid[i] }
+        advance(&mut bad)
+        if graphPass(&mut bad, &mut g) || bad.problem == "" {
+            return false
+        }
+    }
+    return true
+}
+
 func graphChecks() -> bool {
+    if !depthGraphChecks() {
+        return false
+    }
     var history = Parser.{ src: "phases: history(u32, 64)" }
     var state: Graph
     advance(&mut history)
