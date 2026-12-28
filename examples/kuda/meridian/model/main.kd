@@ -1,0 +1,199 @@
+pkg meridian
+
+// Regenerate from the repository root with
+// kuda run --target=native --no-cache examples/kuda/meridian/model
+import (
+    std.math as trig
+    std.text
+    std.wire
+)
+
+struct Part {
+    start: usize,
+    count: usize,
+    indices: usize,
+    low: V,
+    high: V,
+}
+
+func store(w: &mut wire.ByteWriter, p: V) -> bool {
+    return wire.WriteF32LE(w, p.x) && wire.WriteF32LE(w, p.y) && wire.WriteF32LE(w, p.z)
+}
+
+func pack(w: &mut wire.ByteWriter, part: &mut Part, material: usize) -> bool {
+    var m: Mesh
+    m.material = material
+    model(&mut m)
+    part.start = w.pos
+    part.count = m.count
+    part.indices = m.used
+    part.low = m.p[0]
+    part.high = m.p[0]
+    for i in 0..m.count {
+        let p = m.p[i]
+        part.low = v(math.min(part.low.x, p.x), math.min(part.low.y, p.y), math.min(part.low.z, p.z))
+        part.high = v(math.max(part.high.x, p.x), math.max(part.high.y, p.y), math.max(part.high.z, p.z))
+        if !store(w, p) {
+            return false
+        }
+    }
+    for i in 0..m.count {
+        let n = m.n[i]
+        let len = dot(n, n)
+        if !trig.IsFiniteF32(len) || math.abs(len - 1.0f32) > 0.00001f32 || !store(w, n) {
+            return false
+        }
+    }
+    for i in 0..m.used {
+        if m.order[i] as usize >= m.count || !wire.WriteU16LE(w, m.order[i]) {
+            return false
+        }
+    }
+    if w.pos % 4 != 0 && !wire.WriteU16LE(w, 0) {
+        return false
+    }
+    return m.count != 0 && m.used % 3 == 0
+}
+
+func number(b: &mut text.StringBuilder, n: usize) {
+    b.AppendU64(n as u64)
+}
+
+func xyz(b: &mut text.StringBuilder, p: V) {
+    b.Append("[")
+    b.AppendF64(p.x as f64, 10)
+    b.Append(",")
+    b.AppendF64(p.y as f64, 10)
+    b.Append(",")
+    b.AppendF64(p.z as f64, 10)
+    b.Append("]")
+}
+
+func view(b: &mut text.StringBuilder, start: usize, size: usize, target: usize) {
+    b.Append("\n    {\"buffer\":0,\"byteOffset\":")
+    number(b, start)
+    b.Append(",\"byteLength\":")
+    number(b, size)
+    b.Append(",\"target\":")
+    number(b, target)
+    b.Append("}")
+}
+
+func header() -> str {
+    return """
+        {
+          "asset":{"version":"2.0","generator":"Meridian miniature (Kuda)"},
+          "scene":0,
+          "scenes":[{"name":"Meridian","nodes":[0]}],
+          "nodes":[
+            {"name":"Meridian","translation":[0,0.625,0],"children":[1,2,3,4,5,6,7,8]},
+            {"name":"Envelope","mesh":0},
+            {"name":"Linen flashes","mesh":1},
+            {"name":"Tail and engines","mesh":2},
+            {"name":"Brasswork","mesh":3},
+            {"name":"Propellers and fairings","mesh":4},
+            {"name":"Keel and plinth","mesh":5},
+            {"name":"Bracing","mesh":6},
+            {"name":"Cabin lights","mesh":7}
+          ],
+          "materials":[
+            {"name":"Peacock enamel","pbrMetallicRoughness":{"baseColorFactor":[0.009,0.24,0.265,1],"metallicFactor":0.36,"roughnessFactor":0.24}},
+            {"name":"Ivory linen","pbrMetallicRoughness":{"baseColorFactor":[0.95,0.78,0.48,1],"metallicFactor":0.09,"roughnessFactor":0.5}},
+            {"name":"Vermilion lacquer","pbrMetallicRoughness":{"baseColorFactor":[0.79,0.054,0.019,1],"metallicFactor":0.29,"roughnessFactor":0.23}},
+            {"name":"Polished brass","pbrMetallicRoughness":{"baseColorFactor":[1,0.61,0.18,1],"metallicFactor":0.93,"roughnessFactor":0.24}},
+            {"name":"Copper","pbrMetallicRoughness":{"baseColorFactor":[0.82,0.28,0.082,1],"metallicFactor":0.90,"roughnessFactor":0.32}},
+            {"name":"Midnight blue","pbrMetallicRoughness":{"baseColorFactor":[0.012,0.038,0.092,1],"metallicFactor":0.38,"roughnessFactor":0.24}},
+            {"name":"Gunmetal","pbrMetallicRoughness":{"baseColorFactor":[0.066,0.086,0.10,1],"metallicFactor":0.74,"roughnessFactor":0.37}},
+            {"name":"Amber glass","emissiveFactor":[1,0.46,0.11],"pbrMetallicRoughness":{"baseColorFactor":[1,0.61,0.19,1],"metallicFactor":0,"roughnessFactor":0.21}}
+          ],
+          "meshes":[
+        """
+}
+
+func describe(b: &mut text.StringBuilder, parts: []Part, bytes: usize) {
+    b.Append(header())
+    for i in 0..parts.len {
+        if i != 0 {
+            b.Append(",")
+        }
+        b.Append("\n    {\"primitives\":[{\"attributes\":{\"POSITION\":")
+        number(b, i * 3)
+        b.Append(",\"NORMAL\":")
+        number(b, i * 3 + 1)
+        b.Append("},\"indices\":")
+        number(b, i * 3 + 2)
+        b.Append(",\"material\":")
+        number(b, i)
+        b.Append(",\"mode\":4}]}")
+    }
+    b.Append("\n  ],\n  \"buffers\":[{\"uri\":\"scene.bin\",\"byteLength\":")
+    number(b, bytes)
+    b.Append("}],\n  \"bufferViews\":[")
+    for i in 0..parts.len {
+        let p = parts[i]
+        if i != 0 {
+            b.Append(",")
+        }
+        view(b, p.start, p.count * 12, 34962)
+        b.Append(",")
+        view(b, p.start + p.count * 12, p.count * 12, 34962)
+        b.Append(",")
+        view(b, p.start + p.count * 24, p.indices * 2, 34963)
+    }
+    b.Append("\n  ],\n  \"accessors\":[")
+    for i in 0..(3 * parts.len) {
+        let p = parts[i / 3]
+        if i != 0 {
+            b.Append(",")
+        }
+        b.Append("\n    {\"bufferView\":")
+        number(b, i)
+        if i % 3 == 2 {
+            b.Append(",\"componentType\":5123,\"type\":\"SCALAR\",\"count\":")
+            number(b, p.indices)
+        } else {
+            b.Append(",\"componentType\":5126,\"type\":\"VEC3\",\"count\":")
+            number(b, p.count)
+        }
+        if i % 3 == 0 {
+            b.Append(",\"min\":")
+            xyz(b, p.low)
+            b.Append(",\"max\":")
+            xyz(b, p.high)
+        }
+        b.Append("}")
+    }
+    b.Append("\n  ]\n}\n")
+}
+
+func main() -> i32 uses /fs:rw, /io/stdout:wo {
+    var raw: [225280]u8
+    var doc: [32768]u8
+    var parts: [8]Part
+    var stream = wire.NewByteWriter(raw[..])
+    var vertices: usize
+    var indices: usize
+    for i in 0..parts.len {
+        if !pack(&mut stream, &mut parts[i], i) {
+            return 1
+        }
+        vertices += parts[i].count
+        indices += parts[i].indices
+    }
+    let expanded = 32 * vertices + 4 * indices
+    println("{} vertices, {} triangles, {} expanded bytes", vertices, indices / 3, expanded)
+    if expanded > 220 * 1024 {
+        return 1
+    }
+    var json = text.NewStringBuilder(doc[..])
+    describe(&mut json, parts[..], stream.pos)
+    if json.Remaining() < 1024 {
+        return 1
+    }
+    let data = fs.write_file("examples/kuda/meridian/scene.bin", raw[0..stream.pos])
+    let meta = fs.write_file("examples/kuda/meridian/scene.gltf", json.Bytes())
+    if data.err != 0 || data.val != stream.pos || meta.err != 0 || meta.val != json.Len() {
+        return 1
+    }
+    return 0
+}

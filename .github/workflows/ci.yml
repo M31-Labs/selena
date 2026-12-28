@@ -70,7 +70,7 @@ jobs:
             echo "The integrated compiler linked a legacy renderer or shader front end."
             exit 1
           fi
-          KUDA_CC=gcc kuda run adapter/kuda/standalone/main.kd -- bin/selena
+          kuda run adapter/kuda/standalone/main.kd -- bin/selena
           kuda run adapter/kuda/standalone/check.kd -- bin/selena
           kuda run adapter/kuda/testdata/gpucheck/build.kd -- "$RUNNER_TEMP/gpu"
           KUDA="$RUNNER_TEMP/kuda" bin/selena --stream examples/kuda/tideglass "$RUNNER_TEMP/stock-stream"
@@ -96,6 +96,20 @@ jobs:
           kuda run serve.kd -- tide check
           kuda run serve.kd -- lantern check
           kuda run serve.kd -- solstice check
+          kuda run serve.kd -- meridian check
+          mkdir "$RUNNER_TEMP/gltf-fixtures"
+          kuda run --target=native adapter/kuda/compiler/gltf/testdata -- "$RUNNER_TEMP/gltf-fixtures"
+          kuda selena --wgsl examples/kuda/meridian/hull.sel > "$RUNNER_TEMP/hull.wgsl"
+          kuda selena --metal examples/kuda/meridian/hull.sel > "$RUNNER_TEMP/hull.metal"
+          bin/selena examples/kuda/meridian/hull.sel "$RUNNER_TEMP/hull"
+          cmp "$RUNNER_TEMP/hull/render.wgsl" "$RUNNER_TEMP/hull.wgsl"
+          cmp "$RUNNER_TEMP/hull/render.metal" "$RUNNER_TEMP/hull.metal"
+          kuda selena --gltf examples/kuda/meridian/scene.gltf "$RUNNER_TEMP/airship.ksm"
+          bin/selena --gltf examples/kuda/meridian/scene.gltf "$RUNNER_TEMP/standalone.ksm"
+          cmp "$RUNNER_TEMP/airship.ksm" "$RUNNER_TEMP/standalone.ksm"
+          kuda run --target=native adapter/kuda/testdata/geometry
+          kuda build --target=wasm32 --no-cache -o "$RUNNER_TEMP/geometry.wasm" adapter/kuda/testdata/geometry
+          node -e 'const m=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));if(new WebAssembly.Instance(m).exports.geometry_check()!==1)process.exit(1)' "$RUNNER_TEMP/geometry.wasm"
           kuda selena testdata/conformance/water-step.sel "$RUNNER_TEMP/feedback"
           test -s "$RUNNER_TEMP/feedback/compute.wgsl"
           test ! -e "$RUNNER_TEMP/feedback/render.wgsl"
@@ -132,7 +146,7 @@ jobs:
             exit 1
           fi
           node adapter/kuda/stdlib/testdata/commands.mjs --require-dce
-          KUDA_CC=gcc kuda run adapter/kuda/native/check.kd -- bench
+          kuda run adapter/kuda/native/check.kd -- bench
           VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
           export VK_ICD_FILENAMES
           test -f "$VK_ICD_FILENAMES"
@@ -140,7 +154,8 @@ jobs:
           export SELENA="$PWD/bin/selena"
           kuda selena --stream examples/kuda/lantern "$RUNNER_TEMP/gpu/lantern"
           kuda selena --stream examples/kuda/solstice "$RUNNER_TEMP/gpu/solstice"
-          for demo in tide lantern solstice; do
+          kuda selena --stream examples/kuda/meridian "$RUNNER_TEMP/gpu/meridian"
+          for demo in tide lantern solstice meridian; do
             capture="$RUNNER_TEMP/native-$demo"
             kuda run adapter/kuda/native/replay -- "$demo" "$capture"
             kuda run adapter/kuda/native/validate/testdata -- "$capture/frames.bin" "$capture/pipelines.bin"
@@ -149,6 +164,7 @@ jobs:
             test -s "$capture/last.png"
           done
           node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/stock-lantern" "$RUNNER_TEMP/native-lantern"
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$RUNNER_TEMP/native-meridian"
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

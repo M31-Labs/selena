@@ -1,0 +1,30 @@
+// A dusk backdrop with a solar halo. Keep the fine strokes one pixel wide.
+material Dusk kind screen {
+    render { blend opaque depth off }
+    param lightSpace : mat4
+    param sun : vec4
+    param eye : vec4
+
+    surface(screen) -> color {
+        let uv = screen.uv
+        let p = uv - vec2(0.5)
+        let px = fwidth(uv.x)
+        let q = p + vec2(0.018*eye.x,0.0)
+        let dome = mix(vec3(0.024,0.063,0.139),vec3(0.137,0.326,0.428),smoothstep(-0.48,0.06,p.y))
+        let horizon = mix(dome,vec3(0.91,0.51,0.31),smoothstep(-0.12,0.33,p.y))
+        let haze = smoothstep(0.13,0.42,p.y)
+        let sky = mix(horizon,vec3(0.03,0.073,0.15),haze)
+        let d = length(q - vec2(0.19,-0.118))
+        let disc = 1.0 - smoothstep(0.222-px,0.222+px,d)
+        let line = min(abs(d-0.237),abs(d-0.325))
+        let arc = 1.0 - smoothstep(0.0,1.35*px,line)
+        let sunColor = mix(vec3(1.0,0.88,0.58),vec3(0.95,0.41,0.19),smoothstep(-0.3,0.08,p.y))
+        let light = mix(sky+vec3(0.32,0.14,0.043)*exp(-d*d*8.0),sunColor,disc)
+        let tile = q * 19.0
+        let cell = floor(tile)
+        let center = fract(vec2(dot(cell,vec2(0.231,0.773)),dot(cell,vec2(0.815,0.367))))*0.8+vec2(0.1)
+        let star = (1.0-smoothstep(0.0,px*23.0,length(fract(tile)-center))) * center.x * (1.0-disc)
+        let stars = (star + 0.52*arc) * (1.0-smoothstep(-0.12,0.18,p.y))
+        return light + stars*vec3(1.0,0.85,0.54) - vec3(0.024,0.033,0.045)*dot(p,p)
+    }
+}

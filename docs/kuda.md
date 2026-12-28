@@ -5,9 +5,36 @@ or overlapping stacks through Kuda's `std.scene3d` GPU runtime. Switch modes
 in the browser to see how Kuda groups objects and how many bytes it sends
 each frame.
 
+## Compile directly to a shader stage
+
+With the integrated CLI, choose a language and a stage. The default is
+the render stage. A request for a missing stage fails.
+
+```sh
+bin/kuda selena --wgsl examples/kuda/meridian/hull.sel
+bin/kuda selena --metal --compute examples/kuda/cull.sel
+```
+
+These commands use Kuda's direct native backend. With stock Kuda you
+can run the same compiler from source or build it once for reuse.
+
+```sh
+kuda run --target=native adapter/kuda/compiler/native -- --check examples/kuda/meridian/hull.sel
+kuda build --target=native -o bin/shadernative adapter/kuda/compiler/native
+bin/shadernative --metal examples/kuda/meridian/hull.sel
+```
+
+The [native entry point](../adapter/kuda/compiler/native/main.kd) reads
+up to 1 MiB of shader source per invocation. It also accepts `--gltf`.
+Stream builds use that entry point for shader translation and model import,
+then target WebAssembly or native machine code for the frame producer.
+The outer build driver still needs Kuda's process and filesystem support.
+The integrated CLI uses the pinned Go bootstrap. The browser uses a
+JavaScript WebGPU bridge and Vulkan replay uses a C binding.
+
 ## Compile with stock Kuda
 
-From this repository with Kuda 0.13 and GCC, run
+From this repository with Kuda 0.13, run
 
 ```sh
 kuda run serve.kd -- opal
@@ -62,7 +89,8 @@ The executable carries the Kuda support files and the optional browser
 runtime. Checking a source or emitting a native package needs no checkout,
 Go installation, JavaScript engine or external compiler. `--web`,
 `--stream`, `--wasm` and `--scene` invoke Kuda for WASM. Use `KUDA` to select a
-compiler and `KUDA_CC` to select a native backend such as GCC.
+compiler. `KUDA_CC` selects a backend for the host build driver. The GPU
+recorder and shader translator use `--target=native` independently.
 
 A file may define several materials. The compiler selects the last one by
 default. Use `--material NAME` to select another one. A derived mesh with
@@ -113,7 +141,7 @@ and `step/scene.digest`. Render stages supply `render.wgsl`. The plan omits
 the shader text because Kuda sends the WGSL in the first frame. Pass
 `@embed_bytes("stream.digest")` to `GpuBeginFrameV2` to identify the
 whole set of compiled shaders. The digest covers names and plans in
-filename order, regardless of filesystem order.
+filename order, followed by the packed model bytes if present.
 
 Export these functions from the producer for
 [`createStream`](../adapter/kuda/device.mjs).
@@ -122,7 +150,11 @@ Export these functions from the producer for
 |---|---|
 | `gpu_plan(id)` | Return the embedded plan bytes. Use consecutive IDs from 1 through 64 and an empty slice after the last ID. Each compute descriptor selects one kernel. |
 | `gpu_format(id)` | Return a KGPU color format ID for the render targets. Zero selects the canvas format and 3 selects `rgba16float`. |
-| `scene_frame(state, input, out)` | Write a KGPU v2 frame and return its length. The host supplies 32 persistent state bytes, up to 32 input bytes and a 64 KiB output buffer. Return zero to reject the input. |
+| `scene_frame(state, input, out)` | Write a KGPU v2 frame and return its length. The host supplies 32 persistent state bytes, up to 32 input bytes and an output buffer sized by the compiler. Return zero to reject the input. |
+
+Kuda also generates `gpu_frame_capacity()`. It starts with 64 KiB and
+adds the packed model size and 512 bytes for each material range.
+Both the recorder and browser reserve that space once.
 
 The output directory contains `producer.wasm`, `app.mjs`, `device.mjs`,
 `kgpu.mjs` and `index.html`. Serve these together. For older single-shader
@@ -131,6 +163,72 @@ clients, import `createDevicePipeline` from `selena.mjs`. The shared
 
 Stock Kuda extends a private copy of the SDK writer and player during
 the build. The integrated CLI already provides both extensions.
+
+## Import a static glTF model
+
+```sh
+bin/kuda selena --gltf examples/kuda/meridian/scene.gltf airship.ksm
+bin/kuda selena --stream examples/kuda/meridian dist/airship
+```
+
+The first command packs a model into a new KSM1 file. The second does
+this automatically. Put either `scene.gltf` with one sibling buffer or
+`scene.glb` with one embedded buffer beside `main.kd`. The producer can
+then use `@embed_bytes("scene.ksm")`. No model parser ships in the app.
+
+The importer selects the default glTF 2.0 scene, bakes node transforms,
+corrects mirrored winding and flattens indexed triangles. It keeps the
+first UV set and transforms normals by the inverse transpose. Missing
+normals produce flat shading. Each primitive keeps its linear base color,
+metallic, roughness and emissive factors. The supported profile is opaque
+and single-sided. Textures, skins, animation, morph targets and glTF
+extensions are unsupported.
+
+The model and its buffer together may occupy up to 36 MiB. The importer
+allows 4,096 node indices, 1,024 parts and up to 16 MiB each for vertices
+and indices. The Meridian example caps its own bind groups at 192 parts.
+
+Use `import std.scene3d as gpu`. See the [Meridian producer](../examples/kuda/meridian/main.kd)
+for the full command sequence.
+
+| Operation | Result |
+|---|---|
+| `gpu.ReadMesh(data)` | Read counts, center and radius in constant time. Zero parts signals an invalid header. |
+| `gpu.ReadMeshPart(data, i)` | Read the index range and PBR factors. Zero indices signals an invalid part. |
+| `gpu.ValidateMesh(data)` | Check range coverage, finite vertices, normals and indices. |
+| `gpu.GpuUploadMesh(out, vertices, indices, data)` | Validate and upload both buffers once. Reserve 96 command bytes and the aligned buffer payloads. |
+| `gpu.GpuBindMesh(out, vertices, indices, mesh)` | Bind 32-byte vertices and unsigned 32-bit indices. Reserve 48 command bytes per pass. |
+| `gpu.GpuDrawMeshPart(out, part)` | Draw one range. Reserve 32 command bytes. |
+
+`gpu.Perspective(dst, eye, target, fovY, aspect, near, far)` and
+`gpu.Orthographic(dst, eye, target, width, height, near, far)` write
+a column-major view-projection matrix into 64 bytes. Use three-element
+`f32` slices for eye and target, Y up, vertical field of view in radians
+and a depth range of [0, 1]. Invalid inputs leave the destination intact.
+
+## Light a material with a scene camera
+
+```selena
+material Brass {
+    param eye : vec4
+    surface(geo) -> color {
+        let v = normalize(eye.xyz - geo.worldPos)
+        let s = withNormal(pbr(vec3(1.0,0.61,0.18),0.24,0.93),geo.worldNormal)
+        let sun = directPBR(s,v,vec3(0.48,0.80,0.36)) * vec3(3.9,3.25,2.55)
+        let env = environmentPBR(s,v,vec3(0.32),vec3(0.23,0.54,0.88))
+        return displayRGB(sun + env)
+    }
+}
+```
+
+`directPBR` takes directions from the surface to the camera and light.
+It returns the linear diffuse and GGX specular response including the
+light cosine. Multiply by the light color, intensity and visibility.
+`environmentPBR` takes diffuse irradiance divided by π and prefiltered
+reflection radiance. It applies occlusion and adds emission, so call it
+once per surface. `displayRGB` tone maps the sum and encodes sRGB.
+The [airship shader](../examples/kuda/meridian/hull.sel) evaluates
+the reflection analytically and broadens the light lobes with roughness.
 
 ### Feedback bindings
 
@@ -749,12 +847,13 @@ Name the Kuda functions behind the three exports `Plan`, `Format` and
 `SceneFrame`. The [native entry point](../adapter/kuda/capture.kd) calls
 them directly. To record without a graphics driver, run the generated
 `producer` in a fresh directory with the path to a packet file as its
-only argument. It writes `frames.bin` and `pipelines.bin`. Keep the
+only argument. It writes `pipelines.bin` and streams frames to stdout.
+Redirect them with `./producer inputs.bin > frames.bin` in the fresh directory. Keep the
 packets alongside them as `inputs.bin` for playback.
 
 ## Check native Vulkan and Metal output
 
-On a little-endian Linux host with GCC, Vulkan headers and loader, a Vulkan
+On a little-endian Linux host with a C compiler for the Vulkan binding, headers and loader, a Vulkan
 1.1 device, `naga` and `spirv-val`, run the examples offscreen.
 
 ```sh

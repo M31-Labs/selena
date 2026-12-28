@@ -2,12 +2,14 @@
 
 From the Selena checkout on little-endian Linux, use Kuda 0.14, the 0.15
 self-hosted CLI with its stage 0 companion, or the integrated CLI.
-Install GCC, the Vulkan development headers and loader, a Vulkan 1.1 driver,
+Install a C compiler for the Vulkan binding, the Vulkan development headers and loader, a Vulkan 1.1 driver,
 Naga and `spirv-val`. The driver needs a
 graphics and compute queue and support for the image formats the project
 uses. Mesa's Lavapipe works on a CPU. Choose fresh output directories.
 
 ```sh
+kuda run adapter/kuda/native/replay -- meridian dist/airship
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/airship
 kuda run adapter/kuda/native/replay -- tide dist/waves
 kuda run adapter/kuda/native/replay -- lantern dist/dial
 kuda run adapter/kuda/native/lanterncheck -- dist/dial
@@ -22,6 +24,16 @@ and checks both materials, shadow contrast and motion. It expects the
 default Lantern capture. The [Solstice check](solsticecheck/main.kd)
 replays the first frame twice. It disables writes to the shadow map and
 then to the camera depth buffer, checking the effect of each on the pixels.
+
+The [Meridian check](meridiancheck/main.kd) verifies the initial shadow
+pass, eight material draws per frame and two distinct opaque images.
+Subsequent frames update only the camera matrix and eye position in each
+material's uniform block. Each frame occupies 1,904 bytes.
+
+The recorder builds with `--target=native`. To use it separately, run
+`./producer inputs.bin > frames.bin` in a fresh capture directory.
+The producer writes the pipeline table to `pipelines.bin` and the command
+stream to stdout. The replay command handles redirection for you.
 
 To render another project, replace the demo name with the directory
 containing its [Kuda producer and Selena shaders](../../../docs/kuda.md#build-a-multi-pass-project).
@@ -164,7 +176,7 @@ Naga translates the shaders to SPIR-V and `spirv-val` checks the binaries.
 On an Apple Silicon Mac with the same Kuda compiler and Apple's
 command-line development tools, run the following from the repository
 root. Both native runners build the Kuda compiler package in a private
-directory. The Metal test links the Solstice depth and camera pipelines
+directory. The Metal test links the Solstice and Meridian depth, camera and sky pipelines
 and renders the [studio material](../../../examples/kuda/studio.sel)
 twice to check that the enamel changes color and the inlay stays fixed.
 
@@ -173,10 +185,10 @@ kuda run adapter/kuda/native/check.kd -- metal
 ```
 
 To build the inputs on Linux, use a new output directory. This creates
-eight Metal shaders, seven frame captures and the Objective-C test program.
+ten Metal shaders, seven frame captures and the Objective-C test program.
 
 ```sh
-KUDA_CC=gcc kuda run adapter/kuda/native/check.kd -- metal-prepare "$TMPDIR/metal-probe"
+kuda run adapter/kuda/native/check.kd -- metal-prepare "$TMPDIR/metal-probe"
 ```
 
 Copy that directory to the Mac and run these commands inside it.

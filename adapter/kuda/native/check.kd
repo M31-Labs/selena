@@ -320,11 +320,13 @@ func metal(work: str, out: str, kuda: str, nativeCC: str) -> bool uses /proc:exe
     }
     let shadow = ["@compiler", "examples/kuda/solstice/shadow.sel", "@shadow"]
     let observatory = ["@compiler", "examples/kuda/solstice/observatory.sel", "@observatory"]
-    if !step(work, shadow[..], "") || !step(work, observatory[..], "") {
+    let hull = ["@compiler", "examples/kuda/meridian/hull.sel", "@hull"]
+    let sky = ["@compiler", "examples/kuda/meridian/sky.sel", "@sky"]
+    if !step(work, shadow[..], "") || !step(work, observatory[..], "") || !step(work, hull[..], "") || !step(work, sky[..], "") {
         return false
     }
-    let inputs = ["@studio/render.metal", "@scene-shader/render.metal", "@pulse/render.metal", "@pulse/compute.metal", "@cull/render.metal", "@cull/compute.metal", "@shadow/render.metal", "@observatory/render.metal"]
-    let outputs = ["@studio.metal", "@scene.metal", "@pulse.metal", "@advance.metal", "@cull.metal", "@compact.metal", "@shadow.metal", "@observatory.metal"]
+    let inputs = ["@studio/render.metal", "@scene-shader/render.metal", "@pulse/render.metal", "@pulse/compute.metal", "@cull/render.metal", "@cull/compute.metal", "@shadow/render.metal", "@observatory/render.metal", "@hull/render.metal", "@sky/render.metal"]
+    let outputs = ["@studio.metal", "@scene.metal", "@pulse.metal", "@advance.metal", "@cull.metal", "@compact.metal", "@shadow.metal", "@observatory.metal", "@hull.metal", "@sky.metal"]
     for i in 0..inputs.len {
         let copy = ["cp", inputs[i], outputs[i]]
         if !step(work, copy[..], "") {
@@ -333,7 +335,7 @@ func metal(work: str, out: str, kuda: str, nativeCC: str) -> bool uses /proc:exe
     }
     if out != "" {
         let mkdir = ["mkdir", out]
-        let copy = ["cp", "adapter/kuda/native/metal.m", "@studio.metal", "@scene.metal", "@pulse.metal", "@advance.metal", "@pulse.bin", "@scene.bin", "adapter/kuda/native/cull.h", "@cull.metal", "@compact.metal", "@full.bin", "@empty.bin", "@half.bin", "@orange.bin", "@teal.bin", "@shadow.metal", "@observatory.metal", out]
+        let copy = ["cp", "adapter/kuda/native/metal.m", "@studio.metal", "@scene.metal", "@pulse.metal", "@advance.metal", "@pulse.bin", "@scene.bin", "adapter/kuda/native/cull.h", "@cull.metal", "@compact.metal", "@full.bin", "@empty.bin", "@half.bin", "@orange.bin", "@teal.bin", "@shadow.metal", "@observatory.metal", "@hull.metal", "@sky.metal", out]
         if !step(work, mkdir[..], "") {
             return false
         }
@@ -383,14 +385,7 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo, /env:r
         compiler = "bin/kuda"
     }
     let kuda = os.env("KUDA").unwrap_or(compiler)
-    var cc = "clang"
-    if mode == "vulkan" {
-        cc = "gcc"
-    }
-    if mode == "bench" {
-        cc = "auto"
-    }
-    let nativeCC = os.env("KUDA_CC").unwrap_or(cc)
+    let nativeCC = os.env("KUDA_CC").unwrap_or("auto")
     let compile = [kuda, "build", "--target=bin", "--cc", nativeCC, "-o", "@compiler", "adapter/kuda/compiler"]
     var ok = step(work, compile[..], "")
     if !ok {

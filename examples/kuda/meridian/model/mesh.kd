@@ -1,0 +1,198 @@
+pkg meridian
+
+import std.math as trig
+
+const tau: f32 = 6.28318530718f32
+
+const teal: usize = 0
+
+const linen: usize = 1
+
+const scarlet: usize = 2
+
+const gold: usize = 3
+
+const copper: usize = 4
+
+const navy: usize = 5
+
+const iron: usize = 6
+
+const lamp: usize = 7
+
+struct V {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+func v(x: f32, y: f32, z: f32) -> V {
+    return V.{ x: x, y: y, z: z }
+}
+
+func plus(a: V, b: V) -> V {
+    return v(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+func minus(a: V, b: V) -> V {
+    return v(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+func scale(a: V, k: f32) -> V {
+    return v(a.x * k, a.y * k, a.z * k)
+}
+
+func dot(a: V, b: V) -> f32 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+func cross(a: V, b: V) -> V {
+    return v(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+func unit(a: V) -> V {
+    return scale(a, 1.0f32 / math.sqrt(dot(a, a)))
+}
+
+struct Mesh {
+    material: usize,
+    p: [4608]V,
+    n: [4608]V,
+    order: [20000]u16,
+    count: usize,
+    used: usize,
+}
+
+func point(m: &mut Mesh, p: V, normal: V) -> usize {
+    let i = m.count
+    m.p[i] = p
+    m.n[i] = unit(normal)
+    m.count += 1
+    return i
+}
+
+// Infer outward winding from the authored normals, including mirrored fins.
+func triangle(m: &mut Mesh, a: usize, b: usize, c: usize) {
+    let n = cross(minus(m.p[b], m.p[a]), minus(m.p[c], m.p[a]))
+    let reverse = dot(n, m.n[a]) < 0.0f32
+    m.order[m.used] = a as u16
+    if reverse {
+        m.order[m.used + 1] = c as u16
+        m.order[m.used + 2] = b as u16
+    } else {
+        m.order[m.used + 1] = b as u16
+        m.order[m.used + 2] = c as u16
+    }
+    m.used += 3
+}
+
+func quad(m: &mut Mesh, a: usize, b: usize, c: usize, d: usize) {
+    triangle(m, a, b, c)
+    triangle(m, a, c, d)
+}
+
+func panel(m: &mut Mesh, a: V, b: V, c: V, d: V, outward: V) {
+    let i = m.count
+    var n = cross(minus(b, a), minus(d, a))
+    if dot(n, outward) < 0.0f32 {
+        n = scale(n, -1)
+    }
+    point(m, a, n)
+    point(m, b, n)
+    point(m, c, n)
+    point(m, d, n)
+    quad(m, i, i + 1, i + 2, i + 3)
+}
+
+func rod(m: &mut Mesh, a: V, b: V, ra: f32, rb: f32, sides: usize) {
+    let axis = minus(b, a)
+    let along = unit(axis)
+    var up = v(0, 1, 0)
+    if math.abs(along.y) > 0.90f32 {
+        up = v(1, 0, 0)
+    }
+    let u = unit(cross(along, up))
+    let w = cross(along, u)
+    let base = m.count
+    let slant = scale(along, (ra - rb) / math.sqrt(dot(axis, axis)))
+    for i in 0..sides {
+        let angle = trig.SinCosF32(tau * (i as f32) / (sides as f32))
+        let r = plus(scale(u, angle.cos), scale(w, angle.sin))
+        let n = plus(r, slant)
+        point(m, plus(a, scale(r, ra)), n)
+        point(m, plus(b, scale(r, rb)), n)
+        if i > 0 {
+            let j = base + 2 * i
+            quad(m, j - 2, j - 1, j + 1, j)
+        }
+    }
+    quad(m, m.count - 2, m.count - 1, base + 1, base)
+}
+
+// Surface of revolution about X. The envelope carries a fuller bow,
+// a tapered tail and a pair of continuous ivory pinstripes.
+func station(t: f32, bulge: f32) -> V {
+    let a = trig.SinCosF32(t)
+    let r = a.sin * (1.0f32 + bulge * a.cos)
+    return v(a.cos, r, a.cos + bulge * (a.cos * a.cos - a.sin * a.sin))
+}
+
+func section(m: &mut Mesh, center: V, size: V, t: f32, angle: f32, bulge: f32, lift: f32) -> usize {
+    let s = station(t, bulge)
+    let a = trig.SinCosF32(angle)
+    let p = v(s.x * size.x, s.y * a.cos * size.y, s.y * a.sin * size.z)
+    let slope = trig.SinF32(t)
+    let n = unit(v(s.z / size.x, slope * a.cos / size.y, slope * a.sin / size.z))
+    return point(m, plus(center, plus(p, scale(n, lift))), n)
+}
+
+func shell(m: &mut Mesh, center: V, radius: V, rings: usize, steps: usize, hull: bool) {
+    var cached: [768]usize
+    var bulge = 0.0f32
+    if hull {
+        bulge = 0.19f32
+    }
+    for i in 0..rings {
+        for j in 0..steps {
+            if hull {
+                var color = teal
+                if j == 8 || j == 15 || j == 2 || j == 21 {
+                    color = linen
+                }
+                if j >= 9 && j <= 14 {
+                    color = navy
+                }
+                if i == 3 || i == 13 {
+                    color = scarlet
+                }
+                if i < 3 || i >= 15 {
+                    color = copper
+                }
+                if m.material != color {
+                    continue
+                }
+            }
+            var corners: [4]usize
+            for k in 0..4 {
+                let row = i + k / 2
+                var col = (j + k % 2) % steps
+                if row == 0 || row == rings {
+                    col = 0
+                }
+                let slot = row * steps + col
+                if cached[slot] == 0 {
+                    let t = 0.5f32 * tau * (row as f32) / (rings as f32)
+                    let angle = tau * (col as f32) / (steps as f32)
+                    cached[slot] = 1 + section(m, center, radius, t, angle, bulge, 0)
+                }
+                corners[k] = cached[slot] - 1
+            }
+            if i > 0 {
+                triangle(m, corners[0], corners[1], corners[2])
+            }
+            if i + 1 < rings {
+                triangle(m, corners[1], corners[3], corners[2])
+            }
+        }
+    }
+}

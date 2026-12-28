@@ -1,0 +1,95 @@
+pkg meridian
+
+import std.math as trig
+
+func tier(m: &mut Mesh, y0: f32, r0: f32, y1: f32, r1: f32) {
+    let start = m.count
+    for i in 0..32 {
+        let a = trig.SinCosF32(tau * (i as f32) / 32.0f32)
+        let n = v((y1 - y0) * a.cos, r0 - r1, (y1 - y0) * a.sin * 2.0f32)
+        point(m, v(r0 * a.cos, y0, r0 * 0.5f32 * a.sin), n)
+        point(m, v(r1 * a.cos, y1, r1 * 0.5f32 * a.sin), n)
+    }
+    for i in 0..32 {
+        let j = start + 2 * i
+        let k = start + 2 * ((i + 1) % 32)
+        quad(m, j, j + 1, k + 1, k)
+    }
+}
+
+func display(m: &mut Mesh) {
+    if m.material == navy {
+        tier(m, -2.57, 2.28, -2.49, 2.38)
+        tier(m, -2.45, 2.38, -2.34, 2.22)
+        tier(m, -2.30, 2.14, -2.25, 2.02)
+        let hub = point(m, v(0, -2.25, 0), v(0, 1, 0))
+        for i in 0..32 {
+            let a = trig.SinCosF32(tau * (i as f32) / 32.0f32)
+            point(m, v(2.02f32 * a.cos, -2.25, 1.01f32 * a.sin), v(0, 1, 0))
+        }
+        for i in 0..32 {
+            triangle(m, hub, hub + 1 + i, hub + 1 + (i + 1) % 32)
+        }
+    }
+    if m.material == gold {
+        tier(m, -2.49, 2.38, -2.45, 2.38)
+        tier(m, -2.34, 2.22, -2.30, 2.14)
+        tier(m, -2.248, 1.77, -2.248, 1.73)
+        for i in 0..2 {
+            let x = 1.04f32 * (i as f32) - 0.52f32
+            rod(m, v(x, -2.25, 0), v(x, -2.14, 0), 0.23, 0.105, 12)
+            rod(m, v(x, -2.14, 0), v(x, -1.87, 0), 0.073, 0.073, 12)
+            rod(m, v(x, -1.87, 0), v(x, -1.75, 0), 0.086, 0.163, 12)
+        }
+    }
+}
+
+func crest(m: &mut Mesh, sign: f32) {
+    let n = v(0, 0, sign)
+    if m.material == gold {
+        rod(m, v(0.45, 0, 0.965f32 * sign), v(0.45, 0, 1.068f32 * sign), 0.367, 0.327, 20)
+        let hub = point(m, v(0.45, 0, 1.095f32 * sign), n)
+        for i in 0..16 {
+            let a = trig.SinCosF32(tau * (i as f32) / 16.0f32)
+            var r = 0.101f32
+            if i % 4 == 0 {
+                r = 0.25f32
+            } else if i % 2 == 0 {
+                r = 0.15f32
+            }
+            point(m, v(0.45f32 + r * a.cos, r * a.sin, 1.070f32 * sign), n)
+        }
+        for i in 0..16 {
+            triangle(m, hub, hub + 1 + i, hub + 1 + (i + 1) % 16)
+        }
+    }
+    if m.material == navy || m.material == gold {
+        let hub = m.count
+        if m.material == navy {
+            point(m, v(0.45, 0, 1.068f32 * sign), n)
+        }
+        for i in 0..20 {
+            let a = trig.SinCosF32(tau * (i as f32) / 20.0f32)
+            point(m, v(0.45f32 + 0.286f32 * a.cos, 0.286f32 * a.sin, 1.068f32 * sign), n)
+            if m.material == gold {
+                point(m, v(0.45f32 + 0.327f32 * a.cos, 0.327f32 * a.sin, 1.068f32 * sign), n)
+            }
+        }
+        for i in 0..20 {
+            let k = (i + 1) % 20
+            if m.material == navy {
+                triangle(m, hub, hub + 1 + i, hub + 1 + k)
+            } else {
+                quad(m, hub + 2 * i, hub + 2 * i + 1, hub + 2 * k + 1, hub + 2 * k)
+            }
+        }
+    }
+}
+
+func model(m: &mut Mesh) {
+    engines(m)
+    gondola(m)
+    display(m)
+    crest(m, 1)
+    crest(m, -1)
+}

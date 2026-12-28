@@ -1,5 +1,5 @@
 // Embedded by kuda run <scene.sel>. Also runs from the Selena checkout
-// with kuda run serve.kd [-- pulse|cull|opal|tide|lantern|solstice|check|directory].
+// with kuda run serve.kd [-- pulse|cull|opal|tide|lantern|solstice|meridian|check|directory].
 // Only known browser assets are exposed, even inside a source package.
 pkg preview
 
@@ -72,7 +72,7 @@ func cullAsset(path: []u8) -> str {
 }
 
 func streamStudy(mode: str) -> bool {
-    return mode == "tide" || mode == "lantern" || mode == "solstice"
+    return mode == "tide" || mode == "lantern" || mode == "solstice" || mode == "meridian"
 }
 
 func studyAsset(path: []u8, mode: str) -> str {
@@ -145,16 +145,20 @@ func runBuild(args: []str) -> bool uses /proc:exec, /io/stdout:wo {
     return result.err == 0 && result.val == 0
 }
 
-func compile(args: []str) -> bool uses /proc:exec, /io/stdout:wo, /fs:ro, /env:ro {
+func kudaTool() -> str uses /fs:ro, /env:ro {
     var compiler = "kuda"
     if fs.exists("bin/kuda") {
         compiler = "bin/kuda"
     }
+    return os.env("KUDA").unwrap_or(compiler)
+}
+
+func compile(args: []str) -> bool uses /proc:exec, /io/stdout:wo, /fs:ro, /env:ro {
     var cmd: [8]str
     if args.len >= cmd.len {
         return false
     }
-    cmd[0] = os.env("KUDA").unwrap_or(compiler)
+    cmd[0] = kudaTool()
     for i in 0..args.len {
         cmd[i + 1] = args[i]
     }
@@ -293,8 +297,8 @@ func handle(client: i32, root: str, mode: str) uses /fs:ro, /net/tcp:rw {
 }
 
 // Exercise the same listener, parser and asset paths as the browser on a
-// temporary loopback port. The reply buffer must hold Tideglass's WASM
-// producer with its three embedded shaders, plans and the HTTP headers.
+// temporary loopback port. Allow for Meridian's embedded model, shaders,
+// plans and the HTTP headers. Only the built-in checks buffer a full reply.
 func probe(root: str, mode: str, listener: i32, addr: str, path: str, code: usize, mime: []u8) -> bool uses /net/tcp:rw, /fs:ro {
     let client = net.dial_timeout(addr, 2000)
     if client.err != 0 {
@@ -316,7 +320,7 @@ func probe(root: str, mode: str, listener: i32, addr: str, path: str, code: usiz
         return false
     }
     handle(peer.val, root, mode)
-    var reply: [131072]u8
+    var reply: [262144]u8
     var used: usize = 0
     while used < reply.len {
         let read = net.read_timeout(client.val, reply[used..reply.len], 2000)
@@ -418,8 +422,16 @@ func buildStudy(mode: str, compiler: str, root: str, kuda: str) -> bool uses /pr
             project = "examples/kuda/lantern"
         } else if mode == "solstice" {
             project = "examples/kuda/solstice"
+        } else if mode == "meridian" {
+            project = "examples/kuda/meridian"
         }
-        let stream = [compiler, "--stream", project, root]
+        var option: [4096]u8
+        if kuda.len + 5 > option.len {
+            return false
+        }
+        let n = text.Put(option[..], 0, b"KUDA=")
+        let end = text.Put(option[..], n, kuda.bytes())
+        let stream = [str.from_bytes(option[0..end]), compiler, "--stream", project, root]
         return runBuild(stream[..])
     }
     var target: [4096]u8
@@ -428,7 +440,7 @@ func buildStudy(mode: str, compiler: str, root: str, kuda: str) -> bool uses /pr
     return runBuild(shader[..]) && runBuild(producer[..])
 }
 
-// Compile from source with the user's Kuda on PATH. Keep all generated
+// Compile the current checkout with the selected Kuda. Keep all generated
 // files under a fresh private directory, separate from the demo sources.
 func study(mode: str, check: bool) -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro {
     var spec: [2048]u8
@@ -452,7 +464,7 @@ func study(mode: str, check: bool) -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:r
     }
     let compiler = child(a[..], work, "selena")
     let root = child(b[..], work, mode)
-    let kuda = os.env("KUDA").unwrap_or("kuda")
+    let kuda = kudaTool()
     let build = [kuda, "build", "--no-cache", "--target=bin", "--cc", os.env("KUDA_CC").unwrap_or("auto"), "-o", compiler, "adapter/kuda/compiler"]
     var status: i32 = 1
     if runBuild(build[..]) && buildStudy(mode, compiler, root, kuda) {
@@ -484,7 +496,7 @@ func main() -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro 
             return 1
         }
     } else if (os.argc() > 2 && !checkMode) || arg == "--help" {
-        println("Usage: kuda run serve.kd [-- pulse|cull [check]|opal [check]|tide [check]|lantern [check]|solstice [check]|check|directory]")
+        println("Usage: kuda run serve.kd [-- pulse|cull [check]|opal [check]|tide [check]|lantern [check]|solstice [check]|meridian [check]|check|directory]")
         if arg == "--help" && os.argc() == 2 {
             return 0
         }

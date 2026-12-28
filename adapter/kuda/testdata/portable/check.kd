@@ -1,5 +1,5 @@
-// Run from the Selena root with stock Kuda 0.13 and GCC.
-// kuda build --target=bin --cc=gcc -o "$TMPDIR/check-portable" adapter/kuda/testdata/portable/check.kd
+// Run from the Selena root with stock Kuda 0.13.
+// kuda build --target=bin -o "$TMPDIR/check-portable" adapter/kuda/testdata/portable/check.kd
 // "$TMPDIR/check-portable"
 pkg check_portable
 
@@ -205,8 +205,8 @@ func check(work: str, kuda: str, cc: str, validate: bool) -> bool uses /fs:rw, /
     if validate && !corpus(work, compiler, kuda) {
         return false
     }
-    let sources = ["examples/kuda/pulse.sel", "examples/kuda/cull.sel", "examples/kuda/scene.sel", "examples/kuda/studio.sel", "examples/kuda/aurora.sel", "examples/kuda/opal.sel", "examples/kuda/tideglass/step.sel", "examples/kuda/tideglass/water.sel", "examples/kuda/tideglass/finish.sel", "examples/scene-lit.sel", "examples/ripple-bands.sel", "examples/tidal-glass.sel", "examples/kuda/lantern/geometry.sel", "examples/kuda/lantern/shadow.sel", "examples/kuda/lantern/lighting.sel", "examples/kuda/solstice/shadow.sel", "examples/kuda/solstice/observatory.sel"]
-    let names = ["pulse", "cull", "scene", "studio", "aurora", "opal", "ripple", "water", "develop", "scene-lit", "bands", "glass", "lantern", "shadow", "lighting", "sun-depth", "solstice"]
+    let sources = ["examples/kuda/pulse.sel", "examples/kuda/cull.sel", "examples/kuda/scene.sel", "examples/kuda/studio.sel", "examples/kuda/aurora.sel", "examples/kuda/opal.sel", "examples/kuda/tideglass/step.sel", "examples/kuda/tideglass/water.sel", "examples/kuda/tideglass/finish.sel", "examples/scene-lit.sel", "examples/ripple-bands.sel", "examples/tidal-glass.sel", "examples/kuda/lantern/geometry.sel", "examples/kuda/lantern/shadow.sel", "examples/kuda/lantern/lighting.sel", "examples/kuda/solstice/shadow.sel", "examples/kuda/solstice/observatory.sel", "examples/kuda/meridian/shadow.sel", "examples/kuda/meridian/sky.sel", "examples/kuda/meridian/hull.sel"]
+    let names = ["pulse", "cull", "scene", "studio", "aurora", "opal", "ripple", "water", "develop", "scene-lit", "bands", "glass", "lantern", "shadow", "lighting", "sun-depth", "solstice", "meridian-depth", "meridian-sky", "meridian-hull"]
     for i in 0..sources.len {
         let dir = join(buf[..], work, names[i])
         let emit = ["PATH=/nonexistent", compiler, sources[i], dir]
@@ -243,7 +243,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:w
     if !str.starts_with(work, str.slice(pattern, 0, pattern.len - 8)) || str.contains(str.slice(work, work.len - 8, work.len), "/") {
         return 1
     }
-    let ok = check(work, os.env("KUDA").unwrap_or("kuda"), os.env("KUDA_CC").unwrap_or("gcc"), os.argv(1) == "--validate")
+    let ok = check(work, os.env("KUDA").unwrap_or("kuda"), os.env("KUDA_CC").unwrap_or("auto"), os.argv(1) == "--validate")
     let clean = ["rm", "-rf", work]
     if !run(clean[..], true) || !ok {
         return 1

@@ -4,6 +4,30 @@ Selena is Kuda’s shader language. Write materials and compute
 kernels in the same `.sel` file. Selena checks their interfaces and emits GPU
 shaders, typed host bindings and a plan for dispatching kernels and drawing.
 
+## Fly around Meridian
+
+From the checkout with the [integrated Kuda compiler](docs/kuda.md#build-the-compiler), run
+
+```sh
+bin/kuda run serve.kd -- meridian
+```
+
+Open [Meridian](http://127.0.0.1:8000/) in a WebGPU browser. Drag or use the
+arrow keys to orbit a 3,144-triangle airship. Watch the highlights on the
+brass ribs, lacquer and linen as the viewing angle changes.
+
+Kuda [imports the glTF scene](docs/kuda.md#import-a-static-gltf-model) at
+build time. The [producer](examples/kuda/meridian/main.kd) uploads the
+mesh and eight materials once and reuses the shadow map. The
+[Selena material](examples/kuda/meridian/hull.sel) combines direct light
+with reflections from an analytic sky.
+
+To see a compiled stage with stock Kuda's native backend, run
+
+```sh
+kuda run --target=native adapter/kuda/compiler/native -- --wgsl examples/kuda/meridian/hull.sel
+```
+
 ## Try Solstice
 
 ```sh
@@ -88,7 +112,7 @@ See the [shader guide](docs/kuda.md) for the supported stages and bindings.
 
 ## Try Opal with stock Kuda
 
-From the checkout root with Kuda 0.13 and GCC, run
+From the checkout root with Kuda 0.13, run
 
 ```sh
 kuda run serve.kd -- opal

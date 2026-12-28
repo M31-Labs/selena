@@ -398,15 +398,15 @@ static void culling(void) {
     }
 }
 
-// Link the two Solstice stages against the same mesh and attachment
+// Link Solstice and Meridian against the same mesh and attachment
 // formats as the stream. The KGPU readback tests run on Vulkan and WebGPU.
-static void checkMesh(NSString *file, BOOL depthOnly) {
+static void checkPipeline(NSString *file, BOOL depthOnly, BOOL screen) {
     id<MTLLibrary> lib = library(file);
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
     desc.vertexFunction = [lib newFunctionWithName:@"vertexMain"];
     desc.fragmentFunction = [lib newFunctionWithName:@"fragmentMain"];
     CHECK(desc.vertexFunction && desc.fragmentFunction);
-    desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    if (!screen) desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     if (!depthOnly) desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     MTLVertexDescriptor *mesh = [MTLVertexDescriptor vertexDescriptor];
     mesh.layouts[1].stride = 32; // Vertex buffer 0 holds the camera uniforms.
@@ -415,7 +415,7 @@ static void checkMesh(NSString *file, BOOL depthOnly) {
         mesh.attributes[i].offset = 12 * i;
         mesh.attributes[i].bufferIndex = 1;
     }
-    desc.vertexDescriptor = mesh;
+    if (!screen) desc.vertexDescriptor = mesh;
     NSError *err = nil;
     id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&err];
     if (!pipeline) NSLog(@"%@: %@", file, err);
@@ -435,9 +435,11 @@ int main(int argc, char **argv) {
         desc.usage = MTLTextureUsageRenderTarget;
         target = [device newTextureWithDescriptor:desc];
         CHECK(target && queue);
-        checkMesh(@"shadow.metal", YES);
-        checkMesh(@"observatory.metal", NO);
-        puts("Solstice depth and camera pipelines linked");
+        checkPipeline(@"shadow.metal", YES, NO);
+        checkPipeline(@"observatory.metal", NO, NO);
+        checkPipeline(@"hull.metal", NO, NO);
+        checkPipeline(@"sky.metal", NO, YES);
+        puts("Solstice and Meridian depth, camera and sky pipelines linked");
         studio();
         pulse();
         scenePaint();
