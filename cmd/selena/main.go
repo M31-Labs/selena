@@ -1,14 +1,17 @@
 // Command selena is the CLI for the Selena shader authoring language.
 //
 //	selena emit <target> <file.sel> [material]  # target: wgsl | glsl | metal | gles
-//	selena check <file.sel> [material]          # parse + lower (front-end check)
+//	selena spirv -o out.spv <file.sel> [material]
+//	selena compute <check|emit|spirv> ...       # Elio kernels or compute blocks in .sel
+//	selena check <file.sel|file.elio> [material]
+//	selena kuda -o dir [-web] [-stdlib] <file.sel|file.elio|file.sel.json> [material]
 //	selena check-wgsl <file.wgsl...>            # pure-Go static WGSL + WebGPU budget check
 //	selena inspect <file.sel> [material]        # print interface + descriptor
-//	selena graph [--format json|dot] <file.sel> [material]
+//	selena graph [--format json|dot] <file.sel|file.elio> [material]
 //	selena shaders [--target wgsl|glsl|metal|gles] [--out dir] [--validate] <file.sel> [material]
-//	selena compile --bundle dir [--validate-shaders] <file.sel> [material]
+//	selena compile --bundle dir [--validate-shaders] <file.sel|file.elio> [material]
 //	selena artifact [-o out] [-targets t,...] [-materials A,...] [-modules m,...] [-specular-mrt] [-check] <file.sel>
-//	selena bindgen [-pkg name] [-type Name] [-material Mat] [-o out.go] <file.sel>
+//	selena bindgen [-lang go|kuda] [-pkg name] [-type Name] [-material Mat] [-o output] <file.sel>
 //	selena demo  <out.html> [material]
 //	selena lsp                                  # language server on stdin/stdout
 //
@@ -24,32 +27,46 @@ import (
 	"strings"
 
 	"m31labs.dev/selena"
+	"m31labs.dev/selena/adapter/kuda"
+	kudacli "m31labs.dev/selena/adapter/kuda/cli"
 	"m31labs.dev/selena/bindings"
+	"m31labs.dev/selena/compute"
 	"m31labs.dev/selena/hir"
 	"m31labs.dev/selena/ir"
 	"m31labs.dev/selena/lsp"
 	"m31labs.dev/selena/materiallib"
 	"m31labs.dev/selena/parse"
+	"m31labs.dev/selena/pipeline"
 )
 
-const usage = `selena - shader authoring for the GoSX ecosystem
+const usage = `selena - material and compute shaders for Kuda and GoSX
 
 usage:
   selena emit <target> <file.sel> [material]  emit a shader (target: wgsl|glsl|metal|gles)
-  (emit, inspect and artifact accept --first-instance-location N: where the first instance attribute sits)
-  (emit, check, inspect, graph, shaders and compile accept -modules cinema,lighting to link materiallib helpers)
-  selena check <file.sel> [material]          parse + lower a material
+  selena spirv -o out.spv [-optimize] [-specular-mrt|-kuda-surface] <file.sel|file.sel.json|file.elio> [material|kernel]
+                                            write validated Vulkan SPIR-V via naga and spirv-val
+  selena compute check <file.elio|file.sel>  check the compute kernels
+  selena compute emit <wgsl|metal|glsl|gather> [-kernel name] [-o out] <file.elio|file.sel>
+  selena compute emit ts --set ocean|deformable [--global NAME] [--backend webgpu|webgl2] [-o out]
+  selena compute spirv -o out.spv [-kernel name] <file.elio|file.sel>
+  (emit, spirv, inspect and artifact accept --first-instance-location N to place instance attributes)
+  (emit, spirv, check, inspect, graph, shaders and compile accept -modules cinema,lighting to link materiallib helpers)
+  selena check <file.sel|file.elio> [material]  check material and compute stages
   selena check-wgsl <file.wgsl...>            validate WGSL syntax, reserved words & WebGPU budgets
   selena inspect <file.sel> [material]        print material interface + descriptor
-  selena graph [--format json|dot] <file.sel> [material]
-  selena shaders [--target wgsl|glsl|metal|gles] [--out dir] [--validate] <file.sel> [material]
-  selena compile --bundle dir [--validate-shaders] <file.sel> [material]
+  selena graph [--format json|dot] <file.sel|file.elio> [material]
+  selena shaders [--target wgsl|glsl|metal|gles] [--out dir] [--validate] <file.sel|file.elio> [material]
+  selena kernels [--target wgsl|glsl|metal] [--out dir] [--validate] <file.sel|file.elio>
+  selena compile --bundle dir [--validate-shaders] <file.sel|file.elio> [material]
   selena artifact [-o out.sel.json] [-targets wgsl,gles] [-materials A,B]
                   [-modules brdf,lighting] [-specular-mrt] [-check] <file.sel>
                                     write (or -check) the deterministic build
                                     artifact: layout + shaders + source hash
-  selena bindgen [-pkg name] [-type Name] [-material Mat] [-o out.go] <file.sel>
+  selena bindgen [-lang go|kuda] [-pkg name] [-type Name] [-material Mat] [-o output] <file.sel>
                                      generate typed, zero-reflection uniform bindings
+  selena kuda -o dir [-web] [-stdlib] [-scene] [-optimize] <file.sel|file.elio|file.sel.json> [material]
+  selena kuda -list | -o dir [-web] [-stdlib] -builtin name
+                                     link compute and render stages for Kuda
   selena doctor                     print local compiler/runtime facts
   selena lsp                        run the language server on stdin/stdout
                                     (diagnostics, hover, completion, definition)
@@ -84,13 +101,12 @@ func run(args []string) error {
 		fmt.Print(usage)
 		return nil
 	}
-	// emit and inspect take --first-instance-location from here; artifact
-	// parses it with its own flags; every other subcommand rejects it rather
-	// than silently ignoring a value that would change nothing.
+	// Extract shared flags before dispatch. Commands with their own parser
+	// handle their flags directly.
 	firstInstance := 0
 	var modules []materiallib.Module
 	switch args[0] {
-	case "emit", "check", "inspect", "graph", "shaders", "compile":
+	case "emit", "spirv", "check", "inspect", "graph", "shaders", "compile":
 		var err error
 		args, modules, err = takeModules(args)
 		if err != nil {
@@ -98,25 +114,31 @@ func run(args []string) error {
 		}
 	}
 	switch args[0] {
-	case "emit", "inspect":
+	case "emit", "spirv", "inspect":
 		var err error
 		args, firstInstance, err = takeFirstInstanceLocation(args)
 		if err != nil {
 			return err
 		}
-	case "artifact":
+	case "artifact", "kuda":
 	default:
 		if hasModulesFlag(args[1:]) {
-			return fmt.Errorf("selena %s does not support -modules (only emit, check, inspect, graph, shaders, compile and artifact do)", args[0])
+			return fmt.Errorf("selena %s does not support -modules", args[0])
 		}
 		if hasFirstInstanceLocation(args[1:]) {
-			return fmt.Errorf("selena %s does not support --first-instance-location (only emit, inspect and artifact do)", args[0])
+			return fmt.Errorf("selena %s does not support --first-instance-location", args[0])
 		}
 	}
 	switch args[0] {
 	case "emit":
 		if len(args) < 3 || len(args) > 4 {
 			return fmt.Errorf("usage: selena emit <target> <file.sel> [material]")
+		}
+		if strings.HasSuffix(args[2], ".elio") {
+			if len(args) != 3 || len(modules) > 0 || firstInstance != 0 {
+				return fmt.Errorf("material options are unavailable for .elio inputs")
+			}
+			return computeCommand(args, os.Stdout)
 		}
 		target, ok := emitTargets[args[1]]
 		if !ok {
@@ -127,6 +149,12 @@ func run(args []string) error {
 			material = args[3]
 		}
 		return emit(target, args[2], material, firstInstance, modules)
+	case "spirv":
+		return spirvCommand(args[1:], os.Stdout, firstInstance, modules)
+	case "kuda":
+		return kudacli.Run(args[1:], os.Stdout)
+	case "compute":
+		return computeCommand(args[1:], os.Stdout)
 	case "check":
 		if len(args) < 2 || len(args) > 3 {
 			return fmt.Errorf("usage: selena check <file.sel> [material]")
@@ -149,8 +177,8 @@ func run(args []string) error {
 		return inspect(args[1], material, firstInstance, modules)
 	case "graph":
 		return graph(args[1:], modules)
-	case "shaders":
-		return shaders(args[1:], modules)
+	case "shaders", "kernels":
+		return shaders(args[0], args[1:], modules)
 	case "compile":
 		return compileBundle(args[1:], modules)
 	case "bindgen":
@@ -200,7 +228,16 @@ func resolveProgram(nameOrFile string) (resolvedProgram, error) {
 		if err != nil {
 			return resolvedProgram{}, err
 		}
-		p, err := parse.Program(src)
+		material, kernels, err := pipeline.Split(src)
+		if err != nil {
+			return resolvedProgram{}, fmt.Errorf("%s: %w", nameOrFile, err)
+		}
+		if kernels != nil {
+			if _, err := pipeline.ParseCompute(kernels); err != nil {
+				return resolvedProgram{}, attachSource(nameOrFile, src, err)
+			}
+		}
+		p, err := parse.Program(material)
 		if err != nil {
 			return resolvedProgram{}, attachSource(nameOrFile, src, err)
 		}
@@ -211,29 +248,33 @@ func resolveProgram(nameOrFile string) (resolvedProgram, error) {
 	}
 }
 
-func emit(target selena.Target, file, material string, firstInstance int, modules []materiallib.Module) error {
-	prog, err := resolveProgram(file)
-	if err != nil {
-		return err
-	}
-	prog, err = linkModules(prog, modules)
-	if err != nil {
-		return err
-	}
-	res, err := selena.CompileProgram(prog.Program, selena.CompileOptions{
-		Material: material,
-		Targets:  []selena.Target{target},
+// Keep built-in examples and files without an extension on the material
+// resolver, which also supplies source ranges for diagnostics.
+func compileInput(file string, opts selena.CompileOptions, modules []materiallib.Module) (pipeline.Program, error) {
+	_, p, err := resolvePipelineInput(file, opts, modules)
+	return p, err
+}
 
-		FirstInstanceLocation: firstInstance,
-	})
+func emit(target selena.Target, file, material string, firstInstance int, modules []materiallib.Module) error {
+	p, err := compileInput(file, selena.CompileOptions{
+		Material: material, Targets: []selena.Target{target}, FirstInstanceLocation: firstInstance,
+	}, modules)
 	if err != nil {
-		return attachResolvedSource(prog, err)
+		return err
 	}
-	artifact, ok := res.Artifact(target)
+	if p.Material == nil {
+		body, err := compute.Emit(p.Compute, string(target))
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Print(body)
+		return err
+	}
+	a, ok := p.Material.Artifact(target)
 	if !ok {
 		return fmt.Errorf("target %q was not emitted", target)
 	}
-	printArtifact(artifact)
+	printArtifact(a)
 	return nil
 }
 
@@ -246,24 +287,32 @@ func printArtifact(a selena.Artifact) {
 }
 
 func check(file, material string, modules []materiallib.Module) error {
-	prog, err := resolveProgram(file)
+	p, err := compileInput(file, selena.CompileOptions{Material: material, Targets: []selena.Target{}}, modules)
 	if err != nil {
 		return err
 	}
-	prog, err = linkModules(prog, modules)
-	if err != nil {
-		return err
+	if p.Compute != nil {
+		if p.Material != nil {
+			if err := kuda.ValidateSharing(p); err != nil {
+				return fmt.Errorf("%s: %w", file, err)
+			}
+		}
+		fmt.Printf("ok: %d compute kernels, %d bindings\n", len(p.Compute.Kernels), len(p.Compute.Bindings))
 	}
-	res, err := selena.CompileProgram(prog.Program, selena.CompileOptions{
-		Material: material,
-		Targets:  []selena.Target{},
-	})
-	if err != nil {
-		return attachResolvedSource(prog, err)
+	if p.Material != nil {
+		printChecked(*p.Material)
+	}
+	return nil
+}
+
+func printChecked(res selena.Result) {
+	if res.Module.Name == "" {
+		l := res.Layout
+		fmt.Printf("ok: %s — saved material (%d-byte block), %d attributes, %d textures\n", l.Material, l.UniformBlock.Size, len(l.Attributes), len(l.Textures))
+		return
 	}
 	fmt.Printf("ok: %s — %d uniforms (%d-byte block), %d attributes, %d varyings, %d textures\n",
-		res.Module.Name, len(res.Module.Uniforms), res.Layout.UniformBlock.Size, len(res.Module.Attributes), len(res.Module.Varyings), len(res.Module.Textures))
-	return nil
+		res.Layout.Material, len(res.Module.Uniforms), res.Layout.UniformBlock.Size, len(res.Module.Attributes), len(res.Module.Varyings), len(res.Module.Textures))
 }
 
 func inspect(file, material string, firstInstance int, modules []materiallib.Module) error {
@@ -399,8 +448,7 @@ func printTargetSummary(artifacts []selena.Artifact) {
 }
 
 // takeFirstInstanceLocation removes a --first-instance-location N (or =N) flag
-// from args and returns the value. The single-dash form works too. It applies to
-// emit and inspect; artifact parses the flag itself.
+// from args and returns the value. The single-dash form works too.
 func takeFirstInstanceLocation(args []string) ([]string, int, error) {
 	const name = "--first-instance-location"
 	var rest []string

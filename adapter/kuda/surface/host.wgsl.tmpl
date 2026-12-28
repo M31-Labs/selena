@@ -1,0 +1,148 @@
+struct KudaFrame {
+  viewProjection: mat4x4f,
+  model: mat4x4f,
+  cameraTime: vec4f,
+  lightIntensity: vec4f,
+  lightExposure: vec4f,
+  ambient: vec4f,
+  color: vec4f,
+}
+@group(0) @binding(0) var<uniform> kudaFrame: KudaFrame;
+
+struct KudaVaryings {
+  @builtin(position) position: vec4f,
+  @location(0) worldPos: vec3f,
+  @location(1) worldNormal: vec3f,
+  @location(2) uv: vec2f,
+}
+
+fn kudaUnit(v: vec3f, fallback: vec3f) -> vec3f {
+  let len2 = dot(v, v);
+  return select(fallback, v * inverseSqrt(max(len2, 1e-20)), len2 > 1e-20);
+}
+
+@vertex
+fn vertexMain(@location(0) position: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f) -> KudaVaryings {
+  var pos = position;
+  var norm = normal;
+  {{displace}}
+  let model = kudaFrame.model;
+  let world = model * vec4f(pos, 1.0);
+  // Inverse transpose up to a positive scale. Keep the determinant sign
+  // for mirrored transforms, then normalize before interpolation.
+  let a = model[0].xyz;
+  let b = model[1].xyz;
+  let c = model[2].xyz;
+  let cofactors = mat3x3f(cross(b, c), cross(c, a), cross(a, b));
+  let transformed = (cofactors * norm) * sign(dot(a, cofactors[0]));
+  return KudaVaryings(kudaFrame.viewProjection * world, world.xyz,
+                      kudaUnit(transformed, vec3f(0.0, 0.0, 1.0)), uv);
+}
+
+struct KudaLobes {
+  sheenColor: vec3f,
+  sheenRoughness: f32,
+  iridescence: f32,
+  filmIOR: f32,
+  thicknessNm: f32,
+  anisotropy: f32,
+  rotation: f32,
+  dispersion: f32,
+}
+
+const kudaPI = 3.14159265359;
+
+// A three-wavelength thin-film approximation. The two interface amplitudes
+// interfere after the round trip through the film at the refracted angle.
+fn kudaFilm(base: vec3f, cosine: f32, p: KudaLobes) -> vec3f {
+  if p.iridescence <= 0.0 || p.thicknessNm <= 0.0 { return base; }
+  let film = max(p.filmIOR, 1.0);
+  let refracted = sqrt(max(0.0, 1.0 - (1.0 - cosine * cosine) / (film * film)));
+  let phase = vec3f(4.0 * kudaPI * p.thicknessNm * film * refracted) / vec3f(650.0, 550.0, 450.0);
+  let r = sqrt(clamp(base, vec3f(0.0), vec3f(0.9999)));
+  let substrate = (1.0 + r) / (1.0 - r);
+  let top = (1.0 - film) / (1.0 + film);
+  let bottom = (film - substrate) / (film + substrate);
+  let interference = 2.0 * top * bottom * cos(phase);
+  let reflectance = (top * top + bottom * bottom + interference)
+                  / (1.0 + top * top * bottom * bottom + interference);
+  return mix(base, saturate(reflectance), saturate(p.iridescence));
+}
+
+// Anisotropic GGX distribution times height-correlated Smith visibility.
+// The tangent-space directions have a positive clamped normal component.
+fn kudaGGX(h: vec3f, v: vec3f, l: vec3f, widths: vec2f) -> f32 {
+  let scaledH = vec3f(h.xy / widths, h.z);
+  let d = dot(scaledH, scaledH);
+  let distribution = 1.0 / (kudaPI * widths.x * widths.y * d * d);
+  let lambdaV = l.z * length(vec3f(v.xy * widths, v.z));
+  let lambdaL = v.z * length(vec3f(l.xy * widths, l.z));
+  return distribution * 0.5 / max(lambdaV + lambdaL, 1e-6);
+}
+
+@fragment
+fn fragmentMain(input: KudaVaryings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+  let normal = kudaUnit(input.worldNormal, vec3f(0.0, 0.0, 1.0));
+  let view = kudaUnit(kudaFrame.cameraTime.xyz - input.worldPos, normal);
+  // Recover the UV frame from screen derivatives, preserving mirrored UVs.
+  // Degenerate UVs give zero tangents as required by the surface contract.
+  let dx = dpdx(input.worldPos);
+  let dy = dpdy(input.worldPos);
+  let u = dpdx(input.uv);
+  let v = dpdy(input.uv);
+  let orientation = sign(u.x * v.y - u.y * v.x);
+  let tangent = kudaUnit((dx * v.y - dy * u.y) * orientation, vec3f(0.0));
+  let bitangent = kudaUnit((dy * u.x - dx * v.x) * orientation, vec3f(0.0));
+  let geo = SelenaSurfaceGeo(input.worldPos, normal, input.uv, tangent, bitangent, view, kudaFrame.color);
+  let s = selenaSurface(geo);
+  let p = KudaLobes({{extras}});
+  let albedo = max({{albedo}}, vec3f(0.0));
+  let n = kudaUnit(s.normal, normal) * select(-1.0, 1.0, front);
+  let light = kudaUnit(kudaFrame.lightIntensity.xyz, n);
+  let halfVec = kudaUnit(light + view, n);
+  let noV = max(dot(n, view), 1e-4);
+  let noL = max(dot(n, light), 0.0);
+  let voH = saturate(dot(view, halfVec));
+  let fresnel = pow(1.0 - voH, 5.0);
+  let metallic = saturate(s.metallic);
+  let transmission = saturate(s.transmission);
+  let roughness = clamp(s.roughness, 0.04, 1.0);
+
+  // Build an orthonormal shading frame even for meshes without usable UVs.
+  let axis = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(n.y) > 0.95);
+  let t0 = kudaUnit(tangent - n * dot(n, tangent), normalize(cross(axis, n)));
+  let b0 = cross(n, t0) * select(1.0, -1.0, dot(cross(n, t0), bitangent) < 0.0);
+  let t = t0 * cos(p.rotation) + b0 * sin(p.rotation);
+  let b = b0 * cos(p.rotation) - t0 * sin(p.rotation);
+  let hTS = vec3f(dot(t, halfVec), dot(b, halfVec), dot(n, halfVec));
+  let vTS = vec3f(dot(t, view), dot(b, view), noV);
+  let lTS = vec3f(dot(t, light), dot(b, light), noL);
+  let aspect = sqrt(1.0 - 0.9 * saturate(abs(p.anisotropy)));
+  let ratio = vec2f(1.0 / aspect, aspect);
+  let widths = roughness * roughness * select(ratio, ratio.yx, p.anisotropy < 0.0);
+
+  // Spread the dielectric IOR over RGB for thin-sheet transmission.
+  let ior = max(vec3f(1.0), vec3f(1.5) + vec3f(-1.0, 0.0, 1.0) * 0.0125 * transmission * max(p.dispersion, 0.0));
+  let dielectric = (ior - 1.0) / (ior + 1.0);
+  let f0 = kudaFilm(mix(dielectric * dielectric, saturate(albedo), metallic), voH, p);
+  let f = mix(f0, vec3f(1.0), fresnel);
+  let specular = f * kudaGGX(hTS, vTS, lTS, widths);
+  let diffuse = albedo * ((1.0 - metallic) / kudaPI);
+  let reflected = diffuse * (1.0 - f) * (1.0 - transmission);
+  let transmitted = diffuse * (1.0 - f0) * transmission * max(-dot(n, light), 0.0);
+
+  // Charlie distribution with Neubelt visibility for cloth.
+  let invR = 1.0 / clamp(p.sheenRoughness, 0.07, 1.0);
+  let charlie = (2.0 + invR) * pow(saturate(1.0 - hTS.z * hTS.z), 0.5 * invR) / (2.0 * kudaPI);
+  let sheenTint = select(albedo, p.sheenColor, any(p.sheenColor > vec3f(0.0)));
+  let sheen = sheenTint * saturate(s.sheen) * charlie / (4.0 * (noL + noV - noL * noV));
+
+  let coatR = clamp(s.clearcoatRoughness, 0.04, 1.0);
+  let coatF = saturate(s.clearcoat) * mix(0.04, 1.0, fresnel);
+  let coat = coatF * kudaGGX(hTS, vTS, lTS, vec2f(coatR * coatR));
+  let layer = (1.0 - coatF) * (reflected + specular + sheen) + vec3f(coat);
+  let direct = (noL * layer + transmitted) * kudaFrame.lightExposure.rgb * kudaFrame.lightIntensity.w;
+  let ambient = kudaFrame.ambient.rgb * (albedo * (1.0 - metallic) * (1.0 - f0) + f0) * saturate(s.occlusion);
+  let radiance = (direct + ambient + s.emissive) * kudaFrame.lightExposure.w;
+  return vec4f(radiance, saturate(s.alpha) * saturate(kudaFrame.color.a));
+}

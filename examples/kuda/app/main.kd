@@ -1,0 +1,33 @@
+pkg app
+
+import selena as pulse
+import std.selena as commands
+
+@export("plan")
+func Plan() -> []u8 {
+    return pulse.Plan()
+}
+
+@export("capacity")
+func Capacity() -> usize {
+    return pulse.FrameBytes + commands.CommandBytes
+}
+
+@export("defaults")
+func Defaults(mut dst: []mut u8) -> bool {
+    return pulse.Defaults(dst)
+}
+
+// Draw one instance. Advance the color once more after the draw so each
+// displayed frame is two simulation ticks apart.
+@export("frame")
+func Frame(mut dst: []mut u8) -> usize {
+    if dst.len < Capacity() {
+        return 0
+    }
+    let end = pulse.Frame(dst, 1, 1, 1, 3, 1)
+    if end == 0 {
+        return 0
+    }
+    return commands.Dispatch(dst, end, 0, 1, 1, 1)
+}

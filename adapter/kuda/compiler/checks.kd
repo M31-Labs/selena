@@ -1,0 +1,80 @@
+pkg selena_compiler
+
+func sample(src: str, metal: bool, limit: usize, expected: str, excluded: str) -> bool {
+    var p: Parser
+    p.src = src
+    p.shader.metal = metal
+    var cb: [4096]u8
+    var rb: [12288]u8
+    var compute = Code.{ data: cb[..], n: 0 }
+    var render = Code.{ data: rb[0..limit], n: 0 }
+    if !translate(&mut p, &mut compute, &mut render) {
+        return expected == "" && p.problem != ""
+    }
+    let result = str.from_bytes(rb[0..render.n])
+    return expected != "" && str.contains(result, expected) && !str.contains(result, excluded)
+}
+
+func selfTest() -> bool uses /io/stderr:wo {
+    let basic = """
+        material Flat {
+            instance pose : vec4
+            vertex() -> vec4 { return pose }
+            surface(geo) -> color { return rgb(0.125, 0.5, 1.0) }
+        }
+        """
+    let coated = """
+        material Metal {
+            instance pose : vec4
+            vertex() -> vec4 { return pose }
+            surface(geo) -> Surface {
+                let gold = pbr(vec3(1.0, 0.72, 0.34), 0.25, 1.0)
+                return withClearcoat(gold, 0.9, 0.25)
+            }
+        }
+        """
+    if !sample(basic, false, 2048, "return vec4f(", "selShade") {
+        eprintln("direct RGB skips studio lighting")
+        return false
+    }
+    if !sample(basic, true, 2048, "input.pose", "selShade") {
+        eprintln("direct Metal vertex input")
+        return false
+    }
+    if !sample(coated, false, 12288, "return selShade(", "selNoise") {
+        eprintln("studio lighting without procedural noise")
+        return false
+    }
+    if !sample(coated, true, 12288, "dfdx (", "dpdx") {
+        eprintln("Metal derivative lowering")
+        return false
+    }
+    if !sample(coated, false, 1024, "", "") {
+        eprintln("output overflow fails")
+        return false
+    }
+    let malformed = """
+        material Flat {
+            instance pose : vec4
+            vertex() -> vec4 { return pose }
+            surface(geo) -> color { return rgb(0.125, 0.5) }
+        }
+        """
+    if !sample(malformed, false, 2048, "", "") {
+        eprintln("bad RGB arity")
+        return false
+    }
+    if !sample("compute { @group(0) @binding(2) storage read a: []vec4; }", false, 2048, "", "") {
+        eprintln("binding gap")
+        return false
+    }
+    if !sample("compute { @workgroup(0) kernel f", true, 2048, "", "") {
+        eprintln("zero group width")
+        return false
+    }
+    if !sample("material A { instance x : vec4", false, 2048, "", "") {
+        eprintln("unfinished material")
+        return false
+    }
+    return true
+}

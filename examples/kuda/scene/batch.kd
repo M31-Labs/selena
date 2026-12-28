@@ -1,0 +1,494 @@
+pkg scene
+
+import x.scene3d
+import std.selena as pack
+import selena as paint
+
+// Each KSCN v1 object has an axis-aligned model transform, a material and
+// one identity instance. Preserve draw order by batching adjacent tints.
+const maxObjects: usize = 64
+
+const transforms: usize = 48 + 132
+
+func word(src: []u8, p: usize) -> u32 {
+    return (src[p] as u32) | ((src[p + 1] as u32) << 8) | ((src[p + 2] as u32) << 16) | ((src[p + 3] as u32) << 24)
+}
+
+func scalar(src: []u8, p: usize) -> f32 {
+    return math.f32_from_bits(word(src, p))
+}
+
+func same(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func matrix(mut dst: []mut u8, scale: f32, x: f32, y: f32, depth: f32) {
+    for i in 0..64 {
+        dst[i] = 0
+    }
+    pack.PackF32(dst, 0, scale)
+    pack.PackF32(dst, 20, scale)
+    pack.PackF32(dst, 40, 1.0f32)
+    pack.PackF32(dst, 48, x)
+    pack.PackF32(dst, 52, y)
+    pack.PackF32(dst, 56, depth)
+    pack.PackF32(dst, 60, 1.0f32)
+}
+
+// SceneApplyWire checks CRC, lengths, sequence, IDs and finite values. Also
+// reject records the ScenePaint instance layout cannot represent.
+func supportedInstances(s: []u8, instances: usize, objects: usize) -> bool {
+    var expected: [64]u8
+    let m = expected[0..64].as_bytes()
+    matrix(expected[0..64], 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for i in 0..objects {
+        let row = instances + 80 * i
+        if word(s, row + 4) != 0 || word(s, row + 8) != 1 || word(s, row + 12) != 0 {
+            return false
+        }
+        if !same(m, s[(row + 16)..(row + 80)]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Convert a validated KSCN transform to the shader's 16-byte pose. Test
+// the matrix here so snapshots and individual edits have the same rules.
+func pose(mut rows: []mut u8, index: usize, s: []u8, p: usize) -> bool {
+    let scale = scalar(s, p)
+    let x = scalar(s, p + 48)
+    let y = scalar(s, p + 52)
+    let z = scalar(s, p + 56)
+    if scale <= 0.0f32 {
+        return false
+    }
+    var expected: [64]u8
+    matrix(expected[0..64], scale, x, y, z)
+    if !same(expected[0..64].as_bytes(), s[p..(p + 64)]) {
+        return false
+    }
+    let start = 16 * index
+    return pack.PackF32(rows, start, x) && pack.PackF32(rows, start + 4, y) && pack.PackF32(rows, start + 8, scale) && pack.PackF32(rows, start + 12, z)
+}
+
+// Generation one. Slots 4..67 hold uniforms, 68..131 hold bind groups.
+const shader: u32 = 0x10001
+
+const pipeline: u32 = 0x10002
+
+const poses: u32 = 0x10003
+
+const uniforms: u32 = 0x10004
+
+const groups: u32 = 0x10044
+
+func newMaterial(mut out: []mut u8, slot: u32) {
+    var entry: [24]u8
+    for i in 0..24 {
+        entry[i] = 0
+    }
+    let size = paint.UniformsByteSize as u32
+    scene3d.GpuResBuffer(out, uniforms + slot, size, 72)
+    pack.PackU32(entry[0..24], 4, 1)
+    pack.PackU32(entry[0..24], 8, uniforms + slot)
+    pack.PackU32(entry[0..24], 16, size)
+    let addr = scene3d.GpuBulk(out, entry[0..24].as_bytes())
+    scene3d.GpuResBindGroup(out, groups + slot, pipeline, 0, 1, addr)
+}
+
+// KSCN stores view then projection in column-major order. Each instance
+// applies its own model transform before the shared projection * view.
+func camera(mut dst: []mut u8, s: []u8) -> bool {
+    let flip = word(s, 176) == 1
+    for col in 0..4 {
+        for row in 0..4 {
+            var value: f32 = 0.0f32
+            for k in 0..4 {
+                value = value + scalar(s, 112 + 16 * k + 4 * row) * scalar(s, 48 + 16 * col + 4 * k)
+            }
+            if flip && row == 1 {
+                value = -value
+            }
+            if !pack.PackF32(dst, 16 * col + 4 * row, value) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func upload(mut out: []mut u8, slot: u32, color: []u8, mvp: []u8) -> bool {
+    var u: [128]u8
+    if !paint.Defaults(u[0..128]) {
+        return false
+    }
+    for i in 0..64 {
+        u[paint.UniformsMvpOffset + i] = mvp[i]
+    }
+    var normal: [9]f32
+    for i in 0..9 {
+        normal[i] = 0.0f32
+    }
+    for i in 0..3 {
+        normal[i * 4] = 1.0f32
+    }
+    if !pack.PackMat3(u[0..128], paint.UniformsNormalMatrixOffset, normal[0..9]) {
+        return false
+    }
+    for i in 0..16 {
+        u[paint.UniformsTintOffset + i] = color[i]
+    }
+    scene3d.GpuOpWriteBuffer(out, uniforms + slot, 0, u[0..128].as_bytes())
+    return true
+}
+
+func tint(keys: []u8, stride: usize, index: usize) -> []u8 {
+    let p = stride * index
+    return keys[p..(p + 16)]
+}
+
+// Reserve matches before assigning new tints. A change in object order
+// therefore costs no uploads when the camera and colors stay the same.
+// State holds 1 KiB of committed Scene3D state, then 1 KiB of poses in
+// GPU order. Bytes 2048..2050 track slot count, whether partial updates
+// are safe, and demo mode. Tints start at 2064, the camera at 3088, slot
+// validity at 3152, and the retained object-to-slot mapping at 3216.
+func materialSlots(mut physical: []mut usize, mut dirty: []mut bool, representatives: []usize, old: []u8, retained: usize, changed: bool, keys: []u8, stride: usize) {
+    var taken: [64]bool
+    for slot in 0..64 {
+        taken[slot] = false
+    }
+    for group in 0..representatives.len {
+        let color = tint(keys, stride, representatives[group])
+        physical[group] = maxObjects
+        dirty[group] = true
+        for slot in 0..retained {
+            let p = 2064 + 16 * slot
+            if !taken[slot] && same(color, old[p..(p + 16)]) {
+                physical[group] = slot
+                dirty[group] = changed || old[3152 + slot] == 0
+                taken[slot] = true
+                break
+            }
+        }
+    }
+    var free: usize = 0
+    for group in 0..representatives.len {
+        if physical[group] == maxObjects {
+            while taken[free] {
+                free = free + 1
+            }
+            physical[group] = free
+            taken[free] = true
+        }
+    }
+}
+
+// Batch accepts full snapshots in draw order. After a plain snapshot,
+// send any combination of camera, transform and tint edits with zero
+// instance records. Changing object count needs a full snapshot and a
+// new epoch. Use disjoint slices and 4 KiB of zero-initialized state.
+// State commits after submit so a short output can retry.
+func Batch(mut state: []mut u8, s: []u8, mut out: []mut u8) -> u32 {
+    var empty: [1]f32
+    return render(state, s, out, false, empty[0..0], false)
+}
+
+// Supply conservative screen-space [minX,minY,maxX,maxY] boxes in KSCN
+// order. The shader must not depend on instance index or draw order
+// outside the covered pixels. Overlapping objects keep their order.
+func BatchWithBounds(mut state: []mut u8, s: []u8, bounds: []f32, mut out: []mut u8) -> u32 {
+    if bounds.len == 0 {
+        return 0
+    }
+    return render(state, s, out, true, bounds, false)
+}
+
+// Only the disjoint demo grid requests grouping without bounds. Plain
+// edits reuse the saved bindings for transform changes. A new camera or
+// tint requires reconstructing the active colors before reassigning slots.
+func render(mut state: []mut u8, s: []u8, mut out: []mut u8, regroup: bool, bounds: []f32, fullUpload: bool) -> u32 {
+    if state.len < 4096 || s.len < 48 {
+        return 0
+    }
+    let objects = word(s, 20) as usize
+    if objects == 0 || objects > maxObjects {
+        return 0
+    }
+    let cameras = word(s, 24) as usize
+    let edits = word(s, 28) as usize
+    let paints = word(s, 32) as usize
+    let partial = word(s, 36) == 0
+    if cameras > 1 || edits > objects || paints > objects {
+        return 0
+    }
+    let models = 48 + 132 * cameras
+    let materials = models + 68 * edits
+    let instances = materials + 32 * paints
+    if partial {
+        if regroup || state[2049] != 1 || instances == 48 || s.len != instances {
+            return 0
+        }
+    } else if cameras != 1 || edits != objects || paints != objects || word(s, 36) != (objects as u32) || s.len != instances + 80 * objects {
+        return 0
+    }
+    var wire: [2048]u8
+    for i in 0..1024 {
+        wire[i] = state[i]
+    }
+    if !scene3d.SceneApplyWire(wire[0..2048], s) {
+        return 0
+    }
+    let old = state.as_bytes()
+    let id = (word(s, 8) as u64) | ((word(s, 12) as u64) << 32)
+    let epoch = word(s, 16)
+    let first = word(old, 16) != epoch
+    var retained = state[2048] as usize
+    var flags: u32 = 1
+    if first {
+        retained = 0
+        if word(old, 16) != 0 {
+            flags = 5
+        }
+    }
+    if retained > maxObjects {
+        return 0
+    }
+    var viewProjection: [64]u8
+    let mvp = viewProjection[0..64].as_bytes()
+    var changed = false
+    if cameras == 1 {
+        if !camera(viewProjection[0..64], s) {
+            return 0
+        }
+        changed = first || !same(mvp, old[3088..3152])
+    } else if paints > 0 {
+        for i in 0..64 {
+            viewProjection[i] = old[3088 + i]
+        }
+    }
+    let remap = !partial || paints > 0
+    var unique: usize = 0
+    var representatives: [64]usize
+    var physical: [64]usize
+    var dirty: [64]bool
+    var sequence: [64]u8
+    var rows: [1024]u8
+    let length = 16 * objects
+    var colors: [1024]u8
+    var keys = s[0..0]
+    var stride: usize = 32
+    if partial {
+        if edits > 0 {
+            for i in 0..length {
+                rows[i] = state[1024 + i]
+            }
+        }
+        for i in 0..objects {
+            let slot = state[3216 + i]
+            if (slot as usize) >= retained || state[3152 + (slot as usize)] == 0 {
+                return 0
+            }
+            sequence[i] = slot
+            if remap {
+                let p = 2064 + 16 * (slot as usize)
+                for j in 0..16 {
+                    colors[16 * i + j] = old[p + j]
+                }
+            }
+        }
+        for i in 0..edits {
+            let record = models + 68 * i
+            let index = (word(s, record) as usize) - 1
+            if !pose(rows[0..length], index, s, record + 4) {
+                return 0
+            }
+        }
+    } else if !supportedInstances(s, instances, objects) {
+        return 0
+    }
+    for i in 0..paints {
+        let p = materials + 32 * i
+        if word(s, p + 20) != 0 || word(s, p + 24) != 0 || word(s, p + 28) != 0 {
+            return 0
+        }
+        if partial {
+            let index = (word(s, p) as usize) - 1
+            for j in 0..16 {
+                colors[16 * index + j] = s[p + 4 + j]
+            }
+        }
+    }
+    if remap {
+        if partial {
+            keys = colors[0..length].as_bytes()
+            stride = 16
+        } else {
+            keys = s[(materials + 4)..instances]
+        }
+        var order: [64]usize
+        var slots: [64]usize
+        unique = pack.MaterialGroups(order[0..64], slots[0..64], keys, objects, stride, 16)
+        if unique == 0 {
+            return 0
+        }
+        if bounds.len != 0 && pack.MaterialOrder(order[0..64], slots[0..objects], bounds) == 0 {
+            return 0
+        }
+        for i in 0..objects {
+            representatives[slots[i]] = i
+        }
+        materialSlots(physical[0..64], dirty[0..64], representatives[0..unique], old, retained, changed, keys, stride)
+        for i in 0..objects {
+            var index = i
+            if regroup {
+                index = order[i]
+            }
+            sequence[i] = physical[slots[index]] as u8
+            if !partial && !pose(rows[0..length], i, s, models + 68 * index + 4) {
+                return 0
+            }
+        }
+    } else if changed {
+        keys = old[2064..3088]
+        stride = 16
+        var active: u64 = 0
+        for i in 0..objects {
+            let slot = sequence[i] as usize
+            let bit = 1u64 << (slot as u64)
+            if (active & bit) == 0 {
+                active = active | bit
+                physical[unique] = slot
+                representatives[unique] = slot
+                dirty[unique] = true
+                unique += 1
+            }
+        }
+    }
+    var spans: [8]usize
+    var writes: i32 = 0
+    if edits > 0 {
+        var previous = length
+        if first || fullUpload {
+            previous = 0
+        }
+        writes = pack.PoseUpdates(spans[0..8], old[1024..(1024 + previous)], rows[0..length].as_bytes())
+        if writes < 0 {
+            return 0
+        }
+    }
+    var starts: [65]usize
+    let runs = pack.MaterialRuns(starts[0..65], sequence[0..objects].as_bytes(), objects, 1, 1)
+    if runs == 0 {
+        return 0
+    }
+    var commands: usize = 104 + 48 * runs + 24 * (writes as usize)
+    if first {
+        commands = commands + 72
+    }
+    for group in 0..unique {
+        if physical[group] >= retained {
+            commands = commands + 56
+        }
+        if dirty[group] {
+            commands = commands + 24
+        }
+    }
+    if !scene3d.GpuBeginFrameV2(out, commands, id, epoch, flags, paint.SceneDigest()) {
+        return 0
+    }
+    if first {
+        scene3d.GpuResShader(out, shader, 1, paint.RenderSource())
+        scene3d.GpuResPipeline(out, pipeline, shader, 1)
+        scene3d.GpuResBuffer(out, poses, (16 * objects) as u32, 40)
+    }
+    for group in 0..unique {
+        let slot = physical[group]
+        if slot >= retained {
+            newMaterial(out, slot as u32)
+        }
+        if dirty[group] && !upload(out, slot as u32, tint(keys, stride, representatives[group]), mvp) {
+            return 0
+        }
+    }
+    for i in 0..(writes as usize) {
+        let start = spans[2 * i]
+        let end = spans[2 * i + 1]
+        scene3d.GpuOpWriteBuffer(out, poses, start as u32, rows[start..end].as_bytes())
+    }
+    let serial = word(wire[0..2048].as_bytes(), 1024) - 1
+    let view = ((1 + serial % 65535) << 16) | (32768 + serial / 65535)
+    scene3d.GpuResSurfaceView(out, view)
+    var attachment: [32]u8
+    for i in 0..32 {
+        attachment[i] = 0
+    }
+    pack.PackU32(attachment[0..32], 0, view)
+    pack.PackF32(attachment[0..32], 28, 1.0f32)
+    let color = scene3d.GpuBulk(out, attachment[0..32].as_bytes())
+    scene3d.GpuOpBeginRenderPass(out, 1, 1, color, 0, 1)
+    scene3d.GpuOpSetPipeline(out, pipeline)
+    scene3d.GpuOpSetVertexBuffer(out, 0, poses, 0, (16 * objects) as u32)
+    for run in 0..runs {
+        let start = starts[run]
+        let count = starts[run + 1] - start
+        scene3d.GpuOpSetBindGroup(out, 0, groups + (sequence[start] as u32), 0, 0)
+        scene3d.GpuOpDraw(out, 3, count as u32, 0, start as u32)
+    }
+    scene3d.GpuOpEndPass(out)
+    let n = scene3d.GpuOpSubmit(out)
+    if n == 0 {
+        return 0
+    }
+    for i in 0..1024 {
+        state[i] = wire[1024 + i]
+    }
+    for i in 0..(writes as usize) {
+        for p in spans[2 * i]..spans[2 * i + 1] {
+            state[1024 + p] = rows[p]
+        }
+    }
+    state[2050] = 0
+    if remap {
+        state[2049] = 0
+        if !regroup {
+            state[2049] = 1
+            for i in 0..objects {
+                state[3216 + i] = sequence[i]
+            }
+        }
+    }
+    if first || unique > retained {
+        state[2048] = unique as u8
+    }
+    if changed {
+        for slot in 0..64 {
+            state[3152 + slot] = 0
+        }
+        for i in 0..64 {
+            state[3088 + i] = mvp[i]
+        }
+    }
+    for group in 0..unique {
+        if dirty[group] {
+            let slot = physical[group]
+            state[3152 + slot] = 1
+            if remap {
+                let bytes = tint(keys, stride, representatives[group])
+                for i in 0..16 {
+                    state[2064 + 16 * slot + i] = bytes[i]
+                }
+            }
+        }
+    }
+    return n
+}

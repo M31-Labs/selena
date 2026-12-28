@@ -1,4 +1,4 @@
-// Package bindgen generates strongly typed Go uniform bindings for Selena materials.
+// Package bindgen generates strongly typed Go and Kuda uniform bindings for Selena materials.
 package bindgen
 
 import (
@@ -17,7 +17,7 @@ import (
 	"m31labs.dev/selena/parse"
 )
 
-// Options controls the names used in generated Go source. Empty values select
+// Options controls the names used in generated source. Empty values select
 // package "material", a type derived from the material name, and the last
 // material in the source file, respectively.
 type Options struct {
@@ -26,8 +26,7 @@ type Options struct {
 	MaterialName string
 }
 
-// GeneratedFile contains formatted Go source and a summary of its uniform
-// layout.
+// GeneratedFile contains source code and a summary of its uniform layout.
 type GeneratedFile struct {
 	Code       []byte
 	StructName string
@@ -66,25 +65,27 @@ func GenerateFromModule(program hir.Program, opts Options) (GeneratedFile, error
 	return generateProgram(nil, program, opts)
 }
 
-func generateProgram(src []byte, program hir.Program, opts Options) (GeneratedFile, error) {
+func materialIndex(program hir.Program, name string) (int, error) {
 	if len(program.Materials) == 0 {
-		return GeneratedFile{}, fmt.Errorf("source contains no materials")
+		return 0, fmt.Errorf("source contains no materials")
 	}
-	var material *hir.Material
-	if opts.MaterialName == "" {
-		material = &program.Materials[len(program.Materials)-1]
-	} else {
-		for i := range program.Materials {
-			if program.Materials[i].Name == opts.MaterialName {
-				material = &program.Materials[i]
-				break
-			}
-		}
-		if material == nil {
-			return GeneratedFile{}, fmt.Errorf("unknown material %q", opts.MaterialName)
+	if name == "" {
+		return len(program.Materials) - 1, nil
+	}
+	for i := range program.Materials {
+		if program.Materials[i].Name == name {
+			return i, nil
 		}
 	}
+	return 0, fmt.Errorf("unknown material %q", name)
+}
 
+func generateProgram(src []byte, program hir.Program, opts Options) (GeneratedFile, error) {
+	idx, err := materialIndex(program, opts.MaterialName)
+	if err != nil {
+		return GeneratedFile{}, err
+	}
+	material := &program.Materials[idx]
 	_, layout, err := lower.LowerWith(*material, program.Funcs)
 	if err != nil {
 		return GeneratedFile{}, err

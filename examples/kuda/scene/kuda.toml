@@ -1,0 +1,9 @@
+[package]
+name = "scene"
+version = "0.1.0"
+
+[dependencies]
+selena = { path = "../scene-shader" }
+
+[targets]
+enabled = ["wasm32"]

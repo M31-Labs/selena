@@ -1,0 +1,131 @@
+pkg selena_compiler
+
+import std.text
+
+// All tokens borrow the mapped source. Only the first diagnostic is kept.
+struct Parser {
+    shader: Shader,
+    src: str,
+    at: usize,
+    line: usize,
+    tok: str,
+    problem: str,
+}
+
+struct Code {
+    data: []mut u8,
+    n: usize,
+}
+
+func put(out: &mut Code, s: str) {
+    out.n = text.Put(out.data, out.n, s.bytes())
+}
+
+func number(out: &mut Code, n: usize) {
+    var buf: [32]u8
+    var b = text.NewStringBuilder(buf[..])
+    b.AppendU64(n as u64)
+    put(out, b.String())
+}
+
+func diagnose(p: &mut Parser, msg: str) -> bool {
+    if p.problem == "" {
+        p.problem = msg
+    }
+    return false
+}
+
+func digit(c: u8) -> bool {
+    return c >= 48 && c <= 57
+}
+
+func letter(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+func advance(p: &mut Parser) {
+    let s = p.src
+    p.tok = ""
+    while p.at < s.len {
+        let i = p.at
+        let c = s[i]
+        p.at += 1
+        if c == 10 {
+            p.line += 1
+            continue
+        }
+        if c == 32 || c == 13 || c == 9 {
+            continue
+        }
+        if c == 47 && p.at < s.len && s[p.at] == 47 {
+            while p.at < s.len && s[p.at] != 10 {
+                p.at += 1
+            }
+            continue
+        }
+        if letter(c) {
+            while p.at < s.len && (letter(s[p.at]) || digit(s[p.at])) {
+                p.at += 1
+            }
+        } else if digit(c) {
+            while p.at < s.len && digit(s[p.at]) {
+                p.at += 1
+            }
+            if p.at < s.len && s[p.at] == 46 {
+                p.at += 1
+                while p.at < s.len && digit(s[p.at]) {
+                    p.at += 1
+                }
+            } else if p.at < s.len && s[p.at] == 117 {
+                p.at += 1
+            }
+        } else if p.at < s.len {
+            let pair = str.slice(s, i, i + 2)
+            if pair == "->" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == ">>" || pair == "<<" || pair == "&&" || pair == "||" {
+                p.at += 1
+            }
+        }
+        p.tok = str.slice(s, i, p.at)
+        return
+    }
+}
+
+func take(p: &mut Parser, token: str) -> bool {
+    if p.tok != token {
+        return false
+    }
+    advance(p)
+    return true
+}
+
+func need(p: &mut Parser, token: str) -> bool {
+    return take(p, token) || diagnose(p, token)
+}
+
+func name(p: &mut Parser) -> str {
+    let t = p.tok
+    if t.len == 0 || !letter(t[0]) {
+        diagnose(p, "identifier")
+        return ""
+    }
+    advance(p)
+    return t
+}
+
+func size(p: &mut Parser) -> usize {
+    let t = p.tok
+    var n: usize = 0
+    if t.len == 0 || t.len > 6 {
+        diagnose(p, "small unsigned integer")
+        return 0
+    }
+    for i in 0..t.len {
+        if !digit(t[i]) {
+            diagnose(p, "unsigned integer")
+            return 0
+        }
+        n = 10 * n + ((t[i] - 48) as usize)
+    }
+    advance(p)
+    return n
+}

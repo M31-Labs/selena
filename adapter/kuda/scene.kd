@@ -1,0 +1,11 @@
+pkg selena
+
+// The Scene3D producer and its browser player use the exact shader and
+// resource layout named by the same compiled plan.
+func RenderSource() -> []u8 {
+    return @embed_bytes("render.wgsl")
+}
+
+func SceneDigest() -> []u8 {
+    return @embed_bytes("scene.digest")
+}

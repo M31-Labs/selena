@@ -1,0 +1,75 @@
+// Compile with the same culling app as the browser. The native hosts
+// compare the indirect record, compacted rows and RGBA image after drawing.
+pkg culling
+
+import std.selena as pack
+
+func main() -> i32 uses /env:ro, /io/stdout:wo {
+    let test = os.argv(1)
+    let layers = test == "orange" || test == "teal"
+    var width: usize = 16
+    if test == "full" {
+        width = 32
+    } else if test == "empty" {
+        width = 0
+    } else if test != "half" && !layers {
+        return 1
+    }
+    var header: [272]u8
+    if !Defaults(header[0..112]) || Frame(header[112..172], 1024) != 60 {
+        return 2
+    }
+    if !pack.PackU32(header[..], 172, ArgumentBytes() as u32) || !Window(header[176..272], width as u32) {
+        return 3
+    }
+    var input: [16384]u8
+    if layers {
+        if !Layers(input[..], test == "teal") {
+            return 4
+        }
+    } else if !Grid(input[..]) {
+        return 5
+    }
+    var args: [16]u8
+    var rows: [16384]u8
+    var pixels: [16384]u8
+    for i in 0..4096 {
+        pack.PackU32(pixels[..], i * 4, 0xff000000)
+    }
+    var count: usize = 0
+    for i in 0..1024 {
+        let x = 2 * (i % 32) + 1
+        var y = 2 * (i / 32) + 1
+        var color: u32 = 0xffefbf10
+        if layers {
+            y = 4 * ((i / 32) % 16) + 2
+            if (i >= 512) == (test == "orange") {
+                color = 0xff1040ff
+            }
+        }
+        if x < 32 - width || x >= 32 + width || y < 32 - width || y >= 32 + width {
+            continue
+        }
+        for j in 0..16 {
+            rows[16 * count + j] = input[16 * i + j]
+        }
+        count += 1
+        let p = 4 * (64 * y + x)
+        pack.PackU32(pixels[..], p - 4, color)
+        pack.PackU32(pixels[..], p, color)
+    }
+    if count != width * width {
+        return 6
+    }
+    pack.PackU32(args[..], 0, 3)
+    pack.PackU32(args[..], 4, count as u32)
+    pack.PackU32(args[..], 8, 0)
+    pack.PackU32(args[..], 12, 0)
+    print(str.from_bytes(header[..]))
+    print(str.from_bytes(input[..]))
+    print(str.from_bytes(args[..]))
+    print(str.from_bytes(rows[..]))
+    print(str.from_bytes(pixels[..]))
+    print(str.from_bytes(Plan()))
+    return 0
+}

@@ -1,0 +1,134 @@
+pkg culling
+
+import selena as cull
+import std.selena as commands
+
+@export("plan")
+func Plan() -> []u8 {
+    return cull.Plan()
+}
+
+@export("defaults")
+func Defaults(mut dst: []mut u8) -> bool {
+    return cull.Defaults(dst)
+}
+
+@export("capacity")
+func Capacity() -> usize {
+    return 3 * commands.CommandBytes
+}
+
+// Indirect draw record, 16 block totals and 1024 local ranks.
+@export("argument_bytes")
+func ArgumentBytes() -> usize {
+    return (4 + 16 + 1024) * 4
+}
+
+// Bind exactly count rows of candidates and instances. Both kernels run
+// over the same grid. The last lane with a candidate writes all draw args.
+@export("frame")
+func Frame(mut dst: []mut u8, count: u32) -> usize {
+    if count == 0 || count > 1024 || dst.len < Capacity() {
+        return 0
+    }
+    let next = commands.DispatchGrid(dst, 0, 0, count, 1, 1, 64, 1, 1)
+    if next == 0 {
+        return 0
+    }
+    return commands.DispatchGridDrawIndirect(dst, next, 1, count, 1, 1, 64, 1, 1, 0, false)
+}
+
+func row(mut dst: []mut u8, index: usize, x: f32, y: f32, z: f32, w: f32) -> bool {
+    let v: [4]f32 = [x, y, z, w]
+    return commands.PackVec4(dst, index * 16, v[..])
+}
+
+// The first two spheres are inside. The next six lie beyond the left,
+// right, top, bottom, near and far planes, respectively. All eight would
+// be visible in clip space, so a missed rejection changes the image.
+@export("candidates")
+func Candidates(mut dst: []mut u8) -> bool {
+    if dst.len < 8 * 16 {
+        return false
+    }
+    let r = 0.125f32
+    let inside = row(dst, 0, -0.375f32, 0.0f32, 0.5f32, r) && row(dst, 1, 0.375f32, 0.0f32, 0.5f32, r)
+    let sides = row(dst, 2, -0.875f32, 0.0f32, 0.5f32, r) && row(dst, 3, 0.875f32, 0.0f32, 0.5f32, r)
+    let caps = row(dst, 4, 0.0f32, 0.875f32, 0.5f32, r) && row(dst, 5, 0.0f32, -0.875f32, 0.5f32, r)
+    let depth = row(dst, 6, 0.0f32, 0.375f32, 0.0625f32, r) && row(dst, 7, 0.0f32, -0.375f32, 0.9375f32, r)
+    return inside && sides && caps && depth
+}
+
+// The camera defines a square orthographic view. Use the same plane
+// packer for perspective cameras with WebGPU clip depth from zero to one.
+func planes(mut dst: []mut u8, x: f32, extent: f32, zMin: f32, zMax: f32) -> bool {
+    let scale = 1.0f32 / extent
+    let depth = 1.0f32 / (zMax - zMin)
+    let clip: [16]f32 = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, depth, 0.0, -x * scale, 0.0, -zMin * depth, 1.0]
+    return commands.PackFrustum(dst, 0, clip[..])
+}
+
+// The three views keep two, zero and eight candidates.
+@export("frustum")
+func Frustum(mut dst: []mut u8, mode: u32) -> bool {
+    if mode == 0 {
+        return planes(dst, 0.0f32, 0.625f32, 0.25f32, 0.75f32)
+    }
+    if mode == 1 {
+        return planes(dst, 2.0f32, 0.625f32, 0.25f32, 0.75f32)
+    }
+    if mode == 2 {
+        return planes(dst, 0.0f32, 1.0f32, 0.0f32, 1.0f32)
+    }
+    return false
+}
+
+// Each sphere fits strictly inside its own 1/16 by 1/16 cell.
+@export("grid")
+func Grid(mut dst: []mut u8) -> bool {
+    if dst.len < 1024 * 16 {
+        return false
+    }
+    for i in 0..1024 {
+        let x = ((i % 32) as f32) * 0.0625f32 - 0.96875f32
+        let y = 0.96875f32 - ((i / 32) as f32) * 0.0625f32
+        if !row(dst, i, x, y, 0.5f32, 15.0f32 / 512.0f32) {
+            return false
+        }
+    }
+    return true
+}
+
+// Two layers cover the same 512 cells. Matching triangles lie eight
+// workgroups apart. With no depth test, the last visible layer wins.
+@export("layers")
+func Layers(mut dst: []mut u8, reverse: bool) -> bool {
+    if dst.len < 1024 * 16 {
+        return false
+    }
+    for i in 0..1024 {
+        let x = ((i % 32) as f32) * 0.0625f32 - 0.96875f32
+        let y = 0.9375f32 - (((i / 32) % 16) as f32) * 0.125f32
+        var z = 0.25f32
+        if (i >= 512) != reverse {
+            z = 0.75f32
+        }
+        if !row(dst, i, x, y, z, 15.0f32 / 512.0f32) {
+            return false
+        }
+    }
+    return true
+}
+
+// Keep exactly cols * cols centered grid cells. Even widths put the four
+// side planes on cell boundaries. Move the empty view off the grid.
+@export("window")
+func Window(mut dst: []mut u8, cols: u32) -> bool {
+    if cols > 32 || cols % 2 != 0 {
+        return false
+    }
+    if cols == 0 {
+        return Frustum(dst, 1)
+    }
+    return planes(dst, 0.0f32, (cols as f32) / 32.0f32, 0.0f32, 1.0f32)
+}

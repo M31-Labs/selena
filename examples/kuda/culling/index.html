@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPU culling · Kuda × Selena</title>
+<style>
+  :root { color-scheme: dark; --text:#eff6fb; --muted:#a9bac5; --blue:#43d3fa; --line:#2a3a45; --orange:#ffb072; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:#0d1318; color:var(--text); font:16px/1.5 system-ui,sans-serif; }
+  main { width:min(92%,62rem); margin:clamp(1.3rem,6vh,4rem) auto; }
+  header, .row { display:flex; justify-content:space-between; align-items:baseline; gap:1rem; }
+  header { padding-bottom:1.2rem; font:600 .83rem ui-monospace,monospace; color:var(--blue); }
+  header span { color:var(--muted); }
+  section { display:grid; grid-template-columns:1.55fr 1fr; gap:clamp(1rem,4vw,3rem); align-items:center; }
+  .field { background:#070c10; position:relative; }
+  canvas { width:100%; display:block; outline:1px solid var(--line); }
+  .field::before { position:absolute; inset:0; content:""; background:radial-gradient(circle,#8197ab55 1px,transparent 1.5px) center / 3.125% 3.125%; }
+  .field::after { position:absolute; inset:var(--inset,50%); content:""; outline:1px solid var(--orange); }
+  h1 { margin:0; font-size:clamp(2rem,4.1vw,3rem); line-height:1.1; letter-spacing:-.05em; }
+  p { color:var(--muted); margin:.85rem 0 1rem; }
+  .metric { font-variant-numeric:tabular-nums; padding-block:.75rem; border-block:1px solid var(--line); }
+  .metric output { display:inline-block; font:600 clamp(2.75rem,6vw,4.25rem)/1.2 ui-monospace,monospace; letter-spacing:-.05em; color:var(--blue); }
+  .metric span { color:var(--muted); }
+  .view { margin-top:1.4rem; }
+  #width { color:var(--orange); font-variant-numeric:tabular-nums; }
+  input { display:block; width:100%; margin:.4rem 0; height:2.2rem; accent-color:var(--orange); cursor:pointer; }
+  .buttons { display:grid; grid-template-columns:repeat(3,1fr); gap:.5rem; }
+  button, select { color:var(--text); font:inherit; background:#17222a; border:1px solid #384a56; border-radius:.5rem; padding:.65rem .3rem; cursor:pointer; }
+  button:hover, button[aria-pressed=true] { border-color:var(--orange); color:var(--orange); }
+  :focus-visible { outline:2px solid white; outline-offset:3px; }
+  footer { margin-top:1.25rem; font-size:.85rem; color:var(--muted); }
+  #error { color:#ffc7ab; }
+  @media (max-width:46rem) {
+    main { max-width:30rem; }
+    section { grid-template-columns:1fr; }
+    header { font-size:.75rem; }
+    .metric { padding-block:.35rem; }
+    .view { margin-top:.75rem; }
+  }
+</style>
+<main>
+  <header>Kuda × Selena <span>WebGPU / drawIndirect</span></header>
+  <section>
+    <div class="field">
+      <canvas width="1024" height="1024" aria-label="A grid of 1,024 candidates. Only the visible triangles inside the orange window are drawn."></canvas>
+    </div>
+    <div>
+      <h1>GPU culling</h1>
+      <p>Narrow the window or switch the order of two overlapping layers. Selena keeps the last layer on top.</p>
+      <div class="metric row">
+        <output id="visible" aria-label="Visible triangles">—</output>
+        <span>of 1,024 instances drawn</span>
+      </div>
+      <div class="row view">
+        <label for="cols">View width</label>
+        <output id="width" for="cols">20 cells</output>
+      </div>
+      <input id="cols" type="range" min="0" max="32" step="2" value="20" disabled>
+      <div class="buttons">
+        <button disabled value="0">Empty</button>
+        <button disabled value="16">Half width</button>
+        <button disabled value="32">Full</button>
+      </div>
+      <div class="row view">
+        <label for="layout">Draw order</label>
+        <select id="layout" disabled>
+          <option value="grid">Single grid</option>
+          <option value="orange">Teal then orange</option>
+          <option value="teal">Orange then teal</option>
+        </select>
+      </div>
+      <footer id="status" role="status">Starting WebGPU…</footer>
+      <p hidden id="error" role="alert"></p>
+    </div>
+  </section>
+</main>
+<script type="module">
+  import {createCulling} from "./app.mjs";
+
+  const cols = document.querySelector("#cols");
+  const layout = document.querySelector("#layout");
+  const buttons = document.querySelectorAll("button");
+  const visible = document.querySelector("#visible");
+  const status = document.querySelector("#status");
+  const error = document.querySelector("#error");
+  const canvas = document.querySelector("canvas");
+  let app, read, stopped = false;
+  function stop(reason) {
+    if (stopped) return;
+    stopped = true;
+    cols.disabled = true;
+    layout.disabled = true;
+    for (const b of buttons) b.disabled = true;
+    app?.destroy();
+    read?.destroy();
+    if (reason) {
+      error.textContent = reason.message || String(reason);
+      error.hidden = false;
+      status.textContent = "Stopped";
+    }
+  }
+  addEventListener("pagehide", () => stop());
+  addEventListener("pageshow", e => { if (e.persisted) location.reload(); });
+  try {
+    const adapter = await navigator.gpu?.requestAdapter();
+    if (!adapter) throw new Error("Open this page in a WebGPU browser over HTTPS or localhost.");
+    const device = await adapter.requestDevice();
+    const context = canvas.getContext("webgpu");
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    context.configure({device,format});
+    const source = await fetch("./app.wasm");
+    if (!source.ok) throw new Error("Kuda application unavailable.");
+    app = await createCulling(device,format,await source.arrayBuffer());
+    if (stopped) { app.destroy(); throw new Error("Closed"); }
+    device.addEventListener("uncapturederror", event => stop(event.error));
+    device.lost.then(info => stop(info.message || "GPU device lost"));
+    read = device.createBuffer({size:4,usage:GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+    let requested = 0;
+    // The draw takes its count directly from GPU memory. A later copy of
+    // just that word feeds the counter, coalescing changes during readback.
+    async function measure() {
+      const id = requested;
+      const copy = device.createCommandEncoder();
+      copy.copyBufferToBuffer(app.args,4,read,0,4);
+      device.queue.submit([copy.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      if (stopped) return;
+      const count = new Uint32Array(read.getMappedRange())[0];
+      read.unmap();
+      if (id !== requested) return measure();
+      visible.value = count.toLocaleString();
+    }
+    function draw() {
+      if (stopped) return;
+      try {
+        const n = cols.valueAsNumber;
+        app.setLayout(layout.value);
+        app.setView(n);
+        const encoder = device.createCommandEncoder();
+        app.record(encoder,{colorAttachments:[{
+          view:context.getCurrentTexture().createView(),loadOp:"clear",storeOp:"store",
+          clearValue:[0.027,0.047,0.063,1],
+        }]});
+        device.queue.submit([encoder.finish()]);
+        canvas.parentElement.style.setProperty("--inset", (32-n)*100/64+"%");
+        document.querySelector("#width").value = n+" cells";
+        for (const b of buttons) b.setAttribute("aria-pressed",b.value===cols.value);
+        requested++;
+        if (read.mapState === "unmapped") measure().catch(stop);
+      } catch (e) { stop(e); }
+    }
+    cols.disabled = false;
+    layout.disabled = false;
+    layout.onchange = draw;
+    cols.oninput = draw;
+    for (const b of buttons) {
+      b.disabled = false;
+      b.onclick = () => { cols.value = b.value; draw(); };
+    }
+    status.textContent = "2 dispatches · 1 indirect draw";
+    draw();
+  } catch (e) { stop(e); }
+</script>
+</html>

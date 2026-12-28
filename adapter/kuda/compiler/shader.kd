@@ -1,0 +1,321 @@
+pkg selena_compiler
+
+// Fixed capacities keep source and output ownership with the caller.
+struct Buffer {
+    id: str,
+    kind: str,
+    ty: str,
+    count: usize,
+    array: bool,
+}
+
+struct Shader {
+    metal: bool,
+    buffers: [8]Buffer,
+    bindings: usize,
+    kernels: [16]str,
+    widths: [16]usize,
+    dispatches: usize,
+    material: str,
+    instance: str,
+    varying: str,
+    varyingType: str,
+    tint: [4]str,
+    hasTint: bool,
+}
+
+func typeName(t: str, metal: bool) -> str {
+    if metal {
+        if t == "vec4" || t == "vec4f" {
+            return "float4"
+        }
+        if t == "vec3" || t == "vec3f" {
+            return "float3"
+        }
+        if t == "vec2" || t == "vec2f" {
+            return "float2"
+        }
+        if t == "dpdx" {
+            return "dfdx"
+        }
+        if t == "dpdy" {
+            return "dfdy"
+        }
+        if t == "i32" {
+            return "int"
+        }
+        if t == "u32" {
+            return "uint"
+        }
+        if t == "f32" {
+            return "float"
+        }
+    } else {
+        if t == "vec4" {
+            return "vec4f"
+        }
+        if t == "vec3" {
+            return "vec3f"
+        }
+        if t == "vec2" {
+            return "vec2f"
+        }
+        if t == "float" {
+            return "f32"
+        }
+    }
+    return t
+}
+
+func field(out: &mut Code, item: Buffer, metal: bool) {
+    if metal {
+        put(out, typeName(item.ty, true))
+        put(out, " ")
+        put(out, item.id)
+        if item.array {
+            put(out, "[")
+            number(out, item.count)
+            put(out, "]")
+        }
+    } else {
+        put(out, item.id)
+        put(out, ": ")
+        if item.array {
+            put(out, "array<")
+        }
+        put(out, typeName(item.ty, false))
+        if item.array {
+            if item.count > 0 {
+                put(out, ", ")
+                number(out, item.count)
+            }
+            put(out, ">")
+        }
+    }
+}
+
+func declaration(p: &mut Parser, item: &mut Buffer) -> bool {
+    item.id = name(p)
+    if !need(p, ":") {
+        return false
+    }
+    item.array = take(p, "[")
+    item.count = 0
+    if item.array && !take(p, "]") {
+        item.count = size(p)
+        if item.count == 0 || !need(p, "]") {
+            return diagnose(p, "positive array length")
+        }
+    }
+    item.ty = name(p)
+    return need(p, ";") && p.problem == ""
+}
+
+func parameter(out: &mut Code, index: usize) {
+    put(out, " [[buffer(")
+    number(out, index)
+    put(out, ")]], ")
+}
+
+func kernelHead(out: &mut Code, s: &Shader, id: str, gid: str, width: usize) {
+    if !s.metal {
+        put(out, "@compute @workgroup_size(")
+        number(out, width)
+        put(out, ") fn ")
+        put(out, id)
+        put(out, "(@builtin(global_invocation_id) ")
+        put(out, gid)
+        put(out, ": vec3u) {\n")
+        return
+    }
+    put(out, "kernel void ")
+    put(out, id)
+    put(out, "(")
+    for i in 0..s.bindings {
+        let b = s.buffers[i]
+        if b.kind == "uniform" {
+            put(out, "constant ")
+        } else if b.kind == "read-only-storage" {
+            put(out, "const device ")
+        } else {
+            put(out, "device ")
+        }
+        put(out, typeName(b.ty, true))
+        if b.array {
+            put(out, "* ")
+        } else {
+            put(out, "& ")
+        }
+        put(out, b.id)
+        parameter(out, i)
+    }
+    var slot = s.bindings
+    for i in 0..s.bindings {
+        let b = s.buffers[i]
+        if b.array && b.count == 0 {
+            put(out, "constant uint& ")
+            put(out, b.id)
+            put(out, "Length")
+            parameter(out, slot)
+            slot += 1
+        }
+    }
+    put(out, "uint3 ")
+    put(out, gid)
+    put(out, " [[thread_position_in_grid]]) {\n")
+}
+
+// Lower compute statements and material expressions. Keep original grouping,
+// member access and operator precedence. Material statements may omit ';'.
+func body(p: &mut Parser, out: &mut Code, stage: str) -> bool {
+    let vertex = stage == "vertex"
+    let compute = stage == "compute"
+    var depth: usize = 1
+    var parens: usize = 0
+    var last: usize = 0
+    var shading = false
+    var member = false
+    var condition = false
+    var returned = false
+    var rgba: usize = 0
+    while p.tok != "" && p.problem == "" {
+        let t = p.tok
+        let qualified = member
+        member = t == "."
+        if !compute && last > 0 && parens == 0 && (last != p.line || t == "}") {
+            if shading {
+                put(out, ")")
+            }
+            shading = false
+            put(out, ";\n")
+            last = 0
+        }
+        last = p.line
+        if take(p, "}") {
+            if vertex {
+                put(out, "return out;\n")
+            }
+            depth -= 1
+            put(out, "}\n")
+            if depth == 0 {
+                if parens != 0 || (!compute && !returned) {
+                    return diagnose(p, "balanced function with return")
+                }
+                return true
+            }
+            continue
+        }
+        if t == "{" {
+            if !compute {
+                return diagnose(p, "straight-line material expression")
+            }
+            if condition {
+                put(out, ") ")
+            }
+            condition = false
+            depth += 1
+        }
+        if t == ";" {
+            if shading {
+                put(out, ")")
+            }
+            shading = false
+            last = 0
+        }
+        if t == "(" {
+            parens += 1
+        }
+        if t == ")" {
+            if parens == 0 {
+                return diagnose(p, "opening parenthesis")
+            }
+            if rgba > 0 && parens == 1 {
+                if rgba == 3 {
+                    put(out, ", 1.0")
+                } else if rgba != 4 {
+                    return diagnose(p, "three or four color channels")
+                }
+                rgba = 0
+            }
+            parens -= 1
+        }
+        if t == "," && rgba > 0 && parens == 1 {
+            rgba += 1
+        }
+        advance(p)
+        if !compute && !qualified && t == "return" {
+            if returned || p.tok == "}" || p.tok == ";" {
+                return diagnose(p, "one return value")
+            }
+            returned = true
+            if vertex {
+                put(out, "out.position = ")
+            } else if stage == "lit" {
+                put(out, "return selShade(")
+                shading = true
+            } else {
+                if !need(p, "rgb") || p.tok != "(" {
+                    return diagnose(p, "rgb(...)")
+                }
+                rgba = 1
+                put(out, "return ")
+                put(out, typeName("vec4", p.shader.metal))
+            }
+            continue
+        }
+        if qualified {
+            if !letter(t[0]) {
+                return diagnose(p, "member name")
+            }
+            put(out, t)
+        } else if p.shader.metal && t == "if" {
+            put(out, "if (")
+            condition = true
+        } else if !compute && t == "geo" {
+            put(out, "input")
+        } else if vertex && t == p.shader.instance {
+            put(out, "input.")
+            put(out, t)
+        } else if vertex && t == p.shader.varying {
+            put(out, "out.")
+            put(out, t)
+        } else if !compute && (t == "mvp" || (p.shader.hasTint && t == "tint")) {
+            put(out, "u.")
+            put(out, t)
+        } else if p.shader.metal && t == "arrayLength" {
+            if !need(p, "(") || !need(p, "&") {
+                return false
+            }
+            let id = name(p)
+            if !need(p, ")") {
+                return false
+            }
+            put(out, id)
+            put(out, "Length")
+        } else if p.shader.metal && (t == "var" || t == "let") {
+            let id = name(p)
+            if take(p, ":") {
+                put(out, typeName(name(p), true))
+            } else {
+                put(out, "auto")
+            }
+            put(out, " ")
+            put(out, id)
+        } else if t == "barrier" {
+            if p.shader.metal {
+                put(out, "threadgroup_barrier(mem_flags::mem_threadgroup)")
+            } else {
+                put(out, "workgroupBarrier()")
+            }
+        } else if t[0] < 32 || t[0] > 126 || t == "@" || t == "#" || t == "\\" || t == "\"" {
+            return diagnose(p, "shader expression")
+        } else {
+            put(out, typeName(t, p.shader.metal))
+            if p.shader.metal && digit(t[0]) && str.contains(t, ".") {
+                put(out, "f")
+            }
+        }
+        put(out, " ")
+    }
+    return diagnose(p, "closing brace")
+}

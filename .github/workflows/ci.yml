@@ -22,10 +22,10 @@ jobs:
           go-version: "1.26.x"
           cache: true
 
-      - name: Install glslang
+      - name: Install shader validators and software Vulkan
         run: |
           sudo apt-get update
-          sudo apt-get install -y glslang-tools
+          sudo apt-get install -y glslang-tools spirv-tools libvulkan-dev mesa-vulkan-drivers
 
       - name: Cache naga
         id: naga-cache
@@ -43,11 +43,44 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/naga" --version
           glslangValidator --version
+          spirv-val --version
 
       - name: Test
         env:
           SELENA_REQUIRE_VALIDATORS: "1"
         run: go test ./...
+
+      - name: Test WebGPU commands and replay
+        run: node --test adapter/kuda/*_test.mjs
+
+      - name: Compile Selena in Kuda and check Scene3D and native Vulkan
+        env:
+          KUDA: ${{ github.workspace }}/bin/kuda
+          KUDA_STDLIB: "1"
+        run: |
+          GOBIN="$RUNNER_TEMP" go install github.com/odvcencio/kuda/cmd/kuda@v0.12.0
+          "$RUNNER_TEMP/kuda" build --target=bin --cc=gcc -o "$RUNNER_TEMP/assemble" adapter/kuda/bootstrap
+          "$RUNNER_TEMP/assemble" bin/kuda
+          export PATH="$PWD/bin:$PATH"
+          kuda run examples/kuda/scene.sel -- check
+          kuda selena --scene examples/kuda/studio.sel "$RUNNER_TEMP/studio"
+          naga "$RUNNER_TEMP/studio/scene-shader/render.wgsl"
+          node examples/kuda/scene/verify.mjs "$RUNNER_TEMP/studio/scene.wasm" "$RUNNER_TEMP/studio/plan.json"
+          kuda run examples/kuda/studio.sel -- check
+          kuda run --timeout=30s serve.kd -- check
+          kuda run serve.kd -- cull check
+          node examples/kuda/culling/verify.mjs
+          if kuda run examples/kuda/pulse.sel -- check; then
+            echo "A mixed compute shader passed the render-only preview check."
+            exit 1
+          fi
+          node adapter/kuda/stdlib/testdata/commands.mjs --require-dce
+          go test -count=1 ./adapter/kuda/cli
+          KUDA_CC=gcc kuda run adapter/kuda/native/check.kd -- bench
+          VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
+          export VK_ICD_FILENAMES
+          test -f "$VK_ICD_FILENAMES"
+          kuda run adapter/kuda/native/check.kd -- vulkan
 
       - name: Test GoSX adapter module
         working-directory: adapter/gosx

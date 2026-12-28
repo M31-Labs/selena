@@ -1,0 +1,6 @@
+[package]
+name = "selena_compiler"
+version = "0.1.0"
+
+[targets]
+enabled = ["bin"]

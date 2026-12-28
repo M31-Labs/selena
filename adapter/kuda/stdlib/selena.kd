@@ -1,0 +1,579 @@
+// Selena pass commands. A command occupies five little-endian u32 words.
+// Callers advance the returned byte offset and stop on a zero result.
+pkg std.selena
+
+const CommandBytes: usize = 20
+
+func writeWord(mut dst: []mut u8, pos: usize, v: u32) {
+    dst[pos] = v as u8
+    dst[pos + 1] = (v >> 8) as u8
+    dst[pos + 2] = (v >> 16) as u8
+    dst[pos + 3] = (v >> 24) as u8
+}
+
+// Check the full range before the first store. Division avoids overflowing
+// count * CommandBytes when a caller passes an untrusted batch size.
+func hasRoom(length: usize, pos: usize, count: usize) -> bool {
+    if pos % CommandBytes != 0 || pos > length {
+        return false
+    }
+    return count <= (length - pos) / CommandBytes
+}
+
+func writeCommand(mut dst: []mut u8, pos: usize, op: u32, id: u32, x: u32, y: u32, z: u32) -> usize {
+    writeWord(dst, pos, op)
+    writeWord(dst, pos + 4, id)
+    writeWord(dst, pos + 8, x)
+    writeWord(dst, pos + 12, y)
+    writeWord(dst, pos + 16, z)
+    return pos + CommandBytes
+}
+
+func command(mut dst: []mut u8, pos: usize, op: u32, id: u32, x: u32, y: u32, z: u32) -> usize {
+    if pos % CommandBytes != 0 || pos > dst.len || dst.len - pos < CommandBytes {
+        return 0
+    }
+    return writeCommand(dst, pos, op, id, x, y, z)
+}
+
+// Dimensions are workgroup counts. Kernel IDs follow source order.
+func Dispatch(mut dst: []mut u8, pos: usize, kernel: u32, x: u32, y: u32, z: u32) -> usize {
+    if x > 65535 || y > 65535 || z > 65535 {
+        return 0
+    }
+    return command(dst, pos, 1, kernel, x, y, z)
+}
+
+func Draw(mut dst: []mut u8, pos: usize, vertices: u32, instances: u32) -> usize {
+    return command(dst, pos, 2, 0, vertices, instances, 0)
+}
+
+func DrawIndexed(mut dst: []mut u8, pos: usize, indices: u32, instances: u32) -> usize {
+    return command(dst, pos, 3, 0, indices, instances, 0)
+}
+
+// Offset selects a record in the shared indirect argument buffer.
+func DispatchIndirect(mut dst: []mut u8, pos: usize, kernel: u32, offset: u32) -> usize {
+    if offset % 4 != 0 {
+        return 0
+    }
+    return command(dst, pos, 4, kernel, offset, 0, 0)
+}
+
+func DrawIndirect(mut dst: []mut u8, pos: usize, offset: u32, indexed: bool) -> usize {
+    if offset % 4 != 0 {
+        return 0
+    }
+    if indexed {
+        return command(dst, pos, 6, 0, offset, 0, 0)
+    }
+    return command(dst, pos, 5, 0, offset, 0, 0)
+}
+
+// Grid dimensions count invocations. These limits are portable across
+// WebGPU adapters and keep the ceiling divisions below in range.
+func GridFits(width: u32, height: u32, layers: u32, groupX: u32, groupY: u32, groupZ: u32) -> bool {
+    if groupX == 0 || groupY == 0 || groupZ == 0 {
+        return false
+    }
+    if groupX > 256 || groupY > 256 || groupZ > 64 {
+        return false
+    }
+    if groupX * groupY * groupZ > 256 {
+        return false
+    }
+    return width <= 65535 * groupX && height <= 65535 * groupY && layers <= 65535 * groupZ
+}
+
+func groupsFor(n: u32, size: u32) -> u32 {
+    return (n + size - 1) / size
+}
+
+// Write the three workgroup counts together. Zero invocations on an
+// axis require zero workgroups on that axis.
+func GridSize(mut out: []mut u32, width: u32, height: u32, layers: u32, groupX: u32, groupY: u32, groupZ: u32) -> bool {
+    if out.len < 3 || !GridFits(width, height, layers, groupX, groupY, groupZ) {
+        return false
+    }
+    out[0] = groupsFor(width, groupX)
+    out[1] = groupsFor(height, groupY)
+    out[2] = groupsFor(layers, groupZ)
+    return true
+}
+
+func writeGrid(mut dst: []mut u8, pos: usize, kernel: u32, width: u32, height: u32, layers: u32, groupX: u32, groupY: u32, groupZ: u32) -> usize {
+    return writeCommand(dst, pos, 1, kernel, groupsFor(width, groupX), groupsFor(height, groupY), groupsFor(layers, groupZ))
+}
+
+// Round each axis up to a whole workgroup. The kernel must guard any
+// extra invocations on the last group.
+func DispatchGrid(mut dst: []mut u8, pos: usize, kernel: u32, width: u32, height: u32, layers: u32, groupX: u32, groupY: u32, groupZ: u32) -> usize {
+    if !GridFits(width, height, layers, groupX, groupY, groupZ) {
+        return 0
+    }
+    if !hasRoom(dst.len, pos, 1) {
+        return 0
+    }
+    return writeGrid(dst, pos, kernel, width, height, layers, groupX, groupY, groupZ)
+}
+
+// Encode a dispatch followed by a draw, or leave dst untouched. When
+// indexed is true, vertices counts indices in the shared index buffer.
+func DispatchGridDraw(mut dst: []mut u8, pos: usize, kernel: u32, width: u32, height: u32, layers: u32, groupX: u32, groupY: u32, groupZ: u32, vertices: u32, instances: u32, indexed: bool) -> usize {
+    if !GridFits(width, height, layers, groupX, groupY, groupZ) {
+        return 0
+    }
+    if !hasRoom(dst.len, pos, 2) {
+        return 0
+    }
+    let next = writeGrid(dst, pos, kernel, width, height, layers, groupX, groupY, groupZ)
+    if indexed {
+        return writeCommand(dst, next, 3, 0, vertices, instances, 0)
+    }
+    return writeCommand(dst, next, 2, 0, vertices, instances, 0)
+}
+
+// Dispatch a fixed grid that produces the arguments for an indirect draw.
+// The kernel must write a fresh draw record even if no objects survive.
+// drawOffset is a byte offset into the shared argument buffer. Validate
+// both commands before writing either one.
+func DispatchGridDrawIndirect(mut dst: []mut u8, pos: usize, kernel: u32, width: u32, height: u32, layers: u32, groupX: u32, groupY: u32, groupZ: u32, drawOffset: u32, indexed: bool) -> usize {
+    if drawOffset % 4 != 0 || !GridFits(width, height, layers, groupX, groupY, groupZ) || !hasRoom(dst.len, pos, 2) {
+        return 0
+    }
+    let next = writeGrid(dst, pos, kernel, width, height, layers, groupX, groupY, groupZ)
+    return DrawIndirect(dst, next, drawOffset, indexed)
+}
+
+// Both offsets are byte offsets into the shared argument buffer. The
+// device adapter checks that each record fits its bound GPU buffer.
+func DispatchDrawIndirect(mut dst: []mut u8, pos: usize, kernel: u32, dispatchOffset: u32, drawOffset: u32, indexed: bool) -> usize {
+    if dispatchOffset % 4 != 0 || drawOffset % 4 != 0 {
+        return 0
+    }
+    if !hasRoom(dst.len, pos, 2) {
+        return 0
+    }
+    let next = writeCommand(dst, pos, 4, kernel, dispatchOffset, 0, 0)
+    if indexed {
+        return writeCommand(dst, next, 6, 0, drawOffset, 0, 0)
+    }
+    return writeCommand(dst, next, 5, 0, drawOffset, 0, 0)
+}
+
+// Encode count consecutive kernels using the same workgroup counts.
+// Reject empty batches and kernel ID wraparound before writing any bytes.
+func DispatchBatch(mut dst: []mut u8, pos: usize, firstKernel: u32, count: u32, x: u32, y: u32, z: u32) -> usize {
+    if count == 0 || x > 65535 || y > 65535 || z > 65535 {
+        return 0
+    }
+    if count - 1 > 0xffffffffu32 - firstKernel {
+        return 0
+    }
+    if !hasRoom(dst.len, pos, count as usize) {
+        return 0
+    }
+    var cursor: usize = pos
+    var i: u32 = 0
+    while i < count {
+        cursor = writeCommand(dst, cursor, 1, firstKernel + i, x, y, z)
+        i = i + 1
+    }
+    return cursor
+}
+
+// Uniform offsets are bytes relative to the start of a std140 block.
+// Every Pack function leaves the destination unchanged on failure.
+func PackU32(mut dst: []mut u8, pos: usize, value: u32) -> bool {
+    if pos % 4 != 0 || pos > dst.len {
+        return false
+    }
+    if dst.len - pos < 4 {
+        return false
+    }
+    writeWord(dst, pos, value)
+    return true
+}
+
+func PackI32(mut dst: []mut u8, pos: usize, value: i32) -> bool {
+    return PackU32(dst, pos, value as u32)
+}
+
+func PackBool(mut dst: []mut u8, pos: usize, value: bool) -> bool {
+    if value {
+        return PackU32(dst, pos, 1)
+    }
+    return PackU32(dst, pos, 0)
+}
+
+func finiteWord(bits: u32) -> bool {
+    return (bits & 0x7f800000) != 0x7f800000
+}
+
+func PackF32(mut dst: []mut u8, pos: usize, value: f32) -> bool {
+    let bits = math.f32_bits(value)
+    if !finiteWord(bits) {
+        return false
+    }
+    return PackU32(dst, pos, bits)
+}
+
+func packColumns(mut dst: []mut u8, pos: usize, values: []f32, rows: usize, columns: usize) -> bool {
+    if pos % 16 != 0 || pos > dst.len {
+        return false
+    }
+    if dst.len - pos < columns * 16 || values.len != rows * columns {
+        return false
+    }
+    for i in 0..values.len {
+        if !finiteWord(math.f32_bits(values[i])) {
+            return false
+        }
+    }
+    for col in 0..columns {
+        for row in 0..rows {
+            writeWord(dst, pos + 16 * col + 4 * row, math.f32_bits(values[col * rows + row]))
+        }
+        if rows == 3 {
+            writeWord(dst, pos + 16 * col + 12, 0)
+        }
+    }
+    return true
+}
+
+// A vector occupies one 16-byte slot.
+func PackVec4(mut dst: []mut u8, pos: usize, values: []f32) -> bool {
+    return packColumns(dst, pos, values, 4, 1)
+}
+
+// Expand nine column-major floats to three zero-padded 16-byte columns.
+func PackMat3(mut dst: []mut u8, pos: usize, values: []f32) -> bool {
+    return packColumns(dst, pos, values, 3, 3)
+}
+
+// Write sixteen column-major floats to four 16-byte columns.
+func PackMat4(mut dst: []mut u8, pos: usize, values: []f32) -> bool {
+    return packColumns(dst, pos, values, 4, 4)
+}
+
+// Extract inward planes from a column-major WebGPU clip matrix. A point
+// is inside when dot(plane.xyz, point) + plane.w >= 0 for all six planes.
+// Store left, right, top, bottom, near and far in 96 bytes at a 16-byte
+// aligned offset. Use f64 so even extreme finite f32 normals can be squared.
+func PackFrustum(mut dst: []mut u8, pos: usize, clip: []f32) -> bool {
+    if clip.len != 16 || pos % 16 != 0 || pos > dst.len || dst.len - pos < 96 {
+        return false
+    }
+    for i in 0..16 {
+        if !finiteWord(math.f32_bits(clip[i])) {
+            return false
+        }
+    }
+    var planes: [24]f64
+    for col in 0..4 {
+        let x = clip[4 * col] as f64
+        let y = clip[4 * col + 1] as f64
+        let z = clip[4 * col + 2] as f64
+        let w = clip[4 * col + 3] as f64
+        planes[col] = w + x
+        planes[4 + col] = w - x
+        planes[8 + col] = w - y
+        planes[12 + col] = w + y
+        planes[16 + col] = z
+        planes[20 + col] = w - z
+    }
+    var unit: [24]f32
+    for i in 0..6 {
+        let p = 4 * i
+        let x = planes[p]
+        let y = planes[p + 1]
+        let z = planes[p + 2]
+        let length = sqrt(x * x + y * y + z * z)
+        if length == 0.0 {
+            return false
+        }
+        for j in 0..4 {
+            unit[p + j] = (planes[p + j] / length) as f32
+        }
+    }
+    return packColumns(dst, pos, unit[0..24], 4, 6)
+}
+
+// Only the key of the final record must fit. Check by division before
+// multiplying a potentially untrusted record count by the stride.
+func keysFit(length: usize, count: usize, stride: usize, keyBytes: usize) -> bool {
+    if count == 0 || keyBytes == 0 || stride < keyBytes || length < keyBytes {
+        return false
+    }
+    return count - 1 <= (length - keyBytes) / stride
+}
+
+func sameKey(records: []u8, a: usize, b: usize, keyBytes: usize) -> bool {
+    for j in 0..keyBytes {
+        if records[a + j] != records[b + j] {
+            return false
+        }
+    }
+    return true
+}
+
+// Group adjacent identical material keys without reordering the objects.
+// Pass records starting at the first key. Compare keyBytes at each stride.
+// The last key needs no trailing padding. Supply count+1 disjoint entries
+// in starts. A run r covers [starts[r], starts[r+1]) in object indices.
+// Return the number of runs, or zero without writing on invalid input.
+func MaterialRuns(mut starts: []mut usize, records: []u8, count: usize, stride: usize, keyBytes: usize) -> usize {
+    if starts.len <= count || !keysFit(records.len, count, stride, keyBytes) {
+        return 0
+    }
+    starts[0] = 0
+    var runs: usize = 1
+    for i in 1..count {
+        let p = i * stride
+        if !sameKey(records, p, p - stride, keyBytes) {
+            starts[runs] = i
+            runs = runs + 1
+        }
+    }
+    starts[runs] = count
+    return runs
+}
+
+// Group up to 64 objects by the same byte keys as MaterialRuns. Supply
+// disjoint order and slots buffers with at least count entries each.
+// slots[i] gives the group of object i, numbered by first occurrence.
+// order lists original object indices by group, preserving order within
+// each group. Return the group count, or zero without writing on failure.
+func MaterialGroups(mut order: []mut usize, mut slots: []mut usize, records: []u8, count: usize, stride: usize, keyBytes: usize) -> usize {
+    if count > 64 || order.len < count || slots.len < count || !keysFit(records.len, count, stride, keyBytes) {
+        return 0
+    }
+    var next: [64]usize
+    var groups: usize = 0
+    for i in 0..count {
+        var slot: usize = 0
+        while slot < groups {
+            if sameKey(records, i * stride, order[slot] * stride, keyBytes) {
+                break
+            }
+            slot = slot + 1
+        }
+        if slot == groups {
+            order[slot] = i
+            next[slot] = 0
+            groups = groups + 1
+        }
+        slots[i] = slot
+        next[slot] = next[slot] + 1
+    }
+    var cursor: usize = 0
+    for slot in 0..groups {
+        let size = next[slot]
+        next[slot] = cursor
+        cursor = cursor + size
+    }
+    for i in 0..count {
+        let slot = slots[i]
+        order[next[slot]] = i
+        next[slot] = next[slot] + 1
+    }
+    return groups
+}
+
+func overlaps(bounds: []f32, a: usize, b: usize) -> bool {
+    return bounds[a] <= bounds[b + 2] && bounds[b] <= bounds[a + 2] && bounds[a + 1] <= bounds[b + 3] && bounds[b + 1] <= bounds[a + 3]
+}
+
+func validBox(bounds: []f32, p: usize) -> bool {
+    for j in 0..4 {
+        if !finiteWord(math.f32_bits(bounds[p + j])) {
+            return false
+        }
+    }
+    return bounds[p] <= bounds[p + 2] && bounds[p + 1] <= bounds[p + 3]
+}
+
+func readWord(data: []u8, p: usize) -> u32 {
+    return (data[p] as u32) | ((data[p + 1] as u32) << 8) | ((data[p + 2] as u32) << 16) | ((data[p + 3] as u32) << 24)
+}
+
+// Wrap a full KSCN v1 pose-and-tint snapshot for Scene3D. Give each object
+// conservative [minX,minY,maxX,maxY] bounds after projection. The receiver
+// validates the snapshot records and CRC. Use disjoint slices. Returns
+// bytes written or zero without writing for invalid shape, bounds or space.
+func PackSceneBounds(mut dst: []mut u8, snapshot: []u8, bounds: []f32) -> usize {
+    if snapshot.len < 48 || readWord(snapshot, 0) != 0x4e43534b || readWord(snapshot, 4) != 1 {
+        return 0
+    }
+    let count = readWord(snapshot, 20) as usize
+    if count == 0 || count > 64 || count * 4 != bounds.len {
+        return 0
+    }
+    if snapshot.len != 180 + 180 * count || (readWord(snapshot, 40) as usize) != snapshot.len {
+        return 0
+    }
+    let offset = 4 + snapshot.len
+    let length = offset + 16 * count
+    if dst.len < length {
+        return 0
+    }
+    for i in 0..count {
+        if !validBox(bounds, 4 * i) {
+            return 0
+        }
+    }
+    writeWord(dst, 0, 0x584f4253)
+    for i in 0..snapshot.len {
+        dst[4 + i] = snapshot[i]
+    }
+    for i in 0..bounds.len {
+        writeWord(dst, offset + 4 * i, math.f32_bits(bounds[i]))
+    }
+    return length
+}
+
+// Schedule 1..64 objects with one material slot and four projected bounds
+// [minX, minY, maxX, maxY] per object. Earlier overlapping objects block
+// later ones, including edge contact. Among ready objects prefer the first
+// with the previous slot, otherwise the first in input order. Keep input
+// order unless this reduces the number of runs. Return the run count or
+// zero without writing on invalid input. Supply a disjoint order buffer.
+func MaterialOrder(mut order: []mut usize, slots: []usize, bounds: []f32) -> usize {
+    let count = slots.len
+    if count == 0 || count > 64 || order.len < count || bounds.len != count * 4 {
+        return 0
+    }
+    var blockers: [64]u64
+    var pending: u64 = 0
+    var original: usize = 1
+    for i in 0..count {
+        let p = i * 4
+        if !validBox(bounds, p) {
+            return 0
+        }
+        if i > 0 && slots[i] != slots[i - 1] {
+            original = original + 1
+        }
+        var mask: u64 = 0
+        for j in 0..i {
+            if overlaps(bounds, p, j * 4) {
+                mask = mask | (1u64 << (j as u64))
+            }
+        }
+        blockers[i] = mask
+        pending = pending | (1u64 << (i as u64))
+    }
+    var runs: usize = 0
+    var previous: usize = 0
+    for pos in 0..count {
+        var choice = count
+        for i in 0..count {
+            if (pending & (1u64 << (i as u64))) != 0 && (pending & blockers[i]) == 0 {
+                if choice == count {
+                    choice = i
+                }
+                if pos == 0 || slots[i] == previous {
+                    choice = i
+                    break
+                }
+            }
+        }
+        if pos == 0 || slots[choice] != previous {
+            runs = runs + 1
+            if runs >= original {
+                for i in 0..count {
+                    order[i] = i
+                }
+                return original
+            }
+        }
+        order[pos] = choice
+        previous = slots[choice]
+        pending = pending ^ (1u64 << (choice as u64))
+    }
+    return runs
+}
+
+func poseChanged(previous: []u8, current: []u8, p: usize) -> bool {
+    for j in 0..16 {
+        if previous[p + j] != current[p + j] {
+            return true
+        }
+    }
+    return false
+}
+
+// Keep the three largest gaps in byte order. When full, evict the latest
+// shortest gap only if the new gap saves more bytes. Earlier ties survive.
+func keepGap(mut starts: []mut usize, mut ends: []mut usize, count: usize, start: usize, end: usize) -> usize {
+    var n = count
+    if n == 3 {
+        var drop: usize = 0
+        for i in 1..3 {
+            if ends[i] - starts[i] <= ends[drop] - starts[drop] {
+                drop = i
+            }
+        }
+        if end - start <= ends[drop] - starts[drop] {
+            return n
+        }
+        n = n - 1
+        for i in drop..n {
+            starts[i] = starts[i + 1]
+            ends[i] = ends[i + 1]
+        }
+    }
+    starts[n] = start
+    ends[n] = end
+    return n + 1
+}
+
+// Compare 1..64 pose rows of 16 bytes each. An empty previous buffer
+// requests a full upload. Otherwise both lengths must match. A KGPU write
+// costs 24 bytes, so include single unchanged rows between changed rows.
+// Write up to four [startByte, endByte) pairs into a disjoint spans buffer.
+// Return the pair count, zero if unchanged, or -1 without writing if the
+// inputs are invalid or spans lacks space for the result.
+func PoseUpdates(mut spans: []mut usize, previous: []u8, current: []u8) -> i32 {
+    let n = current.len
+    if n == 0 || n > 1024 || n % 16 != 0 || (previous.len != 0 && previous.len != n) {
+        return -1
+    }
+    if previous.len == 0 {
+        if spans.len < 2 {
+            return -1
+        }
+        spans[0] = 0
+        spans[1] = n
+        return 1
+    }
+    var starts: [3]usize
+    var ends: [3]usize
+    var gaps: usize = 0
+    var first = n
+    var end: usize = 0
+    for i in 0..(n / 16) {
+        let p = i * 16
+        if poseChanged(previous, current, p) {
+            if first == n {
+                first = p
+            } else if p - end >= 32 {
+                gaps = keepGap(starts[0..3], ends[0..3], gaps, end, p)
+            }
+            end = p + 16
+        }
+    }
+    if first == n {
+        return 0
+    }
+    if spans.len < 2 * (gaps + 1) {
+        return -1
+    }
+    spans[0] = first
+    for i in 0..gaps {
+        spans[2 * i + 1] = starts[i]
+        spans[2 * i + 2] = ends[i]
+    }
+    spans[2 * gaps + 1] = end
+    return (gaps + 1) as i32
+}

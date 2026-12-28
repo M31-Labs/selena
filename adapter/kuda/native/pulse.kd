@@ -1,0 +1,19 @@
+// Native entry point compiled alongside examples/kuda/app/main.kd.
+// Send the app's defaults, commands and embedded shader plan to the probe.
+pkg app
+
+func main() -> i32 uses /io/stdout:wo {
+    var dst: [172]u8
+    if Capacity() != 60 {
+        return 1
+    }
+    if !Defaults(dst[0..112]) {
+        return 2
+    }
+    if Frame(dst[112..172]) != 60 {
+        return 3
+    }
+    print(str.from_bytes(dst[0..172]))
+    print(str.from_bytes(Plan()))
+    return 0
+}

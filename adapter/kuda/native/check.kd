@@ -1,0 +1,393 @@
+pkg check_native
+
+import std.json
+import std.text
+
+func join(mut buf: []mut u8, dir: str, name: str) -> str {
+    let n = dir.len + 1 + name.len
+    if n > buf.len {
+        return ""
+    }
+    for i in 0..dir.len {
+        buf[i] = dir[i]
+    }
+    buf[dir.len] = 47
+    for i in 0..name.len {
+        buf[dir.len + 1 + i] = name[i]
+    }
+    return str.from_bytes(buf[0..n])
+}
+
+// Each argument is passed directly to the executable. An @ prefix
+// selects a file in our private workspace. Reject truncated captures.
+func step(work: str, args: []str, capture: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var paths: [4096]u8
+    var argv: [32]str
+    var next: usize = 0
+    if args.len > 32 {
+        return false
+    }
+    for i in 0..args.len {
+        let arg = args[i]
+        if str.starts_with(arg, "@") {
+            let path = join(paths[next..paths.len], work, str.slice(arg, 1, arg.len))
+            if path.len == 0 {
+                return false
+            }
+            next = next + path.len
+            argv[i] = path
+        } else {
+            argv[i] = arg
+        }
+    }
+    var out: [65536]u8
+    var n: usize = 0
+    let result = proc.run("/usr/bin/env", argv[0..args.len], b"", out[0..65536], &mut n, 120000)
+    if result.err != 0 || result.val != 0 || n >= out.len {
+        eprintln("{} failed (status {}, error {})", argv[0], result.val, result.err)
+        eprint(str.from_bytes(out[0..n]))
+        return false
+    }
+    if capture.len == 0 {
+        print(str.from_bytes(out[0..n]))
+        return true
+    }
+    let file = join(paths[..], work, capture)
+    if file.len == 0 {
+        return false
+    }
+    let written = fs.write_file(file, out[0..n])
+    if written.err != 0 || written.val != n {
+        eprintln("could not write {}", file)
+        return false
+    }
+    return true
+}
+
+// Build each example with its original package manifest and a small
+// native entry point that emits a command stream or measures its encoding.
+func build(work: str, mode: str, cc: str, kuda: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let scene = mode == "scene" || mode == "bench"
+    var pkgDir = "@app"
+    var manifest = "examples/kuda/app/kuda.toml"
+    var data = "pulse.bin"
+    if mode == "cull" {
+        pkgDir = "@culling"
+        manifest = "examples/kuda/culling/kuda.toml"
+    } else if scene {
+        pkgDir = "@scene"
+        manifest = "examples/kuda/scene/kuda.toml"
+        data = "scene.bin"
+    }
+    let dir = ["mkdir", pkgDir]
+    if !step(work, dir[..], "") {
+        return false
+    }
+    if mode == "cull" {
+        let shader = ["@compiler", "examples/kuda/cull.sel", "@cull"]
+        let copy = ["cp", manifest, "examples/kuda/culling/main.kd", "adapter/kuda/native/cull.kd", pkgDir]
+        if !step(work, shader[..], "") || !step(work, copy[..], "") {
+            return false
+        }
+    } else if scene {
+        let shader = ["@compiler", "examples/kuda/scene.sel", "@scene-shader"]
+        var entry = "adapter/kuda/native/scene.kd"
+        if mode == "bench" {
+            entry = "adapter/kuda/native/bench.kd"
+            data = ""
+        }
+        let copy = ["cp", manifest, "examples/kuda/scene/main.kd", "examples/kuda/scene/batch.kd", entry, pkgDir]
+        if !step(work, shader[..], "") {
+            return false
+        }
+        if !step(work, copy[..], "") {
+            return false
+        }
+    } else {
+        let shader = ["@compiler", "examples/kuda/pulse.sel", "@pulse"]
+        let copy = ["cp", manifest, "examples/kuda/app/main.kd", "adapter/kuda/native/pulse.kd", pkgDir]
+        if !step(work, shader[..], "") {
+            return false
+        }
+        if !step(work, copy[..], "") {
+            return false
+        }
+    }
+    let compile = [kuda, "build", "--no-cache", "--target=bin", "--cc", cc, "-o", "@frame", pkgDir]
+    let emit = ["@frame"]
+    if !step(work, compile[..], "") {
+        return false
+    }
+    if mode == "cull" {
+        let cases = ["full", "empty", "half", "orange", "teal"]
+        let files = ["full.bin", "empty.bin", "half.bin", "orange.bin", "teal.bin"]
+        for i in 0..cases.len {
+            let capture = ["@frame", cases[i]]
+            if !step(work, capture[..], files[i]) {
+                return false
+            }
+        }
+        return true
+    }
+    return step(work, emit[..], data)
+}
+
+// The probes consume the compiler's compact v1 plans. Compare the exact
+// binding layouts before using them as Vulkan descriptors.
+func field(data: []u8, name: []u8) -> []u8 {
+    let span = json.FindFieldValue(data, name)
+    if !span.ok {
+        return b""
+    }
+    return data[span.start..span.end]
+}
+
+// The compiler emits ASCII WGSL for both fixtures. Handle the JSON
+// writer's escaped operators, quotes and line breaks without a shell.
+func sourceBytes(mut dst: []mut u8, src: []u8) -> usize {
+    let span = json.ScanString(src, 0)
+    if !span.ok || span.start != 0 || span.end != src.len || src.len < 3 {
+        return 0
+    }
+    var i: usize = 1
+    var n: usize = 0
+    while i < src.len - 1 {
+        if n >= dst.len {
+            return 0
+        }
+        var ch = src[i]
+        i += 1
+        if ch == 92 {
+            ch = src[i]
+            i += 1
+            if ch == 117 {
+                let hex = text.ParseHexU64(src[i..(i + 4)])
+                if !hex.ok || hex.val > 127 {
+                    return 0
+                }
+                ch = hex.val as u8
+                i += 4
+            } else if ch == 110 {
+                ch = 10
+            } else if ch == 114 {
+                ch = 13
+            } else if ch == 116 {
+                ch = 9
+            } else if ch != 92 && ch != 34 && ch != 47 {
+                return 0
+            }
+        }
+        dst[n] = ch
+        n += 1
+    }
+    return n
+}
+
+func matches(work: str, file: str, start: usize, data: []u8) -> bool uses /fs:ro {
+    var path: [4096]u8
+    let contents = fs.mmap_ro(join(path[..], work, file))
+    if contents.err != 0 {
+        return false
+    }
+    defer fs.munmap(contents.val)
+    return start <= contents.val.len && text.Equal(contents.val[start..contents.val.len], data)
+}
+
+func shaderSource(work: str, file: str, stage: []u8, scene: bool) -> bool uses /fs:rw {
+    var path: [4096]u8
+    var source: [65536]u8
+    let n = sourceBytes(source[..], field(stage, b"source"))
+    if n == 0 {
+        return false
+    }
+    if scene && !matches(work, "scene-shader/render.wgsl", 0, source[0..n].as_bytes()) {
+        return false
+    }
+    let wrote = fs.write_file(join(path[..], work, file), source[0..n])
+    return wrote.err == 0 && wrote.val == n
+}
+
+func prepareShaders(work: str, mode: str) -> bool uses /fs:rw {
+    var path: [4096]u8
+    let scene = mode == "scene"
+    var file = "pulse/plan.json"
+    if mode == "cull" {
+        file = "cull/plan.json"
+    } else if scene {
+        file = "scene-shader/plan.json"
+    }
+    let mapped = fs.mmap_ro(join(path[..], work, file))
+    if mapped.err != 0 {
+        return false
+    }
+    defer fs.munmap(mapped.val)
+    let plan = mapped.val
+    if json.SkipValue(plan, 0) != plan.len || !text.Equal(field(plan, b"schema"), b"\"selena.kuda.v1\"") {
+        return false
+    }
+    let render = field(plan, b"render")
+    if !text.Equal(field(render, b"vertex"), b"\"vertexMain\"") || !text.Equal(field(render, b"fragment"), b"\"fragmentMain\"") {
+        return false
+    }
+    if !text.Equal(field(render, b"groups"), b"[[{\"name\":\"uniforms\",\"binding\":0,\"kind\":\"uniform\"}]]") {
+        return false
+    }
+    let buffers = b"[{\"name\":\"instances\",\"arrayStride\":16,\"stepMode\":\"instance\",\"attributes\":[{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x4\"}]}]"
+    if !text.Equal(field(render, b"buffers"), buffers) {
+        return false
+    }
+    let size = field(field(field(plan, b"layout"), b"uniformBlock"), b"size")
+    if !shaderSource(work, "render.wgsl", render, scene) {
+        return false
+    }
+    if scene {
+        return text.Equal(size, b"128")
+    }
+    if !text.Equal(size, b"112") {
+        return false
+    }
+    let compute = field(plan, b"compute")
+    if mode == "cull" {
+        if !matches(work, "full.bin", 49440, plan) {
+            return false
+        }
+        let kernels = b"[{\"name\":\"classify\",\"workgroupSize\":[64,1,1]},{\"name\":\"scatter\",\"workgroupSize\":[64,1,1]}]"
+        let groups = b"[[{\"name\":\"frustum\",\"binding\":0,\"kind\":\"uniform\"},{\"name\":\"candidates\",\"binding\":1,\"kind\":\"read-only-storage\"},{\"name\":\"instances\",\"binding\":2,\"kind\":\"storage\"},{\"name\":\"args\",\"binding\":3,\"kind\":\"storage\"}]]"
+        return text.Equal(field(compute, b"kernels"), kernels) && text.Equal(field(compute, b"groups"), groups) && shaderSource(work, "compute.wgsl", compute, false)
+    }
+    if !matches(work, "pulse.bin", 172, plan) {
+        return false
+    }
+    if !text.Equal(field(compute, b"kernels"), b"[{\"name\":\"advance\",\"workgroupSize\":[64,1,1]}]") {
+        return false
+    }
+    if !text.Equal(field(compute, b"groups"), b"[[{\"name\":\"instances\",\"binding\":0,\"kind\":\"storage\"}]]") {
+        return false
+    }
+    return shaderSource(work, "compute.wgsl", compute, false)
+}
+
+func spirv(work: str, wgsl: str, spv: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let compile = ["naga", "--spirv-version", "1.3", wgsl, spv]
+    let validate = ["spirv-val", "--target-env", "vulkan1.1", spv]
+    return step(work, compile[..], "") && step(work, validate[..], "")
+}
+
+func vulkan(work: str, only: str, kuda: str, cc: str, nativeCC: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let compile = [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "adapter/kuda/native/offscreen.c", "-lvulkan", "-o", "@offscreen"]
+    if !step(work, compile[..], "") {
+        return false
+    }
+    let modes = ["pulse", "scene", "cull"]
+    for i in 0..modes.len {
+        let mode = modes[i]
+        if only != "" && only != mode {
+            continue
+        }
+        if !build(work, mode, nativeCC, kuda) {
+            return false
+        }
+        if !prepareShaders(work, mode) {
+            eprintln("invalid {} shader plan, source or binding layout", mode)
+            return false
+        }
+        if !spirv(work, "@render.wgsl", "@render.spv") {
+            return false
+        }
+        if mode != "scene" && !spirv(work, "@compute.wgsl", "@compute.spv") {
+            return false
+        }
+        let run = ["@offscreen", mode, "@"]
+        if !step(work, run[..], "") {
+            return false
+        }
+    }
+    return true
+}
+
+func metal(work: str, out: str, kuda: str, nativeCC: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let modes = ["pulse", "scene", "cull"]
+    for i in 0..modes.len {
+        if !build(work, modes[i], nativeCC, kuda) { return false }
+    }
+    let studio = ["@compiler", "examples/kuda/studio.sel", "@studio"]
+    if !step(work, studio[..], "") { return false }
+    let inputs = ["@studio/render.metal", "@scene-shader/render.metal", "@pulse/render.metal", "@pulse/compute.metal", "@cull/render.metal", "@cull/compute.metal"]
+    let outputs = ["@studio.metal", "@scene.metal", "@pulse.metal", "@advance.metal", "@cull.metal", "@compact.metal"]
+    for i in 0..inputs.len {
+        let copy = ["cp", inputs[i], outputs[i]]
+        if !step(work, copy[..], "") { return false }
+    }
+    if out != "" {
+        let mkdir = ["mkdir", out]
+        let copy = ["cp", "adapter/kuda/native/metal.m", "@studio.metal", "@scene.metal", "@pulse.metal", "@advance.metal", "@pulse.bin", "@scene.bin", "adapter/kuda/native/cull.h", "@cull.metal", "@compact.metal", "@full.bin", "@empty.bin", "@half.bin", "@orange.bin", "@teal.bin", out]
+        if !step(work, mkdir[..], "") {
+            return false
+        }
+        return step(work, copy[..], "")
+    }
+    let compile = ["xcrun", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "Foundation", "-framework", "Metal", "adapter/kuda/native/metal.m", "-o", "@probe"]
+    let run = ["@probe", "@"]
+    if !step(work, compile[..], "") {
+        return false
+    }
+    return step(work, run[..], "")
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo, /env:ro {
+    let mode = os.argv(1)
+    let arg = os.argv(2)
+    let argc = os.argc()
+    let valid = (mode == "vulkan" && (arg == "" || arg == "pulse" || arg == "scene" || arg == "cull")) || ((mode == "metal" || mode == "bench") && argc == 2) || (mode == "metal-prepare" && arg != "" && str.slice(arg, 0, 1) != "-" && str.slice(arg, 0, 1) != "@")
+    if !valid || argc > 3 {
+        eprintln("usage: kuda run adapter/kuda/native/check.kd -- bench | vulkan [pulse|scene|cull] | metal | metal-prepare NEW-DIR")
+        return 2
+    }
+    var tmp: [1024]u8
+    var spec: [1024]u8
+    var n: usize = 0
+    let pattern = join(spec[..], os.env("TMPDIR").unwrap_or("/tmp"), "selena-native.XXXXXXXX")
+    if !str.starts_with(pattern, "/") {
+        return 1
+    }
+    let args = ["mktemp", "-d", pattern]
+    let made = proc.run("/usr/bin/env", args[..], b"", tmp[..], &mut n, 5000)
+    if made.err != 0 || made.val != 0 || n != pattern.len + 1 || n >= tmp.len || tmp[n - 1] != 10 {
+        eprintln("failed to create a private scratch directory")
+        return 1
+    }
+    let work = str.from_bytes(tmp[0..(n - 1)])
+    if !str.starts_with(work, str.slice(pattern, 0, pattern.len - 8)) {
+        return 1
+    }
+    for i in (work.len - 8)..work.len {
+        if work[i] == 47 {
+            return 1
+        }
+    }
+    var compiler = "kuda"
+    if fs.exists("bin/kuda") {
+        compiler = "bin/kuda"
+    }
+    let kuda = os.env("KUDA").unwrap_or(compiler)
+    var cc = "clang"
+    if mode == "vulkan" { cc = "gcc" }
+    if mode == "bench" { cc = "auto" }
+    let nativeCC = os.env("KUDA_CC").unwrap_or(cc)
+    let compile = [kuda, "build", "--target=bin", "--cc", nativeCC, "-o", "@compiler", "adapter/kuda/compiler"]
+    var ok = step(work, compile[..], "")
+    if !ok {
+        eprintln("could not build the Kuda shader compiler")
+    } else if mode == "vulkan" {
+        ok = vulkan(work, arg, kuda, os.env("CC").unwrap_or("cc"), nativeCC)
+    } else if mode == "bench" {
+        ok = build(work, mode, nativeCC, kuda)
+    } else {
+        ok = metal(work, arg, kuda, nativeCC)
+    }
+    let remove = ["rm", "-rf", work]
+    if !step(work, remove[..], "") || !ok {
+        return 1
+    }
+    return 0
+}

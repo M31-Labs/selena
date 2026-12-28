@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kuda · Pulse</title>
+<style>
+  body { color-scheme: dark; background: #101319; color: #edf1f5; font: 16px system-ui; max-width: 25rem; margin: 8vh auto; padding: 0 1rem; }
+  canvas { display: block; width: 100%; margin: 1rem 0; }
+  button { font: inherit; padding: .5rem 1rem; }
+</style>
+<h1>Pulse</h1>
+<p>Kuda advances the triangle’s color twice per frame. The draw shows the color after the first step.</p>
+<canvas width="512" height="512" aria-label="Triangle cycling through red, green and blue"></canvas>
+<button disabled>Next frame</button>
+<output></output>
+<script type="module">
+  import {createPulse} from "./app.mjs";
+  const button = document.querySelector("button");
+  try {
+    const adapter = await navigator.gpu?.requestAdapter();
+    if (!adapter) throw new Error("WebGPU is unavailable in this browser.");
+    const device = await adapter.requestDevice();
+    const context = document.querySelector("canvas").getContext("webgpu");
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    context.configure({device, format});
+    const wasm = await fetch("./app.wasm");
+    if (!wasm.ok) throw new Error("Build app.wasm first.");
+    const app = await createPulse(device, format, await wasm.arrayBuffer());
+    function draw() {
+      const encoder = device.createCommandEncoder();
+      app.record(encoder, {colorAttachments: [{
+        view: context.getCurrentTexture().createView(), loadOp: "clear",
+        storeOp: "store", clearValue: [0.025, 0.035, 0.05, 1],
+      }]});
+      device.queue.submit([encoder.finish()]);
+    }
+    draw();
+    button.disabled = false;
+    button.onclick = draw;
+  } catch (error) {
+    document.querySelector("output").value = error.message;
+  }
+</script>
+</html>

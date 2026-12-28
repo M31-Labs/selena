@@ -1,0 +1,33 @@
+// A brass inlay beneath glazed enamel. One tint update changes the glaze
+// across every instance of the material without replacing its brass.
+material Guilloche {
+    param tint : vec4 = vec4(0.0625, 0.75, 0.9375, 1.0)
+    instance pose : vec4
+    varying plane : vec2
+
+    vertex() -> vec4 {
+        let top = float(vertexIndex >> 1u)
+        let x = 1.0 - abs(float(vertexIndex) - 1.0) * 2.0 + top
+        let y = top * 2.0 - 1.0
+        plane = vec2(x, y)
+        return mvp * vec4f(pose.x + pose.z * x, pose.y + pose.z * y, pose.w, 1.0)
+    }
+
+    surface(geo) -> Surface {
+        let p = geo.plane + vec2(0.0, 0.34)
+        let r = length(p)
+        let grain = filteredNoise(p * 32.0)
+        let bevel = min(geo.plane.y + 1.0, (1.0 - geo.plane.y - 2.0 * abs(p.x)) * 0.4472)
+        let border = 1.0 - aaStep(0.06, bevel)
+        let wave = sin(38.0 * r + 1.2 * cos(15.0 * p.x) * sin(15.0 * p.y))
+        let lines = aaStep(0.82, wave)
+        let rim = aaStep(0.49, r) - aaStep(0.55, r)
+        let mask = max(border, max(rim, lines))
+        let enamel = withClearcoat(pbr(tint.rgb * (0.09 + 0.22 * grain), 0.25 + 0.22 * grain, 0.0), 0.9, 0.15)
+        let brass = pbr(vec3(0.96, 0.61, 0.19), 0.27, 1.0)
+        let inlay = mixSurface(enamel, brass, mask)
+        let bump = reliefNormal(0.08 * wave + mask * 0.24 + grain * 0.12 + smoothstep(0.0, 0.09, bevel), 3.0)
+        let normal = normalize(bump + vec3(0.74 * p, 0.0))
+        return withNormal(withOcclusion(inlay, 0.72 + 0.28 * grain), normal)
+    }
+}

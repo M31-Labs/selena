@@ -1,0 +1,18 @@
+// One KSCN object becomes a 16-byte instance. Each material run shares
+// one uniform block and uses first_instance to select its transforms.
+material ScenePaint {
+    param tint : vec4 = vec4(0.0625, 0.75, 0.9375, 1.0)
+    instance pose : vec4
+
+    vertex() -> vec4 {
+        let corner = float(vertexIndex)
+        let x = 1.0 - abs(corner - 1.0) * 2.0
+        let y = float(vertexIndex >> 1u) * 2.0 - 1.0
+        let top = float(vertexIndex >> 1u)
+        return mvp * vec4f(pose.x + pose.z * (x + top), pose.y + pose.z * y, pose.w, 1.0)
+    }
+
+    surface(geo) -> color {
+        return rgb(tint.r, tint.g, tint.b, tint.a)
+    }
+}

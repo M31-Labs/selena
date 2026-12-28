@@ -1,0 +1,63 @@
+pkg scene
+
+// Time the Kuda producer, including KSCN generation, validation and KGPU
+// encoding. Skip the cold upload and run four complete animation cycles.
+const frames: usize = 288
+
+func sample(mode: u8, expected: u32) -> u64 uses /clock:ro {
+    var state: [4096]u8
+    var out: [16384]u8
+    let packet: [1]u8 = [mode]
+    if Frame(state[..], packet[..], out[..]) == 0 {
+        return 0
+    }
+    let start = clock.mono_ns()
+    for i in 0..frames {
+        if Frame(state[..], packet[..], out[..]) != expected {
+            return 0
+        }
+    }
+    let end = clock.mono_ns()
+    return (end - start).as_u64() / (frames as u64)
+}
+
+func median(mut values: []mut u64) -> u64 {
+    for i in 1..values.len {
+        let x = values[i]
+        var j = i
+        while j > 0 && values[j - 1] > x {
+            values[j] = values[j - 1]
+            j -= 1
+        }
+        values[j] = x
+    }
+    return values[values.len / 2]
+}
+
+func main() -> i32 uses /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var full: [5]u64
+    var sparse: [5]u64
+    var cameraTimes: [5]u64
+    var tintTimes: [5]u64
+    for i in 0..5 {
+        if i % 2 == 0 {
+            full[i] = sample(70, 1424)
+            sparse[i] = sample(71, 416)
+        } else {
+            sparse[i] = sample(71, 416)
+            full[i] = sample(70, 1424)
+        }
+        cameraTimes[i] = sample(72, 688)
+        tintTimes[i] = sample(73, 528)
+        if full[i] == 0 || sparse[i] == 0 || cameraTimes[i] == 0 || tintTimes[i] == 0 {
+            eprintln("Failed to time the expected KGPU frames")
+            return 1
+        }
+    }
+    println("Kuda CPU encoding, median of 5 runs of {} warm frames", frames)
+    println("Full    {} ns/frame    1424 bytes/frame", median(full[..]))
+    println("Sparse  {} ns/frame    416 bytes/frame", median(sparse[..]))
+    println("Camera  {} ns/frame    688 bytes/frame", median(cameraTimes[..]))
+    println("Tint    {} ns/frame    528 bytes/frame", median(tintTimes[..]))
+    return 0
+}

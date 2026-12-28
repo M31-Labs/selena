@@ -1,14 +1,65 @@
 # selena
 
-**One shader source → every surface.** Selena is the shader & material authoring
-language for the GoSX ecosystem. You describe a material *once*; Selena emits the
-right shader for each rendering target — so a custom look renders identically in
-the browser, in a GoSX desktop window, on iOS, and on Android, with no
-per-backend shader work.
+Selena is a shader language for Kuda and GoSX. Write materials and compute
+kernels in the same `.sel` file. Selena checks their interfaces and emits GPU
+shaders, typed host bindings and a plan for dispatching kernels and drawing.
+
+## Render a Selena scene with Kuda
+
+[Build the integrated compiler](docs/kuda.md#build-the-compiler), then run
+these commands from the Selena checkout.
+
+```sh
+export PATH="$PWD/bin:$PATH"
+kuda run examples/kuda/studio.sel
+```
+
+Select **Split** to change the enamel tint while keeping the brass inlay.
+[The material](examples/kuda/studio.sel) returns `Surface`. The Kuda compiler
+adds lighting, clearcoat, tone mapping and display conversion. Use
+`kuda run examples/kuda/scene.sel` for the flat-color comparison.
+
+Open [the demo](http://127.0.0.1:8000/) in a WebGPU browser and enable
+**Animate**. Under **One moving**, switch from **Full** to **Sparse**.
+Only the orange triangle changes size. After setup, updating its 16-byte
+pose cuts each KGPU frame from 1,424 to 416 bytes with the same three draws.
+
+Under **Edit only**, try **Camera** to pan the grid or **Tint** to change
+the orange triangle's color. Both reuse all 64 poses. A Kuda app can send
+[camera, transform and tint edits](docs/kuda.md#send-camera-transform-and-tint-edits)
+in one packet after a full snapshot in object order.
+
+In **Grid**, switch from **Alternating** to **Grouped** to cut 64 draws to
+two. In **Stacks**, switch from **Ordered** to **Batched** to cut 64 draws
+to four while keeping each stack's layers in order. The
+[Kuda scene](examples/kuda/scene/batch.kd) uses `std.selena` to group tints
+and [update changed poses](docs/kuda.md#update-only-changed-poses).
+It sends the [Selena material](examples/kuda/scene.sel) to Kuda's GPU
+runtime through `x.scene3d`.
+
+Each run builds in a temporary directory and serves until you press Ctrl+C.
+Use `kuda run examples/kuda/scene.sel -- check` for a one-shot HTTP check
+on a temporary port.
+
+To try [GPU culling](docs/kuda.md#cull-instances-on-the-gpu), stop the
+scene preview and run `kuda run serve.kd -- cull`. The GPU
+selects visible triangles from a 32 × 32 grid and supplies their count
+to an indirect draw. Switch **Draw order** between **Teal then orange**
+and **Orange then teal** to see how Selena preserves overlapping layers.
+The same Kuda app runs in the native Vulkan and Metal checks.
+
+The [Kuda shader guide](docs/kuda.md) also covers setup, the scene format,
+[native Vulkan and Metal checks](adapter/kuda/native/README.md) and the
+[Pulse example](examples/kuda/pulse.sel), which updates colors in a compute
+kernel and draws directly from the same GPU buffer.
+
+The integrated compiler adds Selena to Kuda 0.12.0.
+A stock Kuda binary can consume ordinary packages generated
+by `selena kuda`. Existing `.elio` sources work without a separate Elio installation.
 
 > Named because she is the one who makes the light behave.
 
-## Why
+## Materials in GoSX
 
 GoSX scenes are authored once (Go/JSX → `scene.IR`) and already render everywhere
 through that one contract. There are two material tiers today:
@@ -26,7 +77,7 @@ Selena closes that cliff. It extends the seamless property of the standard
 material to *custom* looks: author in one high-level language, lower to a neutral
 shader IR, and let target emitters produce WGSL / GLSL / Metal / GLSL-ES.
 
-## Pipeline
+## Material pipeline
 
 ```
   material.sel                          (author once — grammargen-defined DSL)
@@ -198,14 +249,17 @@ GoSX runs this step in `gosx build` and loads the files with
   so partial emitter coverage degrades gracefully — Selena can ship one emitter at
   a time and the gate handles the rest.
 
-Selena's core (grammar → IR → emitters) is intentionally **standalone and
-dependency-free**: the GoSX/`scene.IR` and `gosx-native` integrations live in thin
-adapter layers so the language stays reusable.
+The compiler uses gotreesitter for parsing and Prism for shader types. The
+GoSX and Kuda adapters keep host integration separate from the language.
 
 ## Project layout
 
 | Path | Role |
 |---|---|
+| `pipeline/` | Shared compiler entry point for mixed sources, Elio kernels and saved materials |
+| `compute/` | Compute IR, semantic checks, CPU interpreter, kernel library and emitters |
+| `adapter/kuda/` | Kuda compiler build, standard library, package generation and WebGPU host |
+| `emit/spirv/` | Validated Vulkan SPIR-V output through Naga and SPIR-V Tools |
 | `grammar/` | the `grammargen`-defined Selena shader grammar (`.sel`) |
 | `lower/` | Selena AST → Selena IR |
 | `ir/` | the neutral, typed shader IR — the heart of the project |

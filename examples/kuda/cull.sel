@@ -1,0 +1,83 @@
+// Bind up to 1024 equally sized candidate and instance rows (x,y,z,radius).
+compute {
+    struct Frustum {
+        planes: [6]vec4;
+    }
+
+    @group(0) @binding(0) uniform frustum: Frustum;
+    @group(0) @binding(1) storage read candidates: []vec4;
+    @group(0) @binding(2) storage read_write instances: []vec4;
+    // The indirect record occupies words 0..3, followed by 16 block
+    // counts and 1024 one-based local ranks. Rank zero means rejected.
+    @group(0) @binding(3) storage read_write args: [1044]u32;
+
+    @workgroup(64) kernel classify(gid: global_invocation_id) {
+        shared prefix: [64]u32;
+        let i = gid.x;
+        let lane = i % 64u;
+        var keep = 0u;
+        if i < min(1024u, min(arrayLength(&candidates), arrayLength(&instances))) {
+            let sphere = candidates[i];
+            keep = 1u;
+            for (var p: i32 = 0; p < 6; p = p + 1) {
+                let plane = frustum.planes[p];
+                if dot(plane.xyz, sphere.xyz) + plane.w < -sphere.w { keep = 0u; }
+            }
+        }
+        // Padded lanes contribute zero and participate in every barrier.
+        prefix[lane] = keep;
+        barrier;
+        for (var step: u32 = 1u; step < 64u; step = step * 2u) {
+            var add = 0u;
+            if lane >= step { add = prefix[lane - step]; }
+            barrier;
+            prefix[lane] = prefix[lane] + add;
+            barrier;
+        }
+        if i < 1024u {
+            args[20u + i] = keep * prefix[lane];
+            if lane == 63u { args[4u + i / 64u] = prefix[lane]; }
+        }
+    }
+
+    // The dispatch boundary makes every block count available. Earlier
+    // groups always receive earlier slots, regardless of execution order.
+    @workgroup(64) kernel scatter(gid: global_invocation_id) {
+        let i = gid.x;
+        let count = min(1024u, min(arrayLength(&candidates), arrayLength(&instances)));
+        if i >= count { return; }
+        let block = i / 64u;
+        let rank = args[20u + i];
+        if rank == 0u { if i + 1u != count { return; } }
+        var base = 0u;
+        for (var b: u32 = 0u; b < block; b = b + 1u) {
+            base = base + args[4u + b];
+        }
+        if rank > 0u { instances[base + rank - 1u] = candidates[i]; }
+        if i + 1u == count {
+            args[0] = 3u;
+            args[1] = base + args[4u + block];
+            args[2] = 0u;
+            args[3] = 0u;
+        }
+    }
+}
+
+material Cull {
+    instance sphere : vec4
+    varying warmth : float
+
+    vertex() -> vec4 {
+        // Keep all three corners inside the culling sphere.
+        let r = sphere.w * 0.6875
+        warmth = clamp((sphere.z - 0.5) * 4.0, 0.0, 1.0)
+        let top = float(vertexIndex >> 1u)
+        let x = 1.0 - abs(float(vertexIndex) - 1.0) * 2.0 + top
+        let y = top * 2.0 - 1.0
+        return vec4f(sphere.x + r*x, sphere.y + r*y, sphere.z, 1.0)
+    }
+
+    surface(geo) -> color {
+        return rgb(0.0625 + 0.9375 * geo.warmth, 0.75 - 0.5 * geo.warmth, 0.9375 - 0.875 * geo.warmth)
+    }
+}

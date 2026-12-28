@@ -1,0 +1,134 @@
+pkg selena_compiler
+
+// Stage output only contains shader tokens, spaces and line feeds.
+func source(out: &mut Code, data: []u8) {
+    put(out, "\"")
+    var start: usize = 0
+    for i in 0..data.len {
+        if data[i] == 10 {
+            put(out, str.from_bytes(data[start..i]))
+            put(out, "\\n")
+            start = i + 1
+        }
+    }
+    put(out, str.from_bytes(data[start..data.len]))
+    put(out, "\"")
+}
+
+func uniformSize(s: &Shader) -> usize {
+    if s.hasTint {
+        return 128
+    }
+    return 112
+}
+
+func plan(out: &mut Code, s: &Shader, compute: []u8, render: []u8) {
+    put(out, "{\"schema\":\"selena.kuda.v1\",")
+    if s.dispatches > 0 {
+        put(out, "\"compute\":{\"source\":")
+        source(out, compute)
+        put(out, ",\"kernels\":[")
+        for i in 0..s.dispatches {
+            if i > 0 {
+                put(out, ",")
+            }
+            put(out, "{\"name\":\"")
+            put(out, s.kernels[i])
+            put(out, "\",\"workgroupSize\":[")
+            number(out, s.widths[i])
+            put(out, ",1,1]}")
+        }
+        put(out, "],\"groups\":[[")
+        for i in 0..s.bindings {
+            if i > 0 {
+                put(out, ",")
+            }
+            put(out, "{\"name\":\"")
+            put(out, s.buffers[i].id)
+            put(out, "\",\"binding\":")
+            number(out, i)
+            put(out, ",\"kind\":\"")
+            put(out, s.buffers[i].kind)
+            put(out, "\"}")
+        }
+        put(out, "]]},")
+    }
+    put(out, "\"render\":{\"source\":")
+    source(out, render)
+    put(out, ",\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\",\"buffers\":[{\"name\":\"instances\",\"arrayStride\":16,\"stepMode\":\"instance\",\"attributes\":[{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x4\"}]}],")
+    put(out, "\"groups\":[[{\"name\":\"uniforms\",\"binding\":0,\"kind\":\"uniform\"}]],\"blend\":\"opaque\",\"depthTest\":false,\"depthWrite\":false},")
+    put(out, "\"layout\":{\"schemaVersion\":\"selena.descriptor.v1\",\"languageVersion\":\"selena.lang.v1\",\"material\":\"")
+    put(out, s.material)
+    put(out, "\",\"kind\":\"mesh\",\"entryPoints\":{\"vertex\":\"vertexMain\",\"fragment\":\"fragmentMain\"},\"uniformBlock\":{\"size\":")
+    number(out, uniformSize(s))
+    put(out, ",\"fields\":[{\"name\":\"mvp\",\"type\":\"mat4\",\"offset\":0,\"size\":64},{\"name\":\"normalMatrix\",\"type\":\"mat3\",\"offset\":64,\"size\":48}")
+    if s.hasTint {
+        put(out, ",{\"name\":\"tint\",\"type\":\"vec4\",\"offset\":112,\"size\":16}],\"defaults\":[{\"name\":\"tint\",\"type\":\"vec4\",\"values\":[")
+        for i in 0..4 {
+            if i > 0 {
+                put(out, ",")
+            }
+            put(out, s.tint[i])
+        }
+        put(out, "]}")
+    }
+    put(out, "]},\"attributes\":[],\"textures\":[],\"wgsl\":{\"group\":0,\"binding\":0},\"metal\":{\"buffer\":0},\"instanceAttributes\":[{\"name\":\"")
+    put(out, s.instance)
+    put(out, "\",\"location\":0,\"type\":\"vec4\",\"offset\":0}],\"instanceStride\":16}}")
+}
+
+func pipeline(out: &mut Code, s: &Shader) {
+    put(out, "pkg selena\n\nimport std.selena as shader\n\nconst UniformsByteSize: usize = ")
+    number(out, uniformSize(s))
+    put(out, "\nconst UniformsMvpOffset: usize = 0\nconst UniformsNormalMatrixOffset: usize = 64\n")
+    if s.hasTint {
+        put(out, "const UniformsTintOffset: usize = 112\n")
+    }
+    put(out, "const FrameBytes: usize = ")
+    number(out, (s.dispatches + 1) * 20)
+    put(out, "\n\n")
+    put(out, """
+        @export("selena_plan")
+        func Plan() -> []u8 {
+            return @embed_bytes("plan.json")
+        }
+
+        @export("selena_defaults")
+        func Defaults(mut dst: []mut u8) -> bool {
+            if dst.len < UniformsByteSize { return false }
+            for i in 0..UniformsByteSize { dst[i] = 0 }
+        """)
+    put(out, "\n")
+    if s.hasTint {
+        for i in 0..4 {
+            put(out, "    if !shader.PackF32(dst, ")
+            number(out, 112 + i * 4)
+            put(out, ", ")
+            put(out, s.tint[i])
+            put(out, "f32) { return false }\n")
+        }
+    }
+    put(out, """
+            return true
+        }
+
+        @export("selena_frame")
+        func Frame(mut dst: []mut u8, width: u32, height: u32, layers: u32, vertices: u32, instances: u32) -> usize {
+            if dst.len < FrameBytes { return 0 }
+            var pos: usize = 0
+        """)
+    put(out, "\n")
+    for i in 0..s.dispatches {
+        put(out, "    if !shader.GridFits(width, height, layers, ")
+        number(out, s.widths[i])
+        put(out, ", 1, 1) { return 0 }\n")
+    }
+    for i in 0..s.dispatches {
+        put(out, "    pos = shader.DispatchGrid(dst, pos, ")
+        number(out, i)
+        put(out, ", width, height, layers, ")
+        number(out, s.widths[i])
+        put(out, ", 1, 1)\n    if pos == 0 { return 0 }\n")
+    }
+    put(out, "    return shader.Draw(dst, pos, vertices, instances)\n}\n")
+}

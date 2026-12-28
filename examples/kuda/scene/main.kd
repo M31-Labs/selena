@@ -1,0 +1,274 @@
+pkg scene
+
+import x.scene3d
+import selena as paint
+
+// A caller can produce two-object snapshots independently for scene_frame.
+@export("scene_packet")
+func Packet(mut dst: []mut u8, id: u64, split: bool) -> usize {
+    if split {
+        return snapshot(dst, id, 1, 1)
+    }
+    return snapshot(dst, id, 1, 0)
+}
+
+func pairPose(mut m: []mut u8, id: u64, index: usize) {
+    var tick = (id as u32) % 160
+    if tick > 80 {
+        tick = 160 - tick
+    }
+    let y = ((tick as f32) - 40.0f32) * 0.002f32
+    if index == 0 {
+        matrix(m, 0.36f32, -0.48f32, y, 0.3f32)
+    } else {
+        matrix(m, 0.36f32, 0.48f32, -y, 0.6f32)
+    }
+}
+
+// Advance a diagonal wave through the grid. Keep every triangle inside its
+// cell so the grouped mode can reorder draws without changing the image.
+func gridPose(mut m: []mut u8, id: u64, index: usize) {
+    let col = index % 8
+    let row = index / 8
+    var tick = ((id as u32) % 96 + 5 * (row as u32) + 9 * (col as u32)) % 96
+    if tick > 48 {
+        tick = 96 - tick
+    }
+    let x = (col as f32) * 0.25f32 - 0.875f32
+    let y = 0.875f32 - (row as f32) * 0.25f32 + ((tick as f32) - 24.0f32) * 0.0009f32
+    matrix(m, 0.078f32 + (tick as f32) * 0.0005f32, x, y, 0.5f32)
+}
+
+// Each of the sixteen stacks has four overlapping layers. Move an
+// entire stack together so its screen bounds stay inside its own cell.
+func stackPose(mut m: []mut u8, id: u64, index: usize) {
+    let cell = index / 4
+    let layer = ((index % 4) as f32) - 1.5f32
+    var tick = ((id as u32) % 120 + 19 * (cell as u32)) % 120
+    if tick > 60 {
+        tick = 120 - tick
+    }
+    let wave = ((tick as f32) - 30.0f32) * 0.0015f32
+    let x = ((cell % 4) as f32) * 0.5f32 - 0.75f32 + 0.064f32 * layer
+    let y = 0.75f32 - ((cell / 4) as f32) * 0.5f32 - 0.03f32 * layer + wave
+    matrix(m, 0.13f32, x, y, 0.5f32)
+}
+
+// A triangular wave for scale, camera and tint animation.
+func phase(id: u64) -> f32 {
+    var tick = (id % 72) as u32
+    if tick > 36 {
+        tick = 72 - tick
+    }
+    return tick as f32
+}
+
+func focusPose(mut m: []mut u8, id: u64, index: usize) {
+    let x = ((index % 8) as f32) * 0.25f32 - 0.875f32
+    let y = 0.875f32 - ((index / 8) as f32) * 0.25f32
+    var radius = 0.08f32
+    if index == 27 {
+        radius = 0.044f32 + phase(id) * 0.002f32
+    }
+    matrix(m, radius, x, y, 0.5f32)
+}
+
+func pan(mut dst: []mut u8, pos: usize, id: u64) -> usize {
+    var view: [64]u8
+    var projection: [64]u8
+    let x = (phase(id) - 18.0f32) * 0.002f32
+    matrix(view[..], 1.0f32, x, 0.0f32, 0.0f32)
+    matrix(projection[..], 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    return scene3d.ScenePutCamera(dst, pos, view[..].as_bytes(), projection[..].as_bytes(), 0)
+}
+
+func accent(mut dst: []mut u8, pos: usize, id: u64) -> usize {
+    let blue = 0.0625f32 + phase(id) * 0.025f32
+    return scene3d.ScenePutMaterial(dst, pos, 28, 1.0f32, 0.25f32, blue, 1.0f32, 0.0f32, 0.0f32, 0)
+}
+
+// Object IDs start at one. Each packet contains just one changed record.
+func focusUpdate(mut dst: []mut u8, id: u64, epoch: u32, mode: u8) -> usize {
+    if mode == 72 {
+        let start = scene3d.SceneBeginWire(dst, id, epoch, 64, 1, 0, 0, 0)
+        let end = pan(dst, start, id)
+        return scene3d.SceneSealWire(dst, end)
+    }
+    if mode == 73 {
+        let start = scene3d.SceneBeginWire(dst, id, epoch, 64, 0, 0, 1, 0)
+        let end = accent(dst, start, id)
+        return scene3d.SceneSealWire(dst, end)
+    }
+    var m: [64]u8
+    focusPose(m[0..64], id, 27)
+    let start = scene3d.SceneBeginWire(dst, id, epoch, 64, 0, 1, 0, 0)
+    let end = scene3d.ScenePutTransform(dst, start, 28, m[0..64].as_bytes())
+    return scene3d.SceneSealWire(dst, end)
+}
+
+func snapshot(mut dst: []mut u8, id: u64, epoch: u32, mode: u8) -> usize {
+    var objects: usize = 2
+    if mode >= 64 {
+        objects = 64
+    }
+    if dst.len < transforms + 180 * objects {
+        return 0
+    }
+    var m: [64]u8
+    var defaults: [128]u8
+    if !paint.Defaults(defaults[0..128]) {
+        return 0
+    }
+    let u = defaults[0..128].as_bytes()
+    let tint = paint.UniformsTintOffset
+    let r = scalar(u, tint)
+    let g = scalar(u, tint + 4)
+    let b = scalar(u, tint + 8)
+    let a = scalar(u, tint + 12)
+    let data = m[0..64].as_bytes()
+    let count = objects as u32
+    var p = scene3d.SceneBeginWire(dst, id, epoch, count, 1, count, count, count)
+    matrix(m[0..64], 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if mode == 72 {
+        p = pan(dst, p, id)
+    } else {
+        p = scene3d.ScenePutCamera(dst, p, data, data, 0)
+    }
+    for i in 0..objects {
+        if objects == 2 {
+            pairPose(m[0..64], id, i)
+        } else if mode >= 72 {
+            focusPose(m[0..64], 18, i)
+        } else if mode >= 70 {
+            focusPose(m[0..64], id, i)
+        } else if mode >= 68 {
+            stackPose(m[0..64], id, i)
+        } else {
+            gridPose(m[0..64], id, i)
+        }
+        p = scene3d.ScenePutTransform(dst, p, (i + 1) as u32, data)
+    }
+    for i in 0..objects {
+        if mode == 73 && i == 27 {
+            p = accent(dst, p, id)
+            continue
+        }
+        var mix: f32 = 0.0f32
+        if mode >= 70 {
+            if i == 27 {
+                mix = 1.0f32
+            }
+        } else if mode == 65 {
+            mix = ((i / 8) as f32) / 7.0f32
+        } else if (mode == 1 || mode >= 66) && i % 2 == 1 {
+            mix = 1.0f32
+        }
+        let red = r + mix * (1.0f32 - r)
+        let green = g + mix * (0.25f32 - g)
+        let blue = b + mix * (0.0625f32 - b)
+        p = scene3d.ScenePutMaterial(dst, p, (i + 1) as u32, red, green, blue, a, 0.0f32, 0.0f32, 0)
+    }
+    matrix(m[0..64], 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for i in 0..objects {
+        p = scene3d.ScenePutInstances(dst, p, (i + 1) as u32, 0, 1, 0, data)
+    }
+    return scene3d.SceneSealWire(dst, p)
+}
+
+@export("scene_plan")
+func Plan() -> []u8 {
+    return paint.Plan()
+}
+
+@export("scene_digest")
+func Digest() -> []u8 {
+    return paint.SceneDigest()
+}
+
+// A bounded packet contains 'SBOX', an intact KSCN snapshot and one
+// little-endian box per object. The snapshot retains its own CRC.
+func boundedPacket(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    let count = word(packet, 24) as usize
+    if count == 0 || count > maxObjects {
+        return 0
+    }
+    let end = 4 + transforms + 180 * count
+    if packet.len != end + 16 * count {
+        return 0
+    }
+    var bounds: [256]f32
+    for i in 0..(4 * count) {
+        bounds[i] = scalar(packet, end + 4 * i)
+    }
+    return BatchWithBounds(state, packet[4..end], bounds[0..(4 * count)], out)
+}
+
+// Empty or [0] renders the shared pair and [1] splits it. Grid modes [64],
+// [65] and [66] use one paint, eight row tints or 64 alternating runs.
+// [67] draws the same alternating grid as [66] in two material batches.
+// [68] draws the stacks in order. [69] batches the same stacks by layer.
+// [70] uploads all 64 poses. [71] updates only the moving triangle.
+// [72] pans the camera. [73] changes just the color of object 28.
+// Raw KSCN keeps draw order. A bounded packet opts into overlap checks.
+@export("scene_frame")
+func Frame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len < 4096 {
+        return 0
+    }
+    if packet.len > 1 {
+        if packet.len >= 52 && word(packet, 0) == 0x584f4253 {
+            return boundedPacket(state, packet, out)
+        }
+        return Batch(state, packet, out)
+    }
+    var mode: u8 = 0
+    if packet.len == 1 {
+        mode = packet[0]
+    }
+    if mode > 1 && (mode < 64 || mode > 73) {
+        return 0
+    }
+    let old = state.as_bytes()
+    let id = scene3d.SceneNextFrame(old)
+    var epoch = word(old, 16)
+    var count: u32 = 2
+    if mode >= 64 {
+        count = 64
+    }
+    if word(old, 20) != count {
+        if epoch == 0xffffffff {
+            return 0
+        }
+        epoch = epoch + 1
+    }
+    var local: [11700]u8
+    if (mode >= 71 && old[2050] == mode) || (mode == 71 && old[2050] == 70) {
+        let size = focusUpdate(local[0..180], id, epoch, mode)
+        let result = Batch(state, local[0..size].as_bytes(), out)
+        if result != 0 {
+            state[2050] = mode
+        }
+        return result
+    }
+    let n = snapshot(local[0..11700], id, epoch, mode)
+    let data = local[0..11700].as_bytes()
+    var bounds: [256]f32
+    if mode == 69 && n == local.len {
+        for i in 0..64 {
+            let p = transforms + 68 * i + 4
+            let radius = scalar(data, p)
+            let x = scalar(data, p + 48)
+            let y = scalar(data, p + 52)
+            bounds[4 * i] = x - radius
+            bounds[4 * i + 1] = y - radius
+            bounds[4 * i + 2] = x + radius
+            bounds[4 * i + 3] = y + radius
+        }
+        return BatchWithBounds(state, data[0..n], bounds[0..256], out)
+    }
+    let size = render(state, data[0..n], out, mode == 67, bounds[0..0], mode == 70)
+    if size != 0 {
+        state[2050] = mode
+    }
+    return size
+}

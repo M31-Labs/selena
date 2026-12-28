@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,23 +17,59 @@ import (
 
 	"m31labs.dev/selena"
 	"m31labs.dev/selena/bindings"
+	"m31labs.dev/selena/compute"
+	computeir "m31labs.dev/selena/compute/ir"
 	glesemit "m31labs.dev/selena/emit/gles"
 	wgslemit "m31labs.dev/selena/emit/wgsl"
 	"m31labs.dev/selena/ir"
 	"m31labs.dev/selena/materiallib"
 	"m31labs.dev/selena/mslcheck"
+	"m31labs.dev/selena/pipeline"
 	"m31labs.dev/selena/wgslcheck"
 )
 
 type graphReport struct {
 	GraphVersion int            `json:"graph_version"`
 	SourcePath   string         `json:"source_path,omitempty"`
-	Material     string         `json:"material"`
+	Material     string         `json:"material,omitempty"`
 	Counts       graphCounts    `json:"counts"`
-	HIR          hirSnapshot    `json:"hir"`
-	IR           irSnapshot     `json:"ir"`
-	Layout       any            `json:"layout"`
-	Artifacts    []artifactInfo `json:"artifacts"`
+	HIR          hirSnapshot    `json:"hir,omitzero"`
+	IR           irSnapshot     `json:"ir,omitzero"`
+	Layout       any            `json:"layout,omitempty"`
+	Artifacts    []artifactInfo `json:"artifacts,omitempty"`
+	Compute      *computeReport `json:"compute,omitempty"`
+}
+
+// A compute module has its own binding space independent of the material.
+type computeReport struct {
+	Kernels  []kernelInfo     `json:"kernels"`
+	Bindings []computeBinding `json:"bindings,omitempty"`
+}
+
+type kernelInfo struct {
+	Name          string `json:"name"`
+	WorkgroupSize [3]int `json:"workgroup_size"`
+}
+
+type computeBinding struct {
+	Name    string                 `json:"name"`
+	Group   int                    `json:"group"`
+	Binding int                    `json:"binding"`
+	Space   computeir.AddressSpace `json:"space"`
+	Access  computeir.Access       `json:"access,omitempty"`
+}
+
+func snapshotCompute(mod *computeir.Module) *computeReport {
+	report := &computeReport{}
+	for _, k := range mod.Kernels {
+		report.Kernels = append(report.Kernels, kernelInfo{Name: k.Name, WorkgroupSize: k.WorkgroupSize})
+	}
+	for _, b := range mod.Bindings {
+		report.Bindings = append(report.Bindings, computeBinding{
+			Name: b.Name, Group: b.Group, Binding: b.Binding, Space: b.Space, Access: b.Access,
+		})
+	}
+	return report
 }
 
 type graphCounts struct {
@@ -43,6 +80,7 @@ type graphCounts struct {
 	Varyings   int `json:"varyings"`
 	Textures   int `json:"textures"`
 	Artifacts  int `json:"artifacts"`
+	Kernels    int `json:"kernels,omitempty"`
 }
 
 type hirSnapshot struct {
@@ -81,21 +119,39 @@ type artifactInfo struct {
 	FragmentBytes int           `json:"fragment_bytes,omitempty"`
 }
 
+// Keep both original bytes and compiled stages. Bundles need the complete
+// input, even when only one stage is selected for inspection.
+func resolvePipelineInput(file string, opts selena.CompileOptions, modules []materiallib.Module) (resolvedProgram, pipeline.Program, error) {
+	if !strings.HasSuffix(file, ".sel") && !strings.HasSuffix(file, ".elio") && !strings.HasSuffix(file, ".sel.json") {
+		prog, res, err := compileResolvedOptions(file, opts, modules)
+		return prog, pipeline.Program{Material: &res}, err
+	}
+	src, err := os.ReadFile(file)
+	if err != nil {
+		return resolvedProgram{}, pipeline.Program{}, err
+	}
+	p, err := pipeline.Compile(src, pipeline.Options{File: file, Material: opts, Modules: modules})
+	if err != nil {
+		return resolvedProgram{}, pipeline.Program{}, attachSource(file, src, err)
+	}
+	return resolvedProgram{File: file, Source: src}, p, nil
+}
+
 func graph(args []string, modules []materiallib.Module) error {
 	fs := flag.NewFlagSet("graph", flag.ContinueOnError)
 	format := fs.String("format", "json", "output format: json or dot")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	file, material, err := parseInputMaterial(fs.Args(), "selena graph [--format json|dot] <file.sel> [material]")
+	file, material, err := parseInputMaterial(fs.Args(), "selena graph [--format json|dot] <file.sel|file.elio|file.sel.json> [material]")
 	if err != nil {
 		return err
 	}
-	prog, res, err := compileResolved(file, material, nil, modules)
+	prog, p, err := resolvePipelineInput(file, selena.CompileOptions{Material: material}, modules)
 	if err != nil {
 		return err
 	}
-	report := newGraphReport(prog, res)
+	report := newGraphReport(prog, p)
 	switch *format {
 	case "json":
 		return writeJSON(os.Stdout, report)
@@ -107,22 +163,25 @@ func graph(args []string, modules []materiallib.Module) error {
 	}
 }
 
-func newGraphReport(prog resolvedProgram, res selena.Result) graphReport {
-	report := graphReport{
-		GraphVersion: 1,
-		SourcePath:   prog.File,
-		Material:     res.Material.Name,
-		Layout:       res.Layout,
+func newGraphReport(prog resolvedProgram, p pipeline.Program) graphReport {
+	report := graphReport{GraphVersion: 1, SourcePath: prog.File}
+	if p.Compute != nil {
+		report.Compute = snapshotCompute(p.Compute)
+		report.Counts.Kernels = len(p.Compute.Kernels)
 	}
-	report.Counts = graphCounts{
-		Functions:  len(res.Program.Funcs),
-		Materials:  len(res.Program.Materials),
-		Uniforms:   len(res.Module.Uniforms),
-		Attributes: len(res.Module.Attributes),
-		Varyings:   len(res.Module.Varyings),
-		Textures:   len(res.Module.Textures),
-		Artifacts:  len(res.Artifacts),
+	if p.Material == nil {
+		return report
 	}
+	res := p.Material
+	report.Material = res.Material.Name
+	report.Layout = res.Layout
+	report.Counts.Functions = len(res.Program.Funcs)
+	report.Counts.Materials = len(res.Program.Materials)
+	report.Counts.Uniforms = len(res.Module.Uniforms)
+	report.Counts.Attributes = len(res.Module.Attributes)
+	report.Counts.Varyings = len(res.Module.Varyings)
+	report.Counts.Textures = len(res.Module.Textures)
+	report.Counts.Artifacts = len(res.Artifacts)
 	for _, fn := range res.Program.Funcs {
 		report.HIR.Functions = append(report.HIR.Functions, fn.Name)
 	}
@@ -176,16 +235,35 @@ func artifactSummary(a selena.Artifact) artifactInfo {
 
 func graphDOT(report graphReport) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "digraph %s {\n", sanitizeIdent(report.Material))
-	b.WriteString("  material [label=\"material\", shape=box];\n")
-	for _, name := range []string{"vertex", "fragment"} {
-		fmt.Fprintf(&b, "  %s [label=%q, shape=component];\n", name, name)
-		fmt.Fprintf(&b, "  material -> %s;\n", name)
+	name := report.Material
+	if name == "" {
+		name = "Compute"
 	}
-	for _, artifact := range report.Artifacts {
-		target := sanitizeIdent(string(artifact.Target))
-		fmt.Fprintf(&b, "  target_%s [label=%q, shape=note];\n", target, string(artifact.Target))
-		fmt.Fprintf(&b, "  material -> target_%s;\n", target)
+	fmt.Fprintf(&b, "digraph %s {\n", sanitizeIdent(name))
+	if c := report.Compute; c != nil {
+		b.WriteString("  compute [label=\"compute\", shape=box];\n")
+		for i, k := range c.Kernels {
+			size := k.WorkgroupSize
+			label := fmt.Sprintf("%s\nworkgroup %d x %d x %d", k.Name, size[0], size[1], size[2])
+			fmt.Fprintf(&b, "  kernel_%d [label=%q, shape=component];\n  compute -> kernel_%d;\n", i, label, i)
+		}
+		for i, r := range c.Bindings {
+			mode := strings.TrimSpace(string(r.Space) + " " + string(r.Access))
+			label := fmt.Sprintf("%s\n%s, group %d binding %d", r.Name, mode, r.Group, r.Binding)
+			fmt.Fprintf(&b, "  binding_%d [label=%q, shape=note];\n  compute -> binding_%d;\n", i, label, i)
+		}
+	}
+	if report.Material != "" {
+		b.WriteString("  material [label=\"material\", shape=box];\n")
+		for _, stage := range []string{"vertex", "fragment"} {
+			fmt.Fprintf(&b, "  %s [label=%q, shape=component];\n", stage, stage)
+			fmt.Fprintf(&b, "  material -> %s;\n", stage)
+		}
+		for _, artifact := range report.Artifacts {
+			target := sanitizeIdent(string(artifact.Target))
+			fmt.Fprintf(&b, "  target_%s [label=%q, shape=note];\n", target, string(artifact.Target))
+			fmt.Fprintf(&b, "  material -> target_%s;\n", target)
+		}
 	}
 	b.WriteString("}\n")
 	return b.String()
@@ -204,6 +282,7 @@ type shaderManifest struct {
 type shaderEntry struct {
 	Target      selena.Target     `json:"target"`
 	Stage       string            `json:"stage"`
+	Kernel      string            `json:"kernel,omitempty"`
 	SourceFile  string            `json:"source_file"`
 	SourceBytes int               `json:"source_bytes"`
 	Validation  *shaderValidation `json:"validation,omitempty"`
@@ -220,15 +299,15 @@ type shaderValidation struct {
 	ToolOutputLen  int              `json:"tool_output_len,omitempty"`
 }
 
-func shaders(args []string, modules []materiallib.Module) error {
-	fs := flag.NewFlagSet("shaders", flag.ContinueOnError)
+func shaders(command string, args []string, modules []materiallib.Module) error {
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	targetFilter := fs.String("target", "", "target to extract; empty extracts all")
-	outDir := fs.String("out", "shaders", "directory for extracted shader sources")
+	outDir := fs.String("out", command, "directory for extracted shader sources")
 	validateSources := fs.Bool("validate", false, "record shader validation status")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	file, material, err := parseInputMaterial(fs.Args(), "selena shaders [--target wgsl|glsl|metal|gles] [--out dir] [--validate] <file.sel> [material]")
+	file, material, err := parseInputMaterial(fs.Args(), "selena "+command+" [--target name] [--out dir] [--validate] <file.sel|file.elio> [material]")
 	if err != nil {
 		return err
 	}
@@ -236,15 +315,39 @@ func shaders(args []string, modules []materiallib.Module) error {
 	if err != nil {
 		return err
 	}
-	prog, res, err := compileResolved(file, material, targets, modules)
+	var p pipeline.Program
+	path := file
+	if command == "kernels" {
+		if material != "" {
+			return fmt.Errorf("kernels does not accept a material name")
+		}
+		p.Compute, err = loadCompute(file)
+	} else {
+		var prog resolvedProgram
+		prog, p, err = resolvePipelineInput(file, selena.CompileOptions{Material: material, Targets: targets}, modules)
+		path = prog.File
+	}
 	if err != nil {
 		return err
+	}
+	if *targetFilter == "gles" && p.Material == nil {
+		return fmt.Errorf("compute has no GLES target. Use selena compute emit gather for compatible kernels")
+	}
+	var res selena.Result
+	if p.Material != nil {
+		res = *p.Material
 	}
 	manifest, err := writeShaderSources(res, *outDir, "", *validateSources)
 	if err != nil {
 		return err
 	}
-	manifest.SourcePath = prog.File
+	if p.Compute != nil && *targetFilter != "gles" {
+		if err := writeKernelSources(*outDir, "compute", p.Compute, &manifest, *validateSources, targets); err != nil {
+			return err
+		}
+		manifest.CreatedAt = ""
+	}
+	manifest.SourcePath = path
 	if err := writeJSONFile(filepath.Join(*outDir, "manifest.json"), manifest); err != nil {
 		return err
 	}
@@ -259,21 +362,23 @@ func compileBundle(args []string, modules []materiallib.Module) error {
 	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
 	bundleDir := fs.String("bundle", "", "write inspection bundle sidecar directory")
 	validateSources := fs.Bool("validate-shaders", false, "record shader validation status in the bundle manifest")
+	fs.BoolVar(validateSources, "validate-kernels", false, "alias for --validate-shaders")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	file, material, err := parseInputMaterial(fs.Args(), "selena compile --bundle dir [--validate-shaders] <file.sel> [material]")
+	const usage = "selena compile --bundle dir [--validate-shaders] <file.sel|file.elio> [material]"
+	file, material, err := parseInputMaterial(fs.Args(), usage)
 	if err != nil {
 		return err
 	}
 	if *bundleDir == "" {
-		return fmt.Errorf("usage: selena compile --bundle dir [--validate-shaders] <file.sel> [material]")
+		return fmt.Errorf("usage: %s", usage)
 	}
-	prog, res, err := compileResolved(file, material, nil, modules)
+	prog, p, err := resolvePipelineInput(file, selena.CompileOptions{Material: material}, modules)
 	if err != nil {
 		return err
 	}
-	if err := writeCompileBundle(*bundleDir, prog, res, *validateSources); err != nil {
+	if err := writePipelineBundle(*bundleDir, prog, p, *validateSources); err != nil {
 		return err
 	}
 	fmt.Printf("bundle: %s\n", *bundleDir)
@@ -281,24 +386,45 @@ func compileBundle(args []string, modules []materiallib.Module) error {
 }
 
 func writeCompileBundle(dir string, prog resolvedProgram, res selena.Result, validateSources bool) error {
+	return writePipelineBundle(dir, prog, pipeline.Program{Material: &res}, validateSources)
+}
+
+func writePipelineBundle(dir string, prog resolvedProgram, p pipeline.Program, validateSources bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	if len(prog.Source) > 0 {
-		if err := os.WriteFile(filepath.Join(dir, "source.sel"), prog.Source, 0o644); err != nil {
+		filename := "source.sel"
+		if strings.HasSuffix(prog.File, ".elio") {
+			filename = "source.elio"
+		} else if strings.HasSuffix(prog.File, ".sel.json") {
+			filename = "source.sel.json"
+		}
+		if err := os.WriteFile(filepath.Join(dir, filename), prog.Source, 0o644); err != nil {
 			return err
 		}
 	}
-	if err := writeJSONFile(filepath.Join(dir, "graph.json"), newGraphReport(prog, res)); err != nil {
+	var res selena.Result
+	if p.Material != nil {
+		res = *p.Material
+	}
+	if err := writeJSONFile(filepath.Join(dir, "graph.json"), newGraphReport(prog, p)); err != nil {
 		return err
 	}
 	shaderManifest, err := writeShaderSources(res, filepath.Join(dir, "shaders"), "shaders", validateSources)
 	if err != nil {
 		return err
 	}
+	if p.Compute != nil {
+		if err := writeKernelSources(dir, filepath.Join("shaders", "compute"), p.Compute, &shaderManifest, validateSources, nil); err != nil {
+			return err
+		}
+		// Keep the legacy timestamp only for material-only bundles.
+		shaderManifest.CreatedAt = ""
+	}
 	manifest := struct {
 		BundleVersion int           `json:"bundle_version"`
-		CreatedAt     string        `json:"created_at"`
+		CreatedAt     string        `json:"created_at,omitempty"`
 		SourcePath    string        `json:"source_path,omitempty"`
 		Material      string        `json:"material"`
 		Targets       []string      `json:"targets"`
@@ -306,7 +432,7 @@ func writeCompileBundle(dir string, prog resolvedProgram, res selena.Result, val
 		Sources       []shaderEntry `json:"sources"`
 	}{
 		BundleVersion: 1,
-		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+		CreatedAt:     shaderManifest.CreatedAt,
 		SourcePath:    prog.File,
 		Material:      res.Material.Name,
 		Targets:       shaderManifest.Targets,
@@ -317,6 +443,54 @@ func writeCompileBundle(dir string, prog resolvedProgram, res selena.Result, val
 		return err
 	}
 	return surfaceValidationError(res, shaderManifest)
+}
+
+// Each source has a single kernel. GLSL uses main for every kernel, and
+// workgroup variables may reuse names in different kernels.
+func writeKernelSources(dir, prefix string, mod *computeir.Module, manifest *shaderManifest, validate bool, targets []selena.Target) error {
+	if err := os.MkdirAll(filepath.Join(dir, prefix), 0o755); err != nil {
+		return err
+	}
+	type backend struct {
+		target selena.Target
+		ext    string
+	}
+	backends := []backend{
+		{selena.TargetWGSL, "wgsl"},
+		{selena.TargetMetal, "metal"},
+		{selena.TargetGLSL, "comp"},
+	}
+	if len(targets) > 0 {
+		backends = slices.DeleteFunc(backends, func(b backend) bool { return !slices.Contains(targets, b.target) })
+	}
+	for i, k := range mod.Kernels {
+		for _, b := range backends {
+			source, err := compute.EmitKernel(mod, string(b.target), k.Name)
+			if err != nil {
+				return fmt.Errorf("emit %s kernel %s: %w", b.target, k.Name, err)
+			}
+			name := fmt.Sprintf("%03d-%s.%s", i, sanitizeIdent(k.Name), b.ext)
+			path := filepath.Join(prefix, name)
+			if err := os.WriteFile(filepath.Join(dir, path), []byte(source), 0o644); err != nil {
+				return err
+			}
+			entry := shaderEntry{
+				Target: b.target, Stage: "compute", Kernel: k.Name,
+				SourceFile: filepath.ToSlash(path), SourceBytes: len(source),
+			}
+			if validate {
+				entry.Validation = validateKernelSource(b.target, k.Name, source)
+			}
+			manifest.Sources = append(manifest.Sources, entry)
+		}
+	}
+	for _, b := range backends {
+		manifest.Targets = append(manifest.Targets, string(b.target))
+	}
+	sort.Strings(manifest.Targets)
+	manifest.Targets = slices.Compact(manifest.Targets)
+	manifest.SourceCount = len(manifest.Sources)
+	return nil
 }
 
 func writeShaderSources(res selena.Result, outDir, manifestPrefix string, validateSources bool) (shaderManifest, error) {
@@ -371,7 +545,12 @@ func isSurfaceResult(res selena.Result) bool {
 
 func artifactStageSourcesFor(a selena.Artifact, surface bool) []stageSource {
 	if a.Source != "" {
-		return []stageSource{{Stage: "module", Source: a.Source}}
+		out := []stageSource{{Stage: "module", Source: a.Source}}
+		// A surface module may have a separate displacement hook.
+		if surface && a.Vertex != "" {
+			out = append(out, stageSource{Stage: "vertex", Source: a.Vertex})
+		}
+		return out
 	}
 	var out []stageSource
 	if !(surface && a.Vertex == "") {
@@ -395,30 +574,45 @@ func surfaceTextureCount(res selena.Result) int {
 	return len(res.Module.Textures)
 }
 
-// surfaceValidationError reports genuine surface-hook validation failures.
-// Missing external validators are recorded as skipped (ToolSkipped) and are
-// not failures. Non-surface results preserve prior behaviour: validation is
-// recorded in the manifest only.
+// Fail validation for surface hooks and compute kernels after writing the
+// manifest. Other materials preserve their original reporting behavior.
 func surfaceValidationError(res selena.Result, manifest shaderManifest) error {
-	if !isSurfaceResult(res) {
-		return nil
-	}
 	for _, e := range manifest.Sources {
 		v := e.Validation
 		if v == nil {
 			continue
 		}
+		label := fmt.Sprintf("validate surface shader %s %s", e.Target, e.Stage)
+		if e.Stage == "compute" {
+			label = fmt.Sprintf("validate compute shader %s %s", e.Target, e.Kernel)
+		} else if !isSurfaceResult(res) {
+			continue
+		}
 		if !v.EntryChecked {
-			return fmt.Errorf("validate surface shader %s %s: missing entry %v", e.Target, e.Stage, v.Entries)
+			return fmt.Errorf("%s: missing entry %v", label, v.Entries)
 		}
 		if v.BuiltInError != "" {
-			return fmt.Errorf("validate surface shader %s %s: %s", e.Target, e.Stage, v.BuiltInError)
+			return fmt.Errorf("%s: %s", label, v.BuiltInError)
 		}
 		if v.ToolError != "" && !v.ToolSkipped {
-			return fmt.Errorf("validate surface shader %s %s: %s", e.Target, e.Stage, v.ToolError)
+			return fmt.Errorf("%s: %s", label, v.ToolError)
 		}
 	}
 	return nil
+}
+
+func validateKernelSource(target selena.Target, kernel, source string) *shaderValidation {
+	v := validateShaderSource(target, "compute", source)
+	entry, prefix := kernel, "fn "
+	switch target {
+	case selena.TargetMetal:
+		prefix = "kernel void "
+	case selena.TargetGLSL:
+		entry, prefix = "main", "void "
+	}
+	v.Entries = []string{entry}
+	v.EntryChecked = strings.Contains(source, prefix+entry+"(")
+	return v
 }
 
 func validateShaderSource(target selena.Target, stage, source string) *shaderValidation {
@@ -427,6 +621,10 @@ func validateShaderSource(target selena.Target, stage, source string) *shaderVal
 
 func validateShaderSourceForResult(res selena.Result, target selena.Target, stage, source string) *shaderValidation {
 	if isSurfaceResult(res) {
+		if stage == "vertex" {
+			artifact, _ := res.Artifact(target)
+			return validateSurfaceVertexSource(res, artifact, source)
+		}
 		return validateSurfaceShaderSource(res, target, source)
 	}
 	validation := &shaderValidation{Entries: expectedEntries(target, stage)}
@@ -456,13 +654,32 @@ func validateShaderSourceForResult(res selena.Result, target selena.Target, stag
 		validation.ToolSkipped = true
 		return validation
 	}
-	vres, err := prismvalidate.Run(tool, source, ext, nil)
+	var argv func(string) []string
+	if target == selena.TargetGLSL && stage == "compute" {
+		argv = func(path string) []string { return []string{"-V", "-S", "comp", path} }
+	}
+	vres, err := prismvalidate.Run(tool, source, ext, argv)
 	validation.ToolSkipped = vres.Skipped
 	validation.ToolOutputLen = len(vres.Output)
 	if err != nil {
 		validation.ToolError = err.Error()
 	}
 	return validation
+}
+
+func validateSurfaceVertexSource(res selena.Result, artifact selena.Artifact, source string) *shaderValidation {
+	v := &shaderValidation{ToolSkipped: true}
+	switch artifact.Target {
+	case selena.TargetWGSL:
+		harness := wgslemit.SurfaceVertexHarness(artifact.Source, source, surfaceTextureCount(res))
+		v = validateShaderSource(artifact.Target, "vertex", harness)
+	case selena.TargetGLES:
+		harness := glesemit.SurfaceVertexHarness(artifact.Fragment, source)
+		v = validateShaderSource(artifact.Target, "vertex", harness)
+	}
+	v.Entries = []string{"selenaDisplace"}
+	v.EntryChecked = entriesPresent(source, v.Entries)
+	return v
 }
 
 // validateSurfaceShaderSource validates a raw surface hook through a harness
@@ -545,6 +762,9 @@ func validatorForShader(target selena.Target, stage string) (string, string, boo
 		if stage == "vertex" {
 			return "glslangValidator", ".vert", true
 		}
+		if stage == "compute" {
+			return "glslangValidator", ".comp", true
+		}
 		return "glslangValidator", ".frag", true
 	default:
 		return "", "", false
@@ -554,8 +774,14 @@ func validatorForShader(target selena.Target, stage string) (string, string, boo
 func shaderFilename(target selena.Target, stage string) string {
 	switch target {
 	case selena.TargetWGSL:
+		if stage == "vertex" {
+			return "wgsl.vertex.wgsl"
+		}
 		return "wgsl.wgsl"
 	case selena.TargetMetal:
+		if stage == "vertex" {
+			return "metal.vertex.metal"
+		}
 		return "metal.metal"
 	case selena.TargetGLSL:
 		return "glsl." + stage + ".glsl"
@@ -589,6 +815,10 @@ func parseInputMaterial(args []string, usage string) (string, string, error) {
 }
 
 func compileResolved(file, material string, targets []selena.Target, modules []materiallib.Module) (resolvedProgram, selena.Result, error) {
+	return compileResolvedOptions(file, selena.CompileOptions{Material: material, Targets: targets}, modules)
+}
+
+func compileResolvedOptions(file string, opts selena.CompileOptions, modules []materiallib.Module) (resolvedProgram, selena.Result, error) {
 	prog, err := resolveProgram(file)
 	if err != nil {
 		return resolvedProgram{}, selena.Result{}, err
@@ -597,10 +827,7 @@ func compileResolved(file, material string, targets []selena.Target, modules []m
 	if err != nil {
 		return resolvedProgram{}, selena.Result{}, err
 	}
-	res, err := selena.CompileProgram(prog.Program, selena.CompileOptions{
-		Material: material,
-		Targets:  targets,
-	})
+	res, err := selena.CompileProgram(prog.Program, opts)
 	if err != nil {
 		return resolvedProgram{}, selena.Result{}, attachResolvedSource(prog, err)
 	}
@@ -616,7 +843,7 @@ func doctor(args []string) error {
 	fmt.Println("targets: wgsl glsl metal gles")
 	fmt.Println("tools:")
 	fmt.Println("  wgslcheck: built-in (W3C WGSL static validator & WebGPU budget checker)")
-	for _, tool := range []string{"naga", "glslangValidator"} {
+	for _, tool := range []string{"naga", "spirv-val", "glslangValidator"} {
 		if path, err := exec.LookPath(tool); err == nil {
 			fmt.Printf("  %s: %s\n", tool, path)
 		} else {

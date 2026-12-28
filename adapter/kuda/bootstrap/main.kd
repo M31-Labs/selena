@@ -1,0 +1,598 @@
+pkg bootstrap
+
+// Run from the Selena root with a Kuda compiler that supports proc.run.
+// kuda run adapter/kuda/bootstrap/main.kd -- bin/kuda
+import std.crypto
+import std.json
+import std.path
+import std.text
+
+const moduleName: str = "github.com/odvcencio/kuda@v0.12.0"
+
+const revision: str = "16432ce2c8f065124bf37466d39c6ba11fc3f44a"
+
+const checksum: str = "h1:oSMkliNEfOVReJ+0t7Uhsx2t+eLJVXWyGZWsQecoU4Y="
+
+const source: str = "adapter/kuda/stdlib/selena.kd"
+
+// Keep arguments separate, including paths with spaces. The native runner
+// combines stderr and stdout, and returns the number of bytes it retained.
+func invoke(args: []str, mut buf: []mut u8, n: &mut usize) -> bool uses /proc:exec, /io/stderr:wo {
+    let r = proc.run("/usr/bin/env", args, b"", buf, n, 600000)
+    if r.err != 0 || r.val != 0 || *n >= buf.len {
+        var command = args[0]
+        if command == "CGO_ENABLED=0" {
+            command = args[2]
+        }
+        eprintln("{} failed (errno {}, exit {}, {} bytes): {}", command, r.err, r.val, *n, str.from_bytes(buf[0..*n]))
+        return false
+    }
+    return true
+}
+
+func run(args: []str) -> bool uses /proc:exec, /io/stderr:wo {
+    var buf: [32768]u8
+    var n: usize
+    return invoke(args, buf[..], &mut n)
+}
+
+func capture(args: []str, mut buf: []mut u8) -> str uses /proc:exec, /io/stderr:wo {
+    var n: usize
+    if !invoke(args, buf, &mut n) {
+        return ""
+    }
+    if n > 0 && buf[n - 1] == 10 {
+        n -= 1
+    }
+    return str.from_bytes(buf[0..n])
+}
+
+func cat(mut buf: []mut u8, a: str, b: str) -> str {
+    if a.len + b.len > buf.len {
+        return ""
+    }
+    for i in 0..a.len {
+        buf[i] = a[i]
+    }
+    for i in 0..b.len {
+        buf[a.len + i] = b[i]
+    }
+    return str.from_bytes(buf[0..(a.len + b.len)])
+}
+
+func join(mut buf: []mut u8, dir: str, file: str) -> str {
+    let n = path.Join(dir.bytes(), file.bytes(), buf)
+    return str.from_bytes(buf[0..n])
+}
+
+// Constrain cleanup to the exact names returned by mktemp.
+func temporary(mut buf: []mut u8, parent: str, directory: bool) -> str uses /proc:exec, /io/stderr:wo {
+    var prefix: [4096]u8
+    var pattern: [4096]u8
+    let base = join(prefix[..], parent, ".selena-compiler.")
+    let spec = cat(pattern[..], base, "XXXXXXXX")
+    if base.len == 0 || spec.len == 0 || !str.starts_with(base, "/") {
+        return ""
+    }
+    var args = ["mktemp", "-d", spec]
+    if !directory {
+        args[1] = "-q"
+    }
+    let result = capture(args[..], buf)
+    if result.len != spec.len || !str.starts_with(result, base) {
+        return ""
+    }
+    if str.contains(str.slice(result, base.len, result.len), "/") {
+        return ""
+    }
+    return str.from_bytes(buf[0..result.len])
+}
+
+func cleanup(temp: str) uses /proc:exec, /io/stderr:wo {
+    let args = ["rm", "-rf", temp]
+    let _ = run(args[..])
+}
+
+func sourceDigest(file: str, mut out: []mut u8) -> str uses /fs:ro {
+    let data = fs.mmap_ro(file)
+    if data.err != 0 {
+        return ""
+    }
+    defer fs.munmap(data.val)
+    var digest: [32]u8
+    if !crypto.Sha256Into(data.val, digest[..]) {
+        return ""
+    }
+    let hex = "0123456789abcdef"
+    for i in 0..32 {
+        out[i * 2] = hex[(digest[i] >> 4) as usize]
+        out[i * 2 + 1] = hex[(digest[i] & 15) as usize]
+    }
+    return str.from_bytes(out[0..64])
+}
+
+// Install the verified Go module in private scratch space. Only this copy
+// is writable. A published std.selena must never be silently replaced.
+// Request the module cache path directly so escaped JSON stays out of file names.
+func stage(root: str, project: str, dest: str) -> bool uses /proc:exec, /io/stderr:wo, /fs:rw {
+    let download = ["CGO_ENABLED=0", "GOWORK=off", "go", "-C", root, "mod", "download", "-json", moduleName]
+    var output: [32768]u8
+    let meta = capture(download[..], output[..])
+    let start = text.IndexOfByte(meta.bytes(), 123)
+    if start < 0 {
+        return false
+    }
+    let data = str.slice(meta, start as usize, meta.len).bytes()
+    let sum = json.FindFieldValue(data, b"Sum")
+    if !sum.ok || sum.end - sum.start != checksum.len + 2 || str.from_bytes(data[(sum.start + 1)..(sum.end - 1)]) != checksum {
+        eprintln("unexpected Go module checksum for {}", moduleName)
+        return false
+    }
+    let env = ["CGO_ENABLED=0", "GOWORK=off", "go", "-C", root, "env", "GOMODCACHE"]
+    var cacheBuf: [4096]u8
+    var dirBuf: [4096]u8
+    let cache = capture(env[..], cacheBuf[..])
+    let dir = join(dirBuf[..], cache, moduleName)
+    if !str.starts_with(cache, "/") || dir.len == 0 {
+        return false
+    }
+    let copy = ["cp", "-R", dir, project]
+    let writable = ["chmod", "-R", "u+w", project]
+    if !run(copy[..]) || !run(writable[..]) {
+        return false
+    }
+    if dest.len == 0 || fs.exists(dest) {
+        eprintln("Kuda already provides std.selena")
+        return false
+    }
+    var serverBuf: [4096]u8
+    let server = join(serverBuf[..], project, "cmd/kuda/selena_preview.kd")
+    if server.len == 0 || fs.exists(server) {
+        return false
+    }
+    let install = ["cp", source, dest]
+    let preview = ["cp", "serve.kd", server]
+    var runtimeBuf: [4096]u8
+    var sceneBuf: [4096]u8
+    let runtime = join(runtimeBuf[..], project, "cmd/kuda/selena_src")
+    let scene = join(sceneBuf[..], runtime, "scene")
+    var compilerBuf: [4096]u8
+    let packageDir = join(compilerBuf[..], runtime, "compiler")
+    let compiler = ["cp", "adapter/kuda/compiler/kuda.toml", "adapter/kuda/compiler/main.kd", "adapter/kuda/compiler/tokens.kd", "adapter/kuda/compiler/shader.kd", "adapter/kuda/compiler/stages.kd", "adapter/kuda/compiler/plan.kd", "adapter/kuda/compiler/surface.kd", "adapter/kuda/compiler/checks.kd", packageDir]
+    let assets = ["cp", "adapter/kuda/scene.kd", "adapter/kuda/scene.mjs", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", runtime]
+    let producer = ["cp", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", scene]
+    if runtime.len == 0 || scene.len == 0 || fs.exists(runtime) || !run(install[..]) || !run(preview[..]) { return false }
+    return fs.mkdir_all(scene).err == 0 && fs.mkdir_all(packageDir).err == 0 && run(compiler[..]) && run(assets[..]) && run(producer[..])
+}
+
+// Each upstream insertion must match exactly once. Bound the replacement
+// and check the write before attempting another edit to this private copy.
+func edit(file: str, old: str, replacement: str) -> bool uses /fs:rw, /io/stderr:wo {
+    arena scratch(128KiB) {
+        let loaded = fs.read_file(scratch, file)
+        if loaded.err != 0 {
+            return false
+        }
+        let data = loaded.val
+        let found = text.IndexOfSub(data, old.bytes())
+        if found < 0 {
+            eprintln("missing insertion point in {} near {}", file, old)
+            return false
+        }
+        let at = found as usize
+        let suffix = data[(at + old.len)..data.len]
+        if text.IndexOfSub(suffix, old.bytes()) >= 0 {
+            eprintln("ambiguous insertion point in {} near {}", file, old)
+            return false
+        }
+        var out: [65536]u8
+        var builder = text.NewStringBuilder(out[..])
+        if !text.AppendStr(&mut builder, str.from_bytes(data[0..at])) || !text.AppendStr(&mut builder, replacement) || !text.AppendStr(&mut builder, str.from_bytes(suffix)) {
+            return false
+        }
+        let updated = text.BuilderString(&builder)
+        let wrote = fs.write_file(file, updated.bytes())
+        return wrote.err == 0 && wrote.val == updated.len
+    }
+    return false
+}
+
+// Use the existing import-privacy pass for std.selena on wasm32. Give
+// those packages their own cache key and preserve normal CLI parsing.
+func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
+    if !nativeScripts(project) || !sceneRunner(project) {
+        return false
+    }
+    var stdlibBuf: [4096]u8
+    let stdlib = join(stdlibBuf[..], project, "stdlib/stdlib.go")
+    if !edit(stdlib, "\"sci\",", "\"sci\",\n\t\"selena\",") {
+        return false
+    }
+    var resolverBuf: [4096]u8
+    let resolver = join(resolverBuf[..], project, "pkg/resolver.go")
+    if !edit(resolver, "if target == ir.TargetGoPkg && lp.IsStd {", "if lp.IsStd && (target == ir.TargetGoPkg || (target == ir.TargetWasm32 && lp.Name == \"std.selena\")) {") {
+        return false
+    }
+    let privateKey = """
+        extraKey := proj.EntryPackage
+            if dep := proj.PkgByName["std.selena"]; opt.Target == ir.TargetWasm32 && dep != nil && dep.IsStd {
+                extraKey += "|private-std.selena"
+            }
+        """
+    if !edit(resolver, "extraKey := proj.EntryPackage", privateKey) {
+        return false
+    }
+    var mainFileBuf: [4096]u8
+    let mainFile = join(mainFileBuf[..], project, "cmd/kuda/main.go")
+    if !addImport(mainFile) {
+        return false
+    }
+    let shader = """
+        case "selena":
+                exitCode, err = cmdSelena(rest)
+            case "shader":
+                var exe string
+                if exe, err = os.Executable(); err == nil {
+                    if err = os.Setenv("KUDA", exe); err == nil {
+                        err = selenacli.RunAs(rest, os.Stdout, "kuda shader")
+                    }
+                }
+            case "build":
+        """
+    if !edit(mainFile, "case \"build\":", shader) {
+        return false
+    }
+    let usage = """
+          run <scene.sel|scene.sel.json> [-- check]
+                                  Compile and preview an x.scene3d shader or check it on loopback
+          run [--timeout=30s] <file.kd> [-- args...]
+                                  Run until exit or interruption. Set a duration to opt into a deadline
+          selena [--scene] <file.sel> <new-directory>
+                                  Compile an instanced material and compute kernels with the Kuda front end
+          shader -list
+          shader -o dir [-web] [-scene] (-builtin name | <file.sel|file.elio|file.sel.json> [material])
+                                  Compile Selena kernels and materials into a Kuda package, optionally with WebAssembly
+          check <file.sel|file.elio|file.sel.json>
+                                  Validate a shader and its resource bindings
+          build [--target=shader|wasm32] [-o out] <file.sel|file.elio|file.sel.json>
+                                  Emit a package (.kuda directory) or freestanding module (.wasm file)
+          build [--target=
+        """
+    if !edit(mainFile, "  build [--target=", usage) {
+        return false
+    }
+    var buildFileBuf: [4096]u8
+    let buildFile = join(buildFileBuf[..], project, "cmd/kuda/cmd_build.go")
+    if !addImport(buildFile) {
+        return false
+    }
+    let buildDispatch = """
+        pos, guest, err := parseInterspersedMulti(fs, args)
+            if err != nil {
+                return err
+            }
+            if handled, err := selenacli.Compiler(fs, pos, guest, os.Stdout); handled {
+                return err
+            }
+
+            *optLevel = defaultOptLevel
+        """
+    if !edit(buildFile, "pos, _, err := parseInterspersedMulti(fs, args)\n\tif err != nil {\n\t\treturn err\n\t}\n\n\t*optLevel = defaultOptLevel", buildDispatch) {
+        return false
+    }
+    var checkFileBuf: [4096]u8
+    let checkFile = join(checkFileBuf[..], project, "cmd/kuda/cmd_check.go")
+    if !addImport(checkFile) {
+        return false
+    }
+    let checkDispatch = """
+        pos, guest, err := parseInterspersedMulti(fs, args)
+            if err != nil {
+                return 2, err
+            }
+            if handled, err := selenacli.Compiler(fs, pos, guest, os.Stdout); handled {
+                return 0, err
+            }
+            target := "."
+        """
+    if !edit(checkFile, "pos, _, err := parseInterspersedMulti(fs, args)\n\tif err != nil {\n\t\treturn 2, err\n\t}\n\ttarget := \".\"", checkDispatch) {
+        return false
+    }
+    return true
+}
+
+// Stage the Kuda server alongside the pinned command. Share the usual
+// script compiler and cache, but always compile the user's shader afresh.
+// The parent owns the output directory so Ctrl+C can clean it up too.
+func sceneRunner(project: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var buf: [4096]u8
+    let file = join(buf[..], project, "cmd/kuda/cmd_run.go")
+    if !edit(file, "import (", "import (\n\t\"embed\"\n\t\"os/signal\"\n\t\"syscall\"") {
+        return false
+    }
+    let embedded = """
+        //go:embed selena_preview.kd
+        var selenaPreview []byte
+
+        //go:embed selena_src/compiler/*.kd selena_src/compiler/kuda.toml selena_src/*.kd selena_src/*.mjs selena_src/scene/*
+        var selenaPackage embed.FS
+
+        func cmdSelena(args []string) (int, error) {
+            work, err := os.MkdirTemp("", "kuda-selena-*")
+            if err != nil { return 1, err }
+            defer os.RemoveAll(work)
+            if err := os.CopyFS(work, selenaPackage); err != nil { return 1, err }
+            src := filepath.Join(work, "selena_src")
+            exe, err := os.Executable()
+            if err != nil { return 1, err }
+            if err := os.Setenv("KUDA", exe); err != nil { return 1, err }
+            if err := os.Setenv("KUDA_SELENA_ASSETS", src); err != nil { return 1, err }
+            if err := os.Setenv("KUDA_SELENA_SCENE", filepath.Join(src, "scene")); err != nil { return 1, err }
+            return cmdRun(append([]string{filepath.Join(src, "compiler"), "--"}, args...))
+        }
+
+        func cmdRun(args
+        """
+    if !edit(file, "func cmdRun(args", embedded) {
+        return false
+    }
+    let route = """
+        limit := fs.Duration("timeout", 0, "optional run time limit (default unlimited)")
+            inFile, progArgs, err := parseInterspersed(fs, args)
+            if err != nil { return 2, err }
+            if *limit < 0 { return 2, errors.New("negative run timeout") }
+            preview := strings.HasSuffix(inFile, ".sel") || strings.HasSuffix(inFile, ".sel.json")
+            if preview {
+                if st, e := os.Stat(inFile); e == nil && st.IsDir() { preview = false }
+            }
+            if preview {
+                fs.Visit(func(f *flag.Flag) {
+                    if f.Name != "no-cache" && f.Name != "timeout" { err = fmt.Errorf("--%s is unsupported for shader previews", f.Name) }
+                })
+                if err != nil { return 2, err }
+            }
+            target, ok := ir.ParseTarget(*targetName)
+        """
+    if !edit(file, "inFile, progArgs, err := parseInterspersed(fs, args)\n\tif err != nil {\n\t\treturn 2, err\n\t}\n\ttarget, ok := ir.ParseTarget(*targetName)", route) {
+        return false
+    }
+    let launch = """
+        ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+            defer stop()
+            if *limit > 0 {
+                var cancel context.CancelFunc
+                ctx, cancel = context.WithTimeout(ctx, *limit)
+                defer cancel()
+            }
+            if preview {
+                exe, err := os.Executable()
+                if err != nil { return 1, err }
+                if err := os.Setenv("KUDA", exe); err != nil { return 1, err }
+                work, err := os.MkdirTemp("", "kuda-scene-*")
+                if err != nil { return 1, err }
+                defer os.RemoveAll(work)
+                argv := append([]string{"--scene", inFile, filepath.Join(work, "web")}, progArgs...)
+                code, err := runScriptSource(ctx, "selena_preview.kd", selenaPreview, *optLevel, *march, prep, *noCache, false, argv)
+                if ctx.Err() == context.Canceled { return 0, nil }
+                return code, err
+            }
+        """
+    return edit(file, "ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)\n\tdefer cancel()", launch)
+}
+
+// Stock run requires ftlc even on hosts where build supports Clang or GCC.
+// Preserve explicit toolchain choices and all ftlc-only checks. Isolate
+// cache entries by compiler revision and native backend.
+// On Darwin consume a pending SIGPIPE with sigwait after a failed write.
+func nativeScripts(project: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var runtimePath: [4096]u8
+    let procFile = join(runtimePath[..], project, "emit/c23/proc_runtime.go")
+    let drain = """
+        #if defined(__APPLE__)
+                            sigset_t pending;
+                            if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1) {
+                                int signal_number = 0;
+                                (void)sigwait(&pset, &signal_number);
+                            }
+        #else
+                            struct timespec zts = { 0, 0 };
+                            while (sigtimedwait(&pset, NULL, &zts) > 0) {}
+        #endif
+        """
+    if !edit(procFile, "struct timespec zts = { 0, 0 };\n                    while (sigtimedwait(&pset, NULL, &zts) > 0) {}", drain) {
+        return false
+    }
+    var buf: [4096]u8
+    let file = join(buf[..], project, "cmd/kuda/cmd_run.go")
+    let key = """
+        h := sha256.New()
+            compiler, _ := c23.FindFTLC()
+            fmt.Fprintf(h, "%s\\x00%s\\x00%s\\x00", releaseRevision, compiler, os.Getenv("FTLC"))
+        """
+    if !edit(file, "h := sha256.New()", key) {
+        return false
+    }
+    let native = """
+        if _, berr := c23.Build(ctx, mod, bopts); berr != nil {
+                if berr != c23.ErrFTLCNotFound || os.Getenv("FTLC") != "" || diffOpt || dr != nil || march != "" {
+                    return 1, berr
+                }
+                for _, fn := range mod.Funcs {
+                    if len(fn.AssertFacts) != 0 { return 1, berr }
+                }
+                cc := c23.CompilerClang
+                if c23.HostPlatform().OS == "linux" {
+                    if _, err := exec.LookPath("gcc"); err == nil { cc = c23.CompilerGCC }
+                }
+                if _, err := c23.BuildNative(ctx, mod, c23.NativeBuildOptions{
+                    Compiler: cc, OptLevel: optLevel, OutputPath: tmpBin, EmitOpts: &emitOpts,
+                }); err != nil { return 1, err }
+            }
+        """
+    return edit(file, "if _, berr := c23.Build(ctx, mod, bopts); berr != nil {\n\t\treturn 1, berr\n\t}", native)
+}
+
+func addImport(file: str) -> bool uses /fs:rw, /io/stderr:wo {
+    return edit(file, "import (", "import (\n\tselenacli \"m31labs.dev/selena/adapter/kuda/cli\"")
+}
+
+func build(project: str, cwd: str, binary: str, digest: str) -> bool uses /proc:exec, /io/stderr:wo {
+    let workspace = ["CGO_ENABLED=0", "GOWORK=off", "go", "-C", project, "work", "init", ".", cwd]
+    if !run(workspace[..]) {
+        return false
+    }
+    var pathBuf: [4096]u8
+    var envBuf: [4096]u8
+    let work = join(pathBuf[..], project, "go.work")
+    let env = cat(envBuf[..], "GOWORK=", work)
+    if work.len == 0 || env.len == 0 {
+        return false
+    }
+    var prefixBuf: [128]u8
+    var suffixBuf: [128]u8
+    var flagsBuf: [256]u8
+    let prefix = cat(prefixBuf[..], "-X main.releaseRevision=", revision)
+    let suffix = cat(suffixBuf[..], "+selena.", str.slice(digest, 0, 12))
+    let flags = cat(flagsBuf[..], prefix, suffix)
+    let args = ["CGO_ENABLED=0", env, "go", "-C", project, "build", "-mod=readonly", "-trimpath", "-ldflags", flags, "-o", binary, "./cmd/kuda"]
+    return run(args[..])
+}
+
+func write(pathname: str, data: str) -> bool uses /fs:rw {
+    let wrote = fs.write_file(pathname, data.bytes())
+    return wrote.err == 0 && wrote.val == data.len
+}
+
+// Verify package resolution, identical mixed-stage WebAssembly output,
+// and a scene3d web bundle before publishing the compiler.
+func probes(root: str, binary: str) -> bool uses /proc:exec, /io/stderr:wo, /fs:rw {
+    var appBuf: [4096]u8
+    var manifestBuf: [4096]u8
+    var sourceBuf: [4096]u8
+    var wasmBuf: [4096]u8
+    let app = join(appBuf[..], root, "probe")
+    let manifest = join(manifestBuf[..], root, "probe/kuda.toml")
+    let probe = join(sourceBuf[..], root, "probe/main.kd")
+    let wasm = join(wasmBuf[..], root, "probe.wasm")
+    if fs.mkdir_all(app).err != 0 {
+        return false
+    }
+    if !write(manifest, "[package]\nname = \"probe\"\n") {
+        return false
+    }
+    if !write(probe, "pkg probe\nimport std.selena\n@export(\"dispatch\")\nfunc Run(mut out: []mut u8) -> usize {\n    return selena.Dispatch(out, 0, 2, 3, 4, 5)\n}\n") {
+        return false
+    }
+    let test = [binary, "build", "--no-cache", "--target=wasm32", "-o", wasm, app]
+    if !run(test[..]) {
+        return false
+    }
+    var packageBuf: [4096]u8
+    var moduleBuf: [4096]u8
+    var webBuf: [4096]u8
+    var stageBuf: [4096]u8
+    let mixed = "examples/kuda/pulse.sel"
+    let pkgdir = join(packageBuf[..], root, "pulse")
+    let module = join(moduleBuf[..], root, "pulse.wasm")
+    let web = join(webBuf[..], root, "pulse/selena.wasm")
+    let stageDir = join(stageBuf[..], root, "stage")
+    let check = [binary, "check", mixed]
+    let shader = [binary, "shader", "-web", "-o", pkgdir, mixed]
+    let compile = [binary, "build", "--target=wasm32", "-o", module, mixed]
+    let compare = ["cmp", module, web]
+    if !run(check[..]) || !run(shader[..]) || !run(compile[..]) {
+        return false
+    }
+    if !run(compare[..]) {
+        eprintln("shader -web and build --target=wasm32 produced different modules")
+        return false
+    }
+    let scene = [binary, "shader", "-scene", "-web", "-o", stageDir, "examples/kuda/scene.sel"]
+    let validate = [binary, "selena", "--self-test"]
+    let pure = [binary, "selena", "--scene", "examples/kuda/studio.sel", join(webBuf[..], root, "kuda-preview")]
+    return run(scene[..]) && run(validate[..]) && run(pure[..])
+}
+
+// Atomically link a staged executable on the output filesystem. link
+// fails if a concurrent builder won, even for a dangling output symlink.
+func publish(binary: str, output: str, parent: str) -> bool uses /proc:exec, /io/stderr:wo {
+    var stagedBuf: [4096]u8
+    let staged = temporary(stagedBuf[..], parent, false)
+    if staged.len == 0 {
+        return false
+    }
+    defer cleanup(staged)
+    let copy = ["cp", binary, staged]
+    let mode = ["chmod", "755", staged]
+    let link = ["link", staged, output]
+    return run(copy[..]) && run(mode[..]) && run(link[..])
+}
+
+func symlink(file: str) -> bool uses /proc:exec {
+    let args = ["test", "-L", file]
+    var buf: [512]u8
+    var n: usize
+    let r = proc.run("/usr/bin/env", args[..], b"", buf[..], &mut n, 5000)
+    return r.err != 0 || r.val != 1
+}
+
+func main() -> i32 uses /proc:exec, /io/stderr:wo, /io/stdout:wo, /fs:rw, /env:ro {
+    if os.argc() != 2 || os.argv(1).len == 0 || str.starts_with(os.argv(1), "-") || !fs.exists("go.mod") || !fs.exists(source) {
+        eprintln("usage from Selena root: kuda run adapter/kuda/bootstrap/main.kd -- <new-output-file>")
+        return 2
+    }
+    var cwdBuf: [4096]u8
+    var outBuf: [4096]u8
+    let pwd = ["pwd", "-P"]
+    let cwd = capture(pwd[..], cwdBuf[..])
+    if !str.starts_with(cwd, "/") {
+        return 1
+    }
+    let output = join(outBuf[..], cwd, os.argv(1))
+    if output.len == 0 || fs.exists(output) || symlink(output) {
+        eprintln("refusing to overwrite {}", output)
+        return 1
+    }
+    let parent = str.from_bytes(path.Dirname(output.bytes()))
+    let directory = ["test", "-d", parent]
+    if fs.mkdir_all(parent).err != 0 || !run(directory[..]) {
+        eprintln("cannot create output directory: {}", parent)
+        return 1
+    }
+    var tmpBuf: [4096]u8
+    var rootBuf: [4096]u8
+    var projectBuf: [4096]u8
+    var binaryBuf: [4096]u8
+    var digestBuf: [64]u8
+    let tmp = join(tmpBuf[..], cwd, os.env("TMPDIR") ?? "/tmp")
+    if tmp.len == 0 {
+        return 1
+    }
+    let root = temporary(rootBuf[..], tmp, true)
+    if root.len == 0 {
+        return 1
+    }
+    defer cleanup(root)
+    let project = join(projectBuf[..], root, "kuda")
+    let binary = join(binaryBuf[..], root, "kuda-selena")
+    if project.len == 0 || binary.len == 0 {
+        return 1
+    }
+    var destBuf: [4096]u8
+    let dest = join(destBuf[..], project, "stdlib/selena.kd")
+    if !stage(root, project, dest) || !patch(project) {
+        return 1
+    }
+    let digest = sourceDigest(dest, digestBuf[..])
+    if digest.len != 64 {
+        return 1
+    }
+    if !build(project, cwd, binary, digest) || !probes(root, binary) {
+        return 1
+    }
+    if !publish(binary, output, parent) {
+        return 1
+    }
+    println("Built {} from {} and std.selena SHA-256 {}", output, moduleName, digest)
+    return 0
+}

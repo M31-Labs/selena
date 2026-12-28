@@ -1,0 +1,704 @@
+# Compile Selena shaders with Kuda
+
+[ScenePaint](../examples/kuda/scene.sel) renders two moving triangles, a grid
+or overlapping stacks through Kuda's `x.scene3d` GPU runtime. Switch modes
+in the browser to see how Kuda groups objects and how many bytes it sends
+each frame.
+
+## Try a lit material
+
+With the [integrated compiler](#build-the-compiler) on your PATH, run
+
+```sh
+kuda run examples/kuda/studio.sel
+```
+
+Open [the preview](http://127.0.0.1:8000/) and select **Split**. Both objects
+share the brass inlay. Each has its own tint for the enamel. The
+[shader](../examples/kuda/studio.sel) uses a surface function like this one.
+
+```selena
+surface(geo) -> Surface {
+    let enamel = withClearcoat(pbr(tint.rgb, 0.37, 0.0), 0.9, 0.15)
+    let brass = pbr(vec3(0.96, 0.61, 0.19), 0.27, 1.0)
+    let line = aaStep(0.5, length(geo.plane))
+    return mixSurface(enamel, brass, line)
+}
+```
+
+The vertex stage writes a `vec2` varying named `plane`. For a `Surface`
+return the Kuda compiler supplies two fixed lights, a sky gradient, GGX
+highlights, roughness filtering, a filmic tone curve and sRGB encoding
+for the preview's unorm target. Supply base colors in linear space.
+Use `withNormal` for a view-space normal, `withEmissive` for radiance and
+`withOcclusion` for ambient visibility. `filteredNoise(vec2)` fades four
+octaves with pixel footprint. `reliefNormal(height, strength)` uses screen
+derivatives and `aaStep(edge, value)` smooths a threshold across a pixel.
+A `color` return writes RGB directly and skips the lighting code.
+
+## Run the scene
+
+After [building the integrated compiler](#build-the-compiler), run these
+commands from the checkout root.
+
+```sh
+export PATH="$PWD/bin:$PATH"
+kuda run examples/kuda/scene.sel
+```
+
+Open [the scene](http://127.0.0.1:8000/) in a WebGPU browser. Each run
+compiles a fresh preview in a temporary directory and serves it until you
+press Ctrl+C. With `kuda` on your PATH, you can run it from any directory
+by passing the path to a [compatible](#render-through-xscene3d) `.sel` or
+`.sel.json` file. For an HTTP check that uses an ephemeral loopback port
+and exits, run `kuda run examples/kuda/scene.sel -- check`.
+
+In the integrated compiler, ordinary scripts and previews run until they
+exit or you interrupt them. Set a deadline explicitly when you need one,
+as in `kuda run --timeout=30s serve.kd -- check`.
+
+Enable **Animate** and compare these modes after the initial resource
+uploads. Each pair uses the same 64 triangles and two tints. The
+[WebGPU check](#check-browser-output) compares every RGBA byte at matching
+animation ticks.
+
+| Scene | Modes | Draws per frame | KGPU bytes per frame |
+|---|---|---:|---:|
+| Grid | **Alternating** (66) → **Grouped** (67) | 64 → 2 | 4,352 → 1,376 |
+| Stacks | **Ordered** (68) → **Batched** (69) | 64 → 4 | 4,352 → 1,472 |
+| One moving | **Full** (70) → **Sparse** (71) | 3 → 3 | 1,424 → 416 |
+
+Each stack has four overlapping triangles. Kuda draws one layer across
+all 16 stacks at a time, preserving the order within each stack.
+
+In **One moving**, only the orange triangle changes size. Both modes draw
+27 teal triangles, one orange triangle and 36 teal triangles. On the first
+tick both upload 1,024 bytes of poses. On the next tick **Sparse** writes
+16 bytes at offset 432 and reuses the other 63 poses. The **KGPU frame**
+counter includes commands and uploads.
+
+Under **Edit only**, **Camera** (72) pans the view and **Tint** (73)
+changes the orange triangle's color. Both keep the same 64 poses and
+three draws. After setup, **Camera** updates two uniform buffers in a
+688-byte KGPU frame. **Tint** updates one in a 528-byte frame. Neither
+uploads poses.
+
+Measure **Full** and **Sparse** on the CPU with the
+[native benchmark](../adapter/kuda/native/README.md#measure-frame-encoding).
+
+```sh
+kuda run adapter/kuda/native/check.kd -- bench
+```
+
+It times Kuda's scene generation, validation and KGPU encoding. It runs
+without a GPU and reports nanoseconds per frame.
+
+To keep the build, use the checkout's [preview script](../serve.kd).
+It builds `dist/scene` on first use and serves it until you press Ctrl+C.
+
+```sh
+kuda run serve.kd
+```
+
+Run `kuda run serve.kd -- check` to test the script's HTTP responses.
+To serve a separate build, choose a new output directory and pass it to
+the script.
+
+```sh
+kuda selena --scene examples/kuda/scene.sel dist/paint
+kuda run serve.kd -- dist/paint
+```
+
+## Build the compiler
+
+The first build needs Kuda 0.12.0, Go 1.26.11 or later, access to the
+pinned module and Go dependencies, and a fresh output path. If you have
+`ftlc`, run the Kuda bootstrap from the Selena checkout.
+
+```sh
+kuda run adapter/kuda/bootstrap/main.kd -- bin/kuda
+```
+
+On Linux without `ftlc`, compile the same package with GCC.
+
+```sh
+kuda build --target=bin --cc=gcc -o bin/assemble adapter/kuda/bootstrap
+bin/assemble bin/kuda
+```
+
+On Apple Silicon, use Clang. The first two commands generate a private
+compatibility header for the Linux-only signal call in stock Kuda 0.12.0.
+Only the assembly step needs that header.
+
+```sh
+kuda build --target=bin --cc=clang -o bin/prepare adapter/kuda/darwin.kd
+bin/prepare
+CPATH="$PWD/bin/compat" kuda build --target=bin --cc=clang -o bin/assemble adapter/kuda/bootstrap
+bin/assemble bin/kuda
+```
+
+Put the integrated compiler first on your PATH from the checkout root.
+
+```sh
+export PATH="$PWD/bin:$PATH"
+```
+
+When the preview and native KudaScript runners launch a compiler, they
+use `KUDA` if set, then `bin/kuda` if present, then `kuda` on your PATH.
+The integrated compiler can run ordinary scripts with GCC on Linux or
+Clang on macOS if `ftlc` is absent. Scripts with `@assert_fact` still
+require `ftlc`.
+
+The compiler build checks Kuda v0.12.0 against its Go module checksum. It uses
+a temporary build directory to link the Selena front end, register `std.selena`,
+route shader commands and let the WASM optimizer remove unused library
+functions. It leaves upstream sources and the cached module intact.
+## Compile directly in Kuda
+
+```sh
+kuda selena examples/kuda/cull.sel dist/compact
+kuda selena --scene examples/kuda/studio.sel dist/studio
+kuda selena --self-test
+```
+
+The [Kuda compiler package](../adapter/kuda/compiler/) parses the shader
+and emits WGSL, Metal, a resource plan and Kuda bindings. Choose a new
+directory. With `--scene` the browser files live at the root and the
+generated package is in `scene-shader/`. To test local compiler changes
+before rebuilding the CLI, run `kuda run adapter/kuda/compiler -- --self-test`.
+
+This path accepts one instanced `vec4`, one optional scalar or vector varying,
+an optional `tint: vec4` with four decimal defaults and straight-line material
+expressions. Compute blocks use consecutive group-zero bindings and
+one-dimensional kernels. The Kuda front end checks this structure and
+leaves full shader type checking to the GPU compiler. The native runners
+and the Pulse and Cull preview builders use it directly.
+
+For previews, `kuda run` tries this path first for `.sel`. Other layouts and
+`.sel.json` use the existing Go front end and gotreesitter. The general
+`kuda shader`, `kuda check` and `kuda build` shader commands also use that
+front end. Use `kuda selena` for the studio profile. The compiler itself
+still bootstraps with Go. Shipped browser apps use Kuda WASM and JavaScript
+for browser APIs.
+
+## Render through x.scene3d
+
+`-scene` adds `scene.kd`, `render.wgsl`, `scene.digest` and `scene.mjs` to
+the shader package. The digest is the binary SHA-256 of `plan.json`.
+With `-web`, the compiler builds the [Kuda producer](../examples/kuda/scene/)
+against this package with `kuda web-build --scene3d`. This adds the demo page,
+`scene.wasm` and Kuda's unmodified `scene.js` player. Keep the files from
+one build together.
+
+For your own scene, start with a full KSCN v1 snapshot. The
+[Kuda producer](../examples/kuda/scene/batch.kd) accepts it through
+`Batch(state, snapshot, out)`. It calls `x.scene3d.SceneApplyWire` to
+validate the packet and returns the number of KGPU v2 bytes written to
+`out`. Give each player 4,096 zeroed state bytes and keep the state, packet
+and output separate. On invalid input or insufficient space, `Batch` returns
+zero and leaves all state unchanged. If the output was too small, retry
+with a larger buffer and the same frame ID.
+
+- Start with a positive epoch and increasing positive frame IDs. Choose
+  1–64 objects and increase the epoch whenever that count changes.
+  Each object has a translation, equal positive scales on X and Y, unit
+  scale on Z, one identity instance and a tint. The camera supplies view
+  and projection matrices. This profile does not support rotation.
+- The shader generates three vertices from `vertexIndex`. Its one instance
+  attribute at location 0 is a `vec4` holding x, y, scale and z. Group 0,
+  binding 0 holds 128 bytes including the camera transform, an identity
+  normal matrix and `param tint : vec4` at byte 112. The profile uses one
+  opaque color target without depth or textures.
+- Raw KSCN snapshots preserve object order. Adjacent objects with
+  identical tints use one draw. Separated runs of the same tint share one
+  uniform buffer and bind group. Kuda retains the pipeline and skips
+  unchanged uniforms. A camera change invalidates cached uniforms,
+  including inactive groups.
+
+### Send camera, transform and tint edits
+
+Start with a plain KSCN snapshot in object order. A 64-object snapshot
+takes 11,700 bytes. Subsequent packets can combine any of these edits
+under one 48-byte KSCN v1 header. These sizes describe the input to
+`Batch`, before it generates the GPU commands.
+
+| Section in wire order | Records | Bytes per record | Packet with one edit |
+|---|---|---:|---:|
+| Camera | Up to one | 132 | 180 bytes |
+| Transform | Up to one per object | 68 | 116 bytes |
+| Material (RGBA tint) | Up to one per object | 32 | 80 bytes |
+
+Keep the epoch and object count, increase the frame ID and include at
+least one record. Set the instance count to zero. Within each object
+section, write strictly increasing IDs from 1 through the object count.
+The same ID can occur in both sections. Use finite values and keep
+roughness, metallic and material flags at zero. Seal the packet after the
+last record to set its length and CRC.
+
+Send a new full snapshot for a new epoch or a change in object count.
+After grouping or supplying bounds, restore a plain full snapshot before
+resuming edits. The producer retains unchanged objects and refreshes a
+dormant tint's camera uniform when the tint returns.
+
+This 148-byte packet moves and recolors object 28 in a 64-object scene.
+Pass a column-major model matrix as 16 floats.
+
+```kuda
+pkg updates
+
+import x.scene3d
+import std.selena as shader
+
+func Update28(mut dst: []mut u8, id: u64, epoch: u32, model: []f32) -> usize {
+    var columns: [64]u8
+    if dst.len < 148 || !shader.PackMat4(columns[0..64], 0, model) {
+        return 0
+    }
+    var p = scene3d.SceneBeginWire(dst, id, epoch, 64, 0, 1, 1, 0)
+    p = scene3d.ScenePutTransform(dst, p, 28, columns[0..64].as_bytes())
+    p = scene3d.ScenePutMaterial(dst, p, 28, 1.0f32, 0.25f32, 0.0625f32, 1.0f32, 0.0f32, 0.0f32, 0)
+    return scene3d.SceneSealWire(dst, p)
+}
+```
+
+When `Update28` returns a positive length `n`, pass `dst[0..n]` to the
+same player's `Batch` call. To include a camera, reserve another 132 bytes,
+set the camera count to one and call `ScenePutCamera` before writing any
+transforms. The [demo producer](../examples/kuda/scene/main.kd) shows
+camera-only and tint-only packets.
+
+### Update only changed poses
+
+For a custom KGPU producer, call
+`std.selena.PoseUpdates(spans, previous, current)` on the final draw order.
+Each pose occupies 16 bytes. Supply 1–64 rows in `current` and the same
+number in `previous`, or leave `previous` empty for a full upload. Use a
+separate `[8]usize` array for up to four `[startByte, endByte)` pairs.
+The call returns the pair count, zero for unchanged poses or `-1` without
+writing on invalid input or insufficient space.
+
+Each KGPU write costs 24 command bytes. The helper includes a single
+unchanged row between edits in the same write. It skips up to three of
+the largest gaps of two or more unchanged rows, preferring earlier gaps
+on ties. Reserve 24 bytes per span in `GpuBeginFrameV2` and pass each
+span's start offset and `current[start..end]` to `GpuOpWriteBuffer`.
+Retain the new poses only after submission succeeds.
+
+### Select demo modes in a browser
+
+The one-byte inputs select scenes generated by Kuda. To send your own
+KSCN packet, start a fresh player and call `scene.frame(packet)`.
+
+```js
+import {createScene} from "./scene.js";
+import {createSelenaScene} from "./scene.mjs";
+
+const plan = await (await fetch("./plan.json")).json();
+const scene = await createSelenaScene(createScene, plan, {
+  canvas: document.querySelector("canvas"),
+});
+await scene.frame(Uint8Array.of(0));  // shared tint
+await scene.frame(Uint8Array.of(1));  // split tints
+await scene.frame(Uint8Array.of(64)); // 64 objects, shared tint
+await scene.frame(Uint8Array.of(65)); // eight rows
+await scene.frame(Uint8Array.of(66)); // alternating tints, 64 ordered draws
+await scene.frame(Uint8Array.of(67)); // same grid, two draws of 32 instances
+await scene.frame(Uint8Array.of(68)); // 16 stacks, 64 ordered draws
+await scene.frame(Uint8Array.of(69)); // same stacks, four draws of 16 instances
+await scene.frame(Uint8Array.of(70)); // all 64 poses
+await scene.frame(Uint8Array.of(71)); // one changed pose
+await scene.frame(Uint8Array.of(72)); // camera pan
+await scene.frame(Uint8Array.of(73)); // tint change
+scene.close();
+```
+
+### Opt into batching with screen bounds
+
+Supply one conservative screen-space box per object in snapshot order.
+Each box contains four finite floats `[minX, minY, maxX, maxY]` covering
+every pixel the object can affect after projection. Recompute the boxes
+when the camera or geometry moves. Touching edges and corners count as
+overlap. Kuda preserves the order of every overlapping pair. Use this
+only when the shader is independent of the instance index and reordering
+disjoint objects cannot change the result.
+
+In Kuda, call `BatchWithBounds(state, snapshot, bounds, out)` directly in
+the [producer](../examples/kuda/scene/batch.kd). To send the same packet as
+JavaScript, call `std.selena.PackSceneBounds(dst, snapshot, bounds)`. It
+writes `SBOX`, the intact KSCN snapshot including its CRC, then the bounds
+as little-endian floats. Supply a separate `dst` with at least
+`4 + snapshot.len + 16 * count` bytes. It returns bytes written or zero
+on invalid shape, bounds or capacity.
+
+In the browser, start a fresh player. Pass the KSCN snapshot as a
+`Uint8Array` and all boxes as one `Float32Array` of length `4 * count`.
+
+```js
+import {withSceneBounds} from "./scene.mjs";
+await scene.frame(withSceneBounds(snapshot, bounds));
+```
+
+### Choose a material order
+
+The [standard library](../adapter/kuda/stdlib/selena.kd) compares the first
+`keyBytes` bytes of each record at intervals of `stride` bytes. For keys
+A, A, B, B, A, choose the operation that fits your draw order.
+
+- `std.selena.MaterialRuns(starts, records, count, stride, keyBytes)`
+  returns three adjacent runs and writes offsets `[0, 2, 4, 5]`. Give
+  `starts` at least `count + 1` entries.
+- `std.selena.MaterialGroups(order, slots, records, count, stride, keyBytes)`
+  returns two groups. `slots` assigns each object a group in order of first
+  appearance, `[0, 0, 1, 1, 0]`. `order` lists original indices by group,
+  `[0, 1, 4, 2, 3]`. Supply separate output buffers of at least `count`
+  entries each for up to 64 objects.
+- `std.selena.MaterialOrder(order, slots, bounds)` takes one slot per
+  object from `MaterialGroups`. An object is ready once all earlier
+  objects it overlaps have drawn. Kuda chooses the first ready object
+  with the previous tint if possible, otherwise the first ready object.
+  It keeps the original order unless reordering saves draws and returns
+  the resulting run count.
+
+All three calls return zero without writing on invalid input. Use `slots`
+alone to share bindings while preserving draw order. Use the full grouping
+from `MaterialGroups` when reordering is safe, as in the disjoint grid.
+
+Once `serve.kd` has built `dist/scene`, check packet handling, draw ranges,
+material reuse and sparse uploads without a browser. The verifier compares
+KGPU frames from full snapshots and mixed edits byte for byte.
+
+```sh
+node examples/kuda/scene/verify.mjs dist/scene/scene.wasm dist/scene/plan.json
+```
+
+## Share data between compute and rendering
+
+[Pulse](../examples/kuda/pulse.sel) changes an instance color in a compute
+kernel. A vertex shader reads the same 16 bytes on the GPU. Selena's WebGPU
+host submits both passes in one command buffer. KGPU v2 handles the render-only
+scene above.
+
+Stop the scene preview and start [Pulse](../examples/kuda/app/main.kd).
+
+```sh
+kuda run serve.kd -- pulse
+```
+
+Kuda builds the shader package and application if missing. Visit
+[the app](http://127.0.0.1:8000/app/) and click **Next frame**.
+The application appends another dispatch after the draw, advancing the
+simulation twice per click.
+
+## Cull instances on the GPU
+
+Stop the previous preview and run the [culling example](../examples/kuda/cull.sel).
+
+```sh
+kuda run serve.kd -- cull
+```
+
+Open [the grid](http://127.0.0.1:8000/) in a WebGPU browser. The 32 × 32
+grid has 1,024 candidates. Set the visible square to an even width from
+0 to 32. A width of 16 draws 256 triangles. To build the example and
+check its HTTP responses on a temporary port, run
+`kuda run serve.kd -- cull check`.
+
+The [Kuda app](../examples/kuda/culling/main.kd) packs each camera change
+with `std.selena.PackFrustum(dst, 0, clip)`. Supply a column-major 4 × 4
+view-projection matrix with WebGPU depth from zero to one. Reserve 96
+bytes at a 16-byte-aligned offset. The six inward-facing planes have
+unit normals and follow left, right, top, bottom, near and far order.
+A nonfinite matrix or a degenerate plane fails without changing the buffer.
+
+Select **Teal then orange** or **Orange then teal** under **Draw order**.
+Each pair of overlapping triangles spans eight workgroups. Both layers
+pass the visibility test, and the last triangle in each pair covers the
+first. The counter includes both triangles.
+
+Kuda records three commands for 1–1,024 candidates.
+
+1. `classify` tests each bounding sphere against the six planes. A
+   parallel prefix sum gives each visible row its rank in a block of 64.
+2. `scatter` adds the counts of all preceding blocks to each rank. It
+   copies the surviving rows in input order and writes all four draw
+   arguments, including a zero instance count when nothing survives.
+3. `drawIndirect` consumes the count at byte offset zero of the argument
+   buffer. Only the on-screen counter needs a four-byte readback after
+   submission.
+
+Use `std.selena.DispatchGrid` for the first command and
+`std.selena.DispatchGridDrawIndirect` for the last two. Bind `candidates`
+and `instances` as equally sized storage buffers with one 16-byte
+`(x, y, z, radius)` row per candidate. Give `instances` vertex usage too.
+Allocate `ArgumentBytes()` bytes for `args` with storage and indirect
+usage. The 4,176 bytes hold a 16-byte indirect record, 16 block totals
+and 1,024 local ranks. The same buffers can serve consecutive frames.
+
+## Check native Vulkan and Metal output
+
+On a little-endian Linux host with GCC, Vulkan headers and loader, a Vulkan
+1.1 device, `naga` and `spirv-val`, run the examples offscreen.
+
+```sh
+kuda run adapter/kuda/native/check.kd -- vulkan
+```
+
+On an Apple Silicon Mac with Apple's command-line tools, run the same examples.
+
+```sh
+kuda run adapter/kuda/native/check.kd -- metal
+```
+
+The [native tests](../adapter/kuda/native/README.md) compile all three Kuda
+applications to native executables. Vulkan and Metal replay 14 ScenePaint
+frames. They check the two-triangle scene and compare every RGBA byte at
+two matching ticks for each pair of grid, stack and pose update modes.
+They also check Pulse and five indirect culling frames in a 64 × 64 framebuffer.
+Vulkan uses validated SPIR-V translated from WGSL. Metal compiles the
+emitted Metal source on the device.
+The two hosts handle the commands and buffer layouts of these examples.
+They have no window system or general scene loader.
+
+## Check browser output
+
+The WebGPU test checks draw calls, tint reuse and pose writes, then compares
+every pixel at matching animation ticks for all three pairs. After building
+ScenePaint, Pulse and the culling example with `serve.kd`, set
+`GPU_CHROME_ENDPOINT` to the DevTools WebSocket URL of a local Chrome
+instance with WebGPU enabled. Use Node 22 or later with built-in WebSocket
+support.
+
+```sh
+go run ./adapter/kuda/testdata/gpucheck -builtins -effects testdata/conformance/*.sel > dist/plans.json
+mkdir -p dist/mixed
+cp examples/kuda/pulse/selena.mjs examples/kuda/pulse/selena.wasm dist/mixed/
+cp adapter/kuda/testdata/gpucheck/mixed.mjs dist/mixed/
+node adapter/kuda/testdata/gpucheck/run.mjs dist/plans.json \
+  --mixed dist/mixed --scene dist/scene --cull examples/kuda --bench
+```
+
+The probe compiles the supplied plans and executes selected workloads.
+`--cull examples/kuda` checks the indirect arguments, compacted rows and
+rendered pixels for all 17 grid widths, both layer orders and a separate
+fixture that tests each plane.
+`--bench` compares host time through submission for dynamic and prepared
+Pulse frames. GPU completion falls outside the timed interval.
+
+## Choose an output
+
+| Command | Result |
+|---|---|
+| `kuda run scene.sel` | Build a temporary Scene3D preview and serve it on loopback |
+| `kuda check scene.sel` | Check both stages and their resource bindings in memory |
+| `kuda build scene.sel` | Write a Kuda package to `scene.kuda/` |
+| `kuda build --target=wasm32 -o scene.wasm scene.sel` | Produce a freestanding WASM module with the plan, defaults and command encoder |
+| `kuda shader -web -o out scene.sel Paint` | Write the package, WASM and browser modules for material `Paint` |
+| `kuda shader -scene -web -o out scene.sel` | Build a runnable Scene3D app for a compatible pose and tint material |
+| `kuda shader -modules lighting -optimize -o out scene.sel` | Link material helpers and optimize the material IR |
+| `kuda shader -list` | List built-in compute kernels |
+| `kuda shader -builtin scan -web -o prefix` | Compile only the selected kernel |
+
+A `.sel` file can contain materials, top-level `compute { ... }` blocks or
+both. Multiple blocks form one module with shared declarations and distinct
+kernel names. Each parser sees positions in the original file. Use a plain
+`.elio` file for a standalone Elio module. A previously built `.sel.json`
+material needs a WGSL artifact. Its original build options are fixed.
+
+Each output package has a `kuda.toml`, `pipeline.kd`, `plan.json`, `device.mjs`
+and `selena.mjs`. Material packages also provide `bindings.kd`. The
+`-web` flag adds `selena.wasm`. Keep the directory together when compiling
+the Kuda source. For a regular WebGPU deployment, ship both JavaScript
+modules and the WASM file. A Scene3D deployment also needs the scene files
+and plan described above.
+
+## Author a shared buffer
+
+```sel
+compute {
+    @group(0) @binding(0) storage read_write instances: []vec4;
+
+    @workgroup(64) kernel advance(gid: global_invocation_id) {
+        let i = gid.x;
+        if i >= arrayLength(&instances) { return; }
+        let previous = instances[i];
+        instances[i] = vec4(previous.y, previous.z, previous.x, 1.0);
+    }
+}
+```
+
+Pair this block with a material declaring `instance tint : vec4` as in
+[Pulse](../examples/kuda/pulse.sel). The host binds a single buffer called
+`instances` with `STORAGE | VERTEX` usage. Add `COPY_DST` to initialize it
+from the CPU. The name `vertices` serves the same role for vertex attributes.
+A point material reads `particles` as position.xyz, size and color.rgba.
+
+Resources share by name. Group and binding numbers are local to each stage.
+The linker checks array stride, numeric types and padding. A storage
+`[]vec3` has 16-byte stride with a fourth padding lane. Use `[]vec4` to feed
+four floats. A storage texture shared with a material must match its declared
+format. Give compute uniforms distinct names from the host blocks
+`uniforms`, `frame`, `grid` and `points`.
+
+## Import the package in Kuda
+
+Add a local dependency in the application's `kuda.toml`.
+
+```toml
+[dependencies]
+selena = { path = "../pulse" }
+```
+
+```kuda
+pkg demo
+
+import selena as pulse
+import std.selena as commands
+
+func Record(mut dst: []mut u8, count: u32) -> usize {
+    return commands.DispatchGridDraw(dst, 0, 0, count, 1, 1, 64, 1, 1, 3, count, false)
+}
+```
+
+For this shader, `pulse.Frame(dst, count, 1, 1, 3, count)` generates the same
+dispatch and draw using workgroup dimensions from the source. Allocate at
+least `pulse.FrameBytes` bytes. Grid dimensions count invocations. The encoder
+rounds up, so guard the last workgroup in the kernel. The default frame
+dispatches every kernel once in declaration order using the same grid, then
+draws if the plan has a render stage. Use custom commands for different grids,
+indexed geometry or indirect dispatch.
+
+The [standard library](../adapter/kuda/stdlib/selena.kd) writes 20 bytes per
+command. `Dispatch` and `DispatchBatch` take workgroup counts. `DispatchGrid`
+takes invocation counts and local dimensions. `DispatchGridDrawIndirect`
+adds a draw at a four-byte-aligned offset in the argument buffer.
+`DispatchDrawIndirect` takes offsets for both dispatch and draw.
+Calls return the next byte offset or zero on failure.
+`PackF32`, `PackVec4`, `PackMat3` and the other packers
+validate inputs before writing. Matrices are column-major with 16-byte
+columns. Use the generated `DefaultUniforms` and `PackUniforms` for the
+whole material block, including offsets and padding.
+
+## Record a frame on WebGPU
+
+The following host code uses the generated Pulse package. Supply a canvas
+with a configured WebGPU context on the same device and a fresh color view
+for each draw.
+
+```js
+import {loadSelena, requiredFeatures, requiredLimits} from "./pulse/selena.mjs";
+import {createDevicePipeline} from "./pulse/device.mjs";
+
+const shader = await loadSelena();
+const adapter = await navigator.gpu.requestAdapter();
+if (!adapter) throw new Error("WebGPU unavailable");
+const device = await adapter.requestDevice({
+  requiredFeatures: requiredFeatures(shader.plan),
+  requiredLimits: requiredLimits(shader.plan),
+});
+const format = navigator.gpu.getPreferredCanvasFormat();
+const context = document.querySelector("canvas").getContext("webgpu");
+context.configure({device, format});
+const pipeline = await createDevicePipeline(device, shader.plan, {format});
+const instances = device.createBuffer({
+  size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+});
+const uniforms = device.createBuffer({
+  size: shader.defaults.length, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+});
+device.queue.writeBuffer(instances, 0, new Float32Array([0, 1, 0, 1]));
+device.queue.writeBuffer(uniforms, 0, shader.defaults);
+const {record} = await pipeline.prepare(shader.frame(), {instances, uniforms});
+
+function draw() {
+  const encoder = device.createCommandEncoder();
+  record(encoder, {colorAttachments: [{
+    view: context.getCurrentTexture().createView(),
+    clearValue: [0, 0, 0, 1], loadOp: "clear", storeOp: "store",
+  }]});
+  device.queue.submit([encoder.finish()]);
+}
+draw();
+```
+
+Use `requiredLimits(...plans)` before requesting a device. It takes the maximum
+binding count across passes. For example, `strain_wrinkle` and
+`dat_truncate_and_update` each need ten storage buffers per stage. Check the
+adapter's limits when choosing a fallback. A prepared batch captures resource
+identities, counts and command order. Update buffer contents in place or prepare
+again when those inputs change. Use `await pipeline.encode(encoder, commands,
+resources, pass)` for varying commands with per-call validation. The application
+owns error scopes around recording and submission, resource lifetimes and
+device recovery.
+
+For a device you already have, `createSelena(device, {format})` loads the
+module and creates the pipelines together. `kgpuPipeline(plan)` provides a
+render descriptor callback for KGPU v2. The compute and mixed paths use
+Selena's WebGPU command stream.
+
+## Compute library and other targets
+
+The built-in catalog includes tiled scan, reduction, compaction and sorting,
+skinning, culling, hierarchical depth, particles, FFT, ocean, wake and
+deformation kernels. Allocate buffers according to each kernel's contract.
+For example, `scan` reads `input` and writes inclusive prefix sums to
+`output` in independent groups of 64 unsigned integers. Pad to whole tiles.
+A multi-tile global prefix sum needs additional passes.
+
+The [Go API](../pipeline/program.go) returns a checked compute module and
+the selected material. `compute/kernelsets.Builtin` returns fresh kernel IR.
+Use `compute/run.Run` for explicit CPU execution, `kuda.Link` for a WebGPU
+plan and `kuda.GenerateStdlib` for a package. `kuda.LinkEffect` and
+`kuda.LinkPostChain` expose simulation and post-processing passes. The host
+owns ping-pong swaps and render targets. Auxiliary post inputs and tunable
+parameters remain descriptor metadata where a pass has no corresponding WGSL
+binding.
+
+```sh
+go build -o bin/selena ./cmd/selena
+selena check examples/kuda/pulse.sel
+selena graph --format dot examples/kuda/pulse.sel
+selena shaders --target wgsl --out dist/sources examples/kuda/pulse.sel
+selena kernels --target wgsl --out dist/kernels examples/kuda/pulse.sel
+selena compute emit wgsl examples/kuda/pulse.sel
+selena emit metal examples/kuda/pulse.sel
+selena compile --bundle dist/shaders --validate-shaders examples/kuda/pulse.sel
+selena compute spirv -o dist/advance.spv examples/kuda/pulse.sel
+selena spirv -o dist/pulse.spv examples/kuda/pulse.sel
+selena bindgen -lang kuda -o dist/uniforms.kd examples/defaults.sel
+```
+
+`selena emit` selects the material in a mixed source. `selena compute emit`
+selects compute and supports WGSL, Metal, GLSL compute and the WebGL2 gather
+subset. Use `-kernel` for one entry. `selena shaders` writes both stages and
+`selena kernels` writes compute only. `selena graph` includes the resource
+bindings for compute kernels. SPIR-V output requires `naga` and
+`spirv-val`. `selena artifact` retains the material-only v1 format.
+Use `selena compile --bundle` for both stages.
+
+For stock Kuda 0.12.0, use `selena kuda -web -o out scene.sel`. Set `KUDA`
+to the compiler path if needed. This includes local command functions in
+the generated package. Add `-stdlib` when the compiler provides `std.selena`.
+
+## Multiple render targets
+
+Mesh and screen shaders can return up to four named color outputs and an
+optional depth value. Pass a `formats` array indexed by fragment location
+to `createDevicePipeline`. Leave gaps in the target list as `null`. A
+depth-only shader uses an empty color list. Supply attachments with matching
+formats when recording. See [two outputs](../testdata/conformance/fragment-two.sel)
+and [explicit locations](../testdata/conformance/fragment-four.sel).
+
+A three-component output uses `rg11b10ufloat` and requires the
+`rg11b10ufloat-renderable` device feature. Use an explicit `vec4` output
+for an RGBA attachment on adapters without it. Call `requiredFeatures(...plans)`
+when requesting a device for multiple pipelines.
+
+## Rendering scope
+
+The built-in surface host uses interleaved position, normal and UV attributes,
+a 208-byte frame block, direct and ambient lighting, and a single color
+attachment. `plan.defaultFrame` supplies initial frame data. See the
+[packing offsets](../adapter/kuda/surface/surface.go) for camera and lighting
+updates. Transmission and dispersion are approximations. Environment lighting,
+scene refraction and shadows require a custom host. The browser adapter
+targets WebGPU. Native applications can consume Metal or SPIR-V output.

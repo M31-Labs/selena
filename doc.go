@@ -1,15 +1,12 @@
-// Package selena is the shader & material authoring language for the GoSX
-// ecosystem: author a material once and emit the correct shader for every
-// rendering target (WGSL/GLSL for browser + desktop, Metal/GLSL-ES for mobile
-// via gosx-native).
+// Package selena compiles materials for Kuda and GoSX. It emits WGSL, GLSL,
+// Metal and GLSL ES from one material definition.
 //
-// The pipeline is: .sel source -> grammar (gotreesitter/grammargen) -> AST ->
-// lower -> the neutral Selena IR (package ir) -> per-target emitters
-// (package emit/...). See README.md for the architecture and design notes.
+// Use m31labs.dev/selena/pipeline for .sel files that include compute blocks
+// and for standalone .elio kernels. The adapter/kuda package links those
+// stages into a resource plan and generates a Kuda package.
 //
-// The root Compile APIs are the stable integration point for tools and hosts:
-// parse .sel source, select a material, lower it to IR, compute the binding
-// descriptor, and optionally emit all supported shader targets.
+// The root Compile APIs parse a material with gotreesitter, lower it to IR,
+// compute its binding descriptor and optionally emit shader source.
 //
 // The compile-result types (Target, CompileOptions, FragmentArtifact, Artifact
 // and Result) are defined in package result, a leaf package that does not

@@ -10,3 +10,16 @@
 # Editor / OS
 .DS_Store
 *.swp
+
+# Generated Kuda example dependency
+/examples/kuda/pulse/
+/examples/kuda/cull/
+/examples/kuda/culling/.kuda/
+/examples/kuda/culling/*.kdreceipt.json
+/examples/kuda/app/.kuda/
+/examples/kuda/app/*.kdreceipt.json
+/examples/kuda/scene-shader/
+/examples/kuda/scene/.kuda/
+/examples/kuda/scene/*.kdreceipt.json
+/adapter/kuda/bootstrap/.kuda/
+/adapter/kuda/compiler/.kuda/

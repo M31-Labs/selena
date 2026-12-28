@@ -1,0 +1,9 @@
+[package]
+name = "culling"
+version = "0.1.0"
+
+[dependencies]
+selena = { path = "../cull" }
+
+[targets]
+enabled = ["wasm32"]

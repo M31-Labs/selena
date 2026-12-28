@@ -1,0 +1,236 @@
+pkg selena_compiler
+
+// One expression language for both back ends. These helpers are compiled
+// with the same type names, literals and statement lowering as user kernels.
+func helpers(out: &mut Code, metal: bool, src: str) -> bool {
+    var p: Parser
+    p.shader.metal = metal
+    p.src = src
+    advance(&mut p)
+    while p.tok != "" {
+        let result = typeName(name(&mut p), metal)
+        let id = name(&mut p)
+        if metal {
+            put(out, result)
+            put(out, " ")
+        } else {
+            put(out, "fn ")
+        }
+        put(out, id)
+        if !need(&mut p, "(") {
+            return false
+        }
+        put(out, "(")
+        while !take(&mut p, ")") {
+            let ty = typeName(name(&mut p), metal)
+            let arg = name(&mut p)
+            if metal {
+                put(out, ty)
+                put(out, " ")
+                put(out, arg)
+            } else {
+                put(out, arg)
+                put(out, ": ")
+                put(out, ty)
+            }
+            if take(&mut p, ",") {
+                put(out, ", ")
+            } else if p.tok != ")" {
+                return false
+            }
+        }
+        put(out, ") ")
+        if !metal {
+            put(out, "-> ")
+            put(out, result)
+        }
+        put(out, " {\n")
+        if !need(&mut p, "{") || !body(&mut p, out, "compute") {
+            return false
+        }
+    }
+    return p.problem == ""
+}
+
+// The instanced preview uses a view-space normal and a fixed studio rig.
+// An explicit color return bypasses the entire lighting and display path.
+func studio(out: &mut Code, metal: bool) -> bool {
+    if metal {
+        put(out, "struct Surface { float3 baseColor, normal, emissive; float roughness, metallic, occlusion, clearcoat, clearcoatRoughness; };\n")
+    } else {
+        put(out, "struct Surface { baseColor: vec3f, normal: vec3f, emissive: vec3f, roughness: f32, metallic: f32, occlusion: f32, clearcoat: f32, clearcoatRoughness: f32, };\n")
+    }
+    return helpers(out, metal, """
+        vec3 selNormal(vec3 v) {
+            let d = dot(v,v);
+            return mix(vec3(0.0,0.0,1.0),v / sqrt(max(d,0.00000001)),step(0.00000001,d));
+        }
+        Surface pbr(vec3 pigment, float rough, float metalness) {
+            var s: Surface;
+            s.baseColor = pigment;
+            s.normal = vec3(0.0,0.0,1.0);
+            s.emissive = vec3(0.0);
+            s.roughness = rough;
+            s.metallic = metalness;
+            s.occlusion = 1.0;
+            s.clearcoat = 0.0;
+            s.clearcoatRoughness = 0.03;
+            return s;
+        }
+        Surface withBaseColor(Surface a, vec3 color) {
+            var s = a;
+            s.baseColor = color;
+            return s;
+        }
+        Surface withRoughness(Surface a, float rough) {
+            var s = a;
+            s.roughness = rough;
+            return s;
+        }
+        Surface withMetallic(Surface a, float weight) {
+            var s = a;
+            s.metallic = weight;
+            return s;
+        }
+        Surface withNormal(Surface a, vec3 n) {
+            var s = a;
+            s.normal = selNormal(n);
+            return s;
+        }
+        Surface withEmissive(Surface a, vec3 radiance) {
+            var s = a;
+            s.emissive = radiance;
+            return s;
+        }
+        Surface withOcclusion(Surface a, float occlusion) {
+            var s = a;
+            s.occlusion = occlusion;
+            return s;
+        }
+        Surface withClearcoat(Surface a, float coat, float rough) {
+            var s = a;
+            s.clearcoat = coat;
+            s.clearcoatRoughness = rough;
+            return s;
+        }
+        Surface mixSurface(Surface a, Surface b, float t) {
+            var s = pbr(mix(a.baseColor,b.baseColor,t),mix(a.roughness,b.roughness,t),mix(a.metallic,b.metallic,t));
+            s.normal = selNormal(mix(a.normal,b.normal,t));
+            s.emissive = mix(a.emissive,b.emissive,t);
+            s.occlusion = mix(a.occlusion,b.occlusion,t);
+            s.clearcoat = mix(a.clearcoat,b.clearcoat,t);
+            s.clearcoatRoughness = mix(a.clearcoatRoughness,b.clearcoatRoughness,t);
+            return s;
+        }
+        float selGGX(float nv, float nl, float nh, float rough) {
+            let r = clamp(rough,0.04,1.0);
+            let a2 = r*r*r*r;
+            let d = (1.0 - nh*nh) + nh*nh*a2;
+            let vis = nl*sqrt(nv*nv*(1.0-a2)+a2) + nv*sqrt(nl*nl*(1.0-a2)+a2);
+            return 0.15915494*a2 / (d*d*max(vis,0.0001));
+        }
+        vec3 selLight(Surface s, vec3 l, float variance) {
+            let n = s.normal;
+            let v = vec3(0.0,0.0,1.0);
+            let h = normalize(v+l);
+            let nv = clamp(dot(n,v),0.0001,1.0);
+            let nl = clamp(dot(n,l),0.0,1.0);
+            let nh = clamp(dot(n,h),0.0,1.0);
+            let m = clamp(s.metallic,0.0,1.0);
+            let f0 = mix(vec3(0.04),s.baseColor,m);
+            let edge = pow(max(1.0-dot(v,h),0.0),5.0);
+            let f = mix(f0,vec3(1.0),edge);
+            let diffuse = (vec3(1.0)-f)*s.baseColor*(1.0-m)*0.31830989;
+            let r = sqrt(s.roughness*s.roughness + variance);
+            let spec = selGGX(nv,nl,nh,r)*f;
+            let c = clamp(s.clearcoat,0.0,1.0)*(0.04 + 0.96*edge);
+            let cr = sqrt(s.clearcoatRoughness*s.clearcoatRoughness + variance);
+            return nl*((diffuse+spec)*(1.0-c) + vec3(c*selGGX(nv,nl,nh,cr)));
+        }
+        vec3 selDisplay(vec3 linearColor) {
+            let x = max(linearColor,vec3(0.0));
+            let y = clamp((x*(2.51*x+vec3(0.03)))/(x*(2.43*x+vec3(0.59))+vec3(0.14)),vec3(0.0),vec3(1.0));
+            let high = 1.055*pow(y,vec3(0.41666667))-vec3(0.055);
+            return mix(12.92*y,high,step(vec3(0.0031308),y));
+        }
+        vec4 selShade(Surface s) {
+            let dx = dpdx(s.normal);
+            let dy = dpdy(s.normal);
+            let variance = min(0.18,0.25*(dot(dx,dx)+dot(dy,dy)));
+            let key = selLight(s,normalize(vec3(-0.56,0.72,0.74)),variance);
+            let fill = selLight(s,normalize(vec3(0.81,-0.24,0.39)),variance);
+            let sky = mix(vec3(0.065,0.048,0.036),vec3(0.24,0.32,0.46),s.normal.y*0.5+0.5);
+            let ambient = sky*s.baseColor*clamp(s.occlusion,0.0,1.0);
+            let lit = key*vec3(3.8,3.35,2.9) + fill*vec3(0.85,1.25,2.0) + ambient;
+            return vec4(selDisplay(lit+s.emissive),1.0);
+        }
+        """)
+}
+
+func detail(out: &mut Code, metal: bool, src: str) -> bool {
+    var p: Parser
+    p.src = src
+    advance(&mut p)
+    var noise = false
+    var height = false
+    var coverage = false
+    while p.tok != "" {
+        let id = p.tok
+        advance(&mut p)
+        if p.tok == "(" {
+            if id == "filteredNoise" {
+                noise = true
+            }
+            if id == "reliefNormal" {
+                height = true
+            }
+            if id == "aaStep" {
+                coverage = true
+            }
+        }
+    }
+    if noise && !helpers(out, metal, """
+        float selHash(vec2 v) {
+            let p = fract(v.xyx * 0.1031);
+            let q = p + vec3(dot(p,p.yzx+vec3(33.33)));
+            return fract((q.x+q.y)*q.z);
+        }
+        float selNoise(vec2 v) {
+            let i = floor(v);
+            let f = fract(v);
+            let u = f*f*(vec2(3.0)-2.0*f);
+            let x = mix(selHash(i),selHash(i+vec2(1.0,0.0)),u.x);
+            let y = mix(selHash(i+vec2(0.0,1.0)),selHash(i+vec2(1.0)),u.x);
+            return mix(x,y,u.y);
+        }
+        float filteredNoise(vec2 v) {
+            let w = max(length(dpdx(v)),length(dpdy(v)));
+            var sum = 0.5;
+            var scale = 1.0;
+            for (var i: i32 = 0; i < 4; i = i+1) {
+                let weight = 1.0-smoothstep(0.25,1.0,w*scale);
+                sum = sum + (selNoise(v*scale)-0.5)*weight*0.53333333/scale;
+                scale = scale*2.0;
+            }
+            return sum;
+        }
+        """) {
+        return false
+    }
+    if height && !helpers(out, metal, """
+        vec3 reliefNormal(float height, float strength) {
+            return normalize(vec3(-dpdx(height)*strength,dpdy(height)*strength,1.0));
+        }
+        """) {
+        return false
+    }
+    if coverage && !helpers(out, metal, """
+        float aaStep(float edge, float value) {
+            let w = max(0.5*fwidth(value),0.000001);
+            return smoothstep(edge-w,edge+w,value);
+        }
+        """) {
+        return false
+    }
+    return true
+}
