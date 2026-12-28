@@ -1,0 +1,269 @@
+pkg gltf
+
+// PNG uses one zlib stream across all adjacent IDAT chunks. Keep the
+// Adler-32 trailer outside the bit budget but available for lookahead.
+struct Bits {
+    data: []u8,
+    pos: usize,
+    end: usize,
+}
+
+func bitsAt(r: &Bits) -> usize {
+    let p = r.pos / 8
+    let v = (r.data[p] as usize) | ((r.data[p + 1] as usize) << 8) | ((r.data[p + 2] as usize) << 16)
+    return v >> (r.pos % 8)
+}
+
+func take(r: &mut Bits, n: usize) -> usize {
+    if r.pos + n > r.end {
+        r.pos = r.end + 1
+        return 0
+    }
+    let value = bitsAt(r) & ((1usize << n) - 1)
+    r.pos += n
+    return value
+}
+
+struct Tree {
+    count: [16]usize,
+    symbols: [288]usize,
+}
+
+// Assign canonical codes by increasing bit length, then symbol number.
+// A literal/distance alphabet can have one 1-bit code. Distance codes
+// may all be absent in a block containing only literals.
+func tree(t: &mut Tree, lengths: []u8, codeTree: bool) -> bool {
+    for i in 0..16 {
+        t.count[i] = 0
+    }
+    for i in 0..lengths.len {
+        let n = lengths[i] as usize
+        if n > 15 {
+            return false
+        }
+        t.count[n] += 1
+    }
+    var starts: [16]usize
+    var used: usize
+    var left: usize = 1
+    for i in 1..16 {
+        left *= 2
+        if t.count[i] > left {
+            return false
+        }
+        left -= t.count[i]
+        starts[i] = used
+        used += t.count[i]
+    }
+    if left != 0 && (codeTree || used != t.count[1]) {
+        return false
+    }
+    for i in 0..lengths.len {
+        let n = lengths[i] as usize
+        if n != 0 {
+            t.symbols[starts[n]] = i
+            starts[n] += 1
+        }
+    }
+    return true
+}
+
+func symbol(r: &mut Bits, t: &Tree) -> usize {
+    if r.pos >= r.end {
+        return invalid
+    }
+    var inputBits = bitsAt(r)
+    var code: usize
+    var first: usize
+    var offset: usize
+    for n in 1..16 {
+        code = (code << 1) | (inputBits & 1)
+        let count = t.count[n]
+        if code < first + count {
+            r.pos += n
+            if r.pos > r.end {
+                return invalid
+            }
+            return t.symbols[offset + code - first]
+        }
+        offset += count
+        first = (first + count) << 1
+        inputBits = inputBits >> 1
+    }
+    return invalid
+}
+
+func fixed(lit: &mut Tree, dist: &mut Tree) -> bool {
+    var sizes: [320]u8
+    for i in 0..144 {
+        sizes[i] = 8
+    }
+    for i in 144..256 {
+        sizes[i] = 9
+    }
+    for i in 256..280 {
+        sizes[i] = 7
+    }
+    for i in 280..288 {
+        sizes[i] = 8
+    }
+    for i in 288..320 {
+        sizes[i] = 5
+    }
+    return tree(lit, sizes[0..288].as_bytes(), false) && tree(dist, sizes[288..320].as_bytes(), false)
+}
+
+func dynamic(r: &mut Bits, lit: &mut Tree, dist: &mut Tree) -> bool {
+    let literals = take(r, 5) + 257
+    let distances = take(r, 5) + 1
+    let codes = take(r, 4) + 4
+    if literals > 286 || r.pos > r.end {
+        return false
+    }
+    let order = [16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    var widths: [19]u8
+    for i in 0..codes {
+        widths[order[i]] = take(r, 3) as u8
+    }
+    var alphabet: Tree
+    if !tree(&mut alphabet, widths[..].as_bytes(), true) {
+        return false
+    }
+    var sizes: [318]u8
+    let total = literals + distances
+    var n: usize
+    while n < total {
+        let token = symbol(r, &alphabet)
+        var repeat: usize = 1
+        var size: u8
+        if token < 16 {
+            size = token as u8
+        } else if token == 16 {
+            if n == 0 {
+                return false
+            }
+            size = sizes[n - 1]
+            repeat = 3 + take(r, 2)
+        } else if token == 17 {
+            repeat = 3 + take(r, 3)
+        } else if token == 18 {
+            repeat = 11 + take(r, 7)
+        } else {
+            return false
+        }
+        if repeat > total - n || r.pos > r.end {
+            return false
+        }
+        for i in 0..repeat {
+            sizes[n + i] = size
+        }
+        n += repeat
+    }
+    return sizes[256] != 0 && tree(lit, sizes[0..literals].as_bytes(), false) && tree(dist, sizes[literals..total].as_bytes(), false)
+}
+
+func compressed(r: &mut Bits, mut out: []mut u8, at: usize, window: usize, kind: usize) -> usize {
+    var lit: Tree
+    var dist: Tree
+    if kind == 1 {
+        if !fixed(&mut lit, &mut dist) {
+            return invalid
+        }
+    } else if !dynamic(r, &mut lit, &mut dist) {
+        return invalid
+    }
+    var pos = at
+    while r.pos < r.end {
+        let token = symbol(r, &lit)
+        if token < 256 {
+            if pos == out.len {
+                return invalid
+            }
+            out[pos] = token as u8
+            pos += 1
+        } else if token == 256 {
+            return pos
+        } else {
+            if token > 285 {
+                return invalid
+            }
+            let k = token - 257
+            var length = k + 3
+            if k == 28 {
+                length = 258
+            } else if k >= 8 {
+                let extra = k / 4 - 1
+                length = 3 + ((4 + k % 4) << extra) + take(r, extra)
+            }
+            let d = symbol(r, &dist)
+            if d > 29 {
+                return invalid
+            }
+            var back = d + 1
+            if d >= 4 {
+                let extra = d / 2 - 1
+                back = 1 + ((2 + d % 2) << extra) + take(r, extra)
+            }
+            if r.pos > r.end || back > window || back > pos || length > out.len - pos {
+                return invalid
+            }
+            // Copy forwards so a short match can repeat its own output.
+            for i in 0..length {
+                out[pos + i] = out[pos + i - back]
+            }
+            pos += length
+        }
+    }
+    return invalid
+}
+
+func inflate(src: []u8, mut out: []mut u8) -> bool {
+    if src.len < 8 || (src[0] & 15) != 8 || src[0] > 120 || (src[1] & 32) != 0 || (((src[0] as usize) << 8) + (src[1] as usize)) % 31 != 0 {
+        return false
+    }
+    let window = 1usize << (8 + ((src[0] as usize) >> 4))
+    var r = Bits.{ data: src, pos: 16, end: (src.len - 4) * 8 }
+    var pos: usize
+    var last = false
+    while !last {
+        last = take(&mut r, 1) != 0
+        let kind = take(&mut r, 2)
+        if r.pos > r.end || kind == 3 {
+            return false
+        }
+        if kind == 0 {
+            r.pos = (r.pos + 7) / 8 * 8
+            let n = take(&mut r, 16)
+            let complement = take(&mut r, 16)
+            if n + complement != 65535 || n > out.len - pos || r.pos + n * 8 > r.end {
+                return false
+            }
+            for i in 0..n {
+                out[pos + i] = src[r.pos / 8 + i]
+            }
+            pos += n
+            r.pos += n * 8
+        } else {
+            pos = compressed(&mut r, out, pos, window, kind)
+            if pos == invalid {
+                return false
+            }
+        }
+    }
+    if pos != out.len || (r.pos + 7) / 8 != src.len - 4 {
+        return false
+    }
+    var a: u32 = 1
+    var b: u32
+    for i in 0..out.len {
+        a += out[i] as u32
+        if a >= 65521 {
+            a -= 65521
+        }
+        b += a
+        if b >= 65521 {
+            b -= 65521
+        }
+    }
+    return bigEndian(src, src.len - 4) == ((b << 16) | a)
+}

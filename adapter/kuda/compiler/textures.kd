@@ -24,7 +24,7 @@ func location(s: &Shader, i: usize) -> usize {
 }
 
 func textureCall(t: str) -> bool {
-    return t == "sample" || t == "sampleCube" || t == "sampleLevel" || t == "load" || t == "size" || t == "sampleDepth" || t == "sampleShadow" || t == "stateAt" || t == "sceneColor" || t == "sceneColorLevel" || t == "sceneSize" || t == "screenSize"
+    return t == "sampleEnvironment" || t == "sampleIrradiance" || t == "sample" || t == "sampleCube" || t == "sampleLevel" || t == "load" || t == "size" || t == "sampleDepth" || t == "sampleShadow" || t == "stateAt" || t == "sceneColor" || t == "sceneColorLevel" || t == "sceneSize" || t == "screenSize"
 }
 
 func filterableArg(p: &Parser, arg: usize) -> bool {
@@ -46,7 +46,7 @@ func filterableArg(p: &Parser, arg: usize) -> bool {
 func textureResult(p: &Parser, e: &Expr, args: []str) -> str {
     let t = e.text
     let n = args.len
-    if (p.ir.helper && t != "sample" && t != "sampleLevel") || p.shader.kind == "feedback" {
+    if (p.ir.helper && t != "sampleEnvironment" && t != "sampleIrradiance" && t != "sample" && t != "sampleLevel") || p.shader.kind == "feedback" {
         return ""
     }
     if t == "stateAt" && p.shader.state != "" && n == 1 && args[0] == "vec2" {
@@ -98,6 +98,9 @@ func textureResult(p: &Parser, e: &Expr, args: []str) -> str {
     }
     if !filterableArg(p, e.args[0]) {
         return ""
+    }
+    if (t == "sampleEnvironment" && n == 3 && args[1] == "vec3" && args[2] == "float") || (t == "sampleIrradiance" && n == 2 && args[1] == "vec3") {
+        return "vec3"
     }
     if t == "sampleLevel" && n == 3 && args[1] == "vec2" && args[2] == "float" {
         return "vec4"
@@ -210,6 +213,32 @@ func shadowHead(w: &mut Code, m: &mut Code, layered: bool) {
     put(m, " 0));\n  }\n}\nreturn lit / 9.0f;\n}\n")
 }
 
+// Five specular bands (roughness 0..1) and one irradiance band.
+// Keep vertical filtering inside a band, even with a repeat sampler.
+func environmentHead(w: &mut Code, m: &mut Code) {
+    put(w, """
+        fn selEnvironment(tex: texture_2d<f32>, smp: sampler, d: vec3f, band: f32) -> vec3f {
+          let pad = min(0.5, 3.0 / f32(textureDimensions(tex, 0).y));
+          let u = 0.5 + atan2(d.z, select(d.x, 1.0, d.x == 0.0 && d.z == 0.0)) * 0.159154943;
+          let v = clamp(0.5 - asin(clamp(d.y / max(length(d), 1e-12), -1.0, 1.0)) * 0.318309886, pad, 1.0 - pad);
+          let lo = floor(band);
+          let a = textureSampleLevel(tex, smp, vec2f(u, (v + lo) / 6.0), 0.0).rgb;
+          let b = textureSampleLevel(tex, smp, vec2f(u, (v + ceil(band)) / 6.0), 0.0).rgb;
+          return mix(a, b, fract(band));
+        }
+        """)
+    put(m, """
+        inline float3 selEnvironment(texture2d<float> tex, sampler smp, float3 d, float band) {
+          float pad = min(0.5f, 3.0f / float(tex.get_height()));
+          float u = 0.5f + atan2(d.z, d.x == 0.0f && d.z == 0.0f ? 1.0f : d.x) * 0.159154943f;
+          float v = clamp(0.5f - asin(clamp(d.y / max(length(d), 1e-12f), -1.0f, 1.0f)) * 0.318309886f, pad, 1.0f - pad);
+          float3 a = tex.sample(smp, float2(u, (v + floor(band)) / 6.0f), level(0.0f)).rgb;
+          float3 b = tex.sample(smp, float2(u, (v + ceil(band)) / 6.0f), level(0.0f)).rgb;
+          return mix(a, b, fract(band));
+        }
+        """)
+}
+
 func writeTexture(p: &Parser, out: &mut Code, e: &Expr, metal: bool) {
     let t = e.text
     if t == "screenSize" {
@@ -221,6 +250,32 @@ func writeTexture(p: &Parser, out: &mut Code, e: &Expr, metal: bool) {
         return
     }
     var id = p.ir.nodes[e.args[0]].text
+    if t == "sampleEnvironment" || t == "sampleIrradiance" {
+        put(out, "selEnvironment(")
+        if p.ir.helper {
+            put(out, "v_")
+        }
+        put(out, id)
+        put(out, ", sam_")
+        if p.ir.helper {
+            put(out, "v_")
+        }
+        put(out, id)
+        put(out, ", ")
+        writeExpr(p, out, e.args[1], metal)
+        if t == "sampleIrradiance" {
+            put(out, ", 5.0)")
+        } else {
+            put(out, ", clamp(")
+            writeExpr(p, out, e.args[2], metal)
+            if metal {
+                put(out, ", 0.0f, 1.0f) * 4.0f)")
+            } else {
+                put(out, ", 0.0, 1.0) * 4.0)")
+            }
+        }
+        return
+    }
     if t == "sampleShadow" {
         if e.count == 4 {
             put(out, "selShadowArray(")

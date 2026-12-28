@@ -240,20 +240,20 @@ func sibling(mut path: []mut u8, source: str, uri: []u8) -> str {
 // model at a time and reuses this space for each source and sibling.
 var input: [37748736]u8
 
-func load(path: str, start: usize) -> usize uses /fs:ro {
+func load(path: str, mut dst: []mut u8) -> usize uses /fs:ro {
     let file = fs.open_ro(path)
     if file.err != 0 {
         return 0
     }
     defer fs.close(file.val)
     let len = fs.fsize(file.val)
-    if len.err != 0 || len.val > ((input.len - start) as u64) {
+    if len.err != 0 || len.val > (dst.len as u64) {
         return 0
     }
     let n = len.val as usize
     var at: usize
     while at < n {
-        let data = fs.pread(file.val, at as u64, input[(start + at)..(start + n)])
+        let data = fs.pread(file.val, at as u64, dst[at..n])
         if data.err != 0 || data.val == 0 {
             return 0
         }
@@ -267,12 +267,15 @@ func document(source: str, dest: str, raw: []u8, embedded: []u8, start: usize) -
     if doc.len == 0 || !text.ValidUTF8(doc) || json.SkipValue(doc, 0) != doc.len || !text.Equal(field(field(doc, "asset"), "version"), b"\"2.0\"") {
         return bad("expected a valid glTF 2.0 JSON document")
     }
-    let unsupported = ["textures", "images", "animations", "skins", "extensionsRequired", "extensionsUsed", "extensions"]
+    let unsupported = ["animations", "skins", "extensionsRequired", "extensionsUsed", "extensions"]
     for i in 0..unsupported.len {
         if has(doc, unsupported[i]) {
             eprintln("glTF: unsupported {} in static mesh", unsupported[i])
             return false
         }
+    }
+    if !textureTable(doc) {
+        return false
     }
     let buffers = field(doc, "buffers")
     let first = item(buffers, 0)
@@ -285,19 +288,19 @@ func document(source: str, dest: str, raw: []u8, embedded: []u8, start: usize) -
         if uri.len != 0 || size > embedded.len || embedded.len - size > 3 {
             return bad("GLB BIN chunk and declared buffer size disagree")
         }
-        return convert(doc, embedded[0..size], dest)
+        return convert(source, doc, embedded[0..size], dest)
     }
     var path: [4096]u8
     let file = sibling(path[..], source, uri)
     if file == "" {
         return bad("use a single sibling .bin file or an embedded GLB buffer")
     }
-    let n = load(file, start)
+    let n = load(file, input[start..])
     if n == 0 || n < size {
         eprintln("glTF: missing, truncated or oversized buffer {} (36 MiB combined input limit)", file)
         return false
     }
-    return convert(doc, input[start..(start + size)].as_bytes(), dest)
+    return convert(source, doc, input[start..(start + size)].as_bytes(), dest)
 }
 
 // Import flattens the default static glTF scene into a new KSM1 file.
@@ -305,7 +308,7 @@ func Import(source: str, destination: str) -> bool uses /fs:rw, /io/stderr:wo {
     if fs.exists(destination) {
         return bad("destination already exists")
     }
-    let n = load(source, 0)
+    let n = load(source, input[..])
     if n == 0 {
         eprintln("glTF: cannot read {} (36 MiB input limit)", source)
         return false

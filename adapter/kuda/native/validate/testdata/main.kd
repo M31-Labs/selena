@@ -39,6 +39,61 @@ func reject(mut data: []mut u8, table: []u8, frame: usize, pos: usize, value: u3
     return failed
 }
 
+// Reuse the capture's actual buffer, image and sampled view. A 256-byte
+// pitch fits 64 RGBA8 texels, 32 RGBA16F texels or 16 RGBA32F texels.
+func copyFormats(mut b: []mut u8, table: []u8, copy: usize) -> bool uses /io/stderr:wo {
+    let src = get(b.as_bytes(), copy + 8)
+    let dst = get(b.as_bytes(), copy + 12)
+    var texture: usize
+    var view: usize
+    var size: u32
+    var p: usize = 96
+    while p < copy {
+        let op = get(b.as_bytes(), p)
+        if op == 16 && get(b.as_bytes(), p + 8) == src {
+            size = get(b.as_bytes(), p + 12)
+        } else if op == 21 && get(b.as_bytes(), p + 8) == dst {
+            texture = p
+        } else if op == 20 && get(b.as_bytes(), p + 12) == dst {
+            view = p
+        }
+        p += get(b.as_bytes(), p + 4) as usize
+    }
+    if texture == 0 || view == 0 || size < 1024 || get(b.as_bytes(), texture + 12) < 65 || get(b.as_bytes(), texture + 16) < 2 {
+        return true
+    }
+    let format = get(b.as_bytes(), texture + 24)
+    let pitch = get(b.as_bytes(), copy + 16)
+    let width = get(b.as_bytes(), copy + 20)
+    let height = get(b.as_bytes(), copy + 24)
+    let formats = [1u32, 8u32, 3u32, 10u32]
+    let widths = [64u32, 64u32, 32u32, 16u32]
+    for i in 0..formats.len {
+        put(b, texture + 24, formats[i])
+        put(b, view + 20, formats[i])
+        put(b, copy + 16, 256)
+        put(b, copy + 20, widths[i])
+        put(b, copy + 24, 2)
+        refresh(b, 0)
+        if validate.Validate(b.as_bytes(), table, 256) != 1 || !reject(b, table, 0, copy + 20, widths[i] + 1) {
+            return false
+        }
+        put(b, copy + 16, 512)
+        put(b, copy + 20, widths[i] + 1)
+        refresh(b, 0)
+        if validate.Validate(b.as_bytes(), table, 256) != 1 || !reject(b, table, 0, copy + 16, 0xffffff00) {
+            return false
+        }
+    }
+    put(b, texture + 24, format)
+    put(b, view + 20, format)
+    put(b, copy + 16, pitch)
+    put(b, copy + 20, width)
+    put(b, copy + 24, height)
+    refresh(b, 0)
+    return true
+}
+
 func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
     let count = validate.Validate(frames, lines, 256)
     if count == 0 || validate.Validate(frames[0..(frames.len - 1)], lines, 256) != 0 || validate.Validate(frames, lines, 0) != 0 {
@@ -73,7 +128,7 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
     if count > 1 {
         total += get(frames, n + 8) as usize
     }
-    var scratch: [262144]u8
+    var scratch: [2097152]u8
     if total > scratch.len {
         return false
     }
@@ -98,6 +153,7 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
     let end = 96 + (get(frames, 36) as usize)
     var p: usize = 96
     var artifact: u32
+    var copied = false
     while p < end {
         let op = get(frames, p)
         if !reject(b, lines, 0, p + 4, 0) {
@@ -125,9 +181,13 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
                 return false
             }
         } else if op == 50 {
-            if !reject(b, lines, 0, p + 16, 256) || !reject(b, lines, 0, p + 16, 0xffffff00) || !reject(b, lines, 0, p + 24, 0) {
+            if !reject(b, lines, 0, p + 16, 0) || !reject(b, lines, 0, p + 16, 255) || !reject(b, lines, 0, p + 24, 0) {
                 return false
             }
+            if !copied && !copyFormats(b[0..n], lines, p) {
+                return false
+            }
+            copied = true
         } else if op == 41 {
             if !reject(b, lines, 0, p + 12, 2) || !reject(b, lines, 0, p + 16, 1) || !reject(b, lines, 0, p + 20, 0xffffffff) {
                 return false

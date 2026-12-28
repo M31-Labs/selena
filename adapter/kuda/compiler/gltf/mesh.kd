@@ -81,8 +81,8 @@ func writeVec(w: &mut wire.ByteWriter, v: Vec) {
     wire.WriteF32LE(w, v.z)
 }
 
-// Two 16 MiB GPU buffers plus the KSM1 header and 1024 part rows.
-var packed: [33620000]u8
+// Two 16 MiB GPU buffers, metadata and optional KSM2 texture records.
+var packed: [50331648]u8
 
 func indices(offset: usize, base: usize, p: &Part, b: []u8) -> bool {
     let reverse = dot(p.model.x, cross(p.model.y, p.model.z)) < 0
@@ -149,18 +149,24 @@ func vertices(offset: usize, p: &Part, b: []u8, bounds: &mut Bounds) -> bool {
     return w.pos == p.vertices * 32
 }
 
-func row(id: usize, first: usize, p: &Part) -> bool {
+func row(id: usize, first: usize, base: usize, textured: bool, p: &Part) -> bool {
     let at = 32 + id * 64
     var w = wire.NewByteWriter(packed[at..(at + 64)])
     wire.WriteU32LE(&mut w, first as u32)
     wire.WriteU32LE(&mut w, p.index.count as u32)
-    wire.WriteU64LE(&mut w, 0)
+    wire.WriteU32LE(&mut w, p.textures[0])
+    wire.WriteU32LE(&mut w, p.textures[1])
     for i in 0..4 {
         wire.WriteF32LE(&mut w, p.base[i])
     }
     wire.WriteF32LE(&mut w, p.metallic)
     wire.WriteF32LE(&mut w, p.roughness)
-    wire.WriteU64LE(&mut w, 0)
+    if textured {
+        wire.WriteU32LE(&mut w, base as u32)
+        wire.WriteU32LE(&mut w, p.vertices as u32)
+    } else {
+        wire.WriteU64LE(&mut w, 0)
+    }
     for i in 0..3 {
         wire.WriteF32LE(&mut w, p.emission[i])
     }
@@ -170,23 +176,28 @@ func row(id: usize, first: usize, p: &Part) -> bool {
 
 // Write each vertex once. Measure the radius from the final positions
 // so the bounds cover exactly the geometry that the renderer receives.
-func convert(doc: []u8, b: []u8, destination: str) -> bool uses /fs:rw, /io/stderr:wo {
+func convert(source: str, doc: []u8, b: []u8, destination: str) -> bool uses /fs:rw, /io/stderr:wo {
     var scene: Scene
     if !collect(&mut scene, doc, b.len) {
         return false
     }
     let vb = 32 + 64 * scene.count
     let ib = vb + 32 * scene.vertices
-    let size = ib + 4 * scene.indices
-    if size > packed.len {
+    let end = ib + 4 * scene.indices
+    if end > packed.len {
         return bad("scene exceeds packed mesh capacity")
     }
+    let size = packTextures(&mut scene, source, doc, b, end)
+    if size == 0 {
+        return false
+    }
+    let textured = size != end
     var bounds: Bounds
     var first: usize
     var base: usize
     for i in 0..scene.count {
         let p = &scene.parts[i]
-        if !row(i, first, p) || !indices(ib + first * 4, base, p, b) {
+        if !row(i, first, base, textured, p) || !indices(ib + first * 4, base, p, b) {
             return bad("index outside POSITION range")
         }
         if !vertices(vb + base * 32, p, b, &mut bounds) {
@@ -213,7 +224,11 @@ func convert(doc: []u8, b: []u8, destination: str) -> bool uses /fs:rw, /io/stde
         return bad("expected a nonzero finite mesh radius")
     }
     var w = wire.NewByteWriter(packed[0..32])
-    wire.WriteU32LE(&mut w, 0x314d534b)
+    if textured {
+        wire.WriteU32LE(&mut w, 0x324d534b)
+    } else {
+        wire.WriteU32LE(&mut w, 0x314d534b)
+    }
     wire.WriteU32LE(&mut w, scene.vertices as u32)
     wire.WriteU32LE(&mut w, scene.indices as u32)
     wire.WriteU32LE(&mut w, scene.count as u32)

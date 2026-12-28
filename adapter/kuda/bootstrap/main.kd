@@ -211,8 +211,8 @@ func stage(root: str, project: str, dest: str, state: &mut crypto.Sha256State) -
     var workerBuf: [4096]u8
     let worker = join(workerBuf[..], packageDir, "native")
     let entry = ["cp", "adapter/kuda/compiler/native/main.kd", "adapter/kuda/compiler/native/kuda.toml", worker]
-    let models = ["cp", "adapter/kuda/compiler/gltf/kuda.toml", "adapter/kuda/compiler/gltf/import.kd", "adapter/kuda/compiler/gltf/mesh.kd", "adapter/kuda/compiler/gltf/scene.kd", "adapter/kuda/compiler/gltf/transform.kd", gltfDir]
-    let compiler = ["cp", "adapter/kuda/compiler/kuda.toml", "adapter/kuda/compiler/main.kd", "adapter/kuda/compiler/tokens.kd", "adapter/kuda/compiler/shader.kd", "adapter/kuda/compiler/stages.kd", "adapter/kuda/compiler/plan.kd", "adapter/kuda/compiler/surface.kd", "adapter/kuda/compiler/checks.kd", "adapter/kuda/compiler/portable.kd", "adapter/kuda/compiler/expressions.kd", "adapter/kuda/compiler/materials.kd", "adapter/kuda/compiler/functions.kd", "adapter/kuda/compiler/parameters.kd", "adapter/kuda/compiler/assets.kd", "adapter/kuda/compiler/feedback.kd", "adapter/kuda/compiler/outputs.kd", "adapter/kuda/compiler/textures.kd", "adapter/kuda/compiler/points.kd", "adapter/kuda/compiler/values.kd", "adapter/kuda/compiler/selection.kd", "adapter/kuda/compiler/stream.kd", packageDir]
+    let models = ["cp", "adapter/kuda/compiler/gltf/kuda.toml", "adapter/kuda/compiler/gltf/import.kd", "adapter/kuda/compiler/gltf/mesh.kd", "adapter/kuda/compiler/gltf/scene.kd", "adapter/kuda/compiler/gltf/transform.kd", "adapter/kuda/compiler/gltf/deflate.kd", "adapter/kuda/compiler/gltf/png.kd", "adapter/kuda/compiler/gltf/textures.kd", gltfDir]
+    let compiler = ["cp", "adapter/kuda/compiler/kuda.toml", "adapter/kuda/compiler/main.kd", "adapter/kuda/compiler/tokens.kd", "adapter/kuda/compiler/shader.kd", "adapter/kuda/compiler/stages.kd", "adapter/kuda/compiler/plan.kd", "adapter/kuda/compiler/surface.kd", "adapter/kuda/compiler/checks.kd", "adapter/kuda/compiler/portable.kd", "adapter/kuda/compiler/expressions.kd", "adapter/kuda/compiler/materials.kd", "adapter/kuda/compiler/functions.kd", "adapter/kuda/compiler/parameters.kd", "adapter/kuda/compiler/assets.kd", "adapter/kuda/compiler/feedback.kd", "adapter/kuda/compiler/outputs.kd", "adapter/kuda/compiler/textures.kd", "adapter/kuda/compiler/points.kd", "adapter/kuda/compiler/values.kd", "adapter/kuda/compiler/selection.kd", "adapter/kuda/compiler/stream.kd", "adapter/kuda/compiler/modules.kd", "adapter/kuda/compiler/discovery.kd", "adapter/kuda/compiler/uniforms.kd", "adapter/kuda/compiler/bindings.kd", packageDir]
     let extensions = ["cp", "adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", "adapter/kuda/compiler/kgpu/geometry.kd", gpuDir]
     let assets = ["cp", "adapter/kuda/capture.kd", "adapter/kuda/scene.kd", "adapter/kuda/scene.mjs", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", runtime]
     let producer = ["cp", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", scene]
@@ -274,6 +274,8 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
                                   Print a single compiled stage
           selena --gltf <model.gltf|model.glb> <new-file.ksm>
                                   Pack a static glTF scene for std.scene3d
+          selena --stream --check <project>
+                                  Type-check a KGPU scene and its shader bindings
           selena --stream [--native] <project> <new-directory>
                                   Build a browser stream or native KGPU recorder
           shader -o dir [-web] [-scene] [--material NAME] <file.sel>

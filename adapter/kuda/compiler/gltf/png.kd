@@ -1,0 +1,195 @@
+pkg gltf
+
+import std.wire
+
+// One image at a time. Filtered rows include a byte of filter metadata.
+var pngSource: [18874368]u8
+
+var filtered: [16785408]u8
+
+func bigEndian(data: []u8, p: usize) -> u32 {
+    return ((data[p] as u32) << 24) | ((data[p + 1] as u32) << 16) | ((data[p + 2] as u32) << 8) | (data[p + 3] as u32)
+}
+
+func delta(a: usize, b: usize) -> usize {
+    if a > b {
+        return a - b
+    }
+    return b - a
+}
+
+func paeth(a: usize, b: usize, c: usize) -> usize {
+    let da = delta(b, c)
+    let db = delta(a, c)
+    let dc = delta(a + b, c + c)
+    if da <= db && da <= dc {
+        return a
+    }
+    if db <= dc {
+        return b
+    }
+    return c
+}
+
+func unfilter(rows: []u8, mut pixels: []mut u8, width: usize, height: usize, channels: usize, pitch: usize) -> bool {
+    var src: usize
+    for y in 0..height {
+        let filter = rows[src]
+        src += 1
+        if filter > 4 {
+            return false
+        }
+        for x in 0..width {
+            let at = y * pitch + x * 4
+            for i in 0..channels {
+                let p = at + i
+                var left: usize
+                var above: usize
+                var corner: usize
+                if x != 0 {
+                    left = pixels[p - 4] as usize
+                }
+                if y != 0 {
+                    above = pixels[p - pitch] as usize
+                    if x != 0 {
+                        corner = pixels[p - pitch - 4] as usize
+                    }
+                }
+                var predict: usize
+                if filter == 1 {
+                    predict = left
+                }
+                if filter == 2 {
+                    predict = above
+                }
+                if filter == 3 {
+                    predict = (left + above) / 2
+                }
+                if filter == 4 {
+                    predict = paeth(left, above, corner)
+                }
+                pixels[p] = ((rows[src] as usize) + predict) as u8
+                src += 1
+            }
+            if channels == 3 {
+                pixels[at + 3] = 255
+            }
+        }
+        for x in (width * 4)..pitch {
+            pixels[y * pitch + x] = 0
+        }
+    }
+    return true
+}
+
+func pngError(reason: str) -> usize uses /io/stderr:wo {
+    eprintln("glTF PNG: {}", reason)
+    return 0
+}
+
+// Concatenate IDAT payloads in place after checking each CRC. The
+// destination stores raw channels, with sRGB or linear chosen by material.
+func png(mut src: []mut u8, mut dst: []mut u8) -> usize uses /io/stderr:wo {
+    if src.len < 45 || bigEndian(src.as_bytes(), 0) != 0x89504e47 || bigEndian(src.as_bytes(), 4) != 0x0d0a1a0a {
+        return pngError("expected PNG data")
+    }
+    var width: usize
+    var height: usize
+    var channels: usize
+    var n: usize
+    var p: usize = 8
+    var started = false
+    var finished = false
+    var palette = false
+    var ended = false
+    while p < src.len {
+        if src.len - p < 12 {
+            return pngError("truncated chunk")
+        }
+        let size = bigEndian(src.as_bytes(), p) as usize
+        if size > src.len - p - 12 {
+            return pngError("chunk length exceeds file")
+        }
+        let ty = bigEndian(src.as_bytes(), p + 4)
+        let data = p + 8
+        let end = data + size
+        if wire.Crc32Ieee(src[(p + 4)..end].as_bytes()) != bigEndian(src.as_bytes(), end) {
+            return pngError("chunk CRC mismatch")
+        }
+        for i in (p + 4)..data {
+            let c = src[i] | 32
+            if c < 97 || c > 122 {
+                return pngError("invalid chunk type")
+            }
+        }
+        if (src[p + 6] & 32) != 0 {
+            return pngError("reserved chunk flag")
+        }
+        if p == 8 {
+            if ty != 0x49484452 || size != 13 {
+                return pngError("missing IHDR")
+            }
+            width = bigEndian(src.as_bytes(), data) as usize
+            height = bigEndian(src.as_bytes(), data + 4) as usize
+            if width == 0 || height == 0 || width > 8192 || height > 8192 {
+                return pngError("dimensions must be 1 to 8192")
+            }
+            let color = src[data + 9]
+            if src[data + 8] != 8 || (color != 2 && color != 6) || src[data + 10] != 0 || src[data + 11] != 0 || src[data + 12] != 0 {
+                return pngError("only non-interlaced 8-bit RGB and RGBA are supported")
+            }
+            channels = 3
+            if color == 6 {
+                channels = 4
+            }
+        } else if ty == 0x49444154 {
+            if finished {
+                return pngError("IDAT chunks must be consecutive")
+            }
+            started = true
+            for i in 0..size {
+                src[n + i] = src[data + i]
+            }
+            n += size
+        } else if ty == 0x49454e44 {
+            if size != 0 || end + 4 != src.len {
+                return pngError("invalid IEND or trailing data")
+            }
+            ended = true
+        } else if ty == 0x504c5445 {
+            if palette || started || size == 0 || size > 768 || size % 3 != 0 {
+                return pngError("invalid PLTE")
+            }
+            palette = true
+        } else {
+            if (src[p + 4] & 32) == 0 || ty == 0x74524e53 || ty == 0x6163544c || ty == 0x6663544c || ty == 0x66644154 {
+                return pngError("unsupported critical chunk, color key or animation")
+            }
+            if started {
+                finished = true
+            }
+        }
+        p = end + 4
+    }
+    if !ended || n == 0 {
+        return pngError("missing IDAT or IEND")
+    }
+    let pitch = (width * 4 + 255) / 256 * 256
+    let bytes = height * pitch
+    if bytes > 16777216 || bytes + 16 > dst.len {
+        return pngError("exceeds 16 MiB per image or 48 MiB packed asset limit")
+    }
+    let needed = height * (width * channels + 1)
+    if !inflate(src[0..n].as_bytes(), filtered[0..needed]) {
+        return pngError("invalid DEFLATE stream, scanline length or Adler-32")
+    }
+    if !unfilter(filtered[0..needed].as_bytes(), dst[16..(16 + bytes)], width, height, channels, pitch) {
+        return pngError("invalid row filter")
+    }
+    var header = wire.NewByteWriter(dst[0..16])
+    wire.WriteU32LE(&mut header, width as u32)
+    wire.WriteU32LE(&mut header, height as u32)
+    wire.WriteU32LE(&mut header, pitch as u32)
+    wire.WriteU32LE(&mut header, 0)
+    return 16 + bytes
+}

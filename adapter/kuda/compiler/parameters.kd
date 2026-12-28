@@ -11,6 +11,10 @@ struct Field {
     format: str,
     initialized: bool,
     engine: bool,
+    ranged: bool,
+    minimum: f32,
+    maximum: f32,
+    step: f32,
 }
 
 func widthOf(t: str) -> usize {
@@ -82,17 +86,46 @@ func addVarying(p: &mut Parser, f: Field) -> bool {
     return true
 }
 
+// @range(min, max[, step]) precedes a scalar param. Use the same finite
+// f32 constant arithmetic as defaults. Step is a UI hint, not a constraint.
+func parameterRange(p: &mut Parser, f: &mut Field) -> bool {
+    if !need(p, "range") || !need(p, "(") {
+        return false
+    }
+    f.minimum = scalarDefault(p, 9, 0)
+    if p.problem != "" || !need(p, ",") {
+        return false
+    }
+    f.maximum = scalarDefault(p, 9, 0)
+    if p.problem != "" || f.minimum >= f.maximum {
+        return diagnose(p, "increasing @range bounds")
+    }
+    if take(p, ",") {
+        f.step = scalarDefault(p, 9, 0)
+        if p.problem != "" || f.step <= 0.0f32 {
+            return diagnose(p, "positive @range step")
+        }
+    }
+    f.ranged = true
+    return need(p, ")") && need(p, "param")
+}
+
 func fields(p: &mut Parser) -> bool {
     if p.shader.uniformBytes == 0 {
         p.shader.uniformBytes = 112
     }
     var context = false
-    while context || p.tok == "context" || targetKeyword(p.tok) || (p.tok == "state" && p.shader.kind == "mesh") || p.tok == "param" || p.tok == "instance" || p.tok == "varying" {
+    while context || p.tok == "context" || targetKeyword(p.tok) || (p.tok == "state" && p.shader.kind == "mesh") || p.tok == "@" || p.tok == "param" || p.tok == "instance" || p.tok == "varying" {
+        var f: Field
         var role = "param"
         if context {
             if take(p, "}") {
                 context = false
                 continue
+            }
+        } else if take(p, "@") {
+            if !parameterRange(p, &mut f) {
+                return false
             }
         } else {
             if take(p, "context") {
@@ -119,7 +152,6 @@ func fields(p: &mut Parser) -> bool {
             role = p.tok
             advance(p)
         }
-        var f: Field
         f.engine = context
         if shaderName(&p.shader, p.tok) {
             return diagnose(p, "distinct declaration name")
@@ -130,6 +162,9 @@ func fields(p: &mut Parser) -> bool {
         }
         let raw = name(p)
         f.ty = canonical(raw)
+        if f.ranged && f.ty != "float" {
+            return diagnose(p, "scalar float parameter for @range")
+        }
         if role == "param" && f.ty == "array" {
             if !need(p, "<") {
                 return false
@@ -190,6 +225,9 @@ func fields(p: &mut Parser) -> bool {
                     }
                     f.initialized = true
                     f.value = values.value
+                }
+                if f.ranged && (f.value[0] < f.minimum || f.value[0] > f.maximum) {
+                    return diagnose(p, "parameter default within @range (implicit default is zero)")
                 }
                 p.shader.params[index] = f
                 p.shader.paramCount += 1

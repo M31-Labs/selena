@@ -7,6 +7,7 @@ struct Buffer {
     ty: str,
     count: usize,
     array: bool,
+    minimum: usize,
 }
 
 struct Shader {

@@ -210,7 +210,8 @@ static void freeBuffer(Buffer b) {
 
 static VkFormat format(uint32_t id) {
     switch (id) {
-    case 0: return VK_FORMAT_R8G8B8A8_UNORM;
+    case 0: case 1: return VK_FORMAT_R8G8B8A8_UNORM;
+    case 8: return VK_FORMAT_R8G8B8A8_SRGB;
     case 3: return VK_FORMAT_R16G16B16A16_SFLOAT;
     case 7: return VK_FORMAT_D32_SFLOAT;
     case 10: return VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -550,10 +551,20 @@ static void bindPipeline(Pipeline *p, const Pass *pass) {
 static void copyTexture(const uint32_t *w) {
     Buffer *b = &get(w[0], BUFFER)->buffer;
     Image *img = &get(w[1], TEXTURE)->image;
-    REQUIRE(img->format == VK_FORMAT_R32G32B32A32_SFLOAT && w[3] <= img->size.width && w[4] <= img->size.height);
-    REQUIRE(w[4] && (uint64_t)(w[4] - 1) * w[2] + w[3]*16 <= b->size);
+    // Vulkan expresses row length in texels, KGPU in bytes. The final
+    // row only consumes the requested width, even with a padded pitch.
+    uint32_t bytes;
+    switch (img->format) {
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: bytes = 4; break;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: bytes = 8; break;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: bytes = 16; break;
+    default: REQUIRE(0); return;
+    }
+    REQUIRE(w[3] && w[3] <= img->size.width && w[4] && w[4] <= img->size.height);
+    REQUIRE(w[2] % 256 == 0 && w[2] >= w[3] * bytes);
+    REQUIRE((uint64_t)(w[4] - 1) * w[2] + w[3] * bytes <= b->size);
     transition(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkBufferImageCopy copy = {.bufferRowLength = w[2] / 16, .bufferImageHeight = w[4],
+    VkBufferImageCopy copy = {.bufferRowLength = w[4] == 1 ? 0 : w[2] / bytes, .bufferImageHeight = w[4],
         .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
         .imageExtent = {w[3], w[4], 1}};
     vkCmdCopyBufferToImage(cmd, b->handle, img->handle, img->layout, 1, &copy);

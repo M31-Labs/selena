@@ -15,6 +15,8 @@ struct Part {
     normal: Accessor,
     uv: Accessor,
     index: Accessor,
+    images: [2]usize,
+    textures: [2]u32,
     base: [4]f32,
     emission: [3]f32,
     metallic: f32,
@@ -89,7 +91,7 @@ func accessor(doc: []u8, size: usize, id: usize, lanes: usize, a: &mut Accessor)
 
 func material(mat: []u8, p: &mut Part) -> bool {
     let pbr = field(mat, "pbrMetallicRoughness")
-    if (pbr.len != 0 && pbr[0] != 123) || has(mat, "extensions") || has(pbr, "extensions") || has(mat, "normalTexture") || has(mat, "occlusionTexture") || has(mat, "emissiveTexture") || has(pbr, "baseColorTexture") || has(pbr, "metallicRoughnessTexture") {
+    if (pbr.len != 0 && pbr[0] != 123) || has(mat, "extensions") || has(pbr, "extensions") {
         return false
     }
     if (has(mat, "alphaMode") && !text.Equal(field(mat, "alphaMode"), b"\"OPAQUE\"")) || (has(mat, "doubleSided") && !text.Equal(field(mat, "doubleSided"), b"false")) {
@@ -143,8 +145,11 @@ func primitive(scene: &mut Scene, doc: []u8, size: usize, obj: []u8, model: Matr
     if has(obj, "material") && (mat.len == 0 || mat[0] != 123) {
         return bad("invalid material reference")
     }
+    if !materialMaps(doc, mat, &mut p) {
+        return false
+    }
     if !material(mat, &mut p) {
-        return bad("expected opaque, single-sided PBR factors without textures")
+        return bad("expected opaque, single-sided PBR factors")
     }
     if scene.count == scene.parts.len || scene.vertices + p.vertices > 524288 || scene.indices + p.index.count > 4194304 {
         return bad("scene exceeds 1024 parts or 16 MiB per GPU buffer")

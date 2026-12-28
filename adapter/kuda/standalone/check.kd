@@ -68,6 +68,37 @@ func overrideCheck(dir: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     return !str.contains(str.from_bytes(data.val), "discard")
 }
 
+// Use the same generated shader package for a valid producer and a
+// deliberately mismatched depth binding. No GPU is required.
+func importCheck(dir: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var pathBuf: [4096]u8
+    let manifest = "[package]\nname = \"test_scene\"\nversion = \"0.1.0\"\n[targets]\nenabled = [\"wasm32\"]\n"
+    let shader = "material Receiver { param atlas: textureDepth2d surface(geo) -> color { return vec3(sampleShadow(atlas,geo.uv,0.5)) } }"
+    if fs.write_file(join(pathBuf[..], dir, "kuda.toml"), manifest.bytes()).err != 0 || fs.write_file(join(pathBuf[..], dir, "receiver.sel"), shader.bytes()).err != 0 {
+        return false
+    }
+    let ok = """
+        pkg test_scene
+        import shader "receiver.sel" as receiver
+        import std.scene3d as gpu
+        func probe(view: gpu.DepthView) -> receiver.BindGroup {
+            return receiver.BindGroup.{ atlas: view }
+        }
+        """
+    let bad = """
+        pkg test_scene
+        import shader "receiver.sel" as receiver
+        import std.scene3d as gpu
+        func probe(view: gpu.ColorView) -> receiver.BindGroup {
+            return receiver.BindGroup.{ atlas: view }
+        }
+        """
+    let file = join(pathBuf[..], dir, "main.kd")
+    var tmp: [4096]u8
+    let args = [join(tmp[..], dir, "selena"), "--stream", "--check", dir]
+    return fs.write_file(file, ok.bytes()).err == 0 && expect(args[..], "") && fs.write_file(file, bad.bytes()).err == 0 && expect(args[..], "KD2015")
+}
+
 func verify(dir: str, binary: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     var a: [4096]u8
     var b: [4096]u8
@@ -94,7 +125,7 @@ func verify(dir: str, binary: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:w
         return false
     }
     let parent = "material A { param tint: color surface(geo) -> color { return tint } }\nmaterial B extends A { param tint: color }"
-    return reject(dir, parent, "line 2: expected distinct declaration name") && reject(dir, "material A extends {}", "identifier") && reject(dir, "material A {", "closing material brace") && overrideCheck(dir)
+    return reject(dir, parent, "line 2: expected distinct declaration name") && reject(dir, "material A extends {}", "identifier") && reject(dir, "material A {", "closing material brace") && overrideCheck(dir) && importCheck(dir)
 }
 
 func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo {
@@ -123,6 +154,6 @@ func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:w
     if !expect(clean[..], "") || !ok {
         return 1
     }
-    println("Standalone material selection and inheritance checks passed outside the checkout")
+    println("Standalone material selection, inheritance and shader import checks passed outside the checkout")
     return 0
 }

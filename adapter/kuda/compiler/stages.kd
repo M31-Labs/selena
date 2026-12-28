@@ -7,10 +7,14 @@ func computeBlock(p: &mut Parser, out: &mut Code) -> bool {
     if p.shader.metal {
         put(out, "#include <metal_stdlib>\nusing namespace metal;\n")
     }
+    var layouts: [32]BindingLayout
+    var layoutCount: usize
     while !take(p, "}") {
         if take(p, "struct") {
+            let id = name(p)
+            var layout = BindingLayout.{ id: id, alignment: 1 }
             put(out, "struct ")
-            put(out, name(p))
+            put(out, id)
             put(out, " { ")
             if !need(p, "{") {
                 return false
@@ -20,12 +24,18 @@ func computeBlock(p: &mut Parser, out: &mut Code) -> bool {
                 if !declaration(p, &mut f) {
                     return false
                 }
+                appendBindingMember(&mut layout, bufferLayout(layouts[0..layoutCount], f))
                 field(out, f, p.shader.metal)
                 if p.shader.metal {
                     put(out, "; ")
                 } else {
                     put(out, ", ")
                 }
+            }
+            if layout.alignment != 0 && layoutCount < layouts.len {
+                layout.bytes = bindingRound(layout.bytes, layout.alignment)
+                layouts[layoutCount] = layout
+                layoutCount += 1
             }
             put(out, "};\n")
             continue
@@ -133,6 +143,11 @@ func computeBlock(p: &mut Parser, out: &mut Code) -> bool {
         if !body(p, out, "compute") {
             return false
         }
+    }
+    // Resolve after all declarations, including structs below their binding.
+    for i in 0..p.shader.bindings {
+        let layout = bufferLayout(layouts[0..layoutCount], p.shader.buffers[i])
+        p.shader.buffers[i].minimum = layout.bytes
     }
     return p.shader.dispatches > 0 || diagnose(p, "at least one kernel")
 }

@@ -1,0 +1,337 @@
+pkg selena_compiler
+
+import std.text
+
+// Offsets are byte positions in main.kd and end is exclusive. The same
+// scanner serves dependency discovery and the producer source rewrite.
+struct ShaderImport {
+    start: usize,
+    end: usize,
+    file: str,
+    alias: str,
+    target: str,
+}
+
+struct ShaderCursor {
+    src: str,
+    at: usize,
+    start: usize,
+    token: str,
+}
+
+// Treat comments and quoted literals as opaque. A shader reference in a
+// comment, diagnostic or multiline code sample is not a dependency.
+func shaderToken(p: &mut ShaderCursor) {
+    let s = p.src
+    p.token = ""
+    while p.at < s.len {
+        let i = p.at
+        let c = s[i]
+        p.at += 1
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            continue
+        }
+        if c == 47 && p.at < s.len {
+            if s[p.at] == 47 {
+                while p.at < s.len && s[p.at] != 10 {
+                    p.at += 1
+                }
+                continue
+            }
+            if s[p.at] == 42 {
+                p.at += 1
+                while p.at + 1 < s.len && (s[p.at] != 42 || s[p.at + 1] != 47) {
+                    p.at += 1
+                }
+                if p.at + 1 >= s.len {
+                    p.at = s.len
+                    return
+                }
+                p.at += 2
+                continue
+            }
+        }
+        if c == 34 || c == 39 || c == 96 {
+            let triple = c == 34 && p.at + 1 < s.len && s[p.at] == 34 && s[p.at + 1] == 34
+            if triple {
+                p.at += 2
+            }
+            while p.at < s.len {
+                let b = s[p.at]
+                p.at += 1
+                if b == 92 && c != 96 && p.at < s.len {
+                    p.at += 1
+                    continue
+                }
+                if b == c {
+                    if !triple {
+                        break
+                    }
+                    if p.at + 1 < s.len && s[p.at] == 34 && s[p.at + 1] == 34 {
+                        p.at += 2
+                        break
+                    }
+                }
+            }
+        } else if letter(c) || digit(c) {
+            while p.at < s.len && (letter(s[p.at]) || digit(s[p.at])) {
+                p.at += 1
+            }
+        }
+        p.start = i
+        p.token = str.slice(s, i, p.at)
+        return
+    }
+}
+
+func shaderLiteral(token: str) -> str {
+    if token.len < 3 || token[0] != 34 || token[token.len - 1] != 34 {
+        return ""
+    }
+    return str.slice(token, 1, token.len - 1)
+}
+
+func importLine(src: str, start: usize, at: usize) -> ShaderImport {
+    let bad = ShaderImport.{ start: start, end: at }
+    var end = start
+    while end < src.len && src[end] != 10 && src[end] != 13 {
+        end += 1
+    }
+    if at > end {
+        return bad
+    }
+    var p = ShaderCursor.{ src: str.slice(src, 0, end), at: at }
+    shaderToken(&mut p)
+    let file = shaderLiteral(p.token)
+    if file.len <= 4 || str.slice(file, file.len - 4, file.len) != ".sel" {
+        return bad
+    }
+    shaderToken(&mut p)
+    if p.token != "as" {
+        return bad
+    }
+    shaderToken(&mut p)
+    if p.token == "" || !letter(p.token[0]) {
+        return bad
+    }
+    var item = ShaderImport.{ start: start, end: p.at, file: file, alias: p.token }
+    shaderToken(&mut p)
+    if p.token == "target" {
+        shaderToken(&mut p)
+        if p.token == "" || !letter(p.token[0]) {
+            return bad
+        }
+        item.target = p.token
+        item.end = p.at
+        shaderToken(&mut p)
+    }
+    if p.token == ";" {
+        item.end = p.at
+        shaderToken(&mut p)
+    }
+    if p.token != "" {
+        return bad
+    }
+    return item
+}
+
+// Embedded plan dependencies have no alias and use the stage directory
+// as the stem. An empty file with a non-empty span signals malformed input.
+func nextDependency(src: str, at: usize) -> ShaderImport {
+    var p = ShaderCursor.{ src: src, at: at }
+    var body = false
+    var group = false
+    while p.at < src.len {
+        shaderToken(&mut p)
+        let start = p.start
+        if p.token == "import" {
+            shaderToken(&mut p)
+            if p.token == "(" {
+                group = true
+            }
+            if p.token == "shader" {
+                if body || group {
+                    return ShaderImport.{ start: start, end: p.at }
+                }
+                return importLine(src, start, p.at)
+            }
+        } else if p.token == ")" {
+            group = false
+        } else if p.token == "func" || p.token == "struct" || p.token == "const" || p.token == "var" || p.token == "enum" || p.token == "{" {
+            body = true
+        } else if p.token == "@" {
+            shaderToken(&mut p)
+            if p.token != "embed_bytes" {
+                continue
+            }
+            shaderToken(&mut p)
+            if p.token != "(" {
+                continue
+            }
+            shaderToken(&mut p)
+            let file = shaderLiteral(p.token)
+            let suffix = "/plan.json"
+            if file.len < suffix.len || str.slice(file, file.len - suffix.len, file.len) != suffix {
+                continue
+            }
+            let stem = str.slice(file, 0, file.len - suffix.len)
+            shaderToken(&mut p)
+            if p.token != ")" {
+                return ShaderImport.{ start: start, end: p.at }
+            }
+            return ShaderImport.{ start: start, end: p.at, file: stem }
+        }
+    }
+    return ShaderImport.{  }
+}
+
+func nextShaderImport(src: str, at: usize) -> ShaderImport {
+    var pos = at
+    while pos < src.len {
+        let item = nextDependency(src, pos)
+        if item.file == "" || item.alias != "" {
+            return item
+        }
+        pos = item.end
+    }
+    return ShaderImport.{  }
+}
+
+func discoverShaders(src: str, app: str, mut files: []mut u8) -> usize uses /fs:ro, /io/stderr:wo {
+    var buf: [4096]u8
+    let mainFile = joined(buf[..], app, "main.kd")
+    let data = fs.mmap_ro(mainFile)
+    if data.err != 0 {
+        eprintln("cannot read {}", mainFile)
+        return 0
+    }
+    defer fs.munmap(data.val)
+    let source = str.from_bytes(data.val)
+    var names: [64]str
+    var aliases: [64]str
+    var imports: usize
+    var count: usize
+    var pos: usize
+    var n: usize
+    while pos < source.len {
+        let item = nextDependency(source, pos)
+        if item.file == "" {
+            if item.start == item.end {
+                break
+            }
+            eprintln("invalid shader dependency at byte {} of {}", item.start, mainFile)
+            return 0
+        }
+        pos = item.end
+        let explicit = item.alias != ""
+        if count != 0 && explicit != (imports != 0) {
+            eprintln("cannot mix import shader with embedded shader plans in {}", mainFile)
+            return 0
+        }
+        var stem = item.file
+        if explicit {
+            stem = str.slice(stem, 0, stem.len - 4)
+            for i in 0..imports {
+                if aliases[i] == item.alias {
+                    eprintln("duplicate shader alias {}", item.alias)
+                    return 0
+                }
+            }
+            if imports == aliases.len {
+                eprintln("expected at most 64 stream shaders")
+                return 0
+            }
+            aliases[imports] = item.alias
+            imports += 1
+        }
+        for i in 0..stem.len {
+            if !letter(stem[i]) && !digit(stem[i]) && stem[i] != 45 {
+                eprintln("invalid shader file name {}", item.file)
+                return 0
+            }
+        }
+        var duplicate = false
+        for i in 0..count {
+            if names[i] == stem {
+                duplicate = true
+                break
+            }
+        }
+        if duplicate {
+            if explicit {
+                eprintln("duplicate shader import {}", item.file)
+                return 0
+            }
+            continue
+        }
+        if count == names.len {
+            eprintln("expected at most 64 stream shaders")
+            return 0
+        }
+        names[count] = stem
+        count += 1
+        let start = n
+        n = text.Put(files, n, src.bytes())
+        if src.len != 0 && src[src.len - 1] != 47 {
+            n = text.Put(files, n, b"/")
+        }
+        n = text.Put(files, n, stem.bytes())
+        n = text.Put(files, n, b".sel\x00")
+        if n >= files.len || n - start > 4096 {
+            eprintln("stream shader paths too long in {}", src)
+            return 0
+        }
+        let file = str.from_bytes(files[start..(n - 1)])
+        if !fs.exists(file) {
+            eprintln("missing shader {}", file)
+            return 0
+        }
+    }
+    if n == 0 {
+        eprintln("expected .sel files in {}", src)
+    }
+    return n
+}
+
+func discoveryChecks() -> bool {
+    let src = """
+        pkg sample
+        // import shader "ignored.sel" as ignored
+        import shader "water.sel" as sea target rgba16float // scene color
+        import (
+            std.scene3d as gpu
+        )
+        import shader "finish.sel" as tone;
+        func f() -> str { return "import shader \"ignored.sel\" as ignored"; }
+        """
+    let first = nextShaderImport(src, 0)
+    if first.file != "water.sel" || first.alias != "sea" || first.target != "rgba16float" || str.slice(src, first.start, first.end) != "import shader \"water.sel\" as sea target rgba16float" {
+        return false
+    }
+    let second = nextShaderImport(src, first.end)
+    if second.file != "finish.sel" || second.alias != "tone" || second.target != "" || str.slice(src, second.start, second.end) != "import shader \"finish.sel\" as tone;" {
+        return false
+    }
+    let done = nextShaderImport(src, second.end)
+    if done.file != "" || done.start != done.end {
+        return false
+    }
+    let embedded = """
+        /* @embed_bytes("ignored/plan.json") */
+        let a = @embed_bytes("scene.ksm")
+        let b = @embed_bytes("water/render.wgsl")
+        let c = @embed_bytes ( "water/plan.json" )
+        """
+    let plan = nextDependency(embedded, 0)
+    if plan.file != "water" || plan.alias != "" || nextDependency(embedded, plan.end).file != "" {
+        return false
+    }
+    let malformed = ["import shader \"a.sel\"", "import shader \"a.sel\" as x target", "import shader \"a.sel\" as 3", "import shader \"a.sel\"\nas x", "import shader \"a.sel\" as x extra", "func f() {}\nimport shader \"a.sel\" as x"]
+    for i in 0..malformed.len {
+        let item = nextShaderImport(malformed[i], 0)
+        if item.file != "" || item.start == item.end {
+            return false
+        }
+    }
+    return true
+}

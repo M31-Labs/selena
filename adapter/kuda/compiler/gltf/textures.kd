@@ -1,0 +1,147 @@
+pkg gltf
+
+import std.text
+
+func textureTable(doc: []u8) -> bool uses /io/stderr:wo {
+    let maps = field(doc, "textures")
+    if maps.len == 0 {
+        return true
+    }
+    let images = field(doc, "images")
+    if item(maps, 0).len == 0 || item(images, 0).len == 0 {
+        return bad("expected textures with image sources")
+    }
+    let samplers = field(doc, "samplers")
+    var pos: usize
+    while true {
+        let t = next(maps, &mut pos)
+        if t.len == 0 {
+            break
+        }
+        if has(t, "extensions") || item(images, integer(t, "source", invalid)).len == 0 {
+            return bad("invalid or unsupported texture source")
+        }
+        if has(t, "sampler") {
+            let s = item(samplers, integer(t, "sampler", invalid))
+            if s.len == 0 || s[0] != 123 || has(s, "extensions") {
+                return bad("invalid or unsupported texture sampler")
+            }
+            if integer(s, "magFilter", 9729) != 9729 || integer(s, "minFilter", 9729) != 9729 || integer(s, "wrapS", 10497) != 10497 || integer(s, "wrapT", 10497) != 10497 {
+                return bad("expected repeat wrapping and linear filtering without mipmaps")
+            }
+        }
+    }
+    return true
+}
+
+// The material slot defines the transfer function. A single image can
+// back both an sRGB base color view and a linear metallic/roughness view.
+func materialMaps(doc: []u8, mat: []u8, p: &mut Part) -> bool uses /io/stderr:wo {
+    if has(mat, "normalTexture") || has(mat, "occlusionTexture") || has(mat, "emissiveTexture") {
+        return bad("only baseColorTexture and metallicRoughnessTexture are supported")
+    }
+    let pbr = field(mat, "pbrMetallicRoughness")
+    let names = ["baseColorTexture", "metallicRoughnessTexture"]
+    for i in 0..2 {
+        let info = field(pbr, names[i])
+        if info.len == 0 {
+            continue
+        }
+        if p.uv.count == 0 || integer(info, "texCoord", 0) != 0 || has(info, "extensions") {
+            return bad("material textures require TEXCOORD_0 without UV transforms")
+        }
+        let t = item(field(doc, "textures"), integer(info, "index", invalid))
+        let id = integer(t, "source", invalid)
+        if id == invalid {
+            return bad("invalid material texture reference")
+        }
+        p.images[i] = id + 1
+    }
+    return true
+}
+
+func readImage(path: str, doc: []u8, b: []u8, id: usize) -> usize uses /fs:ro, /io/stderr:wo {
+    let image = item(field(doc, "images"), id)
+    let uri = field(image, "uri")
+    let mime = field(image, "mimeType")
+    if has(image, "extensions") || ((uri.len == 0 || mime.len != 0) && !text.Equal(mime, b"\"image/png\"")) {
+        return pngError("expected image/png without extensions")
+    }
+    if uri.len != 0 {
+        var tmp: [4096]u8
+        let file = sibling(tmp[..], path, uri)
+        if file == "" || has(image, "bufferView") {
+            return pngError("expected a sibling PNG or a single bufferView")
+        }
+        let n = load(file, pngSource[..])
+        if n == 0 {
+            eprintln("glTF: missing, empty or oversized image {} (18 MiB limit)", file)
+        }
+        return n
+    }
+    let view = item(field(doc, "bufferViews"), integer(image, "bufferView", invalid))
+    let start = integer(view, "byteOffset", 0)
+    let n = integer(view, "byteLength", 0)
+    if integer(view, "buffer", invalid) != 0 || has(view, "byteStride") || has(view, "target") || has(view, "extensions") || start > b.len || n == 0 || n > b.len - start || n > pngSource.len {
+        return pngError("invalid image bufferView or image exceeds 18 MiB")
+    }
+    for i in 0..n {
+        pngSource[i] = b[start + i]
+    }
+    return n
+}
+
+struct Texture {
+    image: usize,
+    offset: usize,
+    size: usize,
+}
+
+// First use determines record order, visiting base before MR for each
+// part. References to an existing image reuse its bytes across parts.
+func packTextures(scene: &mut Scene, source: str, doc: []u8, b: []u8, start: usize) -> usize uses /fs:ro, /io/stderr:wo {
+    var seen: [2048]Texture
+    var count: usize
+    var end = start
+    for i in 0..scene.count {
+        for j in 0..2 {
+            let id = scene.parts[i].images[j]
+            if id == 0 {
+                continue
+            }
+            var offset: usize
+            for k in 0..count {
+                if seen[k].image == id {
+                    offset = seen[k].offset
+                    break
+                }
+            }
+            if offset == 0 {
+                let n = readImage(source, doc, b, id - 1)
+                if n == 0 {
+                    return 0
+                }
+                let size = png(pngSource[0..n], packed[end..])
+                if size == 0 {
+                    return 0
+                }
+                // Also collapse identical decoded images under different IDs.
+                for k in 0..count {
+                    let at = seen[k].offset
+                    if seen[k].size == size && text.Equal(packed[at..(at + size)].as_bytes(), packed[end..(end + size)].as_bytes()) {
+                        offset = at
+                        break
+                    }
+                }
+                if offset == 0 {
+                    offset = end
+                    end += size
+                }
+                seen[count] = Texture.{ image: id, offset: offset, size: size }
+                count += 1
+            }
+            scene.parts[i].textures[j] = offset as u32
+        }
+    }
+    return end
+}

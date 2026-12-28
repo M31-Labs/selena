@@ -61,6 +61,13 @@ func valueChecks() -> bool {
 }
 
 func selfTest() -> bool uses /io/stderr:wo {
+    let probe = "fn irradiance(t: texture2d, n: vec3) -> vec3 { return sampleIrradiance(t,n) } material Probe { param env : texture2d surface(geo) -> color { return sampleEnvironment(env,geo.worldPos,0.3) + irradiance(env,geo.worldNormal) } }"
+    let badRay = "material A { param env : texture2d surface(geo) -> color { return sampleEnvironment(env,geo.uv,0.3) } }"
+    let badProbe = "material A { param env : textureDepth2d surface(geo) -> color { return sampleIrradiance(env,geo.worldNormal) } }"
+    if !sample(probe, false, 8192, "selEnvironment(v_t, sam_v_t, v_n, 5.0)", "textureSample(") || !sample(probe, true, 8192, "selEnvironment(env, sam_env,", "textureSampleLevel") || !sample(badRay, false, 4096, "", "") || !sample(badProbe, true, 4096, "", "") {
+        eprintln("environment sampling requires a filterable 2D map and a 3D direction")
+        return false
+    }
     let soft = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleShadow(atlas, geo.uv, 0.5)) } }"
     let layers = "material Sun { param atlas : textureDepth2dArray surface(geo) -> color { return vec3(sampleShadow(atlas, geo.uv, 0.5, 1i)) } }"
     let badMap = "material Sun { param atlas : texture2d surface(geo) -> color { return vec3(sampleShadow(atlas, geo.uv, 0.5)) } }"

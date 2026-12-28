@@ -4,9 +4,136 @@ pkg kgpu
 // and the vertex and index validation used by ScenePutMesh.
 func Geometry() -> str {
     return """
+        // Nominal types keep color, depth and storage slots distinct when
+        // compiling the generated Selena bind groups.
+        struct UniformBuffer { handle: u32, offset: u32, size: u32, }
+        struct ReadOnlyStorageBuffer { handle: u32, offset: u32, size: u32, }
+        struct StorageBuffer { handle: u32, offset: u32, size: u32, }
+        struct DepthView { handle: u32, }
+        struct DepthArrayView { handle: u32, }
+        struct ColorView { handle: u32, }
+        struct CubeView { handle: u32, }
+        struct UnfilterableView { handle: u32, }
+        struct Sampler { handle: u32, }
+
+        // A zero-initialized cursor allocates persistent generation-one
+        // handles. Reserve consecutive slots for texture + view pairs.
+        struct ResourceSlots { used: u32, }
+
+        func Reserve(slots: &mut ResourceSlots, count: u32) -> u32 {
+            if count == 0 || slots.used >= 255 || count > 255 - slots.used { return 0; }
+            let first = 65537 + slots.used
+            slots.used += count
+            return first
+        }
+
+        func SurfaceHandle(frame: u32) -> u32 {
+            if frame >= 32768 * 65535 { return 0; }
+            return ((1 + frame % 65535) << 16) | (32768 + frame / 65535)
+        }
+
+        // Exact command space for a surface frame using the render helpers.
+        // A mesh pass binds one mesh and issues one indexed draw. Upload
+        // counts include the records for their own staging buffers.
+        struct RenderBudget {
+            programs: u16,
+            uniforms: u16,
+            targets: u16,
+            samplers: u16,
+            textures: u16,
+            meshes: u16,
+            writes: u16,
+            fullscreen: u16,
+            indexed: u16,
+        }
+
+        func RenderCommands(budget: RenderBudget) -> usize {
+            let setup = 80 * (budget.programs as usize) + 24 * (budget.uniforms as usize) + 80 * (budget.targets as usize) + 48 * (budget.samplers as usize)
+            let uploads = 160 * (budget.textures as usize) + 96 * (budget.meshes as usize) + 24 * (budget.writes as usize)
+            return 16 + setup + uploads + 104 * (budget.fullscreen as usize) + 160 * (budget.indexed as usize) + 8
+        }
+
+        // Imported pipelines reserve shader, pipeline and default group in
+        // adjacent slots. Other groups can still be bound explicitly.
+        func GpuUseProgram(mut b: []mut u8, pipe: u32) {
+            GpuOpSetPipeline(b, pipe)
+            GpuOpSetBindGroup(b, 0, pipe + 1, 0, 0)
+        }
+
+        func GpuDepthTarget(mut b: []mut u8, id: u32, width: u32, height: u32, sampled: bool) -> DepthView {
+            var usage: u32 = 16
+            if sampled { usage = 20; }
+            GpuResTexture(b, id, width, height, 7, usage)
+            GpuResTextureView(b, id + 1, id, 7)
+            return DepthView.{ handle: id + 1 }
+        }
+
+        func GpuHDRTarget(mut b: []mut u8, id: u32, width: u32, height: u32) -> ColorView {
+            GpuResTexture(b, id, width, height, 3, 20)
+            GpuResTextureView(b, id + 1, id, 3)
+            return ColorView.{ handle: id + 1 }
+        }
+
+        func GpuUniform(mut b: []mut u8, id: u32, bytes: usize) -> UniformBuffer {
+            GpuResBuffer(b, id, bytes as u32, 72)
+            return UniformBuffer.{ handle: id, size: bytes as u32 }
+        }
+
+        func GpuLinearSampler(mut b: []mut u8, id: u32, repeat: bool) -> Sampler {
+            var mode: u32 = 0
+            if repeat { mode = 1; }
+            GpuResSampler(b, id, 1, mode)
+            return Sampler.{ handle: id }
+        }
+
+        func GpuAttachment(mut b: []mut u8, view: u32, depth: bool, load: bool) -> u32 {
+            var a: [32]u8
+            put(a[..], 0, view)
+            if depth { put(a[..], 4, 1); }
+            if load { put(a[..], 8, 1); }
+            put(a[..], 16, math.f32_bits(1.0f32))
+            return GpuBulk(b, a[..].as_bytes())
+        }
+
+        func GpuFullscreen(mut b: []mut u8, pass: u32, view: u32, pipe: u32) {
+            let color = GpuAttachment(b, view, false, false)
+            GpuOpBeginRenderPass(b, pass, 1, color, 0, 1)
+            GpuUseProgram(b, pipe)
+            GpuOpDraw(b, 3, 1, 0, 0)
+            GpuOpEndPass(b)
+        }
+
+        // Validate the complete group before writing anything to the frame.
+        func GpuBindResources(mut b: []mut u8, group: u32, pipeline: u32, entries: []u8) -> bool {
+            if !meshHandles(group, pipeline) || entries.len == 0 || entries.len > 384 || entries.len % 24 != 0 { return false; }
+            var used: u32 = 0
+            for i in 0..(entries.len / 24) {
+                let p = i * 24
+                let slot = word(entries, p)
+                let kind = word(entries, p + 4)
+                let id = word(entries, p + 8)
+                let offset = word(entries, p + 12)
+                let size = word(entries, p + 16)
+                if slot >= 16 || (used & (1u32 << slot)) != 0 || kind < 1 || kind > 5 || word(entries, p + 20) != 0 { return false; }
+                if !meshHandles(group, id) || !meshHandles(pipeline, id) { return false; }
+                used = used | (1u32 << slot)
+                if kind <= 3 {
+                    if size == 0 || size % 4 != 0 || offset % 256 != 0 || offset > 0xffffffff - size { return false; }
+                } else if size != 0 || offset != 0 {
+                    return false
+                }
+            }
+            if !meshSpace(b.as_bytes(), 32, 1, (((entries.len + 15) / 16) * 16) as u32) { return false; }
+            let address = GpuBulk(b, entries)
+            GpuResBindGroup(b, group, pipeline, 0, (entries.len / 24) as u32, address)
+            return true
+        }
+
         // KSM1 stores a 32-byte header, 64-byte material ranges, packed
         // position/normal/UV vertices and global little-endian u32 indices.
+        // KSM2 adds per-part vertex spans and shared RGBA8 records.
         struct Mesh {
+            textured: bool,
             vertexCount: u32,
             indexCount: u32,
             partCount: u32,
@@ -18,6 +145,10 @@ func Geometry() -> str {
 
         struct MeshPart {
             firstIndex: u32,
+            firstVertex: u32,
+            vertexCount: u32,
+            baseTexture: u32,
+            surfaceTexture: u32,
             indexCount: u32,
             colorR: f32,
             colorG: f32,
@@ -39,14 +170,19 @@ func Geometry() -> str {
         // invalid input. ValidateMesh checks the contents before upload.
         func ReadMesh(data: []u8) -> Mesh {
             var empty: Mesh
-            if data.len < 32 || word(data, 0) != 0x314d534b || !finiteWords(data, 16, 16) {
+            if data.len < 32 || (word(data, 0) != 0x314d534b && word(data, 0) != 0x324d534b) || !finiteWords(data, 16, 16) {
                 return empty
             }
             var m: Mesh
             m.vertexCount = word(data, 4)
             m.indexCount = word(data, 8)
             m.partCount = word(data, 12)
-            if !meshCounts(m) || data.len != (32 + m.partCount * 64 + m.vertexCount * 32 + m.indexCount * 4) as usize {
+            m.textured = word(data, 0) == 0x324d534b
+            if !meshCounts(m) { return empty; }
+            let end = (32 + m.partCount * 64 + m.vertexCount * 32 + m.indexCount * 4) as usize
+            if m.textured {
+                if m.partCount > 1024 || data.len <= end || data.len > 50331648 { return empty; }
+            } else if data.len != end {
                 return empty
             }
             var r = wire.NewByteReader(data[16..32])
@@ -67,10 +203,19 @@ func Geometry() -> str {
             if first % 3 != 0 || count == 0 || count % 3 != 0 || first > m.indexCount || count > m.indexCount - first {
                 return empty
             }
-            if word(data, p + 8) != 0 || word(data, p + 12) != 0 || word(data, p + 40) != 0 || word(data, p + 44) != 0 || word(data, p + 60) != 0 || !finiteWords(data, p + 16, 48) {
+            if word(data, p + 60) != 0 || !finiteWords(data, p + 16, 24) || !finiteWords(data, p + 48, 12) {
                 return empty
             }
             var a: MeshPart
+            a.firstVertex = word(data, p + 40)
+            a.vertexCount = word(data, p + 44)
+            a.baseTexture = word(data, p + 8)
+            a.surfaceTexture = word(data, p + 12)
+            if m.textured {
+                if a.vertexCount < 3 || a.firstVertex >= m.vertexCount || a.vertexCount > m.vertexCount - a.firstVertex { return empty; }
+            } else if (a.firstVertex | a.vertexCount | a.baseTexture | a.surfaceTexture) != 0 {
+                return empty
+            }
             a.firstIndex = first
             a.indexCount = count
             var r = wire.NewByteReader(data[(p + 16)..(p + 64)])
@@ -96,23 +241,96 @@ func Geometry() -> str {
             return meshPart(data, ReadMesh(data), part)
         }
 
+        struct MeshTexture {
+            width: u32,
+            height: u32,
+            pitch: u32,
+            pixels: u32,
+        }
+
+        // Offsets come from a MeshPart. Width zero indicates a missing or
+        // malformed record. ValidateMesh also checks sharing and padding.
+        func ReadMeshTexture(data: []u8, offset: u32) -> MeshTexture {
+            var empty: MeshTexture
+            let m = ReadMesh(data)
+            let p = offset as usize
+            if !m.textured || offset < 32 + m.partCount * 64 + m.vertexCount * 32 + m.indexCount * 4 || p > data.len - 16 { return empty; }
+            var t: MeshTexture
+            t.width = word(data, p)
+            t.height = word(data, p + 4)
+            t.pitch = word(data, p + 8)
+            if t.width == 0 || t.width > 8192 || t.height == 0 || t.height > 8192 || word(data, p + 12) != 0 { return empty; }
+            if t.pitch != ((t.width + 63) / 64) * 256 || t.height * t.pitch > 16777216 || p + 16 + (t.height * t.pitch) as usize > data.len { return empty; }
+            t.pixels = offset + 16
+            return t
+        }
+
+        // First references follow the index buffer in material order.
+        // Repeated references must point to the start of a prior record.
+        func textureRecords(data: []u8, m: Mesh, start: u32) -> bool {
+            var offsets: [2048]u32
+            var count: usize = 0
+            var cursor = start
+            for i in 0..(m.partCount as usize) {
+                for j in 0..2 {
+                    let offset = word(data, 40 + i * 64 + j * 4)
+                    if offset == 0 { continue; }
+                    if offset != cursor {
+                        var lo: usize = 0
+                        var hi = count
+                        while lo < hi {
+                            let mid = (lo + hi) / 2
+                            if offsets[mid] < offset { lo = mid + 1; } else { hi = mid; }
+                        }
+                        if lo == count || offsets[lo] != offset { return false; }
+                        continue
+                    }
+                    let t = ReadMeshTexture(data, offset)
+                    if t.width == 0 { return false; }
+                    if t.pitch != t.width * 4 {
+                        for y in 0..(t.height as usize) {
+                            let row = (t.pixels as usize) + y * (t.pitch as usize)
+                            for k in ((t.width * 4) as usize)..(t.pitch as usize) {
+                                if data[row + k] != 0 { return false; }
+                            }
+                        }
+                    }
+                    offsets[count] = offset
+                    count += 1
+                    cursor = t.pixels + t.height * t.pitch
+                }
+            }
+            return cursor as usize == data.len
+        }
+
         func ValidateMesh(data: []u8) -> bool {
             let m = ReadMesh(data)
             if m.partCount == 0 { return false; }
+            let start = (32 + m.partCount * 64) as usize
+            let end = start + (m.vertexCount as usize) * 32
+            let limit = end + (m.indexCount as usize) * 4
             var next: u32 = 0
+            var vertex: u32 = 0
             for i in 0..(m.partCount as usize) {
                 let a = meshPart(data, m, i as u32)
                 if a.firstIndex != next || a.indexCount == 0 { return false; }
+                if m.textured {
+                    if a.firstVertex != vertex { return false; }
+                    vertex += a.vertexCount
+                    for k in 0..(a.indexCount as usize) {
+                        let index = word(data, end + ((next as usize) + k) * 4)
+                        if index < a.firstVertex || index >= vertex { return false; }
+                    }
+                }
                 next += a.indexCount
             }
             if next != m.indexCount { return false; }
-            let start = (32 + m.partCount * 64) as usize
-            let end = start + (m.vertexCount as usize) * 32
+            if m.textured && (vertex != m.vertexCount || !textureRecords(data, m, limit as u32)) { return false; }
             for i in 0..(m.vertexCount as usize) {
                 let n = start + i * 32 + 12
                 if ((word(data, n) | word(data, n + 4) | word(data, n + 8)) & 0x7fffffff) == 0 { return false; }
             }
-            return validMesh(data[start..end], data[end..], 1)
+            return validMesh(data[start..end], data[end..limit], 1)
         }
 
         func meshHandles(v: u32, i: u32) -> bool {
@@ -142,8 +360,75 @@ func Geometry() -> str {
             GpuResBuffer(b, vertices, v, 40)
             GpuResBuffer(b, indices, i, 24)
             GpuOpWriteBuffer(b, vertices, 0, data[start..end])
-            GpuOpWriteBuffer(b, indices, 0, data[end..])
+            GpuOpWriteBuffer(b, indices, 0, data[end..(end + (i as usize))])
             return true
+        }
+
+        // Reserve 160 command bytes plus one staging copy. The source rows
+        // must already be padded to the device's 256-byte alignment.
+        func GpuUploadTexture(mut b: []mut u8, staging: u32, texture: u32, view: u32, format: u32, width: u32, height: u32, pitch: u32, pixels: []u8) -> bool {
+            if !meshHandles(staging, texture) || !meshHandles(staging, view) || !meshHandles(texture, view) { return false; }
+            if width == 0 || width > 8192 || height == 0 || height > 8192 || pitch % 256 != 0 || pitch > 16777216 / height { return false; }
+            var stride: u32 = 4
+            if format == 10 { stride = 16; } else if format == 3 { stride = 8; } else if format != 1 && format != 8 { return false; }
+            let size = pitch * height
+            if pitch < width * stride || pixels.len != (size as usize) || !meshSpace(b.as_bytes(), 160, 5, size) { return false; }
+            GpuResBuffer(b, staging, size, 12)
+            GpuResTexture(b, texture, width, height, format, 6)
+            GpuResTextureView(b, view, texture, format)
+            GpuOpWriteBuffer(b, staging, 0, pixels)
+            GpuOpCopyBufferToTexture(b, staging, texture, pitch, width, height)
+            return true
+        }
+
+        func GpuUploadMeshTexture(mut b: []mut u8, staging: u32, texture: u32, view: u32, data: []u8, offset: u32, srgb: bool) -> bool {
+            let t = ReadMeshTexture(data, offset)
+            if t.width == 0 { return false; }
+            var format: u32 = 1
+            if srgb { format = 8; }
+            return GpuUploadTexture(b, staging, texture, view, format, t.width, t.height, t.pitch, data[(t.pixels as usize)..((t.pixels + t.height * t.pitch) as usize)])
+        }
+
+        struct MeshBatch {
+            partCount: u32,
+            baseTexture: u32,
+            surfaceTexture: u32,
+        }
+
+        // Pack three vec4s per material for a single indexed draw. Each map
+        // slot may be absent or shared. Different maps need separate draws.
+        // The vertex shader compares vertexIndex with the exclusive end in
+        // row 1.z. Row 1.w and 2.w select the base and surface maps.
+        func WriteMeshBatch(mut dst: []mut u8, data: []u8) -> MeshBatch {
+            var empty: MeshBatch
+            let m = ReadMesh(data)
+            if !m.textured || dst.len < (m.partCount * 48) as usize || !ValidateMesh(data) { return empty; }
+            var batch: MeshBatch
+            batch.partCount = m.partCount
+            for i in 0..(m.partCount as usize) {
+                let a = meshPart(data, m, i as u32)
+                if a.baseTexture != 0 {
+                    if batch.baseTexture != 0 && batch.baseTexture != a.baseTexture { return empty; }
+                    batch.baseTexture = a.baseTexture
+                }
+                if a.surfaceTexture != 0 {
+                    if batch.surfaceTexture != 0 && batch.surfaceTexture != a.surfaceTexture { return empty; }
+                    batch.surfaceTexture = a.surfaceTexture
+                }
+            }
+            for i in 0..(m.partCount as usize) {
+                let a = meshPart(data, m, i as u32)
+                let p = i * 48
+                let offset = 32 + i * 64
+                for j in 0..24 { dst[p + j] = data[offset + 16 + j]; }
+                for j in 0..12 { dst[p + 32 + j] = data[offset + 48 + j]; }
+                put(dst, p + 24, math.f32_bits((a.firstVertex + a.vertexCount) as f32))
+                put(dst, p + 28, 0)
+                put(dst, p + 44, 0)
+                if a.baseTexture != 0 { put(dst, p + 28, math.f32_bits(1.0f32)); }
+                if a.surfaceTexture != 0 { put(dst, p + 44, math.f32_bits(1.0f32)); }
+            }
+            return batch
         }
 
         // Bind the two buffers once per render pass (48 command bytes).
@@ -164,8 +449,8 @@ func Geometry() -> str {
         // Form projection * view in f64, then validate all f32 lanes before
         // committing the column-major matrix. Both projections map depth to
         // [0,1]. Y is up, with X as the right vector directly above a pole.
-        func meshView(mut dst: []mut u8, eye: []f32, target: []f32, sx: f64, sy: f64, near: f64, far: f64, perspective: bool) -> bool {
-            if dst.len < 64 || eye.len != 3 || target.len != 3 || near < 0 || far <= near || !trig.IsFiniteF64(far) || (sx as f32) <= 0 || (sy as f32) <= 0 { return false; }
+        func meshView(mut dst: []mut f32, eye: []f32, target: []f32, sx: f64, sy: f64, near: f64, far: f64, perspective: bool) -> bool {
+            if dst.len < 16 || eye.len != 3 || target.len != 3 || near < 0 || far <= near || !trig.IsFiniteF64(far) || (sx as f32) <= 0 || (sy as f32) <= 0 { return false; }
             let ex = eye[0] as f64
             let ey = eye[1] as f64
             let ez = eye[2] as f64
@@ -213,19 +498,35 @@ func Geometry() -> str {
             for i in 0..16 {
                 if !trig.IsFiniteF32(m[i]) { return false; }
             }
-            for i in 0..16 { put(dst, i * 4, math.f32_bits(m[i])); }
+            for i in 0..16 { dst[i] = m[i]; }
             return true
         }
 
-        // Look at target from eye using a vertical field of view in radians.
+        func packMatrix(mut dst: []mut u8, src: []f32) -> bool {
+            if dst.len < 64 { return false; }
+            for i in 0..16 { put(dst, i * 4, math.f32_bits(src[i])); }
+            return true
+        }
+
         func Perspective(mut dst: []mut u8, eye: []f32, target: []f32, fovY: f32, aspect: f32, near: f32, far: f32) -> bool {
+            var m: [16]f32
+            return PerspectiveMatrix(m[..], eye, target, fovY, aspect, near, far) && packMatrix(dst, m[..])
+        }
+
+        func Orthographic(mut dst: []mut u8, eye: []f32, target: []f32, width: f32, height: f32, near: f32, far: f32) -> bool {
+            var m: [16]f32
+            return OrthographicMatrix(m[..], eye, target, width, height, near, far) && packMatrix(dst, m[..])
+        }
+
+        // Look at target from eye using a vertical field of view in radians.
+        func PerspectiveMatrix(mut dst: []mut f32, eye: []f32, target: []f32, fovY: f32, aspect: f32, near: f32, far: f32) -> bool {
             if fovY <= 0 || (fovY as f64) >= 3.141592653589793 || !trig.IsFiniteF32(fovY) || aspect <= 0 || near <= 0 { return false; }
             let f = 1.0 / trig.TanF64((fovY as f64) * 0.5)
             return meshView(dst, eye, target, f / (aspect as f64), f, near as f64, far as f64, true)
         }
 
         // Width and height are full extents of the orthographic light volume.
-        func Orthographic(mut dst: []mut u8, eye: []f32, target: []f32, width: f32, height: f32, near: f32, far: f32) -> bool {
+        func OrthographicMatrix(mut dst: []mut f32, eye: []f32, target: []f32, width: f32, height: f32, near: f32, far: f32) -> bool {
             if width <= 0 || height <= 0 { return false; }
             return meshView(dst, eye, target, 2.0 / (width as f64), 2.0 / (height as f64), near as f64, far as f64, false)
         }

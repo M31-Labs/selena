@@ -1,0 +1,276 @@
+pkg gltf_check
+
+import (
+    gltf
+    std.text
+    std.wire
+)
+
+// Small zlib fixtures with independently known raw pixels. The 3x5
+// images use PNG filters 0..4 in sequence and two IDAT chunks.
+func stream(kind: usize) -> []u8 {
+    if kind == 0 {
+        // Stored, 1x1 RGBA.
+        return b"\x78\x01\x01\x05\x00\xfa\xff\x00\x00\x1f\x3e\x5d\x01\x3b\x00\xbb"
+    }
+    if kind == 1 {
+        // Fixed Huffman, RGBA.
+        return b"\x78\x01\x63\x60\x90\xb7\x8b\xe5\xd4\x70\x4f\x13\x32\x0c\xc8\x67\x14\x34\xf0\xcf\xe3\x84\x02\x26\x41\x24\xc0\xac\x64\xe4\x18\xc8\x0b\x05\x2c\x20\x11\x98\x32\x00\x0d\x31\x06\x91"
+    }
+    // Dynamic Huffman, RGB.
+    return b"\x78\x01\x05\xc1\xa1\x0d\x80\x30\x00\x45\xc1\x16\x6a\x9e\xf8\xe2\xb1\x00\x09\xaa\x12\x18\xa0\x49\x15\x12\xf6\x9f\x86\xbb\x52\xf6\x41\x7f\xb6\xeb\xab\x9e\x2f\x00\x2c\xaa\xaa\xae\xc7\x3d\x93\x24\x69\x2a\x00\xfc\x7a\xd7\x04\x1e"
+}
+
+func chunk(mut dst: []mut u8, pos: usize, ty: u32, data: []u8) -> usize {
+    var w = wire.NewByteWriter(dst[pos..])
+    wire.WriteU32BE(&mut w, data.len as u32)
+    wire.WriteU32BE(&mut w, ty)
+    for i in 0..data.len {
+        wire.WriteU8(&mut w, data[i])
+    }
+    let crc = wire.Crc32Ieee(dst[(pos + 4)..(pos + 8 + data.len)].as_bytes())
+    wire.WriteU32BE(&mut w, crc)
+    return pos + 12 + data.len
+}
+
+func image(mut dst: []mut u8, kind: usize, fault: usize) -> usize {
+    let source = stream(kind)
+    var compressed: [64]u8
+    for i in 0..source.len {
+        compressed[i] = source[i]
+    }
+    var hdr: [13]u8
+    hdr[3] = 3
+    hdr[7] = 5
+    hdr[8] = 8
+    hdr[9] = 6
+    if kind == 2 {
+        hdr[9] = 2
+    }
+    if kind == 0 {
+        hdr[3] = 1
+        hdr[7] = 1
+    }
+    // Recompute chunk checksums on malformed zlib and image data.
+    if fault == 1 {
+        compressed[source.len - 1] = 0
+    }
+    if fault == 2 {
+        compressed[2] = 7
+    }
+    if fault == 3 {
+        hdr[12] = 1
+    }
+    if fault == 4 {
+        hdr[7] = 4
+    }
+    if fault == 5 {
+        compressed[5] = 1
+    }
+    if fault == 6 {
+        hdr[3] = 0
+    }
+    if fault == 8 {
+        // Stored row with filter 5, including the matching Adler-32.
+        compressed[7] = 5
+        compressed[13] = 0x54
+        compressed[15] = 0xc0
+    }
+    if fault == 9 {
+        // Preset dictionaries are forbidden by PNG.
+        compressed[1] = 0x20
+    }
+    if fault == 10 {
+        hdr[2] = 32
+        hdr[3] = 0
+        hdr[6] = 32
+        hdr[7] = 0
+    }
+    if fault == 11 {
+        // An empty code-length alphabet cannot describe a dynamic block.
+        for i in 5..12 {
+            compressed[i] = 0
+        }
+        compressed[4] = compressed[4] & 1
+    }
+    var w = wire.NewByteWriter(dst)
+    wire.WriteU32BE(&mut w, 0x89504e47)
+    wire.WriteU32BE(&mut w, 0x0d0a1a0a)
+    var n = chunk(dst, 8, 0x49484452, hdr[..].as_bytes())
+    n = chunk(dst, n, 0x49444154, compressed[0..4].as_bytes())
+    n = chunk(dst, n, 0x49444154, compressed[4..source.len].as_bytes())
+    if fault == 7 {
+        dst[n - 1] = dst[n - 1] ^ 1
+    }
+    return chunk(dst, n, 0x49454e44, b"")
+}
+
+// Declare MR first in the JSON. The packed order still follows first
+// reference in each part, so base color comes first in both models.
+func textureDoc(mut dst: []mut u8, embedded: bool) -> usize {
+    let src = @embed_bytes("triangle.gltf")
+    let p = text.IndexOfSub(src, b"\"baseColorFactor\"") as usize
+    let views = text.IndexOfSub(src, b"\"buffers\"") as usize
+    let tail = text.IndexOfSub(src, b"\"accessors\"") as usize
+    var w = text.NewStringBuilder(dst)
+    text.AppendStr(&mut w, str.from_bytes(src[0..p]))
+    text.AppendStr(&mut w, """
+        "metallicRoughnessTexture":{"index":0},"baseColorTexture":{"index":1,"texCoord":0},
+        """)
+    text.AppendStr(&mut w, str.from_bytes(src[p..views]))
+    text.AppendStr(&mut w, """
+        "textures":[{"source":0},{"source":1,"sampler":0}],
+        "samplers":[{"magFilter":9729,"minFilter":9729,"wrapS":10497,"wrapT":10497}],
+        """)
+    if embedded {
+        text.AppendStr(&mut w, """
+            "images":[{"mimeType":"image/png","bufferView":3},{"mimeType":"image/png","bufferView":2}],
+            "buffers":[{"byteLength":333}],
+            "bufferViews":[{"buffer":0,"byteLength":84,"byteStride":28},{"buffer":0,"byteOffset":84,"byteLength":6},
+            {"buffer":0,"byteOffset":92,"byteLength":113},{"buffer":0,"byteOffset":208,"byteLength":125}],
+            """)
+    } else {
+        text.AppendStr(&mut w, """
+            "images":[{"uri":"mr.png"},{"uri":"base.png"}],
+            """)
+        text.AppendStr(&mut w, str.from_bytes(src[views..tail]))
+    }
+    text.AppendStr(&mut w, str.from_bytes(src[tail..]))
+    return text.BuilderString(&w).len
+}
+
+func textureGLB(mut blob: []mut u8, geometry: []u8) -> usize {
+    let size = textureDoc(blob[20..], true)
+    let n = (size + 3) / 4 * 4
+    for i in size..n {
+        blob[20 + i] = 32
+    }
+    var w = wire.NewByteWriter(blob)
+    wire.WriteU32LE(&mut w, 0x46546c67)
+    wire.WriteU32LE(&mut w, 2)
+    wire.WriteU32LE(&mut w, (n + 364) as u32)
+    wire.WriteU32LE(&mut w, n as u32)
+    wire.WriteU32LE(&mut w, 0x4e4f534a)
+    var bin = wire.NewByteWriter(blob[(20 + n)..])
+    wire.WriteU32LE(&mut bin, 336)
+    wire.WriteU32LE(&mut bin, 0x004e4942)
+    let at = n + 28
+    for i in 0..geometry.len {
+        blob[at + i] = geometry[i]
+    }
+    if image(blob[(at + 92)..], 1, 0) != 113 || image(blob[(at + 208)..], 2, 0) != 125 {
+        return 0
+    }
+    return at + 336
+}
+
+func textureLayout(b: []u8) -> bool {
+    if b.len != 3312 || word(b, 0) != 0x324d534b || word(b, 4) != 12 || word(b, 8) != 12 || word(b, 12) != 4 {
+        return false
+    }
+    for i in 0..4 {
+        let row = 32 + i * 64
+        if word(b, row + 40) != (i * 3) as u32 || word(b, row + 44) != 3 {
+            return false
+        }
+        if i % 2 == 0 {
+            if word(b, row + 8) != 720 || word(b, row + 12) != 2016 {
+                return false
+            }
+        } else if word(b, row + 8) != 0 || word(b, row + 12) != 0 {
+            return false
+        }
+    }
+    for k in 0..2 {
+        let at = 720 + k * 1296
+        if word(b, at) != 3 || word(b, at + 4) != 5 || word(b, at + 8) != 256 || word(b, at + 12) != 0 {
+            return false
+        }
+        for y in 0..5 {
+            for i in 0..256 {
+                var expected: u8
+                if i < 12 {
+                    expected = ((i / 4) * 9 + y * 17 + (i % 4) * 31) as u8
+                    if k == 1 && i % 4 == 3 {
+                        expected = 255
+                    }
+                }
+                if b[at + 16 + y * 256 + i] != expected {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+func textureCheck(dir: str, bad: str, geometry: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+    var a: [4096]u8
+    var b: [4096]u8
+    var c: [4096]u8
+    var d: [4096]u8
+    var e: [4096]u8
+    var f: [4096]u8
+    var g: [4096]u8
+    let src = path(a[..], dir, "lit.gltf")
+    let base = path(b[..], dir, "base.png")
+    let mr = path(c[..], dir, "mr.png")
+    let glb = path(d[..], dir, "lit.glb")
+    let result = path(e[..], dir, "lit.ksm")
+    let other = path(f[..], dir, "lit-embedded.ksm")
+    let stored = path(g[..], dir, "stored.ksm")
+    if fs.exists(src) || fs.exists(base) || fs.exists(mr) || fs.exists(glb) || fs.exists(result) || fs.exists(other) || fs.exists(stored) {
+        return false
+    }
+    var buf: [4096]u8
+    let n = textureDoc(buf[..], false)
+    let doc = buf[0..n].as_bytes()
+    var pixels: [128]u8
+    let c1 = image(pixels[..], 1, 0)
+    if !put(base, pixels[0..c1].as_bytes()) {
+        return false
+    }
+    let c2 = image(pixels[..], 2, 0)
+    if !put(mr, pixels[0..c2].as_bytes()) || !put(src, doc) || !gltf.Import(src, result) {
+        return false
+    }
+    var blob: [4096]u8
+    let count = textureGLB(blob[..], geometry)
+    if count == 0 || !put(glb, blob[0..count].as_bytes()) || !gltf.Import(glb, other) {
+        return false
+    }
+    arena external(4KiB) {
+        let x = fs.read_file(external, result)
+        arena internal(4KiB) {
+            let y = fs.read_file(internal, other)
+            if x.err != 0 || y.err != 0 || !textureLayout(x.val) || !text.Equal(x.val, y.val) {
+                return false
+            }
+        }
+    }
+    if !reject(src, bad, doc, "10497", "33071") || !reject(src, bad, doc, "9729", "9728") || !reject(src, bad, doc, "\"texCoord\":0", "\"texCoord\":1") {
+        return false
+    }
+    if !reject(src, bad, doc, "\"TEXCOORD_0\"", "\"UNUSED\"") || !reject(src, bad, doc, "mr.png", "../mr.png") || !put(src, doc) {
+        return false
+    }
+    for fault in 1..12 {
+        var kind: usize = 2
+        if fault == 5 || fault == 8 {
+            kind = 0
+        }
+        let len = image(pixels[..], kind, fault)
+        if !put(mr, pixels[0..len].as_bytes()) || gltf.Import(src, bad) || fs.exists(bad) {
+            return false
+        }
+    }
+    let len = image(pixels[..], 0, 0)
+    if !put(mr, pixels[0..len].as_bytes()) || !gltf.Import(src, stored) {
+        return false
+    }
+    arena finalImage(4KiB) {
+        let raw = fs.read_file(finalImage, stored)
+        return raw.err == 0 && raw.val.len == 2288 && word(raw.val, 2016) == 1 && word(raw.val, 2032) == 0x5d3e1f00
+    }
+    return false
+}

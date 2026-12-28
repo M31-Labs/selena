@@ -306,6 +306,10 @@ reject(corrupt(first,(p,set,find)=>set(find(16,h(12))+12,pitch*grid-1)));
 reject(corrupt(first,(p,set,find)=>set(find(16,h(12))+16,128)));
 reject(corrupt(first,(p,set,find)=>set(find(21,h(13))+28,4)));
 reject(corrupt(first,(p,set,find)=>set(find(21,h(13))+24,3)));
+reject(corrupt(first,(p,set,find)=>{
+  set(find(21,h(13))+24,7);
+  set(find(20,h(14))+20,7);
+}));
 for (const f of [first,second]) {
   assert.deepEqual(corrupt(f,()=>{}),f.data,"CRC helper changed an untouched frame");
   for (const [word,value] of [[0,0],[0,h(99)],[0,h(13)],[0,h(7)],[1,h(11)],[1,h(99)],
@@ -316,4 +320,47 @@ for (const f of [first,second]) {
 }
 player.close();
 assert.equal(test.live.size,0);
+
+// Exercise the generated descriptors and retained-resource path. Use the
+// whole 1 MiB source, leaving no trailing padding on the fourth row.
+for (const [format,name,bytes] of [[1,"rgba8unorm",4],[8,"rgba8unorm-srgb",4],
+    [3,"rgba16float",8],[10,"rgba32float",16]]) {
+  const f = fixture(), width = 1024/bytes, padded = (grid*pitch-1024)/3;
+  const model = createGPUPlayer({gpuDevice:f.device,gpuSurfaceView:()=>({}),
+    gpuComputePipelines:{1:descriptor},gpuPipelines:{2:descriptor,3:descriptor},
+    onGPUError:err=>assert.fail(err)});
+  function variant(frame, stride) {
+    return corrupt(frame,(p,set,find)=>{
+      if (frame === first) {
+        set(find(21,h(13))+24,format);
+        set(find(20,h(14))+20,format);
+        for (const offset of [24,28,32]) set(find(22,h(19))+offset,1);
+      }
+      set(p+16,stride);
+      set(p+20,width);
+      set(p+24,4);
+    });
+  }
+  for (const frame of [first,second]) {
+    const state = () => [f.objects.length,f.uploads.length,f.submits.length];
+    const before = state();
+    for (const stride of [768,padded+256]) {
+      assert.equal(model.replay(variant(frame,stride)),-22);
+      assert.deepEqual(state(),before);
+    }
+    const copy = variant(frame,padded);
+    assert.equal(model.replay(copy),copy.length);
+    const job = f.submits.at(-1)[1];
+    assert.equal(job.dst.texture.format,name);
+    assert.equal(job.src.bytesPerRow,padded);
+    assert.deepEqual(job.size,[width,4,1]);
+  }
+  const {obj:sampler} = f.objects.find(o=>o.op===22);
+  assert.equal(sampler.minFilter,"linear");
+  assert.equal(sampler.magFilter,"linear");
+  assert.equal(sampler.addressModeU,"repeat");
+  assert.equal(sampler.addressModeV,"repeat");
+  model.close();
+  assert.equal(f.live.size,0);
+}
 console.log("Tideglass KGPU stream passed",{cold:first.data.length,warm:second.data.length,uploads:writes(second)[0].data.length});

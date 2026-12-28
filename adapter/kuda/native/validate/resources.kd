@@ -172,6 +172,21 @@ func bindGroup(s: &mut Stream, f: &mut Frame, b: []u8, w: []u32, group: &mut Slo
     return s.slots[pipe].layout == group.layout
 }
 
+// KGPU format IDs for copyable RGBA textures. The sRGB transfer function
+// changes sampling, not the byte representation of the copy.
+func texelBytes(format: u32) -> u32 {
+    if format == 1 || format == 8 {
+        return 4
+    }
+    if format == 3 {
+        return 8
+    }
+    if format == 10 {
+        return 16
+    }
+    return 0
+}
+
 func declare(s: &mut Stream, f: &mut Frame, b: []u8, id: u32, op: u32, w: []u32) -> bool {
     if op == 24 {
         if f.surface != 0 || w[0] != (id << 16 | 32768) {
@@ -236,7 +251,7 @@ func declare(s: &mut Stream, f: &mut Frame, b: []u8, id: u32, op: u32, w: []u32)
             if r.usage != 16 && r.usage != 20 {
                 return false
             }
-        } else if (r.format != 3 && r.format != 10) || r.usage == 0 || (r.usage & 22) != r.usage {
+        } else if texelBytes(r.format) == 0 || r.usage == 0 || (r.usage & 22) != r.usage {
             return false
         }
     } else if op == 22 {

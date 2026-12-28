@@ -80,8 +80,9 @@ func extensionOps() -> str {
             record(b, 0x2d, 2, handle, offset, 0, 0, 0)
         }
 
-        // Copy an rgba32float rectangle from offset zero between passes.
-        // bytesPerRow includes any padding needed for 256-byte alignment.
+        // Copy from offset zero between passes. RGBA8 (1, 8), RGBA16F (3)
+        // and RGBA32F (10) use 4, 8 and 16 bytes per texel, respectively.
+        // bytesPerRow includes padding to 256 bytes, optional on the last row.
         func GpuOpCopyBufferToTexture(mut b: []mut u8, source: u32, destination: u32, bytesPerRow: u32, width: u32, height: u32) {
             record(b, 0x32, 5, source, destination, bytesPerRow, width, height)
         }
@@ -93,12 +94,12 @@ func ExtendWriter(scene: str) -> bool uses /fs:rw, /io/stderr:wo {
     if !Edit(scene, "pkg x.scene3d", "pkg x.scene3d\n\nimport (\n    std.math as trig\n    std.wire\n)") {
         return false
     }
-    var geometry: [20480]u8
+    var geometry: [28672]u8
     let mesh = Cat(geometry[..], Geometry(), "\n\nfunc GpuOpEndPass(")
     if mesh == "" {
         return false
     }
-    var buf: [24576]u8
+    var buf: [32768]u8
     let ops = Cat(buf[..], extensionOps(), mesh)
     if ops == "" {
         return false
@@ -134,7 +135,7 @@ func ExtendPlayer(player: str) -> bool uses /fs:rw, /io/stderr:wo {
         else if(op===50){
           let [src,dst,pitch,width,height]=w;
           if(pass||!(src&65535)||!(src>>>16)||!(dst&65535)||!(dst>>>16)||!((src^dst)&65535)||
-             !width||!height||pitch%256||pitch<width*16||pitch*(height-1)+width*16>4294967295)
+             !width||!height||!pitch||pitch%256)
             throw Error("invalid KGPU buffer to texture copy");
           copies=true
         }else if(op<32||op>=48){
@@ -160,19 +161,27 @@ func ExtendPlayer(player: str) -> bool uses /fs:rw, /io/stderr:wo {
                 created.set(h,{op,w})
               }
               if(op===23)retired.add(h);
+              if(op===20){
+                let image=created.get(dst)||live?.get(dst);
+                if(image?.op===21&&image.w[4]!==w[3])throw Error("mismatched KGPU texture view")
+              }
               if(op!==50)continue;
               let src=created.get(h)||live?.get(h),tex=created.get(dst)||live?.get(dst);
               if(retired.has(h)||retired.has(dst)||(!src&&(live||slots.has(h&65535)))||
                  (!tex&&(live||slots.has(dst&65535))))throw Error("missing KGPU copy resource");
+              // A retained texture's exact format is available at replay.
+              let format=tex?.w[4],bytes=!tex||format===1||format===8?4:format===3?8:format===10?16:0;
+              let row=width*bytes,required=pitch*(height-1)+row;
+              if(!bytes||pitch<row||required>4294967295)throw Error("invalid KGPU copy layout");
               if(src){
                 let [,size,usage]=src.w;
                 if(src.op!==16||!(usage&4)||(usage&~1023)||(usage&3)&&usage!==6||
-                   size<pitch*(height-1)+width*16||size>limits?.maxBufferSize)
+                   size<required||size>limits?.maxBufferSize)
                   throw Error("invalid KGPU copy buffer")
               }
               if(tex){
-                let [,x,y,layers,format,usage,mips,samples]=tex.w;
-                if(tex.op!==21||format!==10||!(usage&2)||(usage&~31)||x<width||y<height||!layers||!mips||
+                let [,x,y,layers,,usage,mips,samples]=tex.w;
+                if(tex.op!==21||!(usage&2)||(usage&~31)||x<width||y<height||!layers||!mips||
                    samples!==1||mips>1+Math.floor(Math.log2(Math.max(x,y)))||
                    x>limits?.maxTextureDimension2D||y>limits?.maxTextureDimension2D||
                    layers>limits?.maxTextureArrayLayers)throw Error("invalid KGPU copy texture")

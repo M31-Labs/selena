@@ -167,13 +167,16 @@ func check(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     if !reject(src, bad, doc, "4e-1", "1e999") || !reject(src, bad, doc, "\"indices\":3", "\"mode\":1,\"indices\":3") {
         return false
     }
+    if !textureCheck(dir, bad, data[..].as_bytes()) {
+        return false
+    }
     data[84] = 3
     return put(src, doc) && put(bin, data[0..90].as_bytes()) && !gltf.Import(src, bad) && !fs.exists(bad)
 }
 
 func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     if os.argc() == 2 && check(os.argv(1)) {
-        println("glTF and GLB imports matched. Malformed meshes were rejected.")
+        println("glTF and GLB imports matched for KSM1 and KSM2. Malformed meshes and textures were rejected.")
         return 0
     }
     return 1

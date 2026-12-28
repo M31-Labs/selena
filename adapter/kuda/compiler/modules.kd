@@ -1,0 +1,236 @@
+pkg selena_compiler
+
+import kgpu
+
+// Emit the same host ABI for standalone packages and stream imports.
+// Imports get their own namespace and can use shorter names (hull.Pack).
+func shaderAPI(dir: str, s: &Shader, stage: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    var buf: [131072]u8
+    var out = Code.{ data: buf[..], n: 0 }
+    var name = ""
+    if !stage {
+        name = s.material
+        put(&mut out, "pkg bindings\n\nimport (\n    std.scene3d as gpu\n    std.wire\n)\n\n")
+    }
+    put(&mut out, "struct ")
+    put(&mut out, name)
+    put(&mut out, "UniformBlock { bytes: [")
+    number(&mut out, s.uniformBytes)
+    put(&mut out, "]u8, }\n\n")
+    uniformBindings(&mut out, s, name)
+    put(&mut out, "\n")
+    bindGroups(&mut out, s, name)
+    if out.n >= buf.len {
+        eprintln("shader bindings exceed 128 KiB")
+        return false
+    }
+    if stage {
+        let render = s.kind != "feedback"
+        let depthOnly = hasTargets(s) && s.targets.colors == 0
+        var flags = [0u8, 0u8, 0u8]
+        if render {
+            flags[0] = 1
+        }
+        if s.dispatches > 0 {
+            flags[1] = 1
+        }
+        if depthOnly || s.targets.integer {
+            flags[2] = 1
+        }
+        return emit(dir, "stages.bin", flags[..]) && emit(dir, "bindings.inc", buf[0..out.n])
+    }
+    return emit(dir, "bindings.kd", buf[0..out.n]) && emit(dir, "kuda.toml", b"[package]\nname = \"bindings\"\nversion = \"0.1.0\"\n\n[targets]\nenabled = [\"bin\", \"wasm32\"]\n")
+}
+
+func standaloneAPI(dir: str, s: &Shader) -> bool uses /fs:rw, /io/stderr:wo {
+    var b: [4096]u8
+    let folder = joined(b[..], dir, "bindings")
+    return folder != "" && fs.mkdir_all(folder).err == 0 && shaderAPI(folder, s, false)
+}
+
+func shaderPipeline(out: &mut Code, compute: bool, both: bool) {
+    var file = "render"
+    var suffix = ""
+    var op = "GpuResPipeline"
+    if compute {
+        file = "compute"
+        op = "GpuResComputePipeline"
+        if both {
+            suffix = "Compute"
+        }
+    }
+    put(out, "\nfunc ")
+    put(out, suffix)
+    put(out, "WGSL() -> []u8 { return @embed_bytes(\"")
+    put(out, file)
+    put(out, ".wgsl\"); }\nfunc ")
+    put(out, suffix)
+    put(out, "MSL() -> []u8 { return @embed_bytes(\"")
+    put(out, file)
+    put(out, ".metal\"); }\nfunc Allocate")
+    put(out, suffix)
+    put(out, "(slots: &mut gpu.ResourceSlots) -> ")
+    put(out, suffix)
+    put(out, "Pipeline {\n    let first = gpu.Reserve(slots, 3)\n    return ")
+    put(out, suffix)
+    put(out, "Pipeline.{ handle: first + 1 }\n}\nfunc Create")
+    put(out, suffix)
+    put(out, "(mut b: []mut u8, pipe: ")
+    put(out, suffix)
+    put(out, "Pipeline, group: ")
+    put(out, suffix)
+    put(out, "BindGroup) -> bool {\n    if pipe.handle <= 1 { return false; }\n    gpu.GpuResShader(b, pipe.handle - 1, Id, ")
+    put(out, suffix)
+    put(out, "WGSL())\n    gpu.")
+    put(out, op)
+    put(out, "(b, pipe.handle, pipe.handle - 1, Id)\n    return Bind")
+    put(out, suffix)
+    put(out, "(b, pipe.handle + 1, pipe, group)\n}\n")
+}
+
+// Each import becomes a real Kuda dependency. Its type identity includes
+// the package, even for two shaders whose fields happen to be identical.
+func shaderPackage(app: str, item: &ShaderImport, id: usize, stock: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    var a: [4096]u8
+    var b: [4096]u8
+    let dir = joined(a[..], app, str.slice(item.file, 0, item.file.len - 4))
+    let body = fs.mmap_ro(joined(b[..], dir, "bindings.inc"))
+    if body.err != 0 {
+        return false
+    }
+    defer fs.munmap(body.val)
+    let flags = fs.mmap_ro(joined(b[..], dir, "stages.bin"))
+    if flags.err != 0 {
+        return false
+    }
+    defer fs.munmap(flags.val)
+    if flags.val.len != 3 {
+        return false
+    }
+    let render = flags.val[0] == 1
+    let compute = flags.val[1] == 1
+    if item.target != "" && (item.target != "rgba16float" || !render || flags.val[2] != 0) {
+        eprintln("expected a floating-point color shader for target rgba16float in {}", item.file)
+        return false
+    }
+    var buf: [147456]u8
+    var out = Code.{ data: buf[..], n: 0 }
+    put(&mut out, "[package]\nname = \"")
+    put(&mut out, item.alias)
+    put(&mut out, "\"\nversion = \"0.1.0\"\n")
+    if stock {
+        put(&mut out, "[dependencies]\nkgpu_writer = { path = \"../../writer\" }\n")
+    }
+    put(&mut out, "[targets]\nenabled = [\"bin\", \"wasm32\"]\n")
+    if !emit(dir, "kuda.toml", buf[0..out.n]) {
+        return false
+    }
+    out.n = 0
+    put(&mut out, "pkg ")
+    put(&mut out, item.alias)
+    put(&mut out, "\n\nimport (\n    ")
+    if stock {
+        put(&mut out, "kgpu_writer")
+    } else {
+        put(&mut out, "std.scene3d")
+    }
+    put(&mut out, " as gpu\n    std.wire\n)\n\nconst Id: u32 = ")
+    number(&mut out, id)
+    put(&mut out, "\nfunc Plan() -> []u8 { return @embed_bytes(\"plan.json\"); }\n")
+    put(&mut out, str.from_bytes(body.val))
+    if render {
+        shaderPipeline(&mut out, false, compute)
+    }
+    if compute {
+        shaderPipeline(&mut out, true, render)
+    }
+    return out.n < buf.len && emit(dir, "bindings.kd", buf[0..out.n])
+}
+
+func shaderImports(root: str, app: str, pkgName: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var pathBuf: [4096]u8
+    let data = fs.mmap_ro(joined(pathBuf[..], app, "main.kd"))
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    let src = str.from_bytes(data.val)
+    let stock = fs.exists(joined(pathBuf[..], root, "writer"))
+    var imports: [64]ShaderImport
+    var count: usize = 0
+    var pos: usize = 0
+    var code: [131072]u8
+    var out = Code.{ data: code[..], n: 0 }
+    var pkgData: [16384]u8
+    var deps = Code.{ data: pkgData[..], n: 0 }
+    if !stock {
+        put(&mut deps, "[dependencies]\n")
+    }
+    while pos < src.len {
+        let item = nextShaderImport(src, pos)
+        if item.file == "" {
+            break
+        }
+        if count == imports.len || item.alias == pkgName || item.alias == "kgpu_writer" {
+            eprintln("expected distinct shader imports")
+            return false
+        }
+        for i in 0..count {
+            if imports[i].file == item.file || imports[i].alias == item.alias {
+                eprintln("duplicate shader import {}", item.file)
+                return false
+            }
+        }
+        if !shaderPackage(app, &item, count + 1, stock) {
+            return false
+        }
+        imports[count] = item
+        count += 1
+        put(&mut out, str.slice(src, pos, item.start))
+        put(&mut out, "import ")
+        put(&mut out, item.alias)
+        pos = item.end
+        put(&mut deps, item.alias)
+        put(&mut deps, " = { path = \"")
+        put(&mut deps, str.slice(item.file, 0, item.file.len - 4))
+        put(&mut deps, "\" }\n")
+    }
+    if count == 0 {
+        return true
+    }
+    put(&mut out, str.slice(src, pos, src.len))
+    put(&mut deps, "\n[targets]")
+    if out.n >= code.len || deps.n >= pkgData.len || !kgpu.Edit(joined(pathBuf[..], app, "kuda.toml"), "[targets]", str.from_bytes(pkgData[0..deps.n])) {
+        return false
+    }
+    // Avoid truncating a mapped input. stageStream also holds the original
+    // source mapping while reading the package name.
+    if !emit(app, "linked.src", code[0..out.n]) {
+        return false
+    }
+    var srcPath: [4096]u8
+    if fs.rename(joined(srcPath[..], app, "linked.src"), joined(pathBuf[..], app, "main.kd")).err != 0 {
+        return false
+    }
+    out.n = 0
+    put(&mut out, "pkg ")
+    put(&mut out, pkgName)
+    put(&mut out, "\n\n@export(\"gpu_plan\")\nfunc Plan(id: u32) -> []u8 {\n")
+    for i in 0..count {
+        put(&mut out, "    if id == ")
+        number(&mut out, i + 1)
+        put(&mut out, " { return @embed_bytes(\"")
+        put(&mut out, str.slice(imports[i].file, 0, imports[i].file.len - 4))
+        put(&mut out, "/plan.json\"); }\n")
+    }
+    put(&mut out, "    return b\"\"\n}\n\n@export(\"gpu_format\")\nfunc Format(id: u32) -> u32 {\n")
+    for i in 0..count {
+        if imports[i].target == "rgba16float" {
+            put(&mut out, "    if id == ")
+            number(&mut out, i + 1)
+            put(&mut out, " { return 3; }\n")
+        }
+    }
+    put(&mut out, "    return 0\n}\n")
+    return out.n < code.len && emit(app, "shaders.kd", code[0..out.n])
+}

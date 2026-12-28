@@ -523,6 +523,9 @@ func fragmentHead(s: &Shader, out: &mut Code, metal: bool) {
 
 func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code, compute: &mut Code, kernel: &mut Code) -> bool {
     put(m, "#include <metal_stdlib>\nusing namespace metal;\n")
+    if str.contains(p.src, "sampleEnvironment") || str.contains(p.src, "sampleIrradiance") {
+        environmentHead(w, m)
+    }
     while take(p, "fn") {
         if !functionDecl(p, w, m) {
             return false

@@ -31,7 +31,7 @@ func stage(dir: str, kuda: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     let extensions = join(d[..], dir, "kgpu")
     var gltfBuf: [4096]u8
     let gltfDir = join(gltfBuf[..], dir, "gltf")
-    let models = ["cp", "adapter/kuda/compiler/gltf/kuda.toml", "adapter/kuda/compiler/gltf/import.kd", "adapter/kuda/compiler/gltf/mesh.kd", "adapter/kuda/compiler/gltf/scene.kd", "adapter/kuda/compiler/gltf/transform.kd", gltfDir]
+    let models = ["cp", "adapter/kuda/compiler/gltf/kuda.toml", "adapter/kuda/compiler/gltf/import.kd", "adapter/kuda/compiler/gltf/mesh.kd", "adapter/kuda/compiler/gltf/scene.kd", "adapter/kuda/compiler/gltf/transform.kd", "adapter/kuda/compiler/gltf/deflate.kd", "adapter/kuda/compiler/gltf/png.kd", "adapter/kuda/compiler/gltf/textures.kd", gltfDir]
     if fs.mkdir_all(assets).err != 0 || fs.mkdir_all(extensions).err != 0 {
         return false
     }

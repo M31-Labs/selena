@@ -143,6 +143,89 @@ func lane(b: []u8, i: usize) -> f32 {
     return wire.ReadF32LE(&mut r)
 }
 
+// KSM2 ranges cannot share vertices. They can share texture records.
+func textures() {
+    var b: [649]u8
+    square(b[..])
+    let data = b[0..648]
+    put(data, 0, 0x324d534b)
+    put(data, 4, 6)
+    for i in 0..2 {
+        put(data, 40 + 64 * i, 376)
+        put(data, 72 + 64 * i, (i * 3) as u32)
+        put(data, 76 + 64 * i, 3)
+    }
+    for i in 0..6 {
+        put(data, 180 + 32 * i, math.f32_bits(1.0f32))
+        put(data, 352 + 4 * i, i as u32)
+    }
+    put(data, 376, 1)
+    put(data, 380, 1)
+    put(data, 384, 256)
+    put(data, 392, 0xff0080ff)
+    let input = data.as_bytes()
+    assert(gpu.ValidateMesh(input))
+    assert(!gpu.ValidateMesh(b[..].as_bytes()))
+    assert(!gpu.ValidateMesh(input[0..647]))
+    reject(data, 40, 380)
+    reject(data, 104, 392)
+    reject(data, 136, 2)
+    reject(data, 140, 4)
+    reject(data, 364, 2)
+    reject(data, 376, 0xffffffff)
+    reject(data, 380, 8192)
+    reject(data, 384, 4)
+    reject(data, 388, 1)
+    reject(data, 644, 1)
+    let part = gpu.ReadMeshPart(input, 1)
+    let texture = gpu.ReadMeshTexture(input, part.baseTexture)
+    assert(part.firstVertex == 3 && part.vertexCount == 3 && texture.width == 1 && texture.pixels == 392)
+    var table: [96]u8
+    assert(gpu.WriteMeshBatch(table[0..95], input).partCount == 0)
+    let batch = gpu.WriteMeshBatch(table[..], input)
+    assert(batch.partCount == 2 && batch.baseTexture == 376 && batch.surfaceTexture == 0)
+    assert(lane(table[..].as_bytes(), 6) == 3 && lane(table[..].as_bytes(), 18) == 6)
+    assert(lane(table[..].as_bytes(), 7) == 1 && lane(table[..].as_bytes(), 11) == 0)
+    var out: [848]u8
+    var digest: [32]u8
+    assert(gpu.GpuBeginFrameV2(out[..], 264, 1, 1, 1, digest[..].as_bytes()))
+    assert(gpu.GpuUploadMesh(out[..], 65537, 65538, input))
+    assert(!gpu.GpuUploadMeshTexture(out[0..847], 65539, 65540, 65541, input, 376, true))
+    assert(!gpu.GpuUploadMeshTexture(out[..], 65539, 65540, 65539, input, 376, true))
+    assert(get(out[..].as_bytes(), 36) == 96)
+    assert(gpu.GpuUploadMeshTexture(out[..], 65539, 65540, 65541, input, 376, true))
+    assert(gpu.GpuOpSubmit(out[..]) == out.len)
+    let frame = out[..].as_bytes()
+    assert(get(frame, 188) == 24 && get(frame, 240) == 8 && get(frame, 320) == 50 && get(frame, 592) == 0xff0080ff)
+}
+
+func typedGroup() {
+    var slots: gpu.ResourceSlots
+    let buffer = gpu.Reserve(&mut slots, 1)
+    let pipeline = gpu.Reserve(&mut slots, 1)
+    let group = gpu.Reserve(&mut slots, 1)
+    assert(gpu.Reserve(&mut slots, 253) == 0 && slots.used == 3)
+    var bytes: [48]u8
+    put(bytes[..], 4, 1)
+    put(bytes[..], 8, buffer)
+    put(bytes[..], 16, 64)
+    put(bytes[..], 28, 1)
+    put(bytes[..], 32, buffer)
+    put(bytes[..], 40, 64)
+    var out: [192]u8
+    var digest: [32]u8
+    assert(gpu.GpuBeginFrameV2(out[..], 40, 1, 1, 1, digest[..].as_bytes()))
+    assert(!gpu.GpuBindResources(out[..], group, pipeline, bytes[..].as_bytes()))
+    put(bytes[..], 24, 2)
+    put(bytes[..], 36, 64)
+    assert(!gpu.GpuBindResources(out[..], group, pipeline, bytes[..].as_bytes()))
+    put(bytes[..], 36, 256)
+    assert(!gpu.GpuBindResources(out[0..191], group, pipeline, bytes[..].as_bytes()))
+    assert(get(out[..].as_bytes(), 36) == 0)
+    assert(gpu.GpuBindResources(out[..], group, pipeline, bytes[..].as_bytes()))
+    assert(gpu.GpuOpSubmit(out[..]) == out.len)
+}
+
 func camera() {
     let eye = [1.0f32, 2.0f32, 5.0f32]
     let target = [1.0f32, 2.0f32, 1.0f32]
@@ -197,6 +280,8 @@ func camera() {
 func Check() -> u32 {
     reader()
     records()
+    textures()
+    typedGroup()
     camera()
     return 1
 }

@@ -1,0 +1,354 @@
+pkg selena_compiler
+
+// The first two fields are common to every reflected Selena uniform block.
+func uniformField(s: &Shader, i: usize) -> Field {
+    if i == 0 {
+        return Field.{ id: "mvp", ty: "mat4" }
+    }
+    if i == 1 {
+        return Field.{ id: "normalMatrix", ty: "mat3", offset: 64 }
+    }
+    return s.params[i - 2]
+}
+
+func uniformLanes(f: &Field) -> usize {
+    if f.count > 0 {
+        return widthOf(f.ty) * f.count
+    }
+    return widthOf(f.ty)
+}
+
+func uniformBytes(f: &Field) -> usize {
+    if f.count > 0 {
+        return f.count * 16
+    }
+    return uniformSize(f.ty)
+}
+
+// Preserve lower camel case. Escape Kuda keywords, the generated prefix
+// itself, and initial capitals so x and X cannot both produce XOffset.
+func escapeUniform(id: str) -> bool {
+    if id == "" || id[0] == 95 || (id[0] >= 65 && id[0] <= 90) || str.starts_with(id, "u_") {
+        return true
+    }
+    let words = ["async", "await", "case", "default", "fn", "pub", "select", "spawn", "switch", "union", "unsafe", "after", "all", "alt", "any", "arena", "as", "at", "before", "bench", "bind", "bool", "break", "cap", "capability", "chan", "const", "continue", "ctl", "defer", "dir", "e2e", "each", "else", "enum", "errdefer", "exec", "expect", "extern", "fail", "false", "file", "for", "func", "given", "guard", "if", "impl", "import", "in", "integration", "let", "linear", "match", "matches", "module", "mount", "mut", "none", "null", "par", "pkg", "property", "reject", "return", "rfork", "ro", "rw", "stat", "str", "struct", "table", "test", "then", "timeout", "trait", "true", "type", "uniform", "unit", "uses", "var", "verify", "void", "when", "while", "wo", "mat4f", "vec4f", "vec4i", "vec16u8", "f32", "f64", "usize", "isize", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "u16be", "u16le", "u32be", "u32le", "u64be", "u64le", "i16be", "i16le", "i32be", "i32le", "i64be", "i64le"]
+    for i in 0..words.len {
+        if words[i] == id {
+            return true
+        }
+    }
+    return false
+}
+
+func uniformID(out: &mut Code, id: str, title: bool) {
+    if escapeUniform(id) {
+        if title {
+            put(out, "U_")
+        } else {
+            put(out, "u_")
+        }
+    } else if title && id[0] >= 97 && id[0] <= 122 {
+        let i = (id[0] - 97) as usize
+        put(out, str.slice("ABCDEFGHIJKLMNOPQRSTUVWXYZ", i, i + 1))
+        put(out, str.slice(id, 1, id.len))
+        return
+    }
+    put(out, id)
+}
+
+func uniformStruct(out: &mut Code, s: &Shader, name: str) {
+    put(out, "\nconst ")
+    put(out, name)
+    put(out, "UniformBytes: usize = ")
+    number(out, s.uniformBytes)
+    for i in 0..(s.paramCount + 2) {
+        let f = uniformField(s, i)
+        put(out, "\nconst ")
+        put(out, name)
+        uniformID(out, f.id, true)
+        put(out, "Offset: usize = ")
+        number(out, f.offset)
+        put(out, "\nconst ")
+        put(out, name)
+        uniformID(out, f.id, true)
+        put(out, "Bytes: usize = ")
+        number(out, uniformBytes(&f))
+        if f.ranged {
+            let suffix = ["Min", "Max", "Step"]
+            let values = [f.minimum, f.maximum, f.step]
+            for j in 0..suffix.len {
+                put(out, "\nconst ")
+                put(out, name)
+                uniformID(out, f.id, true)
+                put(out, suffix[j])
+                put(out, ": f32 = ")
+                numberF32(out, values[j])
+                put(out, "f32")
+            }
+        }
+    }
+    put(out, "\n\n// Compact components in column-major order. Packing adds wire padding.\nstruct ")
+    put(out, name)
+    put(out, "Uniforms {\n")
+    for i in 0..(s.paramCount + 2) {
+        let f = uniformField(s, i)
+        put(out, "    ")
+        uniformID(out, f.id, false)
+        put(out, ": ")
+        if uniformLanes(&f) != 1 || f.count != 0 {
+            put(out, "[")
+            number(out, uniformLanes(&f))
+            put(out, "]")
+        }
+        put(out, "f32,\n")
+    }
+    put(out, "}\n\nfunc Defaults")
+    put(out, name)
+    put(out, "() -> ")
+    put(out, name)
+    put(out, "Uniforms {\n    var value: ")
+    put(out, name)
+    put(out, "Uniforms\n")
+    for i in 0..s.paramCount {
+        let f = s.params[i]
+        if f.initialized {
+            for j in 0..widthOf(f.ty) {
+                put(out, "    value.")
+                uniformID(out, f.id, false)
+                if widthOf(f.ty) > 1 {
+                    put(out, "[")
+                    number(out, j)
+                    put(out, "]")
+                }
+                put(out, " = ")
+                literal(out, &f, j)
+                put(out, "f32\n")
+            }
+        }
+    }
+    put(out, "    return value\n}\n")
+}
+
+// Generate the loops once per module, regardless of parameter array length.
+// A width below four means each group occupies a padded 16-byte slot.
+func uniformHelpers(out: &mut Code, name: str) {
+    put(out, "\nfunc finite")
+    put(out, name)
+    put(out, """
+        Values(src: []f32) -> bool {
+            for i in 0..src.len {
+                if (math.f32_bits(src[i]) & 0x7f800000) == 0x7f800000 {
+                    return false
+                }
+            }
+            return true
+        }
+        """)
+    put(out, "\n\nfunc write")
+    put(out, name)
+    put(out, """
+        Values(mut dst: []mut u8, src: []f32, width: usize) {
+            var w = wire.NewByteWriter(dst)
+            for i in 0..src.len {
+                wire.WriteF32LE(&mut w, src[i])
+                if width < 4 && (i + 1) % width == 0 {
+                    for j in width..4 {
+                        wire.WriteU32LE(&mut w, 0)
+                    }
+                }
+            }
+        }
+        """)
+    put(out, "\n")
+}
+
+// Kuda scalars need a one-lane view for the same helpers as vectors.
+func uniformScalar(out: &mut Code, f: &Field) {
+    if f.count == 0 && widthOf(f.ty) == 1 {
+        put(out, "    let scalar")
+        number(out, f.offset)
+        put(out, " = [value.")
+        uniformID(out, f.id, false)
+        put(out, "]\n")
+    }
+}
+
+func uniformSource(out: &mut Code, f: &Field) {
+    if f.count == 0 && widthOf(f.ty) == 1 {
+        put(out, "scalar")
+        number(out, f.offset)
+    } else {
+        put(out, "value.")
+        uniformID(out, f.id, false)
+    }
+    put(out, "[..]")
+}
+
+func uniformWrite(out: &mut Code, name: str, f: &Field, whole: bool) {
+    put(out, "    write")
+    put(out, name)
+    put(out, "Values(dst")
+    if whole {
+        put(out, "[")
+        put(out, name)
+        uniformID(out, f.id, true)
+        put(out, "Offset..]")
+    }
+    put(out, ", ")
+    uniformSource(out, f)
+    put(out, ", ")
+    if f.ty == "mat3" {
+        number(out, 3)
+    } else if f.count != 0 {
+        number(out, widthOf(f.ty))
+    } else {
+        number(out, 4)
+    }
+    put(out, ")\n")
+}
+
+// Both full and single-field writes must validate before touching dst.
+func uniformInvalid(out: &mut Code, name: str, f: &Field) {
+    put(out, "!finite")
+    put(out, name)
+    put(out, "Values(")
+    uniformSource(out, f)
+    put(out, ")")
+    if f.ranged {
+        put(out, " || value.")
+        uniformID(out, f.id, false)
+        put(out, " < ")
+        put(out, name)
+        uniformID(out, f.id, true)
+        put(out, "Min || value.")
+        uniformID(out, f.id, false)
+        put(out, " > ")
+        put(out, name)
+        uniformID(out, f.id, true)
+        put(out, "Max")
+    }
+    put(out, " { return false }\n")
+}
+
+// Each field packer starts at byte zero of the caller's sub-slice.
+func uniformPartial(out: &mut Code, name: str, f: &Field) {
+    put(out, "\nfunc Pack")
+    put(out, name)
+    uniformID(out, f.id, true)
+    put(out, "(mut dst: []mut u8, value: &")
+    put(out, name)
+    put(out, "Uniforms) -> bool {\n")
+    uniformScalar(out, f)
+    put(out, "    if dst.len < ")
+    put(out, name)
+    uniformID(out, f.id, true)
+    put(out, "Bytes || ")
+    uniformInvalid(out, name, f)
+    uniformWrite(out, name, f, false)
+    put(out, "    return true\n}\n")
+}
+
+func uniformBindings(out: &mut Code, s: &Shader, name: str) {
+    uniformStruct(out, s, name)
+    uniformHelpers(out, name)
+    put(out, "\nfunc Validate")
+    put(out, name)
+    put(out, "(value: &")
+    put(out, name)
+    put(out, "Uniforms) -> bool {\n")
+    for i in 0..(s.paramCount + 2) {
+        let f = uniformField(s, i)
+        uniformScalar(out, &f)
+        put(out, "    if ")
+        uniformInvalid(out, name, &f)
+    }
+    put(out, "    return true\n}\n\nfunc Pack")
+    put(out, name)
+    put(out, "(mut dst: []mut u8, value: &")
+    put(out, name)
+    put(out, "Uniforms) -> bool {\n    if dst.len < ")
+    put(out, name)
+    put(out, "UniformBytes || !Validate")
+    put(out, name)
+    put(out, "(value) { return false }\n")
+    var end: usize
+    for i in 0..(s.paramCount + 2) {
+        let f = uniformField(s, i)
+        if f.offset > end {
+            uniformGap(out, end, f.offset)
+        }
+        uniformScalar(out, &f)
+        uniformWrite(out, name, &f, true)
+        end = f.offset + uniformBytes(&f)
+    }
+    if s.uniformBytes > end {
+        uniformGap(out, end, s.uniformBytes)
+    }
+    put(out, "    return true\n}\n")
+    for i in 0..(s.paramCount + 2) {
+        let f = uniformField(s, i)
+        uniformPartial(out, name, &f)
+    }
+}
+
+func uniformGap(out: &mut Code, start: usize, end: usize) {
+    put(out, "    for i in ")
+    number(out, start)
+    put(out, "..")
+    number(out, end)
+    put(out, " { dst[i] = 0 }\n")
+}
+
+func invalidRanges() -> bool {
+    let invalid = ["@range(2, 1) param x: float", "@range(1, 1) param x: float = 1", "@range(0, 1, 0) param x: float", "@range(0, 1, -1) param x: float", "@range(0, 1/0) param x: float", "@range(0, 1,) param x: float", "@range(0, 1) param x: float = 1.001", "@range(-1, 1) param x: float = -2", "@range(1, 2) param x: float", "@range(0, 1) param x: vec2", "@range(0, 1) param x: array<float,2>", "@range(0, 1) instance x: float"]
+    for i in 0..invalid.len {
+        var p: Parser
+        p.src = invalid[i]
+        advance(&mut p)
+        if fields(&mut p) || p.problem == "" {
+            return false
+        }
+    }
+    return true
+}
+
+func uniformChecks() -> bool {
+    var p: Parser
+    p.src = "param lightSpace: mat4 param sun: vec4 param eye: vec4 param materials: array<vec4,24> param atlas: texture2d"
+    advance(&mut p)
+    if !fields(&mut p) {
+        return false
+    }
+    var code: [16384]u8
+    var out = Code.{ data: code[..], n: 0 }
+    uniformBindings(&mut out, &p.shader, "Hull")
+    if out.n >= code.len {
+        return false
+    }
+    let hull = str.from_bytes(code[0..out.n])
+    let expected = ["const HullUniformBytes: usize = 592", "const HullEyeOffset: usize = 192", "normalMatrix: [9]f32", "materials: [96]f32", "func PackHullEye(", "func finiteHullValues(", "value.normalMatrix[..], 3)"]
+    for i in 0..expected.len {
+        if !str.contains(hull, expected[i]) {
+            return false
+        }
+    }
+    var q: Parser
+    q.src = "@range(-1, 1, 0.2) param gain: float = 0.5 param type: vec2 param weights: array<vec3,5> param scale: array<float,1> @range(0,1) param bias: f32"
+    advance(&mut q)
+    if !fields(&mut q) {
+        return false
+    }
+    out.n = 0
+    uniformBindings(&mut out, &q.shader, "")
+    if out.n >= code.len {
+        return false
+    }
+    let result = str.from_bytes(code[0..out.n])
+    let checks = ["struct Uniforms {", "func Defaults()", "value.gain = 0.5f32", "u_type: [2]f32", "weights: [15]f32", "scale: [1]f32", "value.weights[..], 3)", "for i in 116..120", "const GainMin: f32 = -1.0f32", "const GainMax: f32 = 1.0f32", "const GainStep: f32 = 0.2f32", "const BiasStep: f32 = 0.0f32", "if !finiteValues(scalar112[..]) || value.gain < GainMin || value.gain > GainMax", "if dst.len < GainBytes || !finiteValues(scalar112[..]) || value.gain < GainMin || value.gain > GainMax"]
+    for i in 0..checks.len {
+        if !str.contains(result, checks[i]) {
+            return false
+        }
+    }
+    return invalidRanges()
+}

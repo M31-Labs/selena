@@ -1,0 +1,309 @@
+pkg selena_compiler
+
+// Track WGSL alignment separately from size. A vec3 has size 12 and
+// alignment 16, so the next scalar can occupy the fourth lane, whereas
+// successive array elements must begin on distinct 16-byte boundaries.
+struct BindingLayout {
+    id: str,
+    alignment: usize,
+    bytes: usize,
+}
+
+func bindingRound(value: usize, alignment: usize) -> usize {
+    return (value + alignment - 1) / alignment * alignment
+}
+
+func bufferLayout(layouts: []BindingLayout, b: Buffer) -> BindingLayout {
+    let t = canonical(b.ty)
+    var item: BindingLayout
+    if t == "float" || t == "i32" || t == "u32" {
+        item.bytes = 4
+        item.alignment = 4
+    } else if t == "vec2" || t == "vec2i" || t == "vec2u" {
+        item.bytes = 8
+        item.alignment = 8
+    } else if t == "vec3" || t == "vec3i" || t == "vec3u" {
+        item.bytes = 12
+        item.alignment = 16
+    } else if t == "vec4" || t == "vec4i" || t == "vec4u" {
+        item.bytes = 16
+        item.alignment = 16
+    } else if t == "mat3" || t == "mat3x3f" {
+        item.bytes = 48
+        item.alignment = 16
+    } else if t == "mat4" || t == "mat4x4f" {
+        item.bytes = 64
+        item.alignment = 16
+    } else {
+        for i in 0..layouts.len {
+            if t == layouts[i].id {
+                item = layouts[i]
+                break
+            }
+        }
+    }
+    if item.alignment != 0 && b.array {
+        let stride = bindingRound(item.bytes, item.alignment)
+        // An unsized storage array must fit at least one element.
+        var count = b.count
+        if count == 0 {
+            count = 1
+        }
+        if stride > 0xffffffff / count {
+            item.bytes = 0xffffffff
+        } else {
+            item.bytes = stride * count
+        }
+    }
+    return item
+}
+
+func appendBindingMember(layout: &mut BindingLayout, f: BindingLayout) {
+    if f.alignment == 0 || layout.alignment == 0 {
+        // Preserve pass-through shader types without guessing their size.
+        layout.alignment = 0
+        layout.bytes = 0
+        return
+    }
+    layout.bytes = bindingRound(layout.bytes, f.alignment) + f.bytes
+    if f.alignment > layout.alignment {
+        layout.alignment = f.alignment
+    }
+}
+
+struct GroupField {
+    id: str,
+    ty: str,
+    slot: usize,
+    kind: usize,
+    minimum: usize,
+}
+
+func viewType(f: Field) -> str {
+    if f.ty == "textureDepth2d" {
+        return "DepthView"
+    }
+    if f.ty == "textureDepth2dArray" {
+        return "DepthArrayView"
+    }
+    if unfiltered(&f) {
+        return "UnfilterableView"
+    }
+    if f.ty == "textureCube" {
+        return "CubeView"
+    }
+    return "ColorView"
+}
+
+// Share keyword escaping with uniform fields. Reserve binding_N for
+// collisions with generated uniforms and sampler fields.
+func fieldName(out: &mut Code, f: GroupField) {
+    if f.id == "" || str.starts_with(f.id, "binding_") {
+        put(out, "binding_")
+        number(out, f.slot)
+    } else {
+        uniformID(out, f.id, false)
+        if f.kind == 5 {
+            put(out, "Sampler")
+        }
+    }
+}
+
+func renderFields(mut fields: []mut GroupField, s: &Shader) -> usize {
+    fields[0] = GroupField.{ id: "uniforms", ty: "UniformBuffer", kind: 1, minimum: s.uniformBytes }
+    var n: usize = 1
+    for i in 0..s.textureCount {
+        let tex = s.textures[i]
+        var id = tex.id
+        if id == "uniforms" {
+            id = ""
+        }
+        fields[n] = GroupField.{ id: id, ty: viewType(tex), slot: 1 + 2 * i, kind: 4 }
+        n += 1
+        if !sampled(&tex) {
+            continue
+        }
+        for j in 0..s.textureCount {
+            let other = s.textures[j].id
+            if other.len == id.len + 7 && str.starts_with(other, id) && str.slice(other, id.len, other.len) == "Sampler" {
+                id = ""
+                break
+            }
+        }
+        fields[n] = GroupField.{ id: id, ty: "Sampler", slot: 2 + 2 * i, kind: 5 }
+        n += 1
+    }
+    return n
+}
+
+func computeFields(mut fields: []mut GroupField, s: &Shader) {
+    for i in 0..s.bindings {
+        let b = s.buffers[i]
+        var field = GroupField.{ id: b.id, ty: "UniformBuffer", slot: i, kind: 1, minimum: b.minimum }
+        if b.kind == "read-only-storage" {
+            field.ty = "ReadOnlyStorageBuffer"
+            field.kind = 2
+        } else if b.kind == "storage" {
+            field.ty = "StorageBuffer"
+            field.kind = 3
+        }
+        // Feedback injects its four buffers after parsing compute declarations.
+        if s.kind == "feedback" {
+            field.minimum = 16
+            if i == 0 {
+                field.minimum = s.uniformBytes
+            }
+        }
+        fields[i] = field
+    }
+}
+
+func emitBindings(out: &mut Code, name: str, suffix: str, fields: []GroupField) {
+    put(out, "\nstruct ")
+    put(out, name)
+    put(out, suffix)
+    put(out, "Pipeline {\n    handle: u32,\n}\n\nstruct ")
+    put(out, name)
+    put(out, suffix)
+    put(out, "BindGroup {\n")
+    for i in 0..fields.len {
+        put(out, "    ")
+        fieldName(out, fields[i])
+        put(out, ": gpu.")
+        put(out, fields[i].ty)
+        put(out, ",\n")
+    }
+    put(out, "}\n\nconst ")
+    put(out, name)
+    put(out, suffix)
+    put(out, "BindBytes: usize = 32\nconst ")
+    put(out, name)
+    put(out, suffix)
+    put(out, "BindBulkBytes: usize = ")
+    number(out, bindingRound(fields.len * 24, 16))
+    put(out, "\n\nfunc Bind")
+    put(out, name)
+    put(out, suffix)
+    put(out, "(mut b: []mut u8, handle: u32, pipeline: ")
+    put(out, name)
+    put(out, suffix)
+    put(out, "Pipeline, group: ")
+    put(out, name)
+    put(out, suffix)
+    put(out, "BindGroup) -> bool {\n")
+    for i in 0..fields.len {
+        let f = fields[i]
+        if f.minimum == 0 {
+            continue
+        }
+        put(out, "    if group.")
+        fieldName(out, f)
+        put(out, ".size < ")
+        // Larger declarations cannot be represented by an aligned u32
+        // range. Keep the generated literal representable on every target.
+        if f.minimum > 0xffffffff {
+            put(out, "0xffffffff")
+        } else {
+            number(out, f.minimum)
+        }
+        put(out, " { return false; }\n")
+    }
+    // A KGPU descriptor has six little-endian words. Slots may be
+    // sparse, e.g. the missing sampler after a depth-only texture.
+    put(out, "    let words = [\n")
+    for i in 0..fields.len {
+        let f = fields[i]
+        put(out, "        ")
+        number(out, f.slot)
+        put(out, "u32, ")
+        number(out, f.kind)
+        put(out, "u32, group.")
+        fieldName(out, f)
+        if f.kind <= 3 {
+            put(out, ".handle, group.")
+            fieldName(out, f)
+            put(out, ".offset, group.")
+            fieldName(out, f)
+            put(out, ".size, 0u32")
+        } else {
+            put(out, ".handle, 0u32, 0u32, 0u32")
+        }
+        if i + 1 < fields.len {
+            put(out, ",")
+        }
+        put(out, "\n")
+    }
+    put(out, "    ]\n    var entries: [")
+    number(out, fields.len * 24)
+    put(out, "]u8\n    var w = wire.NewByteWriter(entries[..])\n    for i in 0..words.len { wire.WriteU32LE(&mut w, words[i]); }\n    return gpu.GpuBindResources(b, handle, pipeline.handle, entries[..].as_bytes())\n}\n")
+}
+
+func bindGroups(out: &mut Code, s: &Shader, name: str) {
+    var fields: [17]GroupField
+    var suffix = ""
+    if s.kind != "feedback" {
+        let n = renderFields(fields[..], s)
+        emitBindings(out, name, "", fields[0..n])
+        suffix = "Compute"
+    }
+    if s.dispatches != 0 && s.bindings != 0 {
+        computeFields(fields[..], s)
+        emitBindings(out, name, suffix, fields[0..s.bindings])
+    }
+}
+
+func bindingChecks() -> bool {
+    var s: Shader
+    s.uniformBytes = 208
+    s.textures[0] = Field.{ id: "atlas", ty: "textureDepth2d" }
+    s.textures[1] = Field.{ id: "paint", ty: "texture2d" }
+    s.textures[2] = Field.{ id: "data", ty: "texture2d", format: "rgba32float" }
+    s.textureCount = 3
+    var data: [8192]u8
+    var out = Code.{ data: data[..] }
+    bindGroups(&mut out, &s, "Test")
+    let r = str.from_bytes(data[0..out.n])
+    if !str.contains(r, "struct TestPipeline") || !str.contains(r, "func BindTest(") || !str.contains(r, "group.uniforms.size < 208") || !str.contains(r, "3u32, 4u32, group.paint.handle") || !str.contains(r, "4u32, 5u32, group.paintSampler.handle") || !str.contains(r, "data: gpu.UnfilterableView") || str.contains(r, "atlasSampler") || str.contains(r, "dataSampler") || !str.contains(r, "TestBindBulkBytes: usize = 128") {
+        return false
+    }
+    s.textures[2].id = "paintSampler"
+    s.textures[0].id = "mut"
+    out.n = 0
+    bindGroups(&mut out, &s, "")
+    let escaped = str.from_bytes(data[0..out.n])
+    if !str.contains(escaped, "func Bind(") || !str.contains(escaped, "u_mut: gpu.DepthView") || !str.contains(escaped, "binding_4: gpu.Sampler") || !str.contains(escaped, "paintSampler: gpu.UnfilterableView") {
+        return false
+    }
+    // Mix nested structs, array strides, runtime arrays and a scalar
+    // packed in the tail of a vec3. Check sizes in emitted source.
+    var p: Parser
+    p.src = """
+        {
+            struct Light { position: vec3; scale: float; }
+            @group(0) @binding(0) uniform frame: Frame;
+            struct Frame { lights: [7]Light; tint: vec4; }
+            @group(0) @binding(1) storage read points: [4]vec3;
+            @group(0) @binding(2) storage read_write instances: []vec4;
+            @group(0) @binding(3) storage read_write args: [8]u32;
+            @workgroup(64) kernel classify(gid: global_invocation_id) { return; }
+        }
+        """
+    advance(&mut p)
+    var src: [2048]u8
+    var kernel = Code.{ data: src[..] }
+    if !computeBlock(&mut p, &mut kernel) {
+        return false
+    }
+    p.shader.uniformBytes = 112
+    out.n = 0
+    bindGroups(&mut out, &p.shader, "")
+    let c = str.from_bytes(data[0..out.n])
+    if !str.contains(c, "func BindCompute(") || !str.contains(c, "group.frame.size < 128") || !str.contains(c, "group.points.size < 64") || !str.contains(c, "group.instances.size < 16") || !str.contains(c, "group.args.size < 32") || !str.contains(c, "points: gpu.ReadOnlyStorageBuffer") || !str.contains(c, "2u32, 3u32, group.instances.handle") {
+        return false
+    }
+    p.shader.kind = "feedback"
+    out.n = 0
+    bindGroups(&mut out, &p.shader, "Flow")
+    let flow = str.from_bytes(data[0..out.n])
+    return str.contains(flow, "func BindFlow(") && !str.contains(flow, "FlowCompute") && str.contains(flow, "group.frame.size < 112")
+}

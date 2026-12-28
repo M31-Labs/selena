@@ -10,14 +10,17 @@ import (
 
 // The producer embeds WGSL separately for GpuResShader. Keep it out of
 // the descriptor table and pack the uniform defaults once at build time.
-func writeStage(dir: str, s: &Shader, compute: []u8, render: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+func writeStage(dir: str, s: &Shader, compute: []u8, render: []u8, kernel: []u8, vertex: []u8) -> bool uses /fs:rw, /io/stderr:wo {
     // A stage may populate only a fresh directory created by the driver.
-    let names = ["compute.wgsl", "render.wgsl", "scene.digest", "plan.json", "defaults.bin"]
+    let names = ["compute.wgsl", "render.wgsl", "scene.digest", "plan.json", "defaults.bin", "render.metal", "compute.metal", "bindings.inc", "stages.bin"]
     var buf: [4096]u8
     for i in 0..names.len {
         if dir == "" || fs.exists(joined(buf[..], dir, names[i])) {
             return false
         }
+    }
+    if !shaderAPI(dir, s, true) || (vertex.len != 0 && !emit(dir, "render.metal", vertex)) || (kernel.len != 0 && !emit(dir, "compute.metal", kernel)) {
+        return false
     }
     var full: [65536]u8
     var all = Code.{ data: full[..], n: 0 }
@@ -156,11 +159,8 @@ func streamModel(exe: str, src: str, app: str, identity: &mut crypto.Sha256State
 
 func streamShaders(exe: str, src: str, app: str, pkgName: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     var files: [32768]u8
-    var n: usize = 0
-    let find = ["find", src, "-maxdepth", "1", "-type", "f", "-name", "*.sel", "-print0"]
-    let r = proc.run("/usr/bin/env", find[..], b"", files[..], &mut n, 10000)
-    if r.err != 0 || r.val != 0 || n == 0 || n >= files.len {
-        eprintln("expected .sel files in {}", src)
+    let n = discoverShaders(src, app, files[..])
+    if n == 0 {
         return false
     }
     var names: [64]str
@@ -276,7 +276,7 @@ func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str) -
     if !emit(app, "kuda.toml", buf[0..manifest.n]) || !asset(app, "capture.kd", joined(pathBuf[..], assets, "capture.kd")) {
         return false
     }
-    if !kgpu.Edit(joined(pathBuf[..], app, "capture.kd"), "pkg capture", kgpu.Cat(buf[..], "pkg ", pkgName)) || !streamRuntime(root, app, "") {
+    if !kgpu.Edit(joined(pathBuf[..], app, "capture.kd"), "pkg capture", kgpu.Cat(buf[..], "pkg ", pkgName)) || !streamRuntime(root, app, "") || !shaderImports(root, app, pkgName) {
         return false
     }
     let exe = joined(pathBuf[..], root, "record")
@@ -327,10 +327,14 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     if !copyInput(app, "kuda.toml", joined(c[..], src, "kuda.toml")) {
         return false
     }
+    if output == "" {
+        let check = [os.env("KUDA").unwrap_or("kuda"), "check", app]
+        return streamRuntime(root, app, "") && shaderImports(root, app, pkgName) && runBuild(check[..])
+    }
     if !copyInput(web, "app.mjs", joined(c[..], src, "app.mjs")) || !copyInput(web, "index.html", joined(c[..], src, "index.html")) {
         return false
     }
-    if !streamRuntime(root, app, joined(c[..], web, "kgpu.mjs")) {
+    if !streamRuntime(root, app, joined(c[..], web, "kgpu.mjs")) || !shaderImports(root, app, pkgName) {
         return false
     }
     if !asset(web, "device.mjs", joined(c[..], assets, "device.mjs")) {
