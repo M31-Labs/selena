@@ -1,0 +1,5 @@
+material Rotate kind post {
+    surface(screen) -> color {
+        return sceneColor(screen.uv).gbr
+    }
+}

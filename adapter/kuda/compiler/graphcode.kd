@@ -1,0 +1,338 @@
+pkg selena_compiler
+
+// Lower a checked graph to ordinary Kuda. There is no graph interpreter,
+// reflection data or dependency traversal in the producer.
+func graphText(out: &mut Code, before: str, id: str, after: str) {
+    put(out, before)
+    put(out, id)
+    put(out, after)
+}
+
+func graphNumber(out: &mut Code, before: str, index: usize, after: str) {
+    put(out, before)
+    number(out, index)
+    put(out, after)
+}
+
+func graphTypes(out: &mut Code, g: &Graph) -> bool {
+    graphText(out, "\nconst ", g.id, "TargetBytes: usize = ")
+    number(out, g.targetBytes)
+    graphText(out, "\nconst ", g.id, "MaxSide: u32 = ")
+    number(out, g.maxSide)
+    graphText(out, "\n\nstruct ", g.id, " {\n")
+    for i in 0..g.passCount {
+        if g.passes[i].pipeline != i {
+            graphNumber(out, "    u_group", i, ": u32,\n")
+            continue
+        }
+        graphText(out, "    ", g.passes[i].id, ": ")
+        graphText(out, "", g.passes[i].shader, ".Pipeline,\n")
+    }
+    for i in 0..g.uniformCount {
+        graphText(out, "    ", g.uniforms[i].id, ": u32,\n")
+    }
+    if g.usesMesh {
+        put(out, "    vertices: u32,\n    indices: u32,\n")
+    }
+    if g.targetCount != 0 {
+        graphNumber(out, "    targets: [", g.targetCount, "]u32,\n")
+    }
+    if graphSamplers(g) != 0 {
+        graphNumber(out, "    samplers: [", graphSamplers(g), "]u32,\n")
+    }
+    put(out, "}\n")
+    var inputs = false
+    for i in 1..g.resourceCount {
+        let r = g.resources[i]
+        if !r.external {
+            continue
+        }
+        if !inputs {
+            graphText(out, "\nstruct ", g.id, "Inputs {\n")
+            inputs = true
+        }
+        graphText(out, "    ", r.id, ": gpu.")
+        if r.format == "depth32float" {
+            put(out, "DepthView,\n")
+        } else {
+            put(out, "ColorView,\n")
+        }
+    }
+    if inputs {
+        put(out, "}\n")
+    }
+    return inputs
+}
+
+func graphAllocation(out: &mut Code, g: &Graph) {
+    graphText(out, "\nfunc Allocate", g.id, "(slots: &mut gpu.ResourceSlots) -> ")
+    graphText(out, g.id, " {\n    var s: ", g.id)
+    graphNumber(out, "\n    if slots.used > ", 255 - graphSlots(g), " { return s; }\n")
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        if p.pipeline != i {
+            graphNumber(out, "    s.u_group", i, " = gpu.Reserve(slots, 1)\n")
+            continue
+        }
+        graphText(out, "    s.", p.id, " = ")
+        graphText(out, "", p.shader, ".Allocate(slots)\n")
+    }
+    for i in 0..g.uniformCount {
+        graphText(out, "    s.", g.uniforms[i].id, " = gpu.Reserve(slots, 1)\n")
+    }
+    if g.usesMesh {
+        put(out, "    s.vertices = gpu.Reserve(slots, 1)\n    s.indices = gpu.Reserve(slots, 1)\n")
+    }
+    for i in 0..g.targetCount {
+        graphNumber(out, "    s.targets[", i, "] = gpu.Reserve(slots, 2)\n")
+    }
+    for i in 0..graphSamplers(g) {
+        graphNumber(out, "    s.samplers[", i, "] = gpu.Reserve(slots, 1)\n")
+    }
+    put(out, "    return s\n}\n")
+}
+
+func graphTargets(out: &mut Code, g: &Graph) {
+    for i in 0..g.targetCount {
+        let r = g.resources[g.physical[i]]
+        let depth = r.format == "depth32float"
+        put(out, "    ")
+        if r.sampled {
+            graphNumber(out, "let view", i, " = ")
+        }
+        if depth {
+            put(out, "gpu.GpuDepthTarget")
+        } else {
+            put(out, "gpu.GpuHDRTarget")
+        }
+        graphNumber(out, "(out, s.targets[", i, "], ")
+        if r.width == 0 {
+            put(out, "side, side")
+        } else {
+            number(out, r.width)
+            graphNumber(out, ", ", r.height, "")
+        }
+        if depth {
+            if r.sampled {
+                put(out, ", true")
+            } else {
+                put(out, ", false")
+            }
+        }
+        put(out, ")\n")
+    }
+    var n: usize
+    if g.usesRepeat {
+        put(out, "    let repeating = gpu.GpuLinearSampler(out, s.samplers[0], true)\n")
+        n = 1
+    }
+    if g.usesClamp {
+        graphNumber(out, "    let clamped = gpu.GpuLinearSampler(out, s.samplers[", n, "], false)\n")
+    }
+}
+
+func graphCreate(out: &mut Code, g: &Graph, external: bool) {
+    graphText(out, "\nfunc Create", g.id, "(mut out: []mut u8, s: &")
+    graphText(out, "", g.id, ", side: u32")
+    if external {
+        graphText(out, ", inputs: ", g.id, "Inputs")
+    }
+    put(out, ") -> bool {\n")
+    graphText(out, "    if side == 0 || side > ", g.id, "MaxSide || s.")
+    graphText(out, "", g.uniforms[0].id, " == 0 { return false; }\n")
+    for i in 0..g.uniformCount {
+        let u = g.uniforms[i]
+        graphNumber(out, "    let block", i, " = gpu.GpuUniform(out, s.")
+        graphText(out, u.id, ", ", u.shader)
+        put(out, ".UniformBytes)\n")
+    }
+    graphTargets(out, g)
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        if p.pipeline == i {
+            graphText(out, "    if !", p.shader, ".Create(out, s.")
+        } else {
+            graphText(out, "    if !", p.shader, ".Bind(out, s.u_group")
+            graphNumber(out, "", i, ", s.")
+        }
+        graphText(out, g.passes[p.pipeline].id, ", ", p.shader)
+        graphNumber(out, ".BindGroup.{ uniforms: block", p.uniformIndex, "")
+        for j in 0..p.inputCount {
+            let edge = p.inputs[j]
+            let r = g.resources[edge.resource]
+            put(out, ", ")
+            fieldName(out, graphField(&p, j, false))
+            if r.external {
+                graphText(out, ": inputs.", r.id, "")
+            } else {
+                graphNumber(out, ": view", r.physical, "")
+            }
+            if edge.sampler != 0 {
+                put(out, ", ")
+                fieldName(out, graphField(&p, j, true))
+                if r.repeat {
+                    put(out, ": repeating")
+                } else {
+                    put(out, ": clamped")
+                }
+            }
+        }
+        put(out, " }) { return false; }\n")
+    }
+    put(out, "    return true\n}\n")
+}
+
+// Graph counts come from the schedule. Only the calls made by the
+// application (mesh, texture and buffer uploads) are supplied at runtime.
+func graphBegin(out: &mut Code, g: &Graph) {
+    graphText(out, "\nconst ", g.id, "FirstCommands: usize = ")
+    number(out, g.firstCommands)
+    graphText(out, "\nconst ", g.id, "FrameCommands: usize = ")
+    number(out, g.nextCommands)
+    graphText(out, "\n\nfunc Begin", g.id, "(mut out: []mut u8, tick: u32, side: u32, uploads: gpu.RenderBudget) -> bool {\n")
+    graphText(out, "    if side == 0 || side > ", g.id, "MaxSide || gpu.SurfaceHandle(tick) == 0 { return false; }\n")
+    graphText(out, "    var commands = ", g.id, "FrameCommands\n")
+    graphText(out, "    if tick == 0 { commands = ", g.id, "FirstCommands; }\n")
+    put(out, "    commands += gpu.UploadCommands(uploads)\n")
+    if g.commandLimit != 0 {
+        graphNumber(out, "    if commands > ", g.commandLimit, " { return false; }\n")
+    }
+    put(out, "    return gpu.GpuBeginFrameV2(out, commands, (tick as u64) + 1, 1, 1, @embed_bytes(\"stream.digest\"))\n}\n")
+}
+
+func graphView(out: &mut Code, g: &Graph, id: usize) {
+    if id == 0 {
+        put(out, "surface")
+    } else {
+        graphNumber(out, "s.targets[", g.resources[id].physical, "] + 1")
+    }
+}
+
+func graphDrawPass(out: &mut Code, g: &Graph, i: usize) {
+    let index = g.order[i]
+    let p = g.passes[index]
+    if p.pipeline == index && !p.indexed && p.colorCount == 1 && p.depth == 0 && !p.load && !p.hasClear {
+        put(out, "    gpu.GpuFullscreen(out, pass, ")
+        graphView(out, g, p.colors[0])
+        graphText(out, ", s.", p.id, ".handle)\n")
+        return
+    }
+    // GpuBulk appends 16-byte aligned records. Each color record is
+    // exactly 32 bytes so the first offset addresses the entire MRT array.
+    for j in 0..p.colorCount {
+        put(out, "    ")
+        if j == 0 {
+            graphNumber(out, "let color", i, " = ")
+        }
+        if p.hasClear {
+            if j != 0 {
+                put(out, "if ")
+            }
+            put(out, "gpu.GpuColorAttachment(out, ")
+            graphView(out, g, p.colors[j])
+            put(out, ", [")
+            for lane in 0..4 {
+                if lane != 0 {
+                    put(out, ", ")
+                }
+                numberF32(out, p.clear[lane])
+                put(out, "f32")
+            }
+            put(out, "])")
+            if j != 0 {
+                put(out, " == 0 { return 0; }")
+            }
+            put(out, "\n")
+            continue
+        }
+        put(out, "gpu.GpuAttachment(out, ")
+        graphView(out, g, p.colors[j])
+        if p.load {
+            put(out, ", false, true)\n")
+        } else {
+            put(out, ", false, false)\n")
+        }
+    }
+    if p.hasClear {
+        graphNumber(out, "    if color", i, " == 0 { return 0; }\n")
+    }
+    if p.depth != 0 {
+        graphNumber(out, "    let depth", i, " = gpu.GpuAttachment(out, ")
+        graphView(out, g, p.depth)
+        put(out, ", true, false)\n")
+    }
+    graphNumber(out, "    gpu.GpuOpBeginRenderPass(out, pass, ", p.colorCount, ", ")
+    if p.colorCount == 0 {
+        put(out, "0")
+    } else {
+        graphNumber(out, "color", i, "")
+    }
+    if p.depth == 0 {
+        put(out, ", 0")
+    } else {
+        graphNumber(out, ", depth", i, "")
+    }
+    if p.pipeline == index {
+        graphText(out, ", 1)\n    gpu.GpuUseProgram(out, s.", p.id, ".handle)\n")
+    } else {
+        graphText(out, ", 1)\n    gpu.GpuOpSetPipeline(out, s.", g.passes[p.pipeline].id, ".handle)\n")
+        graphNumber(out, "    gpu.GpuOpSetBindGroup(out, 0, s.u_group", index, ", 0, 0)\n")
+    }
+    if p.indexed {
+        put(out, "    if !gpu.GpuBindMesh(out, s.vertices, s.indices, mesh) { return 0; }\n")
+        put(out, "    gpu.GpuOpDrawIndexed(out, mesh.indexCount, 1, 0, 0, 0)\n")
+    } else {
+        put(out, "    gpu.GpuOpDraw(out, 3, 1, 0, 0)\n")
+    }
+    put(out, "    gpu.GpuOpEndPass(out)\n")
+}
+
+func graphDraw(out: &mut Code, g: &Graph) {
+    graphText(out, "\nfunc Draw", g.id, "(mut out: []mut u8, s: &")
+    graphText(out, "", g.id, ", tick: u32")
+    if g.usesMesh {
+        put(out, ", mesh: gpu.Mesh")
+    }
+    put(out, ") -> u32 {\n    let surface = gpu.SurfaceHandle(tick)\n    gpu.GpuResSurfaceView(out, surface)\n    var pass: u32 = 1\n")
+    if g.onceCount != 0 {
+        put(out, "    if tick == 0 {\n")
+    }
+    for i in 0..g.passCount {
+        if g.onceCount != 0 && i == g.onceCount {
+            put(out, "    }\n")
+        }
+        graphDrawPass(out, g, i)
+        if i + 1 < g.passCount {
+            put(out, "    pass += 1\n")
+        }
+    }
+    put(out, "    return gpu.GpuOpSubmit(out)\n}\n")
+}
+
+func emitGraph(app: str, pkgName: str, g: &Graph, stock: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    var source: [196608]u8
+    var out = Code.{ data: source[..] }
+    graphText(&mut out, "pkg ", pkgName, "\n\nimport (\n    ")
+    if stock {
+        put(&mut out, "kgpu_writer")
+    } else {
+        put(&mut out, "std.scene3d")
+    }
+    put(&mut out, " as gpu\n")
+    for i in 0..g.passCount {
+        if g.passes[i].pipeline == i {
+            graphText(&mut out, "    ", g.passes[i].shader, "\n")
+        }
+    }
+    put(&mut out, ")\n")
+    let external = graphTypes(&mut out, g)
+    graphAllocation(&mut out, g)
+    graphCreate(&mut out, g, external)
+    graphBegin(&mut out, g)
+    graphDraw(&mut out, g)
+    if out.n >= source.len {
+        eprintln("generated graph exceeds 192 KiB")
+        return false
+    }
+    return emit(app, "graph.kd", source[0..out.n])
+}

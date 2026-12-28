@@ -1,0 +1,14 @@
+// Four logical HDR targets fit in three allocations. Keep accent live
+// until display, and reuse the primary image for the second rotation.
+@budget(vram = 6MiB, maxSide = 512, commands = 1048)
+graph Prism(size: uvec2) {
+    uniform frame: split
+    resource primary: texture2d(rgba16float, size)
+    resource accent: texture2d(rgba16float, size)
+    resource middle: texture2d(rgba16float, size)
+    resource result: texture2d(rgba16float, size)
+    pass display = post combine(frame, extra: accent, selScene: result) -> color(swapchain)
+    pass second = post rotate(frame, selScene: middle) -> color(result)
+    pass first = post rotate(frame, selScene: primary) -> color(middle)
+    pass start = render split(frame) -> color(primary, accent) clear(0, 0, 0, 1)
+}

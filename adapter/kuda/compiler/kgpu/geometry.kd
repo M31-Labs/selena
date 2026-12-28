@@ -32,27 +32,6 @@ func Geometry() -> str {
             return ((1 + frame % 65535) << 16) | (32768 + frame / 65535)
         }
 
-        // Exact command space for a surface frame using the render helpers.
-        // A mesh pass binds one mesh and issues one indexed draw. Upload
-        // counts include the records for their own staging buffers.
-        struct RenderBudget {
-            programs: u16,
-            uniforms: u16,
-            targets: u16,
-            samplers: u16,
-            textures: u16,
-            meshes: u16,
-            writes: u16,
-            fullscreen: u16,
-            indexed: u16,
-        }
-
-        func RenderCommands(budget: RenderBudget) -> usize {
-            let setup = 80 * (budget.programs as usize) + 24 * (budget.uniforms as usize) + 80 * (budget.targets as usize) + 48 * (budget.samplers as usize)
-            let uploads = 160 * (budget.textures as usize) + 96 * (budget.meshes as usize) + 24 * (budget.writes as usize)
-            return 16 + setup + uploads + 104 * (budget.fullscreen as usize) + 160 * (budget.indexed as usize) + 8
-        }
-
         // Imported pipelines reserve shader, pipeline and default group in
         // adjacent slots. Other groups can still be bound explicitly.
         func GpuUseProgram(mut b: []mut u8, pipe: u32) {
@@ -89,9 +68,25 @@ func Geometry() -> str {
         func GpuAttachment(mut b: []mut u8, view: u32, depth: bool, load: bool) -> u32 {
             var a: [32]u8
             put(a[..], 0, view)
-            if depth { put(a[..], 4, 1); }
+            if depth {
+                put(a[..], 4, 1)
+                put(a[..], 16, math.f32_bits(1.0f32))
+            } else {
+                put(a[..], 28, math.f32_bits(1.0f32))
+            }
             if load { put(a[..], 8, 1); }
-            put(a[..], 16, math.f32_bits(1.0f32))
+            return GpuBulk(b, a[..].as_bytes())
+        }
+
+        // Clear to linear RGBA, including values outside [0,1] for HDR.
+        func GpuColorAttachment(mut b: []mut u8, view: u32, color: [4]f32) -> u32 {
+            if (view >> 16) == 0 || (view & 65535) == 0 || !meshSpace(b.as_bytes(), 0, 0, 32) { return 0; }
+            var a: [32]u8
+            put(a[..], 0, view)
+            for i in 0..4 {
+                if !trig.IsFiniteF32(color[i]) { return 0; }
+                put(a[..], 16 + 4 * i, math.f32_bits(color[i]))
+            }
             return GpuBulk(b, a[..].as_bytes())
         }
 
@@ -134,6 +129,7 @@ func Geometry() -> str {
         // KSM2 adds per-part vertex spans and shared RGBA8 records.
         struct Mesh {
             textured: bool,
+            index16: bool,
             vertexCount: u32,
             indexCount: u32,
             partCount: u32,
@@ -163,7 +159,9 @@ func Geometry() -> str {
 
         func meshCounts(m: Mesh) -> bool {
             // Bound each GPU buffer to 16 MiB before any byte arithmetic.
-            return m.vertexCount >= 3 && m.vertexCount <= 524288 && m.indexCount <= 4194304 && m.indexCount % 3 == 0 && m.partCount > 0 && m.partCount <= m.indexCount / 3
+            if m.vertexCount < 3 || m.partCount == 0 || m.partCount > m.indexCount / 3 { return false; }
+            if m.index16 { return m.vertexCount <= 65536 && m.indexCount <= 8388608 && m.indexCount % 6 == 0; }
+            return m.vertexCount <= 524288 && m.indexCount <= 4194304 && m.indexCount % 3 == 0
         }
 
         // Constant-time header and length check. Zero partCount means
@@ -352,15 +350,27 @@ func Geometry() -> str {
         func GpuUploadMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8) -> bool {
             if !meshHandles(vertices, indices) || !ValidateMesh(data) { return false; }
             let m = ReadMesh(data)
-            let v = m.vertexCount * 32
-            let i = m.indexCount * 4
-            if !meshSpace(b.as_bytes(), 96, 4, v + ((i + 15) / 16) * 16) { return false; }
             let start = (32 + m.partCount * 64) as usize
-            let end = start + (v as usize)
+            let end = start + (m.vertexCount as usize) * 32
+            return uploadMeshBuffers(b, vertices, indices, data[start..end], data[end..(end + (m.indexCount as usize) * 4)])
+        }
+
+        // Procedural position/normal/UV vertices and little-endian u16
+        // triangles. Supply pairs of triangles for four-byte buffer writes.
+        func GpuUploadIndexed16(mut b: []mut u8, vertices: u32, indices: u32, points: []u8, order: []u8) -> bool {
+            if !meshHandles(vertices, indices) || points.len < 96 || points.len > 65536 * 32 || order.len > 16777216 { return false; }
+            if order.len % 4 != 0 || !validMesh(points, order, 0) { return false; }
+            return uploadMeshBuffers(b, vertices, indices, points, order)
+        }
+
+        func uploadMeshBuffers(mut b: []mut u8, vertices: u32, indices: u32, points: []u8, order: []u8) -> bool {
+            let v = points.len as u32
+            let i = order.len as u32
+            if !meshSpace(b.as_bytes(), 96, 4, v + ((i + 15) / 16) * 16) { return false; }
             GpuResBuffer(b, vertices, v, 40)
             GpuResBuffer(b, indices, i, 24)
-            GpuOpWriteBuffer(b, vertices, 0, data[start..end])
-            GpuOpWriteBuffer(b, indices, 0, data[end..(end + (i as usize))])
+            GpuOpWriteBuffer(b, vertices, 0, points)
+            GpuOpWriteBuffer(b, indices, 0, order)
             return true
         }
 
@@ -435,7 +445,11 @@ func Geometry() -> str {
         func GpuBindMesh(mut b: []mut u8, vertices: u32, indices: u32, m: Mesh) -> bool {
             if !meshCounts(m) || !meshHandles(vertices, indices) || !meshSpace(b.as_bytes(), 48, 2, 0) { return false; }
             GpuOpSetVertexBuffer(b, 0, vertices, 0, m.vertexCount * 32)
-            GpuOpSetIndexBuffer(b, indices, 1, 0, m.indexCount * 4)
+            if m.index16 {
+                GpuOpSetIndexBuffer(b, indices, 0, 0, m.indexCount * 2)
+            } else {
+                GpuOpSetIndexBuffer(b, indices, 1, 0, m.indexCount * 4)
+            }
             return true
         }
 

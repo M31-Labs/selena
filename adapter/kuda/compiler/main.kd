@@ -328,7 +328,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo, /proc:exe
         return NativeCommand()
     }
     if os.argc() == 2 && os.argv(1) == "--self-test" {
-        if !selfTest() || !uniformChecks() || !discoveryChecks() || !bindingChecks() {
+        if !selfTest() || !uniformChecks() || !discoveryChecks() || !bindingChecks() || !graphChecks() || !scheduleChecks() || !graphShaderChecks() {
             return 1
         }
         return 0
@@ -426,6 +426,21 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo, /proc:exe
         return 1
     }
     defer fs.munmap(data.val)
+    if graphEntry(str.from_bytes(data.val)) {
+        if wasm || material != "" || str.from_bytes(path.Basename(input.bytes())) != "scene.sel" {
+            eprintln("use the scene.sel graph beside main.kd without --material or --wasm")
+            return 2
+        }
+        var project = str.from_bytes(path.Dirname(input.bytes()))
+        if project == "" {
+            project = "."
+        }
+        if !buildStream(project, output, assets, false) {
+            eprintln("could not compile graph {}", input)
+            return 1
+        }
+        return 0
+    }
     if wasm {
         if !wasmFile(str.from_bytes(data.val), material, output, assets, portable) {
             return 1

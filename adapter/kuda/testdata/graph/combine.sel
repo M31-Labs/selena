@@ -1,0 +1,7 @@
+material Combine kind post {
+    param extra: texture2d format rgba16float
+    surface(screen) -> color {
+        let c = sceneColor(screen.uv)
+        return vec3(c.r, c.b, sample(extra, screen.uv).g)
+    }
+}

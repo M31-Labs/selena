@@ -1,0 +1,387 @@
+pkg selena_compiler
+
+import (
+    std.text
+    std.wire
+)
+
+// A private stage artifact. Strings borrow the mapping for one check only.
+// The graph retains binding numbers and names from its own source.
+struct GraphSignature {
+    kind: str,
+    vertices: str,
+    blend: str,
+    depth: str,
+    colors: usize,
+    textures: [8]Field,
+    count: usize,
+    uniformBytes: usize,
+    layout: []u8,
+}
+
+func graphVertices(s: &Shader) -> str {
+    if s.dispatches != 0 || s.instanceCount != 0 {
+        return "unsupported"
+    }
+    if s.mesh {
+        return "indexed"
+    }
+    if s.custom {
+        return "custom"
+    }
+    return "fullscreen"
+}
+
+// Match the KGPU capture profile: contiguous vec4 colors in location
+// order, or an explicit depth output with no color attachments.
+func graphColors(s: &Shader) -> u8 {
+    if !hasTargets(s) {
+        return 1
+    }
+    var colors: usize
+    for i in 0..s.targets.count {
+        let f = s.targets.fields[i]
+        if f.depth {
+            if targetDepth(s) != "write" {
+                return 255
+            }
+        } else {
+            if f.ty != "vec4" || f.location != colors {
+                return 255
+            }
+            colors += 1
+        }
+    }
+    return colors as u8
+}
+
+func graphSignature(mut dst: []mut u8, s: &Shader) -> usize {
+    var w = wire.NewByteWriter(dst)
+    wire.WriteU32LE(&mut w, 0x3147534b)
+    wire.WriteBytes(&mut w, s.kind.bytes())
+    wire.WriteBytes(&mut w, graphVertices(s).bytes())
+    wire.WriteBytes(&mut w, targetBlend(s).bytes())
+    wire.WriteBytes(&mut w, targetDepth(s).bytes())
+    wire.WriteU8(&mut w, graphColors(s))
+    wire.WriteU8(&mut w, s.textureCount as u8)
+    for i in 0..s.textureCount {
+        let f = s.textures[i]
+        wire.WriteBytes(&mut w, f.id.bytes())
+        wire.WriteBytes(&mut w, f.ty.bytes())
+        wire.WriteBytes(&mut w, f.format.bytes())
+    }
+    // Every block starts with the same 112 bytes of transform matrices.
+    // Include only the named fields after those and omit trailing padding.
+    wire.WriteU16LE(&mut w, s.uniformBytes as u16)
+    wire.WriteU8(&mut w, s.paramCount as u8)
+    for i in 0..s.paramCount {
+        let f = s.params[i]
+        wire.WriteBytes(&mut w, f.id.bytes())
+        wire.WriteBytes(&mut w, f.ty.bytes())
+        wire.WriteU16LE(&mut w, f.offset as u16)
+        wire.WriteU16LE(&mut w, f.count as u16)
+    }
+    if w.err != wire.CursorError.Ok {
+        return 0
+    }
+    return w.pos
+}
+
+func writeGraphShader(dir: str, s: &Shader) -> bool uses /fs:rw, /io/stderr:wo {
+    var buf: [32768]u8
+    let n = graphSignature(buf[..], s)
+    return n > 0 && emit(dir, "graph.bin", buf[0..n])
+}
+
+func decodeGraphSignature(sig: &mut GraphSignature, r: &mut wire.ByteReader) -> bool {
+    if wire.ReadU32LE(r) != 0x3147534b {
+        return false
+    }
+    sig.kind = str.from_bytes(wire.ReadBytes(r))
+    sig.vertices = str.from_bytes(wire.ReadBytes(r))
+    sig.blend = str.from_bytes(wire.ReadBytes(r))
+    sig.depth = str.from_bytes(wire.ReadBytes(r))
+    sig.colors = wire.ReadU8(r) as usize
+    sig.count = wire.ReadU8(r) as usize
+    if sig.count > sig.textures.len {
+        return false
+    }
+    for i in 0..sig.count {
+        sig.textures[i].id = str.from_bytes(wire.ReadBytes(r))
+        sig.textures[i].ty = str.from_bytes(wire.ReadBytes(r))
+        sig.textures[i].format = str.from_bytes(wire.ReadBytes(r))
+    }
+    sig.uniformBytes = wire.ReadU16LE(r) as usize
+    let count = wire.ReadU8(r) as usize
+    if sig.uniformBytes < 112 || sig.uniformBytes > 16384 || sig.uniformBytes % 16 != 0 || count > 32 {
+        return false
+    }
+    let start = r.pos
+    for i in 0..count {
+        let id = wire.ReadBytes(r)
+        let ty = wire.ReadBytes(r)
+        let offset = wire.ReadU16LE(r) as usize
+        let length = wire.ReadU16LE(r)
+        if id.len == 0 || ty.len == 0 || offset < 112 || offset >= sig.uniformBytes || length > 1024 {
+            return false
+        }
+    }
+    sig.layout = r.data[start..r.pos]
+    return r.err == wire.CursorError.Ok && r.pos == r.data.len
+}
+
+func readGraphSignature(sig: &mut GraphSignature, data: []u8) -> bool {
+    var r = wire.NewByteReader(data)
+    return decodeGraphSignature(sig, &mut r)
+}
+
+func shaderUniformPrefix(parent: []u8, reader: []u8) -> bool {
+    var a: GraphSignature
+    var b: GraphSignature
+    if !readGraphSignature(&mut a, parent) || !readGraphSignature(&mut b, reader) {
+        return false
+    }
+    return b.uniformBytes <= a.uniformBytes && b.layout.len <= a.layout.len && text.Equal(a.layout[0..b.layout.len], b.layout)
+}
+
+func graphTexture(tex: &Field, format: str) -> bool {
+    if tex.ty == "textureDepth2d" {
+        return format == "depth32float" && tex.format == ""
+    }
+    if tex.ty != "texture2d" || (format != "rgba16float" && format != "rgba8unorm" && format != "rgba8unorm-srgb") {
+        return false
+    }
+    return tex.format == "" || tex.format == format
+}
+
+func checkGraphShader(g: &mut Graph, index: usize, signature: []u8) -> bool {
+    if index >= g.passCount {
+        return graphSizeError(g, "declared graph pass")
+    }
+    var p = g.passes[index]
+    var sig: GraphSignature
+    if !readGraphSignature(&mut sig, signature) {
+        return graphPassError(g, "valid staged shader signature", index)
+    }
+    if p.kind == "post" {
+        if sig.kind != "post" || sig.vertices != "fullscreen" {
+            return graphPassError(g, "fullscreen post shader", index)
+        }
+    } else if p.kind != "render" || (sig.kind != "screen" && sig.kind != "mesh") {
+        return graphPassError(g, "screen or mesh render shader", index)
+    }
+    if sig.vertices != "indexed" && sig.vertices != "fullscreen" {
+        return graphPassError(g, "indexed mesh or fullscreen shader without compute or instances", index)
+    }
+    p.indexed = sig.vertices == "indexed"
+    if sig.blend != "opaque" {
+        return graphPassError(g, "opaque blending", index)
+    }
+    if sig.colors > 4 || sig.colors != p.colorCount {
+        return graphPassError(g, "one contiguous vec4 output per color attachment in location order", index)
+    }
+    for i in 0..p.colorCount {
+        let id = p.colors[i]
+        if id >= g.resourceCount || (id == 0 && p.colorCount != 1) || (id != 0 && g.resources[id].format != "rgba16float") {
+            return graphPassError(g, "rgba16float color attachments or a single surface", index)
+        }
+    }
+    if sig.depth == "off" {
+        if p.depth != 0 || p.colorCount == 0 {
+            return graphPassError(g, "color without depth for this shader", index)
+        }
+    } else if (sig.depth != "write" && sig.depth != "test") || p.depth == 0 || p.depth >= g.resourceCount || g.resources[p.depth].format != "depth32float" || (p.colorCount == 0 && sig.depth != "write") {
+        return graphPassError(g, "depth32float attachment matching the shader", index)
+    }
+    if sig.count != p.inputCount {
+        return graphPassError(g, "one input for each shader texture", index)
+    }
+    var used: [8]bool
+    for i in 0..sig.count {
+        let tex = sig.textures[i]
+        var j: usize
+        while j < p.inputCount && p.inputs[j].field != tex.id {
+            j += 1
+        }
+        if j == p.inputCount || used[j] {
+            return graphPassError(g, "distinct matching texture field names", index)
+        }
+        used[j] = true
+        let id = p.inputs[j].resource
+        if id == 0 || id >= g.resourceCount || !graphTexture(&tex, g.resources[id].format) {
+            return graphPassError(g, "texture type and format matching the input", index)
+        }
+        p.inputs[j].slot = 1 + 2 * i
+        p.inputs[j].sampler = 0
+        if sampled(&tex) {
+            p.inputs[j].sampler = 2 + 2 * i
+            if p.inputs[j].sampler >= 16 {
+                return graphPassError(g, "texture and sampler bindings below 16", index)
+            }
+        }
+    }
+    g.passes[index] = p
+    return true
+}
+
+// Reuse the binding generator's collision rules even when the graph
+// lists the inputs in a different order from the shader.
+func graphField(p: &GraphPass, i: usize, sampler: bool) -> GroupField {
+    var s: Shader
+    s.textureCount = p.inputCount
+    for j in 0..p.inputCount {
+        let input = p.inputs[j]
+        var ty = "textureDepth2d"
+        if input.sampler != 0 {
+            ty = "texture2d"
+        }
+        s.textures[input.slot / 2] = Field.{ id: input.field, ty: ty }
+    }
+    var fields: [17]GroupField
+    let n = renderFields(fields[..], &s)
+    var slot = p.inputs[i].slot
+    if sampler {
+        slot = p.inputs[i].sampler
+    }
+    for j in 1..n {
+        if fields[j].slot == slot {
+            return fields[j]
+        }
+    }
+    return GroupField.{  }
+}
+
+func graphUniformChecks() -> bool {
+    var owner: [512]u8
+    var reader: [512]u8
+    var s = Shader.{ kind: "mesh", mesh: true, uniformBytes: 160, paramCount: 2 }
+    s.params[0] = Field.{ id: "light", ty: "vec4", offset: 112, count: 2 }
+    s.params[1] = Field.{ id: "eye", ty: "vec4", offset: 144 }
+    let n = graphSignature(owner[..], &s)
+    s.paramCount = 1
+    s.uniformBytes = 144
+    let m = graphSignature(reader[..], &s)
+    if m == 0 || !shaderUniformPrefix(owner[0..n], reader[0..m]) || shaderUniformPrefix(reader[0..m], owner[0..n]) || shaderUniformPrefix(owner[0..n], reader[0..(m - 1)]) {
+        return false
+    }
+    let different = [Field.{ id: "other", ty: "vec4", offset: 112, count: 2 }, Field.{ id: "light", ty: "vec3", offset: 112, count: 2 }, Field.{ id: "light", ty: "vec4", offset: 128, count: 2 }, Field.{ id: "light", ty: "vec4", offset: 112, count: 1 }]
+    for i in 0..different.len {
+        s.params[0] = different[i]
+        let k = graphSignature(reader[..], &s)
+        if k == 0 || shaderUniformPrefix(owner[0..n], reader[0..k]) {
+            return false
+        }
+    }
+    return true
+}
+
+func graphShaderCase(g: &Graph, s: &Shader, expected: bool) -> bool {
+    var buf: [1024]u8
+    let n = graphSignature(buf[..], s)
+    var stage = Graph.{ passCount: 1, resources: g.resources, resourceCount: g.resourceCount }
+    stage.passes[0] = g.passes[0]
+    if n == 0 || checkGraphShader(&mut stage, 0, buf[0..n]) != expected {
+        return false
+    }
+    return (stage.problem == "") == expected && (!expected || stage.passes[0].indexed == s.mesh)
+}
+
+func graphShaderChecks() -> bool {
+    var data: [1024]u8
+    var g = Graph.{ passCount: 1, resourceCount: 6 }
+    g.resources[0].format = "surface"
+    g.resources[1].format = "rgba16float"
+    g.resources[2].format = "depth32float"
+    g.resources[3].format = "rgba8unorm-srgb"
+    g.resources[4].format = "rgba16float"
+    g.resources[5].format = "depth32float"
+    g.passes[0] = GraphPass.{ id: "camera", kind: "render", depth: 2, colorCount: 1, inputCount: 3 }
+    g.passes[0].colors[0] = 1
+    g.passes[0].inputs[0] = GraphInput.{ field: "paint", resource: 3 }
+    g.passes[0].inputs[1] = GraphInput.{ field: "paintSampler", resource: 4 }
+    g.passes[0].inputs[2] = GraphInput.{ field: "atlas", resource: 5 }
+    var s = Shader.{ kind: "mesh", mesh: true, custom: true, uniformBytes: 112, textureCount: 3 }
+    s.textures[0] = Field.{ id: "atlas", ty: "textureDepth2d" }
+    s.textures[1] = Field.{ id: "paint", ty: "texture2d" }
+    s.textures[2] = Field.{ id: "paintSampler", ty: "texture2d", format: "rgba16float" }
+    let n = graphSignature(data[..], &s)
+    if !checkGraphShader(&mut g, 0, data[0..n]) {
+        return false
+    }
+    let p = g.passes[0]
+    if !p.indexed || p.inputs[2].slot != 1 || p.inputs[2].sampler != 0 || p.inputs[0].slot != 3 || p.inputs[0].sampler != 4 || graphField(&p, 0, true).id != "" {
+        return false
+    }
+    g.passes[0].depth = 0
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.passes[0].depth = 2
+    g.passes[0].inputs[1].resource = 3
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.passes[0].inputs[1].resource = 4
+    g.passes[0].inputs[2].resource = 4
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    g.passes[0].inputCount = 0
+    g.passes[0].colorCount = 0
+    s.textureCount = 0
+    s.targets = Targets.{ count: 1, writesDepth: true }
+    s.targets.fields[0] = Target.{ ty: "float", depth: true }
+    if !graphShaderCase(&g, &s, true) {
+        return false
+    }
+    g.passes[0] = GraphPass.{ id: "gbuffer", kind: "render", colorCount: 2 }
+    g.passes[0].colors[0] = 1
+    g.passes[0].colors[1] = 4
+    s = Shader.{ kind: "screen", uniformBytes: 112 }
+    s.targets = Targets.{ count: 2, colors: 2, blend: "opaque" }
+    s.targets.fields[0] = Target.{ ty: "vec4" }
+    s.targets.fields[1] = Target.{ ty: "vec4", location: 1 }
+    if !graphShaderCase(&g, &s, true) {
+        return false
+    }
+    s.targets.fields[1].location = 2
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    s.targets.fields[1].location = 1
+    s.targets.fields[1].ty = "uint"
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    s.targets.fields[1].ty = "vec4"
+    s.targets.blend = ""
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    s = Shader.{ kind: "post", uniformBytes: 112, textureCount: 1 }
+    s.textures[0] = Field.{ id: "selScene", ty: "texture2d" }
+    g.passes[0] = GraphPass.{ id: "resolve", kind: "post", colorCount: 1, inputCount: 1 }
+    g.passes[0].inputs[0] = GraphInput.{ field: "selScene", resource: 1 }
+    if !graphShaderCase(&g, &s, true) {
+        return false
+    }
+    s.custom = true
+    if !graphShaderCase(&g, &s, false) {
+        return false
+    }
+    // Depth views leave gaps. Seven views with no samplers still put
+    // the eighth view at slot 15, where a sampler would require slot 16.
+    s = Shader.{ kind: "screen", uniformBytes: 112, textureCount: 8 }
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"]
+    g.passes[0] = GraphPass.{ id: "views", kind: "render", colorCount: 1, inputCount: 8 }
+    for i in 0..names.len {
+        s.textures[i] = Field.{ id: names[i], ty: "textureDepth2d" }
+        g.passes[0].inputs[i] = GraphInput.{ field: names[i], resource: 2 }
+    }
+    if !graphShaderCase(&g, &s, true) {
+        return false
+    }
+    s.textures[7].ty = "texture2d"
+    g.passes[0].inputs[7].resource = 1
+    return graphShaderCase(&g, &s, false) && graphUniformChecks()
+}

@@ -37,7 +37,7 @@ func stage(dir: str, kuda: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     }
     let compiler = ["find", "adapter/kuda/compiler", "-maxdepth", "1", "-name", "*.kd", "!", "-name", "assets.kd", "-exec", "cp", "{}", dir, ";"]
     let manifest = ["cp", "adapter/kuda/compiler/kuda.toml", dir]
-    let library = ["cp", "adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", "adapter/kuda/compiler/kgpu/geometry.kd", extensions]
+    let library = ["cp", "adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", "adapter/kuda/compiler/kgpu/geometry.kd", "adapter/kuda/compiler/kgpu/budget.kd", extensions]
     let files = ["cp", "adapter/kuda/capture.kd", "adapter/kuda/stdlib/selena.kd", "adapter/kuda/scene.kd", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", "adapter/kuda/scene.mjs", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", assets]
     var toolBuf: [4096]u8
     let tool = join(toolBuf[..], assets, "shadernative")

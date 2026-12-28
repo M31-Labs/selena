@@ -1,0 +1,432 @@
+pkg selena_compiler
+
+// Writer indices are one-based so a missing writer is distinct from pass 0.
+// Every consumer observes the final version of its target. A loading pass
+// alone sees the initial clear through the attachment, never as a texture.
+struct GraphDependencies {
+    clear: [64]usize,
+    layer: [64]usize,
+    needs: [64]u64,
+}
+
+func passBit(i: usize) -> u64 {
+    return 1u64 << (i as u64)
+}
+
+// Record the reason before borrowing a name from the same graph.
+func graphPassError(g: &mut Graph, reason: str, index: usize) -> bool {
+    if g.problem != "" {
+        return false
+    }
+    graphError(g, reason, "")
+    g.culprit = g.passes[index].id
+    return false
+}
+
+func graphResourceError(g: &mut Graph, reason: str, index: usize) -> bool {
+    if g.problem != "" {
+        return false
+    }
+    graphError(g, reason, "")
+    g.culprit = g.resources[index].id
+    return false
+}
+
+func graphSizeError(g: &mut Graph, reason: str) -> bool {
+    if g.problem != "" {
+        return false
+    }
+    graphError(g, reason, "")
+    g.culprit = g.id
+    return false
+}
+
+func sameExtent(a: GraphResource, b: GraphResource) -> bool {
+    // A dynamic target and a fixed target can agree at maxSide but differ
+    // at every smaller surface size.
+    return a.width == b.width && a.height == b.height
+}
+
+func graphWriters(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        if p.colorCount > p.colors.len || p.inputCount > p.inputs.len || p.depth >= g.resourceCount {
+            return graphPassError(g, "invalid pass attachment or input count", i)
+        }
+        if p.colorCount == 0 && (p.depth == 0 || p.load) {
+            return graphPassError(g, "expected a color attachment or a depth clear", i)
+        }
+        if p.once {
+            g.onceCount += 1
+        }
+        for j in 0..p.colorCount {
+            let id = p.colors[j]
+            if id >= g.resourceCount {
+                return graphPassError(g, "unknown color attachment", i)
+            }
+            let r = g.resources[id]
+            if id == 0 && (p.once || p.load || p.colorCount != 1) {
+                return graphPassError(g, "surface requires one per-frame clear", i)
+            }
+            if r.external || r.format == "depth32float" {
+                return graphResourceError(g, "expected a writable color target", id)
+            }
+            if !sameExtent(r, g.resources[p.colors[0]]) {
+                return graphPassError(g, "color attachment sizes differ", i)
+            }
+            if p.load {
+                if deps.layer[id] != 0 {
+                    return graphResourceError(g, "multiple load writers", id)
+                }
+                deps.layer[id] = i + 1
+            } else {
+                if deps.clear[id] != 0 {
+                    return graphResourceError(g, "multiple clear writers", id)
+                }
+                deps.clear[id] = i + 1
+            }
+        }
+        if p.depth != 0 {
+            let depth = g.resources[p.depth]
+            if depth.external || depth.format != "depth32float" || deps.clear[p.depth] != 0 {
+                return graphResourceError(g, "expected a single writer for a depth target", p.depth)
+            }
+            if p.colorCount > 0 && !sameExtent(depth, g.resources[p.colors[0]]) {
+                return graphPassError(g, "depth and color attachment sizes differ", i)
+            }
+            deps.clear[p.depth] = i + 1
+        }
+    }
+    return true
+}
+
+func graphEdges(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
+    for id in 0..g.resourceCount {
+        let r = g.resources[id]
+        if r.external {
+            continue
+        }
+        let clear = deps.clear[id]
+        let layer = deps.layer[id]
+        if clear == 0 {
+            return graphResourceError(g, "target has no clear writer", id)
+        }
+        if layer != 0 {
+            if g.passes[clear - 1].once != g.passes[layer - 1].once {
+                return graphResourceError(g, "clear and load must have the same frequency", id)
+            }
+            deps.needs[layer - 1] = deps.needs[layer - 1] | passBit(clear - 1)
+        }
+    }
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        for j in 0..p.inputCount {
+            let id = p.inputs[j].resource
+            if id == 0 || id >= g.resourceCount {
+                return graphPassError(g, "expected a texture input other than the surface", i)
+            }
+            if g.resources[id].external {
+                continue
+            }
+            if deps.clear[id] == i + 1 || deps.layer[id] == i + 1 {
+                return graphPassError(g, "pass cannot sample its own attachment", i)
+            }
+            var writer = deps.clear[id]
+            if deps.layer[id] != 0 {
+                writer = deps.layer[id]
+            }
+            if p.once && !g.passes[writer - 1].once {
+                return graphPassError(g, "once pass reads a per-frame target", i)
+            }
+            deps.needs[i] = deps.needs[i] | passBit(writer - 1)
+            g.resources[id].sampled = true
+        }
+    }
+    return true
+}
+
+// Stable topological order. The cold prefix disappears as a unit on warm
+// frames. Defer presentation even when it has no remaining dependencies.
+func orderGraph(g: &mut Graph, deps: &GraphDependencies) -> bool {
+    var done: u64
+    for at in 0..g.passCount {
+        var next = g.passCount
+        var blocked = deps.clear[0] - 1
+        for i in 0..g.passCount {
+            if (done & passBit(i)) != 0 || g.passes[i].once != (at < g.onceCount) {
+                continue
+            }
+            if (i + 1 == deps.clear[0]) != (at + 1 == g.passCount) {
+                continue
+            }
+            if (deps.needs[i] & done) == deps.needs[i] {
+                next = i
+                break
+            }
+            blocked = i
+        }
+        if next == g.passCount {
+            return graphPassError(g, "dependency cycle or dependency on the presentation pass", blocked)
+        }
+        g.order[at] = next
+        done = done | passBit(next)
+    }
+    return true
+}
+
+func allocateGraph(g: &mut Graph, deps: &GraphDependencies) -> bool {
+    var last: [64]usize
+    for at in 0..g.passCount {
+        let p = g.passes[g.order[at]]
+        for j in 0..p.inputCount {
+            last[p.inputs[j].resource] = at
+        }
+        for j in 0..p.colorCount {
+            last[p.colors[j]] = at
+        }
+        if p.depth != 0 {
+            last[p.depth] = at
+        }
+    }
+    // Allocate in first-use order. Intervals include both endpoints because
+    // a pass can still be sampling the old image when the new one is cleared.
+    var until: [64]usize
+    for at in 0..g.passCount {
+        for id in 1..g.resourceCount {
+            if deps.clear[id] != g.order[at] + 1 {
+                continue
+            }
+            let r = g.resources[id]
+            var slot = g.targetCount
+            for j in 0..g.targetCount {
+                let owner = g.resources[g.physical[j]]
+                if until[j] < at && owner.format == r.format && sameExtent(owner, r) {
+                    slot = j
+                    break
+                }
+            }
+            if slot == g.targetCount {
+                g.physical[slot] = id
+                g.targetCount += 1
+                var pixels = r.width * r.height
+                if r.width == 0 {
+                    pixels = g.maxSide * g.maxSide
+                }
+                var bytes: usize = 8
+                if r.format == "depth32float" {
+                    bytes = 4
+                }
+                let total = (g.targetBytes as u64) + ((pixels * bytes) as u64)
+                if ((total as usize) as u64) != total {
+                    return graphResourceError(g, "target memory size overflow", id)
+                }
+                g.targetBytes = total as usize
+            }
+            g.resources[id].physical = slot
+            if r.sampled {
+                g.resources[g.physical[slot]].sampled = true
+            }
+            until[slot] = last[id]
+            // A cached target must survive into the next frame, including
+            // when its final read is early in this frame.
+            if at < g.onceCount {
+                until[slot] = g.passCount
+            }
+        }
+    }
+    if g.budget != 0 && g.targetBytes > g.budget {
+        return graphSizeError(g, "physical targets exceed the memory budget")
+    }
+    return true
+}
+
+func scheduleGraph(g: &mut Graph) -> bool {
+    if g.problem != "" {
+        return false
+    }
+    if g.resourceCount == 0 || g.resourceCount > g.resources.len || g.passCount == 0 || g.passCount > g.passes.len || g.maxSide == 0 || g.maxSide > 2048 {
+        return graphSizeError(g, "invalid graph size or surface limit")
+    }
+    g.targetCount = 0
+    g.onceCount = 0
+    g.targetBytes = 0
+    for i in 0..g.resourceCount {
+        let r = g.resources[i]
+        if i == 0 {
+            if r.external || r.format != "surface" || r.width != 0 || r.height != 0 {
+                return graphResourceError(g, "expected a dynamic surface at slot zero", i)
+            }
+        } else {
+            if (r.width == 0) != (r.height == 0) || r.width > 2048 || r.height > 2048 {
+                return graphResourceError(g, "invalid texture extent", i)
+            }
+            if r.format != "depth32float" && r.format != "rgba16float" && !(r.external && (r.format == "rgba8unorm" || r.format == "rgba8unorm-srgb")) {
+                return graphResourceError(g, "invalid graph texture format", i)
+            }
+        }
+        g.resources[i].physical = 0
+        g.resources[i].sampled = false
+    }
+    var deps: GraphDependencies
+    return graphWriters(g, &mut deps) && graphEdges(g, &mut deps) && orderGraph(g, &deps) && allocateGraph(g, &deps)
+}
+
+func scheduleRejected(g: &mut Graph) -> bool {
+    let rejected = !scheduleGraph(g) && g.problem != "" && g.culprit != ""
+    g.problem = ""
+    g.culprit = ""
+    return rejected
+}
+
+// Cached -> A -> B -> C -> surface. A and C may alias, but B cannot
+// share either input. Depth C needs sampling even when its owner did not.
+func aliasChecks() -> bool {
+    var g = Graph.{ id: "chain", passCount: 5, resourceCount: 8, maxSide: 64, budget: 114688 }
+    g.resources[0] = GraphResource.{ id: "surface", format: "surface" }
+    g.resources[1] = GraphResource.{ id: "c", format: "rgba16float" }
+    g.resources[2] = GraphResource.{ id: "b", format: "rgba16float" }
+    g.resources[3] = GraphResource.{ id: "a", format: "rgba16float" }
+    g.resources[4] = GraphResource.{ id: "cached", format: "rgba16float" }
+    g.resources[5] = GraphResource.{ id: "zc", format: "depth32float" }
+    g.resources[6] = GraphResource.{ id: "za", format: "depth32float" }
+    g.resources[7] = GraphResource.{ id: "file", format: "rgba8unorm-srgb", external: true }
+    for i in 0..5 {
+        g.passes[i] = GraphPass.{ id: "stage", inputCount: 1, colorCount: 1 }
+        g.passes[i].colors[0] = i
+        g.passes[i].inputs[0].resource = i + 1
+    }
+    g.passes[0].inputCount = 2
+    g.passes[0].inputs[1].resource = 5
+    g.passes[1].depth = 5
+    g.passes[3].depth = 6
+    g.passes[4].once = true
+    g.passes[4].inputs[0].resource = 7
+    if !scheduleGraph(&mut g) || g.onceCount != 1 || g.targetCount != 4 || g.targetBytes != 114688 {
+        return false
+    }
+    for i in 0..5 {
+        if g.order[i] != 4 - i {
+            return false
+        }
+    }
+    if g.resources[1].physical != g.resources[3].physical || g.resources[1].physical == g.resources[2].physical || g.resources[4].physical == g.resources[2].physical {
+        return false
+    }
+    let z = g.resources[6].physical
+    if z != g.resources[5].physical || g.physical[z] != 6 || !g.resources[5].sampled || !g.resources[6].sampled {
+        return false
+    }
+    g.budget -= 1
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.budget = 0
+    g.passes[4].inputs[0].resource = 3
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[4].inputs[0].resource = 7
+    g.passes[3].inputs[0].resource = 1
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[3].inputs[0].resource = 4
+    g.resources[3].width = 64
+    g.resources[3].height = 64
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.resources[6].width = 64
+    g.resources[6].height = 64
+    return scheduleGraph(&mut g) && g.targetCount == 6 && g.targetBytes == 163840
+}
+
+func layeredChecks() -> bool {
+    var g = Graph.{ id: "layers", passCount: 4, resourceCount: 4, maxSide: 256 }
+    g.resources[0] = GraphResource.{ id: "surface", format: "surface" }
+    g.resources[1] = GraphResource.{ id: "color", format: "rgba16float" }
+    g.resources[2] = GraphResource.{ id: "depth", format: "depth32float" }
+    g.resources[3] = GraphResource.{ id: "other", format: "depth32float", width: 16, height: 32 }
+    g.passes[0] = GraphPass.{ id: "present", colorCount: 1, inputCount: 1 }
+    g.passes[0].inputs[0].resource = 1
+    g.passes[1] = GraphPass.{ id: "draw", colorCount: 1, load: true, depth: 2 }
+    g.passes[1].colors[0] = 1
+    g.passes[2] = GraphPass.{ id: "sky", colorCount: 1 }
+    g.passes[2].colors[0] = 1
+    g.passes[3] = GraphPass.{ id: "independent", depth: 3 }
+    if !scheduleGraph(&mut g) || g.order[0] != 2 || g.order[1] != 1 || g.order[2] != 3 || g.order[3] != 0 {
+        return false
+    }
+    g.passes[3].once = true
+    if !scheduleGraph(&mut g) || g.order[0] != 3 || g.order[1] != 2 || g.order[2] != 1 || g.order[3] != 0 {
+        return false
+    }
+    g.passes[1].load = false
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[1].load = true
+    g.passes[2].load = true
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[2].load = false
+    g.passes[2].once = true
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[2].once = false
+    g.passes[1].inputCount = 1
+    g.passes[1].inputs[0].resource = 1
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[1].inputCount = 0
+    g.passes[0].inputs[0].resource = 4
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[0].inputs[0].resource = 0
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[0].inputs[0].resource = 1
+    g.passes[0].load = true
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[0].load = false
+    g.passes[2].colors[0] = 0
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[2].colors[0] = 1
+    g.resources[1].external = true
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.resources[1].external = false
+    g.passes[2] = GraphPass.{ id: "reader", inputCount: 1, depth: 2 }
+    g.passes[2].inputs[0].resource = 1
+    g.passes[1].depth = 0
+    return scheduleRejected(&mut g)
+}
+
+func scheduleChecks() -> bool {
+    if !aliasChecks() || !layeredChecks() {
+        return false
+    }
+    // The last pass bit is the sign bit of a signed 64-bit integer.
+    var g = Graph.{ id: "full", passCount: 64, resourceCount: 64, maxSide: 1 }
+    for i in 0..64 {
+        g.resources[i] = GraphResource.{ id: "image", format: "rgba16float" }
+        g.passes[i] = GraphPass.{ id: "pass", colorCount: 1 }
+        g.passes[i].colors[0] = i
+        if i < 63 {
+            g.passes[i].inputCount = 1
+            g.passes[i].inputs[0].resource = i + 1
+        }
+    }
+    g.resources[0].format = "surface"
+    return scheduleGraph(&mut g) && g.order[0] == 63 && g.order[63] == 0 && g.targetCount == 2 && g.targetBytes == 16
+}

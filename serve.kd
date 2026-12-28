@@ -75,11 +75,15 @@ func streamStudy(mode: str) -> bool {
     return mode == "tide" || mode == "lantern" || mode == "solstice" || mode == "meridian"
 }
 
+func streamPreview(mode: str) -> bool {
+    return mode == "--stream" || streamStudy(mode)
+}
+
 func studyAsset(path: []u8, mode: str) -> str {
     if text.Equal(path, b"/") || text.Equal(path, b"/index.html") {
         return "index.html"
     }
-    if streamStudy(mode) {
+    if streamPreview(mode) {
         if text.Equal(path, b"/kgpu.mjs") {
             return "kgpu.mjs"
         }
@@ -281,7 +285,7 @@ func handle(client: i32, root: str, mode: str) uses /fs:ro, /net/tcp:rw {
             name = cullAsset(path)
         } else if mode == "pulse" {
             name = pulseAsset(path)
-        } else if mode == "opal" || streamStudy(mode) {
+        } else if mode == "opal" || streamPreview(mode) {
             name = studyAsset(path, mode)
             if mode == "opal" && (name == "index.html" || name == "app.mjs") {
                 sendFile(client, "examples/kuda/opal", name, msg.method == 5)
@@ -374,7 +378,7 @@ func verify(root: str, mode: str) -> bool uses /net/tcp:rw, /fs:ro {
         modules[1] = "/cull/kgpu.mjs"
         modules[2] = "/cull/device.mjs"
         wasm = "/app.wasm"
-    } else if streamStudy(mode) {
+    } else if streamPreview(mode) {
         modules[0] = "/app.mjs"
         modules[1] = "/kgpu.mjs"
         wasm = "/producer.wasm"
@@ -494,6 +498,11 @@ func main() -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro 
         let native = ["selena", "--scene", source, root]
         if !compile(native[..]) {
             return 1
+        }
+        // The compiler resolves graph entries. Select the matching HTTP
+        // assets from the fresh output, independent of the scene's name.
+        if available(root, "producer.wasm") && available(root, "kgpu.mjs") {
+            return serve(root, "--stream", check)
         }
     } else if (os.argc() > 2 && !checkMode) || arg == "--help" {
         println("Usage: kuda run serve.kd [-- pulse|cull [check]|opal [check]|tide [check]|lantern [check]|solstice [check]|meridian [check]|check|directory]")

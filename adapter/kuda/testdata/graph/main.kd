@@ -1,0 +1,32 @@
+pkg prism
+
+import shader "split.sel" as split
+import shader "rotate.sel" as rotate
+import shader "combine.sel" as combine
+import std.scene3d as gpu
+
+@export("scene_frame")
+func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len == 0 || packet.len != 12 || PrismTargetBytes != 6291456 {
+        return 0
+    }
+    let tick = state[0] as u32
+    let side = (packet[0] as u32) | ((packet[1] as u32) << 8)
+    var slots: gpu.ResourceSlots
+    let s = AllocatePrism(&mut slots)
+    var uploads: gpu.RenderBudget
+    if tick == 0 {
+        // One write fits the command budget exactly. A second must fail.
+        uploads.writes = 2
+        if BeginPrism(out, tick, side, uploads) { return 0; }
+        uploads.writes = 1
+    }
+    if !BeginPrism(out, tick, side, uploads) { return 0; }
+    if tick == 0 {
+        if !CreatePrism(out, &s, side) { return 0; }
+        var block: split.UniformBlock
+        gpu.GpuOpWriteBuffer(out, s.frame, 0, block.bytes[..].as_bytes())
+    }
+    state[0] += 1
+    return DrawPrism(out, &s, tick)
+}

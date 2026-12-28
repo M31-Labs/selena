@@ -94,6 +94,17 @@ func ExtendWriter(scene: str) -> bool uses /fs:rw, /io/stderr:wo {
     if !Edit(scene, "pkg x.scene3d", "pkg x.scene3d\n\nimport (\n    std.math as trig\n    std.wire\n)") {
         return false
     }
+    // The compiler and the generated SDK use the very same byte counts.
+    let source = str.from_bytes(@embed_bytes("budget.kd"))
+    let header = "pkg kgpu\n"
+    if !str.starts_with(source, header) {
+        return false
+    }
+    var budget: [4096]u8
+    let insert = Cat(budget[..], str.slice(source, header.len, source.len), "\nfunc GpuOpEndPass(")
+    if insert == "" || !Edit(scene, "func GpuOpEndPass(", insert) {
+        return false
+    }
     var geometry: [28672]u8
     let mesh = Cat(geometry[..], Geometry(), "\n\nfunc GpuOpEndPass(")
     if mesh == "" {

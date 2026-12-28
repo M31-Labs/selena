@@ -1,0 +1,26 @@
+pkg kgpu
+
+// Exact command space for a surface frame using the render helpers.
+// A mesh pass binds one mesh and issues one indexed draw. Upload
+// counts include the records for their own staging buffers.
+struct RenderBudget {
+    programs: u16,
+    extraGroups: u16,
+    uniforms: u16,
+    targets: u16,
+    samplers: u16,
+    textures: u16,
+    meshes: u16,
+    writes: u16,
+    fullscreen: u16,
+    indexed: u16,
+}
+
+func UploadCommands(budget: RenderBudget) -> usize {
+    return 160 * (budget.textures as usize) + 96 * (budget.meshes as usize) + 24 * (budget.writes as usize)
+}
+
+func RenderCommands(budget: RenderBudget) -> usize {
+    let setup = 80 * (budget.programs as usize) + 32 * (budget.extraGroups as usize) + 24 * (budget.uniforms as usize) + 80 * (budget.targets as usize) + 48 * (budget.samplers as usize)
+    return 16 + setup + UploadCommands(budget) + 104 * (budget.fullscreen as usize) + 160 * (budget.indexed as usize) + 8
+}

@@ -278,19 +278,32 @@ func colorOutputs(out: &mut Code, s: &Shader) {
     put(out, "]")
 }
 
-func targetState(out: &mut Code, s: &Shader) {
-    var blend = s.targets.blend
-    if blend == "" {
-        blend = "opaque"
-        if s.kind == "screen" && (hasTargets(s) || s.targets.render) && !s.targets.integer {
-            blend = "alpha"
-        }
+func targetBlend(s: &Shader) -> str {
+    if s.targets.blend != "" {
+        return s.targets.blend
     }
+    if s.kind == "screen" && (hasTargets(s) || s.targets.render) && !s.targets.integer {
+        return "alpha"
+    }
+    return "opaque"
+}
+
+func targetDepth(s: &Shader) -> str {
+    if s.targets.depth != "" {
+        return s.targets.depth
+    }
+    if s.mesh || s.targets.writesDepth {
+        return "write"
+    }
+    return "off"
+}
+
+func targetState(out: &mut Code, s: &Shader) {
     put(out, "\"blend\":\"")
-    put(out, blend)
+    put(out, targetBlend(s))
     put(out, "\",")
-    let depth = s.targets.depth
-    if depth == "write" || (depth == "" && (s.mesh || s.targets.writesDepth)) {
+    let depth = targetDepth(s)
+    if depth == "write" {
         put(out, "\"depthTest\":true,\"depthWrite\":true")
     } else if depth == "test" {
         put(out, "\"depthTest\":true,\"depthWrite\":false")

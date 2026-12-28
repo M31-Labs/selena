@@ -1,0 +1,305 @@
+pkg selena_compiler
+
+import (
+    kgpu
+    std.crypto
+)
+
+// Snapshot the graph with the shader stages. Shader files are hashed in
+// sorted order, but pipeline IDs and alias resolution depend on import order.
+func stageGraph(src: str, app: str, identity: &mut crypto.Sha256State) -> bool uses /fs:rw, /io/stderr:wo {
+    var pathBuf: [4096]u8
+    let path = joined(pathBuf[..], src, "scene.sel")
+    if !fs.exists(path) {
+        return true
+    }
+    let graph = fs.mmap_ro(path)
+    if graph.err != 0 {
+        return false
+    }
+    defer fs.munmap(graph.val)
+    if !graphEntry(str.from_bytes(graph.val)) {
+        return true
+    }
+    if graph.val.len > 131072 {
+        eprintln("scene.sel graph exceeds 128 KiB")
+        return false
+    }
+    let producer = fs.mmap_ro(joined(pathBuf[..], app, "main.kd"))
+    if producer.err != 0 {
+        return false
+    }
+    defer fs.munmap(producer.val)
+    let source = str.from_bytes(producer.val)
+    crypto.Sha256Update(identity, b"selena.graph.v1\n")
+    var pos: usize
+    while pos < source.len {
+        let item = nextShaderImport(source, pos)
+        if item.file == "" {
+            break
+        }
+        crypto.Sha256Update(identity, producer.val[item.start..item.end])
+        crypto.Sha256Update(identity, b"\n")
+        pos = item.end
+    }
+    crypto.Sha256Update(identity, graph.val)
+    return emit(app, "scene.graph", graph.val)
+}
+
+func graphImport(imports: []ShaderImport, alias: str) -> usize {
+    for i in 0..imports.len {
+        if imports[i].alias == alias {
+            return i
+        }
+    }
+    return imports.len
+}
+
+func graphPath(mut dest: []mut u8, mut tmp: []mut u8, app: str, file: str, artifact: str) -> str {
+    let dir = joined(tmp[..], app, str.slice(file, 0, file.len - 4))
+    return joined(dest, dir, artifact)
+}
+
+func matchGraphPass(g: &mut Graph, index: usize, signature: []u8, app: str, reader: str, owner: str) -> bool uses /fs:rw {
+    if !checkGraphShader(g, index, signature) {
+        return false
+    }
+    if owner == reader {
+        return true
+    }
+    var tmp: [4096]u8
+    var pathBuf: [4096]u8
+    let parent = fs.mmap_ro(graphPath(pathBuf[..], tmp[..], app, owner, "graph.bin"))
+    if parent.err != 0 {
+        return graphPassError(g, "missing uniform block owner", index)
+    }
+    defer fs.munmap(parent.val)
+    if !shaderUniformPrefix(parent.val, signature) {
+        return graphPassError(g, "incompatible uniform block (expected the same field names, types, counts and offsets)", index)
+    }
+    return true
+}
+
+func graphSamplers(g: &Graph) -> usize {
+    var n: usize
+    if g.usesRepeat {
+        n += 1
+    }
+    if g.usesClamp {
+        n += 1
+    }
+    return n
+}
+
+func graphSlots(g: &Graph) -> usize {
+    var total = g.programCount * 2 + g.passCount + g.uniformCount + g.targetCount * 2 + graphSamplers(g)
+    if g.usesMesh {
+        total += 2
+    }
+    return total
+}
+
+// Each shader program contributes its WGSL, one bind group, and one
+// 32-byte bulk record per attachment. The writer aligns each to 16 bytes.
+func graphPayload(app: str, file: str, p: &GraphPass, first: bool) -> usize uses /fs:ro {
+    var pathBuf: [4096]u8
+    var tmp: [4096]u8
+    var code: usize
+    if first {
+        let data = fs.mmap_ro(graphPath(pathBuf[..], tmp[..], app, file, "render.wgsl"))
+        if data.err != 0 {
+            return 0
+        }
+        code = bindingRound(data.val.len, 16)
+        fs.munmap(data.val)
+    }
+    var count = p.inputCount + 1
+    for i in 0..p.inputCount {
+        if p.inputs[i].sampler != 0 {
+            count += 1
+        }
+    }
+    var records = p.colorCount
+    if p.depth != 0 {
+        records += 1
+    }
+    return code + bindingRound(count * 24, 16) + 32 * records
+}
+
+func graphCommands(g: &Graph, first: bool) -> usize {
+    var budget: kgpu.RenderBudget
+    if first {
+        budget.programs = g.programCount as u16
+        budget.extraGroups = (g.passCount - g.programCount) as u16
+        budget.uniforms = g.uniformCount as u16
+        budget.targets = g.targetCount as u16
+        budget.samplers = graphSamplers(g) as u16
+    }
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        if first || !p.once {
+            if p.indexed {
+                budget.indexed += 1
+            } else {
+                budget.fullscreen += 1
+            }
+        }
+    }
+    return kgpu.RenderCommands(budget)
+}
+
+func validateGraph(g: &mut Graph, imports: []ShaderImport, mut formats: []mut u8) -> bool {
+    var uniforms: [64]bool
+    var inputs: [64]bool
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        let shader = graphImport(imports, p.shader)
+        // One Plan / Format entry is shared by all uses of an import.
+        var format: u8 = 1
+        if p.colorCount > 0 && p.colors[0] != 0 {
+            format = 3
+        }
+        let target = imports[shader].target
+        if (formats[shader] != 0 && formats[shader] != format) || (target != "" && (format != 3 || target != "rgba16float")) {
+            return graphPassError(g, "conflicting target formats for one shader import", i)
+        }
+        formats[shader] = format
+        uniforms[p.uniformIndex] = true
+        if g.passes[i].indexed {
+            g.usesMesh = true
+        }
+        for j in 0..p.inputCount {
+            let input = g.passes[i].inputs[j]
+            inputs[input.resource] = true
+            if input.sampler != 0 {
+                if g.resources[input.resource].repeat {
+                    g.usesRepeat = true
+                } else {
+                    g.usesClamp = true
+                }
+            }
+        }
+    }
+    for i in 0..imports.len {
+        if formats[i] == 0 {
+            return graphError(g, "unused shader import", imports[i].alias)
+        }
+    }
+    for i in 0..g.uniformCount {
+        if !uniforms[i] {
+            graphSizeError(g, "unused uniform block")
+            g.culprit = g.uniforms[i].id
+            return false
+        }
+    }
+    for i in 1..g.resourceCount {
+        if g.resources[i].external && !inputs[i] {
+            return graphResourceError(g, "unused external texture", i)
+        }
+    }
+    if !scheduleGraph(g) {
+        return false
+    }
+    g.firstCommands = graphCommands(g, true)
+    g.nextCommands = graphCommands(g, false)
+    if g.commandLimit != 0 && g.firstCommands > g.commandLimit {
+        return graphSizeError(g, "graph exceeds the command budget before application uploads")
+    }
+    return graphSlots(g) <= 255 || graphSizeError(g, "graph needs more than 255 persistent KGPU slots")
+}
+
+func graphSummary(g: &Graph) uses /io/stderr:wo {
+    var names: [4608]u8
+    var out = Code.{ data: names[..] }
+    for i in 0..g.passCount {
+        if i != 0 {
+            put(&mut out, " -> ")
+        }
+        let p = g.passes[g.order[i]]
+        put(&mut out, p.id)
+        if p.once {
+            put(&mut out, "*")
+        }
+    }
+    var logical: usize
+    for i in 1..g.resourceCount {
+        if !g.resources[i].external {
+            logical += 1
+        }
+    }
+    eprintln("graph {}  {}", g.id, str.from_bytes(names[0..out.n]))
+    eprintln("{} passes on the first frame, {} on later frames (* runs once)", g.passCount, g.passCount - g.onceCount)
+    eprintln("{} command bytes on the first frame, {} on later frames before uploads", g.firstCommands, g.nextCommands)
+    eprintln("{} targets in {} allocations, {} bytes at {} x {}", logical, g.targetCount, g.targetBytes, g.maxSide, g.maxSide)
+}
+
+func linkGraph(app: str, pkgName: str, imports: []ShaderImport, mut formats: []mut u8, stock: bool, check: bool, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
+    var pathBuf: [4096]u8
+    let file = fs.mmap_ro(joined(pathBuf[..], app, "scene.graph"))
+    if file.err != 0 {
+        return false
+    }
+    defer fs.munmap(file.val)
+    var scratch: [32768]u8
+    var programs: [64]usize
+    var g: Graph
+    if !parseGraph(str.from_bytes(file.val), &mut g) {
+        return false
+    }
+    var tmp: [4096]u8
+    for i in 0..g.passCount {
+        let p = g.passes[i]
+        let shader = graphImport(imports, p.shader)
+        let owner = graphImport(imports, g.uniforms[p.uniformIndex].shader)
+        if shader == imports.len || owner == imports.len {
+            graphPassError(&mut g, "expected imported shader alias for pass and uniform block", i)
+            break
+        }
+        let signature = fs.mmap_ro(graphPath(pathBuf[..], tmp[..], app, imports[shader].file, "graph.bin"))
+        if signature.err != 0 {
+            graphPassError(&mut g, "missing shader signature", i)
+            break
+        }
+        let n = signature.val.len
+        if n <= scratch.len {
+            for j in 0..n {
+                scratch[j] = signature.val[j]
+            }
+        }
+        fs.munmap(signature.val)
+        if n > scratch.len {
+            graphPassError(&mut g, "shader signature exceeds 32 KiB", i)
+            break
+        }
+        if !matchGraphPass(&mut g, i, scratch[0..n], app, imports[shader].file, imports[owner].file) {
+            break
+        }
+        // KGPU requires one shader record for each artifact ID. Later
+        // uses keep their own group and share the first pass's pipeline.
+        if programs[shader] == 0 {
+            programs[shader] = i + 1
+            g.programCount += 1
+        }
+        g.passes[i].pipeline = programs[shader] - 1
+        let bytes = graphPayload(app, imports[shader].file, &g.passes[i], programs[shader] == i + 1)
+        if bytes == 0 {
+            return false
+        }
+        g.bulkBytes += bytes
+    }
+    if g.problem != "" || !validateGraph(&mut g, imports, formats) {
+        eprintln("scene.sel: {}: {}", g.culprit, g.problem)
+        if g.commandLimit != 0 && g.firstCommands > g.commandLimit {
+            eprintln("need {} command bytes, budget {} bytes", g.firstCommands, g.commandLimit)
+        }
+        if g.budget != 0 && g.targetBytes > g.budget {
+            eprintln("need {} bytes at side {}, budget {} bytes", g.targetBytes, g.maxSide, g.budget)
+        }
+        return false
+    }
+    *capacity += bindingRound(96 + g.firstCommands, 16) + g.bulkBytes
+    if check {
+        graphSummary(&g)
+    }
+    return emitGraph(app, pkgName, &g, stock)
+}

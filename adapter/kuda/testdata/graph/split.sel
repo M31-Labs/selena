@@ -1,0 +1,8 @@
+material Split kind screen {
+    render { blend opaque depth off }
+    output a: vec4
+    output b: vec4
+    surface(screen) -> Fragment {
+        return Fragment(vec4f(0.125, 0.25, 0.5, 1.0), vec4f(0.0, 0.75, 0.0, 1.0))
+    }
+}

@@ -201,7 +201,13 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
                 return false
             }
         } else if op == 48 {
-            if !reject(b, lines, 0, p + 16, get(frames, 40)) || !reject(b, lines, 0, p + 12, 0xfffffffc) {
+            // A texture upload can now be the first bulk record. Move
+            // that one forward so the mutation always changes the offset.
+            var overlap = get(frames, 40)
+            if get(frames, p + 16) == overlap {
+                overlap += 16
+            }
+            if !reject(b, lines, 0, p + 16, overlap) || !reject(b, lines, 0, p + 12, 0xfffffffc) {
                 return false
             }
         } else if op == 34 || op == 35 {

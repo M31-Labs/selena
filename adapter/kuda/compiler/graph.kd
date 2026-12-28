@@ -1,0 +1,427 @@
+pkg selena_compiler
+
+// Indices refer to the declaration arrays. Slot zero is the swapchain.
+struct GraphResource {
+    id: str,
+    format: str,
+    width: usize,
+    height: usize,
+    external: bool,
+    repeat: bool,
+    sampled: bool,
+    physical: usize,
+}
+
+struct GraphInput {
+    field: str,
+    resource: usize,
+    slot: usize,
+    sampler: usize,
+}
+
+struct GraphPass {
+    id: str,
+    shader: str,
+    kind: str,
+    uniformIndex: usize,
+    pipeline: usize,
+    inputs: [8]GraphInput,
+    inputCount: usize,
+    colors: [4]usize,
+    colorCount: usize,
+    depth: usize,
+    clear: [4]f32,
+    hasClear: bool,
+    once: bool,
+    indexed: bool,
+    load: bool,
+}
+
+struct GraphUniform {
+    id: str,
+    shader: str,
+}
+
+struct Graph {
+    id: str,
+    uniforms: [64]GraphUniform,
+    uniformCount: usize,
+    resources: [64]GraphResource,
+    resourceCount: usize,
+    passes: [64]GraphPass,
+    passCount: usize,
+    programCount: usize,
+    order: [64]usize,
+    physical: [64]usize,
+    targetCount: usize,
+    onceCount: usize,
+    maxSide: usize,
+    budget: usize,
+    targetBytes: usize,
+    commandLimit: usize,
+    firstCommands: usize,
+    nextCommands: usize,
+    bulkBytes: usize,
+    usesMesh: bool,
+    usesRepeat: bool,
+    usesClamp: bool,
+    problem: str,
+    culprit: str,
+}
+
+func graphError(g: &mut Graph, reason: str, id: str) -> bool {
+    if g.problem == "" {
+        g.problem = reason
+        g.culprit = id
+    }
+    return false
+}
+
+func graphEntry(src: str) -> bool {
+    var p: Parser
+    p.src = src
+    advance(&mut p)
+    return p.tok == "graph" || (take(&mut p, "@") && p.tok == "budget")
+}
+
+func graphLimits(p: &mut Parser, g: &mut Graph) -> bool {
+    g.maxSide = 2048
+    if !take(p, "@") {
+        return true
+    }
+    if !need(p, "budget") || !need(p, "(") {
+        return false
+    }
+    var side = false
+    while true {
+        if !side && take(p, "maxSide") {
+            if !need(p, "=") {
+                return false
+            }
+            side = true
+            g.maxSide = size(p)
+            if g.maxSide == 0 || g.maxSide > 2048 {
+                return diagnose(p, "maxSide in 1..2048")
+            }
+        } else if g.commandLimit == 0 && take(p, "commands") {
+            if !need(p, "=") {
+                return false
+            }
+            g.commandLimit = size(p)
+            if g.commandLimit == 0 {
+                return diagnose(p, "positive command byte limit")
+            }
+        } else if g.budget == 0 && take(p, "vram") {
+            if !need(p, "=") {
+                return false
+            }
+            let mb = size(p)
+            if mb == 0 || mb > 4095 || !need(p, "MiB") {
+                return diagnose(p, "vram in 1..4095 MiB")
+            }
+            g.budget = mb * 1048576
+        } else {
+            return diagnose(p, "unique vram, commands or maxSide limit")
+        }
+        if !take(p, ",") {
+            break
+        }
+    }
+    return need(p, ")")
+}
+
+func graphName(p: &mut Parser, g: &Graph) -> str {
+    let id = name(p)
+    if id == "" || id.len > 64 || escapeUniform(id) || id == "vertices" || id == "indices" || id == "programs" || id == "targets" || id == "samplers" {
+        diagnose(p, "a short lower-case Kuda field name")
+        return ""
+    }
+    for i in 0..g.resourceCount {
+        if g.resources[i].id == id {
+            diagnose(p, "distinct graph names")
+            return ""
+        }
+    }
+    for i in 0..g.uniformCount {
+        if g.uniforms[i].id == id {
+            diagnose(p, "distinct graph names")
+            return ""
+        }
+    }
+    for i in 0..g.passCount {
+        if g.passes[i].id == id {
+            diagnose(p, "distinct graph names")
+            return ""
+        }
+    }
+    return id
+}
+
+func graphResource(p: &mut Parser, g: &mut Graph, external: bool) -> bool {
+    if g.resourceCount == g.resources.len {
+        return diagnose(p, "up to 63 graph textures")
+    }
+    let id = graphName(p, g)
+    if id == "" || !need(p, ":") {
+        return false
+    }
+    var r = GraphResource.{ id: id, external: external }
+    if take(p, "textureDepth2d") {
+        r.format = "depth32float"
+        if !external && !need(p, "(") {
+            return false
+        }
+    } else {
+        if !need(p, "texture2d") || !need(p, "(") {
+            return false
+        }
+        r.format = name(p)
+        if r.format == "rgba8unorm_srgb" {
+            r.format = "rgba8unorm-srgb"
+        }
+        if r.format != "rgba16float" && (!external || (r.format != "rgba8unorm" && r.format != "rgba8unorm-srgb")) {
+            return diagnose(p, "rgba16float target or a supported external texture format")
+        }
+        if external {
+            if !need(p, ")") {
+                return false
+            }
+        } else if !need(p, ",") {
+            return false
+        }
+    }
+    if !external {
+        if !take(p, "size") {
+            r.width = size(p)
+            if !need(p, ",") {
+                return false
+            }
+            r.height = size(p)
+            if r.width == 0 || r.width > 2048 || r.height == 0 || r.height > 2048 {
+                return diagnose(p, "texture dimensions in 1..2048")
+            }
+        }
+        if !need(p, ")") {
+            return false
+        }
+    }
+    if r.format != "depth32float" {
+        r.repeat = take(p, "repeat")
+    }
+    g.resources[g.resourceCount] = r
+    g.resourceCount += 1
+    return true
+}
+
+func graphRef(p: &mut Parser, g: &Graph) -> usize {
+    let id = name(p)
+    for i in 0..g.resourceCount {
+        if g.resources[i].id == id {
+            return i
+        }
+    }
+    diagnose(p, "a declared texture or swapchain")
+    return 0
+}
+
+func graphPass(p: &mut Parser, g: &mut Graph) -> bool {
+    if g.passCount == g.passes.len {
+        return diagnose(p, "up to 64 passes")
+    }
+    let id = graphName(p, g)
+    if id == "" || !need(p, "=") {
+        return false
+    }
+    var stage = GraphPass.{ id: id }
+    stage.once = take(p, "once")
+    stage.kind = name(p)
+    if stage.kind != "render" && stage.kind != "post" {
+        return diagnose(p, "render or post")
+    }
+    stage.shader = name(p)
+    if !need(p, "(") {
+        return false
+    }
+    // Uniform block first, then a named edge for every shader texture.
+    stage.uniformIndex = g.uniformCount
+    for i in 0..g.uniformCount {
+        if g.uniforms[i].id == p.tok {
+            stage.uniformIndex = i
+        }
+    }
+    if stage.uniformIndex == g.uniformCount {
+        return diagnose(p, "a declared uniform block")
+    }
+    advance(p)
+    while take(p, ",") {
+        if stage.inputCount == stage.inputs.len {
+            return diagnose(p, "at most eight texture inputs")
+        }
+        let field = name(p)
+        if !need(p, ":") {
+            return false
+        }
+        for i in 0..stage.inputCount {
+            if stage.inputs[i].field == field {
+                return diagnose(p, "a single source per shader texture")
+            }
+        }
+        let resource = graphRef(p, g)
+        stage.inputs[stage.inputCount] = GraphInput.{ field: field, resource: resource }
+        stage.inputCount += 1
+    }
+    if !need(p, ")") || !need(p, "->") {
+        return false
+    }
+    if p.tok == "color" || p.tok == "load" {
+        stage.load = p.tok == "load"
+        advance(p)
+        if !need(p, "(") {
+            return false
+        }
+        while true {
+            if stage.colorCount == stage.colors.len {
+                return diagnose(p, "up to four color targets")
+            }
+            stage.colors[stage.colorCount] = graphRef(p, g)
+            stage.colorCount += 1
+            if !take(p, ",") {
+                break
+            }
+        }
+        if !need(p, ")") {
+            return false
+        }
+    }
+    if stage.colorCount == 0 || take(p, ",") {
+        if !need(p, "depth") || !need(p, "(") {
+            return false
+        }
+        stage.depth = graphRef(p, g)
+        if stage.depth == 0 || !need(p, ")") {
+            return diagnose(p, "a depth texture")
+        }
+    }
+    if take(p, "clear") {
+        if stage.colorCount == 0 || stage.load {
+            return diagnose(p, "clear only on color attachments")
+        }
+        if !need(p, "(") {
+            return false
+        }
+        for i in 0..4 {
+            if i != 0 && !need(p, ",") {
+                return false
+            }
+            let v = scalarDefault(p, 9, 0)
+            if p.problem != "" || v < 0 || v > 65504 || (v > 1 && (stage.colors[0] == 0 || i == 3)) {
+                return diagnose(p, "finite clear color in range for this attachment")
+            }
+            stage.clear[i] = v
+        }
+        if !need(p, ")") {
+            return false
+        }
+        stage.hasClear = true
+    }
+    g.passes[g.passCount] = stage
+    g.passCount += 1
+    return p.problem == ""
+}
+
+func graphHeader(p: &mut Parser, g: &mut Graph) -> bool {
+    g.resources[0] = GraphResource.{ id: "swapchain", format: "surface" }
+    g.resourceCount = 1
+    p.line = 1
+    advance(p)
+    if !graphLimits(p, g) || !need(p, "graph") {
+        return false
+    }
+    g.id = name(p)
+    if g.id.len == 0 || g.id.len > 64 || g.id[0] < 65 || g.id[0] > 90 {
+        return diagnose(p, "a capitalized graph type")
+    }
+    if !need(p, "(") || !need(p, "size") || !need(p, ":") || !need(p, "uvec2") || !need(p, ")") || !need(p, "{") {
+        return false
+    }
+    return true
+}
+
+func graphUniform(p: &mut Parser, g: &mut Graph) -> bool {
+    if g.uniformCount == g.uniforms.len {
+        return diagnose(p, "up to 64 uniform blocks")
+    }
+    let id = graphName(p, g)
+    if id == "" || !need(p, ":") {
+        return false
+    }
+    g.uniforms[g.uniformCount] = GraphUniform.{ id: id, shader: name(p) }
+    g.uniformCount += 1
+    return p.problem == ""
+}
+
+func graphBlock(p: &mut Parser, g: &mut Graph) -> bool {
+    if !graphHeader(p, g) {
+        return false
+    }
+    while !take(p, "}") {
+        if take(p, "uniform") {
+            if !graphUniform(p, g) {
+                return false
+            }
+        } else if take(p, "resource") {
+            if !graphResource(p, g, false) {
+                return false
+            }
+        } else if take(p, "external") {
+            if !graphResource(p, g, true) {
+                return false
+            }
+        } else if take(p, "pass") {
+            if !graphPass(p, g) {
+                return false
+            }
+        } else {
+            return diagnose(p, "uniform, resource, external, pass or }")
+        }
+        if p.problem != "" {
+            return false
+        }
+        take(p, ";")
+    }
+    return p.tok == "" || diagnose(p, "end of graph")
+}
+
+func parseGraph(src: str, g: &mut Graph) -> bool uses /io/stderr:wo {
+    var p: Parser
+    p.src = src
+    if !graphBlock(&mut p, g) {
+        eprintln("scene.sel line {}: expected {}, got '{}'", p.badLine, p.problem, p.bad)
+        return false
+    }
+    return true
+}
+
+func graphChecks() -> bool {
+    let src = "// scene\n@budget(maxSide=256,vram=2MiB) graph Demo(size:uvec2) { uniform view: base; resource hdr: texture2d(rgba16float, size) pass show = post show(view, selScene: hdr) -> color(swapchain) pass fill = render base(view) -> color(hdr) clear(1/2, 0.2, 2, 1) }"
+    var p = Parser.{ src: src }
+    var g: Graph
+    if !graphEntry(src) || graphEntry("material A {}") || !graphBlock(&mut p, &mut g) || !scheduleGraph(&mut g) {
+        return false
+    }
+    if !g.passes[1].hasClear || g.passes[1].clear[0] != 0.5f32 || g.passes[1].clear[2] != 2.0f32 {
+        return false
+    }
+    if g.targetBytes != 524288 || g.order[0] != 1 || g.budget != 2097152 || g.maxSide != 256 {
+        return false
+    }
+    let errors = ["@budget(commands=0) graph A(size:uvec2) {}", "@budget(maxSide=0) graph A(size:uvec2) {}", "@budget(vram=1MiB, vram=2MiB) graph A(size:uvec2) {}", "graph Bad(size:uvec2) { uniform v:s uniform v:s }", "graph Bad(size:uvec2) { resource a: textureDepth2d(0, 1) }", "graph Bad(size:uvec2) { uniform v:s pass p=render s(v) -> color(unknown) }", "graph Bad(size:uvec2) { uniform v:s external t:texture2d(rgba8unorm) pass p=render s(v,x:t,x:t) -> color(swapchain) }", "graph Bad(size:uvec2) { resource swapchain: textureDepth2d(size) }", "graph Bad(size:uvec2) { pass p=render s(v) -> color(swapchain) }", "graph Bad(size:uvec2) { uniform v:s pass p=render s(v) -> color(swapchain) clear(0,0,0,2) }", "graph Bad(size:uvec2) { uniform v:s pass p=render s(v) -> load(swapchain) clear(0,0,0,1) }", "graph Bad(size:uvec2) { uniform v:s pass p=render s(v) -> color(swapchain) clear(0,0,0,1/0) }", "graph Bad(size:uvec2) {} trailing"]
+    for i in 0..errors.len {
+        var bad = Parser.{ src: errors[i] }
+        var rejected: Graph
+        if graphBlock(&mut bad, &mut rejected) || bad.problem == "" {
+            return false
+        }
+    }
+    return true
+}

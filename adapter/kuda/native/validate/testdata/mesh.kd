@@ -10,6 +10,7 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
     var binding: usize
     var draw: usize
     var light: usize
+    var cameraImage: usize
     var camera: usize
     var shadow: usize
     let end = 96 + (get(b.as_bytes(), 36) as usize)
@@ -26,6 +27,8 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
             draw = p
         } else if op == 21 && get(b.as_bytes(), p + 24) == 7 && get(b.as_bytes(), p + 28) == 20 {
             light = p
+        } else if op == 21 && get(b.as_bytes(), p + 24) == 7 && get(b.as_bytes(), p + 28) == 16 {
+            cameraImage = p
         } else if op == 32 && get(b.as_bytes(), p + 20) != 0 {
             if get(b.as_bytes(), p + 12) == 0 {
                 shadow = get(b.as_bytes(), p + 20) as usize
@@ -41,7 +44,9 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
     if light == 0 || camera == 0 || index == 0 || upload == 0 || binding == 0 || draw == 0 {
         return false
     }
-    if validate.Validate(b.as_bytes(), table, 255) != 0 {
+    // Change the actual depth extent. A later fullscreen resolve can
+    // present an offscreen color image on a differently sized surface.
+    if cameraImage == 0 || !reject(b, table, 0, cameraImage + 12, 255) || !reject(b, table, 0, cameraImage + 16, 255) {
         return false
     }
     if !reject(b, table, 0, light + 28, 16) || !reject(b, table, 0, shadow + 12, 1) || !reject(b, table, 0, upload, 0xffffffff) {

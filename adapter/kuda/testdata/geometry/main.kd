@@ -63,7 +63,7 @@ func reader() {
     let data = b[0..312]
     assert(gpu.ValidateMesh(data.as_bytes()))
     let m = gpu.ReadMesh(data.as_bytes())
-    assert(m.vertexCount == 4 && m.indexCount == 6 && m.partCount == 2)
+    assert(!m.index16 && m.vertexCount == 4 && m.indexCount == 6 && m.partCount == 2)
     assert(m.centerX == 0.5 && m.centerY == 0.5 && m.centerZ == 0 && m.radius == 1)
     let a = gpu.ReadMeshPart(data.as_bytes(), 1)
     assert(a.firstIndex == 3 && a.indexCount == 3)
@@ -138,9 +138,90 @@ func records() {
     }
 }
 
+func indexed16() {
+    var data: [312]u8
+    square(data[..])
+    let points = data[160..288]
+    var order = [0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8, 1u8, 0u8, 3u8, 0u8]
+    let v: u32 = 0x10001
+    let i: u32 = 0x10002
+    var out: [400]u8
+    var digest: [32]u8
+    assert(gpu.GpuBeginFrameV2(out[..], 80, 1, 1, 1, digest[..].as_bytes()))
+    assert(!gpu.GpuUploadIndexed16(out[..], v, i, points.as_bytes(), order[..].as_bytes()))
+    assert(get(out[..].as_bytes(), 36) == 0)
+    assert(gpu.GpuBeginFrameV2(out[..], 152, 1, 1, 1, digest[..].as_bytes()))
+    assert(!gpu.GpuUploadIndexed16(out[0..399], v, i, points.as_bytes(), order[..].as_bytes()))
+    assert(!gpu.GpuUploadIndexed16(out[..], v, 0x20001, points.as_bytes(), order[..].as_bytes()))
+    assert(!gpu.GpuUploadIndexed16(out[..], v, i, points[0..127].as_bytes(), order[..].as_bytes()))
+    assert(!gpu.GpuUploadIndexed16(out[..], v, i, points.as_bytes(), order[0..6].as_bytes()))
+    assert(!gpu.GpuUploadIndexed16(out[..], v, i, points.as_bytes(), order[0..8].as_bytes()))
+    order[11] = 1
+    assert(!gpu.GpuUploadIndexed16(out[..], v, i, points.as_bytes(), order[..].as_bytes()))
+    order[11] = 0
+    put(points, 124, 0x7fc00000)
+    assert(!gpu.GpuUploadIndexed16(out[..], v, i, points.as_bytes(), order[..].as_bytes()))
+    put(points, 124, 0)
+    var m = gpu.Mesh.{ index16: true, vertexCount: 65537, indexCount: 6, partCount: 1 }
+    assert(!gpu.GpuBindMesh(out[..], v, i, m))
+    m.vertexCount = 4
+    m.indexCount = 3
+    assert(!gpu.GpuBindMesh(out[..], v, i, m))
+    m.indexCount = 8388612
+    assert(!gpu.GpuBindMesh(out[..], v, i, m))
+    m.indexCount = 6
+    assert(get(out[..].as_bytes(), 8) == 256 && get(out[..].as_bytes(), 36) == 0)
+    for j in 96..400 {
+        assert(out[j] == 0)
+    }
+    assert(gpu.GpuUploadIndexed16(out[..], v, i, points.as_bytes(), order[..].as_bytes()))
+    assert(gpu.GpuBindMesh(out[..], v, i, m))
+    assert(gpu.GpuOpSubmit(out[..]) == out.len)
+    let f = out[..].as_bytes()
+    assert(get(f, 108) == 128 && get(f, 112) == 40 && get(f, 132) == 12 && get(f, 136) == 24)
+    assert(get(f, 160) == 256 && get(f, 164) == 128 && get(f, 184) == 384 && get(f, 188) == 12)
+    assert(get(f, 192) == 35 && get(f, 204) == v && get(f, 212) == 128)
+    assert(get(f, 216) == 41 && get(f, 224) == i && get(f, 228) == 0 && get(f, 236) == 12)
+    for j in 0..128 {
+        assert(f[256 + j] == points[j])
+    }
+    for j in 0..12 {
+        assert(f[384 + j] == order[j])
+    }
+    assert(get(f, 396) == 0)
+}
+
 func lane(b: []u8, i: usize) -> f32 {
     var r = wire.NewByteReader(b[(i * 4)..])
     return wire.ReadF32LE(&mut r)
+}
+
+func attachments() {
+    var out: [240]u8
+    var digest: [32]u8
+    let view = gpu.SurfaceHandle(0)
+    let color = [0.5f32, -0.25f32, 3.0f32, 0.75f32]
+    assert(gpu.GpuBeginFrameV2(out[..], 8, 1, 1, 1, digest[..].as_bytes()))
+    put(digest[..], 0, 0x7fc00000)
+    let bad = [0.0f32, 1.0f32, 1.0f32, lane(digest[..].as_bytes(), 0)]
+    assert(gpu.GpuColorAttachment(out[..], view, bad) == 0)
+    assert(gpu.GpuColorAttachment(out[..], 0, color) == 0)
+    assert(gpu.GpuColorAttachment(out[0..143], view, color) == 0)
+    assert(gpu.GpuColorAttachment(out[..], view, color) == 112)
+    assert(gpu.GpuAttachment(out[..], view, false, false) == 144)
+    assert(gpu.GpuAttachment(out[..], 0x10002, true, false) == 176)
+    assert(gpu.GpuAttachment(out[..], view, false, true) == 208)
+    assert(gpu.GpuOpSubmit(out[..]) == out.len)
+    let f = out[..].as_bytes()
+    assert(get(f, 112) == view && get(f, 116) == 0 && get(f, 120) == 0 && get(f, 124) == 0)
+    assert(get(f, 148) == 0 && get(f, 152) == 0 && get(f, 180) == 1 && get(f, 216) == 1)
+    let black = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let depth = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for j in 0..4 {
+        assert(lane(f, 32 + j) == color[j])
+        assert(lane(f, 40 + j) == black[j])
+        assert(lane(f, 48 + j) == depth[j])
+    }
 }
 
 // KSM2 ranges cannot share vertices. They can share texture records.
@@ -280,6 +361,8 @@ func camera() {
 func Check() -> u32 {
     reader()
     records()
+    indexed16()
+    attachments()
     textures()
     typedGroup()
     camera()
