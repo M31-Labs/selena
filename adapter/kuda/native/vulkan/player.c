@@ -85,6 +85,44 @@ static Image surface;
 static uint32_t surfaceId;
 static Buffer pixels, counts;
 
+// Optional raw timestamp transport. The Kuda preflight permits 4096
+// passes per frame. Reset and read only the slots this frame actually uses.
+enum { MAX_TIMESTAMPS = 2 + 2*4096 };
+static VkQueryPool timestampPool;
+static uint32_t timestampBits, timestampCount;
+static FILE *timestamps;
+
+static void openTimestamps(const char *path) {
+    timestamps = fopen(path, "wb");
+    REQUIRE(timestamps);
+    VkResult result = VK_SUCCESS;
+    if (timestampBits) {
+        VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
+        result = vkCreateQueryPool(device, &info, NULL, &timestampPool);
+        if (result != VK_SUCCESS) timestampPool = VK_NULL_HANDLE;
+    }
+    uint32_t header[4] = {0x3153544b, timestampBits, 0, (uint32_t)result};
+    memcpy(header + 2, &limits.timestampPeriod, 4);
+    REQUIRE(fwrite(header, sizeof(header), 1, timestamps) == 1);
+}
+
+static void timestamp(void) {
+    if (!timestampPool) return;
+    REQUIRE(timestampCount < MAX_TIMESTAMPS);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestampPool, timestampCount++);
+}
+
+static void readTimestamps(const uint32_t *frame) {
+    static uint64_t ticks[MAX_TIMESTAMPS];
+    REQUIRE(timestampCount == 2 + 2*frame[12]);
+    VkResult result = vkGetQueryPoolResults(device, timestampPool, 0, timestampCount,
+        sizeof(ticks), ticks, sizeof(*ticks), VK_QUERY_RESULT_64_BIT);
+    uint32_t header[4] = {frame[4], frame[12], (uint32_t)result, 0};
+    REQUIRE(fwrite(header, sizeof(header), 1, timestamps) == 1);
+    if (result == VK_SUCCESS) REQUIRE(fwrite(ticks, sizeof(*ticks), timestampCount, timestamps) == timestampCount);
+}
+
 static void reportDevice(uint32_t index, VkPhysicalDevice physical, const VkPhysicalDeviceProperties *props) {
     uint32_t api = props->apiVersion;
     // driverVersion is vendor-specific. Keep its raw bits instead of
@@ -130,6 +168,7 @@ static void init(uint32_t requested) {
             if ((families[family].queueFlags & needed) == needed) {
                 physical = devices[i];
                 limits = props.limits;
+                timestampBits = families[family].timestampValidBits;
                 reportDevice(i, physical, &props);
                 break;
             }
@@ -628,6 +667,12 @@ static void replay(const uint32_t *frame, FILE *indirect) {
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VK(vkBeginCommandBuffer(cmd, &begin));
+    if (timestampPool) {
+        REQUIRE(frame[12] <= (MAX_TIMESTAMPS - 2) / 2);
+        vkCmdResetQueryPool(cmd, timestampPool, 0, 2 + 2*frame[12]);
+        timestampCount = 0;
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestampPool, timestampCount++);
+    }
     Pass *passes = NULL, *active = NULL;
     Pipeline *pipeline = NULL;
     uint32_t first = 0, drawCount = 0;
@@ -657,9 +702,11 @@ static void replay(const uint32_t *frame, FILE *indirect) {
             copyTexture(w);
             break;
         case 38:
+            timestamp();
             active = NULL;
             break;
         case 32:
+            timestamp();
             active = passes = beginPass(frame, w, passes);
             first = drawCount;
             break;
@@ -713,12 +760,15 @@ static void replay(const uint32_t *frame, FILE *indirect) {
             break;
         case 37:
             if (active) endRender(active, first, drawCount);
+            timestamp();
             active = NULL;
             pipeline = NULL;
             break;
         case 40:
             REQUIRE(pos == end && surfaceId);
+            timestamp();
             submit();
+            if (timestampPool) readTimestamps(frame);
             break;
         default:
             fprintf(stderr, "Unsupported KGPU opcode %u\n", op);
@@ -770,15 +820,15 @@ static void writePixels(const char *name) {
 int main(int argc, char **argv) {
     const uint32_t endian = 1;
     REQUIRE(*(const uint8_t *)&endian);
-    if (argc != 2 && argc != 3) {
-        fprintf(stderr, "usage: player SIDE [DEVICE-INDEX]\n");
+    if (argc < 2 || argc > 4) {
+        fprintf(stderr, "usage: player SIDE [DEVICE-INDEX|auto [RAW-TIMESTAMPS]]\n");
         return 2;
     }
     char *end;
     unsigned long side = strtoul(argv[1], &end, 10);
     REQUIRE(!*end && side > 0 && side <= 2048);
     uint32_t requested = UINT32_MAX;
-    if (argc == 3) {
+    if (argc >= 3 && strcmp(argv[2], "auto")) {
         unsigned long index = strtoul(argv[2], &end, 10);
         REQUIRE(argv[2][0] >= '0' && argv[2][0] <= '9' && !*end && index < UINT32_MAX);
         requested = (uint32_t)index;
@@ -794,6 +844,7 @@ int main(int argc, char **argv) {
     FILE *frames = fopen("frames.bin", "rb");
     REQUIRE(frames);
     init(requested);
+    if (argc == 4) openTimestamps(argv[3]);
     FILE *indirect = fopen("indirect.bin", "wb");
     REQUIRE(indirect);
     surface = makeImage(side, side, format(0), VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -813,6 +864,8 @@ int main(int argc, char **argv) {
     REQUIRE(frameCount && !ferror(frames) && fclose(indirect) == 0);
     fclose(frames);
     writePixels("last.rgba");
+    if (timestampPool) vkDestroyQueryPool(device, timestampPool, NULL);
+    if (timestamps) REQUIRE(fclose(timestamps) == 0);
     shutdownPlayer();
     printf("Vulkan replayed %u frames at %lux%lu\n", frameCount, side, side);
     return 0;

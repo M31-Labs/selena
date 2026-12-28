@@ -3,16 +3,23 @@ pkg replay
 import std.wire
 
 // Browser and native checks share these packets. The default issues one
-// press at tick 1, while --orbit keeps the pointer moving for 33 frames.
+// press at tick 1. --orbit and --sweep move the pointer for all 33 frames.
 func defaultInputs(file: str, option: str) -> bool uses /fs:rw {
     var side: u32 = 256
     let orbit = option == "--orbit"
-    if option != "" && !orbit {
-        if !str.starts_with(option, "--size=") || option.len > 11 {
+    let sweep = option == "--sweep" || str.starts_with(option, "--sweep=")
+    if option != "" && !orbit && option != "--sweep" {
+        var prefix: usize = 7
+        if sweep {
+            prefix = 8
+        } else if !str.starts_with(option, "--size=") {
+            return false
+        }
+        if option.len > prefix + 4 {
             return false
         }
         side = 0
-        for i in 7..option.len {
+        for i in prefix..option.len {
             if option[i] < 48 || option[i] > 57 {
                 return false
             }
@@ -27,7 +34,14 @@ func defaultInputs(file: str, option: str) -> bool uses /fs:rw {
     for tick in 0..33 {
         var x = -1.0f32
         var y = 0.5f32
-        if orbit {
+        if sweep {
+            // Cross the occlusion threshold, then retrace exactly.
+            var step = tick
+            if step > 16 {
+                step = 32 - step
+            }
+            x = 0.5f32 + 0.14f32 * ((step as f32) / 16.0f32)
+        } else if orbit {
             // Drag across the fleet, then return more slowly. These
             // regular pointer packets also drive the WebAssembly player.
             var t = (tick as f32) / 16.0f32

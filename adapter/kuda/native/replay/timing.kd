@@ -1,0 +1,232 @@
+pkg replay
+
+import (
+    std.math
+    std.sort
+    std.wire
+)
+
+// Raw KTS1 from the Vulkan bridge, little endian. Header: magic, queue
+// timestampValidBits, f32 nanoseconds per tick, VkResult. Each frame:
+// ID, pass count, VkResult, reserved, then u64 ticks for frame start,
+// each pass's start and end, and frame end (before final RGBA readback).
+// Unavailable pools or failed reads carry metadata only.
+struct Timing {
+    mask: u64,
+    period: f64,
+    pipeline: [256]u32,
+    frames: [256]u64,
+    used: usize,
+    unavailable: str,
+    status: i32,
+}
+
+// One warm sample per pass plus a frame span. The validated stream has
+// at most 255 warm frames and 4096 passes per frame. Sort by the high
+// byte (frame, render descriptor, compute descriptor), then nanoseconds.
+var samples: [1048576]u64
+
+func ticks(start: u64, stop: u64, mask: u64) -> u64 {
+    let a = start & mask
+    let b = stop & mask
+    if b >= a {
+        return b - a
+    }
+    // Difference modulo 2^timestampValidBits, including 64-bit counters.
+    return (mask - a) + 1 + b
+}
+
+func clockValue(raw: []u8, at: usize) -> u64 {
+    var r = wire.NewByteReader(raw[at..])
+    return wire.ReadU64LE(&mut r)
+}
+
+func nanos(delta: u64, period: f64) -> u64 {
+    return ((delta as f64) * period + 0.5) as u64
+}
+
+func addSample(stats: &mut Timing, key: u32, ns: u64) {
+    samples[stats.used] = ((key as u64) << 56) | ns
+    stats.used += 1
+}
+
+// Reconstruct the descriptor used for each actual draw/dispatch from
+// preflighted KGPU commands. Pass numbers are local to a frame: once-only
+// rendering disappears after the cold frame and later passes may reorder.
+// Reserve descriptor zero for a pass executing multiple pipeline IDs.
+func timeFrame(stats: &mut Timing, frame: []u8, raw: []u8, tick: usize) -> bool {
+    let first = clockValue(raw, 0)
+    let span = ticks(first, clockValue(raw, raw.len - 8), stats.mask)
+    // Keep nanosecond conversion in the exact integer range of f64.
+    if (span as f64) * stats.period >= 9007199254740992.0 {
+        return false
+    }
+    stats.frames[tick] = nanos(span, stats.period)
+    if tick != 0 {
+        addSample(stats, 0, stats.frames[tick])
+    }
+    let end = 96 + (word(frame, 36) as usize)
+    var p: usize = 96
+    var at: usize = 8
+    var previous: u64
+    var kind: u32
+    var current: u32
+    var key: u32
+    while p < end {
+        let op = word(frame, p)
+        if op == 18 {
+            let slot = (word(frame, p + 8) & 65535) as usize
+            stats.pipeline[slot] = word(frame, p + 20)
+        } else if op == 32 || op == 38 {
+            kind = 1
+            if op == 38 {
+                kind = 66
+            }
+            key = 0
+            current = 0
+        } else if op == 33 {
+            current = stats.pipeline[(word(frame, p + 8) & 65535) as usize]
+        } else if op == 36 || op == 39 || op == 42 || op == 43 || op == 44 {
+            if current == 0 || current > 64 {
+                return false
+            }
+            if key == 0 {
+                key = kind + current
+            } else if key != kind + current {
+                key = kind
+            }
+        } else if op == 37 {
+            if key == 0 || at + 16 > raw.len - 8 {
+                return false
+            }
+            let a = ticks(first, clockValue(raw, at), stats.mask)
+            let b = ticks(first, clockValue(raw, at + 8), stats.mask)
+            if a < previous || b < a || b > span {
+                return false
+            }
+            if tick != 0 {
+                addSample(stats, key, nanos(b - a, stats.period))
+            }
+            previous = b
+            at += 16
+        }
+        p += word(frame, p + 4) as usize
+    }
+    return at == raw.len - 8
+}
+
+func readTiming(stats: &mut Timing, raw: []u8, frames: []u8, count: usize) -> bool {
+    if raw.len < 16 || word(raw, 0) != 0x3153544b || count < 1 || count > 256 {
+        return false
+    }
+    let bits = word(raw, 4)
+    var r = wire.NewByteReader(raw[8..12])
+    let period = wire.ReadF32LE(&mut r)
+    stats.status = word(raw, 12) as i32
+    if bits == 0 || stats.status != 0 {
+        stats.unavailable = "queue has no timestamp bits"
+        if stats.status != 0 {
+            stats.unavailable = "query pool creation failed"
+        }
+        return raw.len == 16
+    }
+    if bits > 64 || !math.IsFiniteF32(period) || period <= 0 {
+        return false
+    }
+    stats.mask = 0xffffffffffffffffu64 >> ((64 - bits) as u64)
+    stats.period = period as f64
+    var base: usize
+    var p: usize = 16
+    for tick in 0..count {
+        if base + 96 > frames.len || p + 16 > raw.len {
+            return false
+        }
+        let size = word(frames, base + 8) as usize
+        let passes = word(frames, base + 48)
+        if size < 96 || base + size > frames.len || passes > 4096 || word(raw, p) != word(frames, base + 16) || word(raw, p + 4) != passes || word(raw, p + 12) != 0 {
+            return false
+        }
+        let result = word(raw, p + 8) as i32
+        p += 16
+        if result != 0 {
+            stats.unavailable = "timestamp query read failed"
+            stats.status = result
+        } else {
+            let end = p + 16 + (passes as usize) * 16
+            if end > raw.len || (stats.status == 0 && !timeFrame(stats, frames[base..(base + size)], raw[p..end], tick)) {
+                return false
+            }
+            p = end
+        }
+        base += size
+    }
+    return base == frames.len && p == raw.len
+}
+
+// Nearest-rank percentiles on ascending samples with matching high bytes.
+func percentile(sorted: []u64, percent: usize) -> u64 {
+    return sorted[(sorted.len * percent + 99) / 100 - 1] & 0x00ffffffffffffffu64
+}
+
+func showTiming(n: usize) uses /io/stdout:wo {
+    sort.SortU64(samples[0..n])
+    var i: usize
+    while i < n {
+        let key = samples[i] >> 56
+        var end = i + 1
+        while end < n && samples[end] >> 56 == key {
+            end += 1
+        }
+        let values = samples[i..end]
+        let p50 = percentile(values, 50)
+        let p95 = percentile(values, 95)
+        if key == 0 {
+            println("GPU frame span ({} warm frames) p50 {} ns, p95 {} ns", values.len, p50, p95)
+        } else {
+            var name = "render"
+            if key >= 66 {
+                name = "compute"
+            }
+            let id = (key - 1) % 65
+            if id == 0 {
+                println("GPU {} mixed descriptors ({} passes) p50 {} ns, p95 {} ns", name, values.len, p50, p95)
+            } else {
+                println("GPU {} descriptor {} ({} passes) p50 {} ns, p95 {} ns", name, id, values.len, p50, p95)
+            }
+        }
+        i = end
+    }
+}
+
+func reportTiming(trace: str, frames: []u8, count: usize) -> bool uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
+    var path: [4096]u8
+    let raw = fs.mmap_ro(join(path[..], trace, "timestamps.bin"))
+    if raw.err != 0 {
+        eprintln("missing Vulkan timestamp results")
+        return false
+    }
+    defer fs.munmap(raw.val)
+    var stats: Timing
+    if !readTiming(&mut stats, raw.val, frames, count) {
+        eprintln("invalid Vulkan timestamps or mismatched KGPU trace")
+        return false
+    }
+    if stats.unavailable != "" {
+        eprintln("GPU timing unavailable, {} (VkResult {})", stats.unavailable, stats.status)
+        return true
+    }
+    // The adaptive reader gets one LE u64 frame span in ns per input
+    // packet, including the cold frame. Only summaries omit that frame.
+    var data: [2048]u8
+    var w = wire.NewByteWriter(data[..])
+    for i in 0..count {
+        wire.WriteU64LE(&mut w, stats.frames[i])
+    }
+    let saved = fs.write_file(join(path[..], trace, "timing.bin"), data[0..w.pos])
+    if saved.err != 0 || saved.val != w.pos {
+        return false
+    }
+    println("GPU cold frame {} ns (excluded from percentiles)", stats.frames[0])
+    showTiming(stats.used)
+    return true
+}

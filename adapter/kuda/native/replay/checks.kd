@@ -1,0 +1,106 @@
+pkg replay
+
+import std.wire
+
+// Synthetic preflighted command excerpts. Only the timing decoder runs on
+// these records, so omit draw parameters and the unrelated bulk section.
+func timingWord(mut data: []mut u8, at: usize, value: u32) {
+    var w = wire.NewByteWriter(data[at..])
+    assert(wire.WriteU32LE(&mut w, value))
+}
+
+func timingOp(mut frame: []mut u8, p: usize, op: u32, length: u32, arg: u32) -> usize {
+    timingWord(frame, p, op)
+    timingWord(frame, p + 4, length)
+    if length > 8 {
+        timingWord(frame, p + 8, arg)
+    }
+    return p + (length as usize)
+}
+
+func timingFixture(mut frame: []mut u8, id: u32) {
+    var p: usize = 96
+    if id == 1 {
+        timingWord(frame, p + 20, 2)
+        p = timingOp(frame, p, 18, 24, 65537)
+        timingWord(frame, p + 12, 1)
+        timingWord(frame, p + 20, 3)
+        p = timingOp(frame, p, 18, 24, 65538)
+    }
+    var count: u32 = 2
+    if id == 3 {
+        count = 1
+    }
+    for i in 0..(count as usize) {
+        if (id == 2) == (i == 0) {
+            p = timingOp(frame, p, 38, 16, (i + 1) as u32)
+            p = timingOp(frame, p, 33, 16, 65538)
+            p = timingOp(frame, p, 39, 24, 1)
+        } else {
+            p = timingOp(frame, p, 32, 32, (i + 1) as u32)
+            p = timingOp(frame, p, 33, 16, 65537)
+            p = timingOp(frame, p, 36, 24, 3)
+        }
+        p = timingOp(frame, p, 37, 8, 0)
+    }
+    timingWord(frame, 8, frame.len as u32)
+    timingWord(frame, 16, id)
+    timingWord(frame, 36, (p - 96) as u32)
+    timingWord(frame, 48, count)
+}
+
+func timingRecord(w: &mut wire.ByteWriter, id: u32, times: []u64) {
+    assert(wire.WriteU32LE(w, id))
+    assert(wire.WriteU32LE(w, (times.len / 2 - 1) as u32))
+    assert(wire.WriteU64LE(w, 0))
+    for i in 0..times.len {
+        assert(wire.WriteU64LE(w, times[i]))
+    }
+}
+
+func timingChecks() {
+    assert(ticks(0xfffffffffffffffeu64, 3, 0xffffffffffffffffu64) == 5)
+    assert(ticks(0x1ffffffff, 0x200000002, 0xffffffff) == 3)
+    assert(nanos(5, 0.5) == 3)
+    let warm = [1u64, 2, 3, 5, 8, 13]
+    assert(percentile(warm[..], 50) == 3)
+    assert(percentile(warm[..], 95) == 13)
+    var frames: [704]u8
+    timingFixture(frames[0..288], 1)
+    timingFixture(frames[288..528], 2)
+    timingFixture(frames[528..704], 3)
+    var raw: [192]u8
+    var w = wire.NewByteWriter(raw[..])
+    assert(wire.WriteU32LE(&mut w, 0x3153544b))
+    assert(wire.WriteU32LE(&mut w, 36))
+    assert(wire.WriteF32LE(&mut w, 0.5f32))
+    assert(wire.WriteU32LE(&mut w, 0))
+    let cold = [0u64, 1, 64, 100, 200, 220]
+    let reversed = [0xffffffffbu64, 0xffffffffc, 2, 3, 13, 15]
+    let last = [0u64, 1, 13, 14]
+    timingRecord(&mut w, 1, cold[..])
+    timingRecord(&mut w, 2, reversed[..])
+    timingRecord(&mut w, 3, last[..])
+    let bytes = raw[..].as_bytes()
+    let trace = frames[..].as_bytes()
+    var t: Timing
+    assert(readTiming(&mut t, bytes, trace, 3) && t.unavailable == "")
+    assert(t.frames[0] == 110 && t.frames[1] == 10 && t.frames[2] == 7)
+    assert(t.used == 5 && samples[0] == 10 && samples[3] == 7)
+    assert(samples[1] == (69u64 << 56 | 3) && samples[2] == (3u64 << 56 | 5) && samples[4] == (3u64 << 56 | 6))
+    var malformed: Timing
+    assert(!readTiming(&mut malformed, bytes[0..191], trace, 3))
+    raw[80] = 3
+    assert(!readTiming(&mut malformed, bytes, trace, 3))
+    raw[80] = 2
+    raw[184] = 12
+    assert(!readTiming(&mut malformed, bytes, trace, 3))
+    var missing: Timing
+    raw[152] = 1
+    assert(readTiming(&mut missing, bytes[0..160], trace, 3) && missing.unavailable != "")
+    raw[4] = 0
+    var unsupported: Timing
+    assert(readTiming(&mut unsupported, bytes[0..16], trace, 3) && unsupported.unavailable != "")
+    raw[4] = 65
+    assert(!readTiming(&mut unsupported, bytes[0..16], trace, 3))
+}
