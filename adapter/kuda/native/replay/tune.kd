@@ -1,0 +1,187 @@
+pkg replay
+
+import (
+    std.sort
+    std.text
+    std.wire
+)
+
+// One cold frame and 32 warm frames per Meridian camera path. Repeat in
+// reverse order so a single fast sample or a startup clock ramp cannot
+// select the device profile. Keep both passes' timings for inspection.
+struct Trial {
+    median: u64,
+    tail: u64,
+}
+
+func trial(dir: str, result: &mut Trial) -> bool uses /fs:ro {
+    var path: [4096]u8
+    let data = fs.mmap_ro(join(path[..], dir, "timing.bin"))
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    if data.val.len != 33 * 8 {
+        return false
+    }
+    var r = wire.NewByteReader(data.val[8..])
+    var warm: [32]u64
+    for i in 0..warm.len {
+        warm[i] = wire.ReadU64LE(&mut r)
+        if warm[i] == 0 || warm[i] >= 9007199254740992u64 {
+            return false
+        }
+    }
+    sort.SortU64(warm[..])
+    result.median = percentile(warm[..], 50)
+    result.tail = percentile(warm[..], 95)
+    return true
+}
+
+// Require a repeatable 3% median win over skipping depth, with at most
+// 5% p95 regression. Prefer the lowest combined median, then fewer draws.
+func chooseCap(runs: []Trial) -> usize {
+    var best: usize
+    for n in 1..4 {
+        var useful = true
+        for i in 0..2 {
+            let off = runs[i * 4]
+            let candidate = runs[i * 4 + n]
+            if candidate.median * 100 > off.median * 97 || candidate.tail * 100 > off.tail * 105 {
+                useful = false
+            }
+        }
+        if useful && runs[n].median + runs[n + 4].median < runs[best].median + runs[best + 4].median {
+            best = n
+        }
+    }
+    return best
+}
+
+func tuningChecks() {
+    var runs: [8]Trial
+    for i in 0..8 {
+        runs[i] = Trial.{ median: 100, tail: 200 }
+    }
+    runs[1].median = 10
+    runs[2] = Trial.{ median: 90, tail: 211 }
+    runs[6] = runs[2]
+    assert(chooseCap(runs[..]) == 0)
+    runs[3] = Trial.{ median: 97, tail: 210 }
+    runs[7] = runs[3]
+    assert(chooseCap(runs[..]) == 3)
+    runs[5].median = 90
+    assert(chooseCap(runs[..]) == 1)
+}
+
+func matchingFile(reference: str, dir: str, file: str) -> bool uses /fs:ro {
+    var path: [4096]u8
+    let a = fs.mmap_ro(join(path[..], reference, file))
+    if a.err != 0 {
+        return false
+    }
+    defer fs.munmap(a.val)
+    let b = fs.mmap_ro(join(path[..], dir, file))
+    if b.err != 0 {
+        return false
+    }
+    defer fs.munmap(b.val)
+    return a.val.len != 0 && text.Equal(a.val, b.val)
+}
+
+// Generate a self-contained scene beside the captures. Never change
+// the checkout or patch recorded commands to simulate a cheaper draw.
+func tuneSource(project: str, scene: str, policy: usize, limit: usize) -> bool uses /fs:rw {
+    var path: [4096]u8
+    arena input(64KiB) {
+        let source = fs.read_file(input, join(path[..], project, "main.kd"))
+        if source.err != 0 {
+            return false
+        }
+        let keys = ["const occlusionPolicy: u32 = 4", "const occlusionLimit: u32 = 3"]
+        let values = [policy, limit]
+        var data: [65536]u8
+        if source.val.len > data.len {
+            return false
+        }
+        let n = text.Put(data[..], 0, source.val)
+        for i in 0..2 {
+            let at = text.IndexOfSub(source.val, keys[i].bytes())
+            if at < 0 {
+                return false
+            }
+            data[(at as usize) + keys[i].len - 1] = 48 + (values[i] as u8)
+        }
+        let saved = fs.write_file(join(path[..], scene, "main.kd"), data[0..n])
+        return saved.err == 0 && saved.val == n
+    }
+}
+
+func tuneMeridian(work: str, kuda: str, project: str, root: str, input: str, windows: bool, device: str) -> bool uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    if input != "" && !str.starts_with(input, "--") {
+        eprintln("tuning expects a 33-frame preset, such as --size=896 or --sweep")
+        return false
+    }
+    var a: [4096]u8
+    var b: [4096]u8
+    var c: [4096]u8
+    var d: [4096]u8
+    var e: [4096]u8
+    let scene = join(a[..], root, "scene")
+    let reference = join(b[..], root, "off")
+    let checker = join(e[..], work, "check")
+    let compile = [kuda, "build", "--no-cache", "--target=native", "-o", checker, "adapter/kuda/native/meridiancheck"]
+    if fs.mkdir_all(scene).err != 0 || !run(compile[..]) {
+        return false
+    }
+    let files = ["kuda.toml", "app.mjs", "index.html", "scene.sel", "hull.sel", "shadow.sel", "sky.sel", "environment.sel", "resolve.sel", "occluder.sel", "livery.png", "finish.png", "levels.bin", "scene.gltf", "scene.bin"]
+    for i in 0..files.len {
+        if !copyFile(join(c[..], project, files[i]), join(d[..], scene, files[i])) {
+            return false
+        }
+    }
+    let names = ["off", "one", "two", "three", "off-repeat", "one-repeat", "two-repeat", "three-repeat", "adaptive"]
+    let prefix = ["0", "1", "2", "3"]
+    let order = [0usize, 1, 2, 3, 7, 6, 5, 4, 8]
+    var runs: [9]Trial
+    for i in 0..order.len {
+        let n = order[i]
+        let dir = join(c[..], root, names[n])
+        if n >= 4 && n < 8 {
+            if !importTrace(join(d[..], root, names[n - 4]), dir) {
+                return false
+            }
+        } else {
+            var policy = n
+            var cap: usize = 3
+            if n == 8 {
+                policy = 4
+                cap = chooseCap(runs[..])
+                println("Selected adaptive occluder cap {} for this GPU and input", cap)
+            }
+            if !tuneSource(project, scene, policy, cap) || !record(work, kuda, scene, dir, input) {
+                return false
+            }
+        }
+        println("Measuring {}", names[n])
+        if !replay(work, dir, windows, device, true) || !trial(dir, &mut runs[n]) {
+            eprintln("Cannot calibrate without 32 valid warm device timings for {}", names[n])
+            return false
+        }
+        if n < 8 {
+            let args = [checker, dir, "--prefix", prefix[n % 4]]
+            if !run(args[..]) {
+                return false
+            }
+        }
+        if n != 0 {
+            for file in ["inputs.bin", "pipelines.bin", "first.rgba", "last.rgba"] {
+                if !matchingFile(reference, dir, file) {
+                    eprintln("{} differs from the off control for {}", file, names[n])
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}

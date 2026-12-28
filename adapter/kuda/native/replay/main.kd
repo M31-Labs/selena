@@ -77,7 +77,7 @@ func record(work: str, kuda: str, project: str, trace: str, input: str) -> bool 
     var compiler = os.env("SELENA").unwrap_or("")
     if compiler == "" {
         compiler = join(a[..], work, "selena")
-        if !build(kuda, "adapter/kuda/compiler", compiler) {
+        if !fs.exists(compiler) && !build(kuda, "adapter/kuda/compiler", compiler) {
             return false
         }
     }
@@ -238,14 +238,18 @@ func replay(work: str, trace: str, windows: bool, device: str, timing: bool) -> 
         name = "player.exe"
     }
     let player = join(d[..], work, name)
-    if windows {
-        if !windowsPlayer(work, player) {
-            return false
-        }
-    } else {
-        let compile = [os.env("CC").unwrap_or("cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "adapter/kuda/native/vulkan/player.c", "-lvulkan", "-o", player]
-        if !run(compile[..]) {
-            return false
+    // A calibration replays several traces in this private work directory.
+    // The executable is built here, never loaded from an imported trace.
+    if !fs.exists(player) {
+        if windows {
+            if !windowsPlayer(work, player) {
+                return false
+            }
+        } else {
+            let compile = [os.env("CC").unwrap_or("cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "adapter/kuda/native/vulkan/player.c", "-lvulkan", "-o", player]
+            if !run(compile[..]) {
+                return false
+            }
         }
     }
     var selected = device
@@ -275,17 +279,23 @@ func replay(work: str, trace: str, windows: bool, device: str, timing: bool) -> 
 func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
     if os.argc() == 2 && os.argv(1) == "--self-test" {
         timingChecks()
+        tuningChecks()
         println("GPU timestamp checks passed")
         return 0
     }
     var start: usize = 1
     var windows = false
     var timing = false
+    var tune = false
     var recorded = false
     var device = ""
     while start < os.argc() && str.starts_with(os.argv(start), "--") {
         let option = os.argv(start)
         start += 1
+        if option == "--tune" && !tune {
+            tune = true
+            continue
+        }
         if option == "--timing" && !timing {
             timing = true
             continue
@@ -314,8 +324,8 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
         }
     }
     let argc = os.argc() - start
-    if argc < 2 || argc > 3 || (recorded && argc != 2) {
-        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] [--timing] (tide|lantern|solstice|meridian|PROJECT NEW-DIR [--orbit|--sweep[=N]|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR)")
+    if argc < 2 || argc > 3 || (recorded && argc != 2) || (tune && (recorded || os.argv(start) != "meridian")) {
+        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] [--timing] [--tune (meridian only)] (tide|lantern|solstice|meridian|PROJECT NEW-DIR [--orbit|--sweep[=N]|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR)")
         return 2
     }
     let source = os.argv(start)
@@ -351,14 +361,18 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
         tool = "bin/kuda"
     }
     let kuda = os.env("KUDA").unwrap_or(tool)
-    if recorded {
+    if tune {
+        if !tuneMeridian(work, kuda, project, trace, input, windows, device) {
+            return 1
+        }
+    } else if recorded {
         if !importTrace(source, trace) {
             return 1
         }
     } else if !record(work, kuda, project, trace, input) {
         return 1
     }
-    if !replay(work, trace, windows, device, timing) {
+    if !tune && !replay(work, trace, windows, device, timing) {
         return 1
     }
     let parent = str.from_bytes(path.Dirname(output.bytes()))
@@ -366,6 +380,10 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
     if fs.mkdir_all(parent).err != 0 || fs.exists(output) || !run(publish[..]) {
         return 1
     }
-    println("Wrote {}/first.png and {}/last.png", output, output)
+    if tune {
+        println("Build the calibrated scene with bin/kuda build {}/scene/scene.sel -o WEB-DIR", output)
+    } else {
+        println("Wrote {}/first.png and {}/last.png", output, output)
+    }
     return 0
 }
