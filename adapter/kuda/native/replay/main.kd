@@ -94,7 +94,7 @@ func record(work: str, kuda: str, project: str, trace: str, input: str) -> bool 
     let file = join(b[..], trace, "inputs.bin")
     if input == "" || str.starts_with(input, "--") {
         if !defaultInputs(file, input) {
-            eprintln("expected --size=1 through --size=2048 or a readable packet file")
+            eprintln("expected --orbit, --size=1 through --size=2048 or a readable packet file")
             return false
         }
     } else if !copyFile(input, file) {
@@ -288,7 +288,7 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
     let argc = os.argc() - start
     let recorded = argc > 0 && os.argv(start) == "--trace"
     if argc < 2 || argc > 3 || (recorded && argc != 3) {
-        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] tide|lantern|solstice|meridian|PROJECT NEW-DIR [--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR")
+        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] tide|lantern|solstice|meridian|PROJECT NEW-DIR [--orbit|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR")
         return 2
     }
     let source = os.argv(start)

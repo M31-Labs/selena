@@ -23,7 +23,13 @@ tests each ship against the camera frustum and selects a
 [level of detail](docs/kuda.md#choose-mesh-detail-on-the-gpu) from its
 projected size. Near ships use 4,504 triangles, medium ships use 1,406
 and distant ships use 494. The three draws share one vertex buffer and
-one material table.
+one material table. Ships [fade between levels](docs/kuda.md#fade-between-detail-levels)
+over eight frames. The GPU remembers the previous level to prevent
+flicker near a cutoff.
+
+For an imported model, write `let extra = @mesh_lod(3)` in the Kuda
+producer to [generate two smaller meshes at build time](docs/kuda.md#generate-mesh-levels-at-build-time).
+Meridian keeps its hand-authored levels by default.
 
 The [render graph](examples/kuda/meridian/scene.sel) runs the same test
 from the sun’s viewpoint once and keeps the shadow map and HDR sky.

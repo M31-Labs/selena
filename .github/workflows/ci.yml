@@ -121,6 +121,20 @@ jobs:
           kuda selena --gltf examples/kuda/meridian/scene.gltf "$RUNNER_TEMP/airship.ksm"
           bin/selena --gltf examples/kuda/meridian/scene.gltf "$RUNNER_TEMP/standalone.ksm"
           cmp "$RUNNER_TEMP/airship.ksm" "$RUNNER_TEMP/standalone.ksm"
+          automatic="$RUNNER_TEMP/automatic"
+          mkdir "$automatic"
+          kuda run --target=native adapter/kuda/testdata/meshlod.kd -- "$automatic"
+          kuda selena --lod 3 examples/kuda/meridian/scene.gltf "$RUNNER_TEMP/imported.bin"
+          env -i PATH=/nonexistent bin/selena --lod 3 "$automatic/scene.glb" "$RUNNER_TEMP/embedded.bin"
+          cmp "$RUNNER_TEMP/imported.bin" "$RUNNER_TEMP/embedded.bin"
+          if kuda selena --lod 17 "$automatic/scene.glb" "$RUNNER_TEMP/invalid.bin"; then
+            echo "Accepted more levels than the indirect draw limit."
+            exit 1
+          fi
+          test ! -e "$RUNNER_TEMP/invalid.bin"
+          kuda check "$automatic/scene.sel"
+          kuda build "$automatic/scene.sel" -o "$RUNNER_TEMP/gpu/automatic"
+          test ! -e "$automatic/levels.bin"
           kuda run --target=native adapter/kuda/testdata/geometry
           kuda build --target=wasm32 --no-cache -o "$RUNNER_TEMP/geometry.wasm" adapter/kuda/testdata/geometry
           node -e 'const m=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));if(new WebAssembly.Instance(m).exports.geometry_check()!==1)process.exit(1)' "$RUNNER_TEMP/geometry.wasm"
@@ -213,6 +227,16 @@ jobs:
           kuda run adapter/kuda/native/replay -- meridian "$canvas" --size=896
           kuda run --target=native adapter/kuda/native/meridiancheck -- "$canvas" --larger "$fleet"
           node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/meridian" "$canvas"
+          kuda run adapter/kuda/native/replay -- "$automatic" "$RUNNER_TEMP/native-automatic"
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$fine" --full "$RUNNER_TEMP/native-automatic"
+          for demo in meridian automatic; do
+            project="$demo"
+            if [ "$demo" = automatic ]; then project="$automatic"; fi
+            orbit="$RUNNER_TEMP/orbit-$demo"
+            kuda run adapter/kuda/native/replay -- "$project" "$orbit" --orbit
+            kuda run --target=native adapter/kuda/native/meridiancheck -- "$orbit" --orbit
+            node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/$demo" "$orbit"
+          done
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

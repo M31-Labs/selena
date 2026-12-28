@@ -1,0 +1,106 @@
+pkg meshlod
+
+// Exercise automatic levels with the same source geometry as the authored
+// glTF demo. Give the project a GLB and two textures. Leave out levels.bin
+// so the test exercises the simplifier on every build.
+import (
+    std.path
+    std.text
+    std.wire
+)
+
+const source: str = "examples/kuda/meridian"
+
+func file(mut buf: []mut u8, dir: str, name: str) -> str {
+    let n = path.Join(dir.bytes(), name.bytes(), buf)
+    return str.from_bytes(buf[0..n])
+}
+
+func write(dir: str, name: str, data: []u8) -> bool uses /fs:rw {
+    var pathBuf: [4096]u8
+    let target = file(pathBuf[..], dir, name)
+    if target == "" || fs.exists(target) {
+        return false
+    }
+    let result = fs.write_file(target, data)
+    return result.err == 0 && result.val == data.len
+}
+
+func copy(dir: str, name: str, token: str, replacement: str) -> bool uses /fs:rw {
+    var pathBuf: [4096]u8
+    arena input(512KiB) {
+        let data = fs.read_file(input, file(pathBuf[..], source, name))
+        if data.err != 0 {
+            return false
+        }
+        if token == "" {
+            return write(dir, name, data.val)
+        }
+        let at = text.IndexOfSub(data.val, token.bytes())
+        if at < 0 {
+            return false
+        }
+        var buf: [16384]u8
+        var w = text.NewStringBuilder(buf[..])
+        return text.AppendStr(&mut w, str.from_bytes(data.val[0..(at as usize)])) && text.AppendStr(&mut w, replacement) && text.AppendStr(&mut w, str.from_bytes(data.val[((at as usize) + token.len)..])) && write(dir, name, text.BuilderString(&w).bytes())
+    }
+}
+
+func pack(dir: str) -> bool uses /fs:rw {
+    arena input(512KiB) {
+        let doc = fs.read_file(input, "examples/kuda/meridian/scene.gltf")
+        let data = fs.read_file(input, "examples/kuda/meridian/scene.bin")
+        if doc.err != 0 || data.err != 0 || data.val.len % 4 != 0 {
+            return false
+        }
+        let uri = b"\"uri\":\"scene.bin\","
+        let pos = text.IndexOfSub(doc.val, uri)
+        if pos < 0 {
+            return false
+        }
+        let at = pos as usize
+        let align = (doc.val.len + 3) / 4 * 4
+        let total = 28 + align + data.val.len
+        var bytes: [262144]u8
+        if total > bytes.len {
+            return false
+        }
+        var w = wire.NewByteWriter(bytes[..])
+        wire.WriteU32LE(&mut w, 0x46546c67)
+        wire.WriteU32LE(&mut w, 2)
+        wire.WriteU32LE(&mut w, total as u32)
+        wire.WriteU32LE(&mut w, align as u32)
+        wire.WriteU32LE(&mut w, 0x4e4f534a)
+        for i in 0..align {
+            bytes[20 + i] = 32
+            if i < doc.val.len && (i < at || i >= at + uri.len) {
+                bytes[20 + i] = doc.val[i]
+            }
+        }
+        w.pos = 20 + align
+        wire.WriteU32LE(&mut w, data.val.len as u32)
+        wire.WriteU32LE(&mut w, 0x004e4942)
+        for i in 0..data.val.len {
+            bytes[w.pos + i] = data.val[i]
+        }
+        return write(dir, "scene.glb", bytes[0..total].as_bytes())
+    }
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: kuda run --target=native adapter/kuda/testdata/meshlod.kd -- EMPTY-DIRECTORY")
+        return 2
+    }
+    let dest = os.argv(1)
+    if !pack(dest) || !copy(dest, "main.kd", "@embed_bytes(\"levels.bin\")", "@mesh_lod(3)") || !copy(dest, "index.html", "494–4,504 triangles", "Automatic mesh detail") {
+        return 1
+    }
+    let files = ["kuda.toml", "app.mjs", "scene.sel", "hull.sel", "shadow.sel", "sky.sel", "environment.sel", "resolve.sel", "livery.png", "finish.png"]
+    for i in 0..files.len {
+        if !copy(dest, files[i], "", "") {
+            return 1
+        }
+    }
+    return 0
+}

@@ -2,11 +2,12 @@ pkg replay
 
 import std.wire
 
-// The same sequence is used for hardware readbacks in the browser.
-// A single press at tick 1 is followed by 31 idle frames.
+// Browser and native checks share these packets. The default issues one
+// press at tick 1, while --orbit keeps the pointer moving for 33 frames.
 func defaultInputs(file: str, option: str) -> bool uses /fs:rw {
     var side: u32 = 256
-    if option != "" {
+    let orbit = option == "--orbit"
+    if option != "" && !orbit {
         if !str.starts_with(option, "--size=") || option.len > 11 {
             return false
         }
@@ -25,12 +26,22 @@ func defaultInputs(file: str, option: str) -> bool uses /fs:rw {
     var writer = wire.NewByteWriter(data[..])
     for tick in 0..33 {
         var x = -1.0f32
-        if tick == 1 {
+        var y = 0.5f32
+        if orbit {
+            // Drag across the fleet, then return more slowly. These
+            // regular pointer packets also drive the WebAssembly player.
+            var t = (tick as f32) / 16.0f32
+            if tick > 16 {
+                t = 1.0f32 - (t - 1.0f32) * 0.8125f32
+            }
+            x = 0.25f32 + 0.095f32 * t
+            y = 0.39f32 + 0.36f32 * t
+        } else if tick == 1 {
             x = 0.25f32
         }
         wire.WriteU32LE(&mut writer, side)
         wire.WriteF32LE(&mut writer, x)
-        wire.WriteF32LE(&mut writer, 0.5f32)
+        wire.WriteF32LE(&mut writer, y)
     }
     let saved = fs.write_file(file, data[..])
     return saved.err == 0 && saved.val == data.len

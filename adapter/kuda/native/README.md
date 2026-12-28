@@ -100,6 +100,29 @@ least one must gain detail.
 
 ## Check detail transitions
 
+Use `--orbit` to drive a 33-frame camera drag with normal pointer packets.
+The check requires a visible ship to blend between levels. Use the same
+input packets for native Vulkan and the WebAssembly producer.
+
+```sh
+kuda run adapter/kuda/native/replay -- meridian dist/orbit --orbit
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/orbit --orbit
+```
+
+To exercise the same inputs with [automatic mesh levels](../../../docs/kuda.md#generate-mesh-levels-at-build-time),
+run the following commands from the checkout. The fixture packs
+Meridian's geometry into a GLB and generates a producer that uses
+`@mesh_lod(3)`. It leaves the original project intact.
+
+```sh
+mkdir -p dist/automatic
+kuda run --target=native adapter/kuda/testdata/meshlod.kd -- dist/automatic
+kuda run adapter/kuda/native/replay -- dist/automatic dist/automatic-orbit --orbit
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/automatic-orbit --orbit
+```
+
+### Inspect a half-fade
+
 Start with a 256 × 256 `dist/airship` capture. The checker isolates one
 ship, moves its projected size across both cutoffs and reverses direction
 mid-fade. The scripted path also tests jitter within the 8% margin and

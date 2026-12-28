@@ -638,6 +638,45 @@ pass. It binds the compacted poses at slot 1 for each batch. Use a depth
 attachment with depth test or write enabled. A depth-only pass requires
 writes.
 
+### Generate mesh levels at build time
+
+Put a [static model](#import-a-static-gltf-model) beside the stream
+producer. In `main.kd`, ask Kuda for three levels including the original.
+
+```kuda
+let data = @embed_bytes("scene.ksm")
+let extra = @mesh_lod(3)
+let mesh = gpu.ReadMeshLOD(data, extra, 3)
+if mesh.partCount == 0 { return 0; }
+```
+
+The stream compiler handles one `@mesh_lod(N)` expression per producer.
+Use an integer literal from 2 through 16. Keep the same count in the
+mesh calls, classifier and indirect draws. The compiler generates
+the extra indices privately, includes them in the stream digest and
+budgets for their upload. It leaves the source directory unchanged.
+The shipped app only needs the packed geometry and the extra indices.
+
+To save the same indices for inspection or editing, choose a new output
+file and run
+
+```sh
+bin/kuda selena --lod 3 examples/kuda/meridian/scene.gltf airship-levels.bin
+```
+
+The simplifier contracts edges onto existing vertices. It favors short
+edges and small changes to surface shape, normals and UVs. It pins
+coincident seam vertices, keeps material ranges separate and rejects
+collapses that flip triangles or create duplicates. It aims to halve
+the triangle count at each step. If geometry limits the reduction, it
+spreads the available collapses across the requested levels.
+
+For example, Meridian's 4,504 triangles reduce to 3,034 and 2,043 with
+all eight materials. The [automatic project example](../adapter/kuda/native/README.md#check-detail-transitions)
+uses the same scene and camera as the authored version. If the mesh has
+duplicate or zero-area faces, repair them first. If too few edges can
+collapse safely, request fewer levels or supply authored indices.
+
 ### Choose mesh detail on the GPU
 
 Run `bin/kuda run --target=native --no-cache examples/kuda/meridian/model`
@@ -646,8 +685,9 @@ The generator keeps the original glTF mesh and writes two shorter
 triangle lists to `levels.bin`. It follows the hull's material seams and
 drops the display stand from both lower levels.
 
-For your own model, export 2–16 levels including the original. Put
-`levels.bin` beside `main.kd` and `scene.gltf` or `scene.glb`. Embed it
+To supply your own levels, export 2–16 including the original. Put
+`levels.bin` beside `main.kd` and `scene.gltf` or `scene.glb`. Replace
+`@mesh_lod(3)` with the corresponding `@embed_bytes` expression
 in the [Kuda producer](../examples/kuda/meridian/main.kd) to include it
 in the stream digest and frame budget.
 

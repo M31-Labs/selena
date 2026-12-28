@@ -828,7 +828,7 @@ func rowCount(mask: u64) -> u32 {
 
 // The first projection is the static shadow map. The other 33 each
 // contribute one frame of camera triangles at the three detail levels.
-func checkCounts(c: &Capture, all: bool, full: bool) -> bool uses /io/stderr:wo, /io/stdout:wo {
+func checkCounts(c: &Capture, all: bool, full: bool, orbit: bool) -> bool uses /io/stderr:wo, /io/stdout:wo {
     if c.forceSubmit != all {
         eprintln("Only the --all control submits ships outside the frustum")
         return false
@@ -887,6 +887,10 @@ func checkCounts(c: &Capture, all: bool, full: bool) -> bool uses /io/stderr:wo,
         eprintln("Expected fewer camera triangles than the same visible ships at full detail")
         return false
     }
+    if orbit && submissions <= unique {
+        eprintln("Expected the camera orbit to cross a detail boundary and blend two levels")
+        return false
+    }
     println("All 102 indirect counts match CPU projection (light sees {}, camera sees {} to {})", light, fewest, most)
     if all {
         println("All 64 ships submitted for each of the 34 projections")
@@ -905,8 +909,9 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     let larger = os.argc() == 4 && os.argv(2) == "--larger"
     let jitter = os.argc() == 4 && os.argv(2) == "--jitter"
     let motion = os.argc() == 3 && os.argv(2) == "--motion"
-    if os.argc() != 2 && !all && !control && !full && !detail && !larger && !jitter && !motion {
-        eprintln("usage: kuda run --target=native adapter/kuda/native/meridiancheck -- DIR [--control EMPTY-TRACE-DIR | --all | --detail EMPTY-TRACE-DIR | --full [LOD-DIR] | --larger BASE-DIR | --jitter EMPTY-TRACE-DIR | --motion]")
+    let orbit = os.argc() == 3 && os.argv(2) == "--orbit"
+    if os.argc() != 2 && !all && !control && !full && !detail && !larger && !jitter && !motion && !orbit {
+        eprintln("usage: kuda run --target=native adapter/kuda/native/meridiancheck -- DIR [--control EMPTY-TRACE-DIR | --all | --detail EMPTY-TRACE-DIR | --full [LOD-DIR] | --larger BASE-DIR | --jitter EMPTY-TRACE-DIR | --motion | --orbit]")
         return 2
     }
     let dir = os.argv(1)
@@ -923,7 +928,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     var frames: [2097152]u8
     var pipes: [480]u8
     let n = readTrace(dir, &mut capture, frames[..], pipes[..])
-    if n == 0 || (!motion && !checkCounts(&capture, all, full)) {
+    if n == 0 || (!motion && !checkCounts(&capture, all, full, orbit)) {
         return 1
     }
     var base = Capture.{ side: 256 }
