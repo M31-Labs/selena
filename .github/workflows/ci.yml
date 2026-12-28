@@ -90,6 +90,7 @@ jobs:
           mkdir "$RUNNER_TEMP/targets"
           kuda run adapter/kuda/testdata/targets -- "$PWD/bin/selena" "$RUNNER_TEMP/targets"
           kuda api std.scene3d.GpuOpDrawIndirect
+          kuda api std.scene3d.GpuOpDrawIndexedIndirect
           kuda api std.scene3d.GpuOpCopyBufferToTexture
           kuda run adapter/kuda/testdata/lighting
           kuda run serve.kd -- opal check
@@ -110,6 +111,10 @@ jobs:
           kuda check "$RUNNER_TEMP/hull/bindings"
           cmp "$RUNNER_TEMP/hull/render.wgsl" "$RUNNER_TEMP/hull.wgsl"
           cmp "$RUNNER_TEMP/hull/render.metal" "$RUNNER_TEMP/hull.metal"
+          for lang in wgsl metal; do
+            kuda selena "--$lang" --compute examples/kuda/meridian/hull.sel > "$RUNNER_TEMP/fleet.$lang"
+            cmp "$RUNNER_TEMP/hull/compute.$lang" "$RUNNER_TEMP/fleet.$lang"
+          done
           kuda selena --gltf examples/kuda/meridian/scene.gltf "$RUNNER_TEMP/airship.ksm"
           bin/selena --gltf examples/kuda/meridian/scene.gltf "$RUNNER_TEMP/standalone.ksm"
           cmp "$RUNNER_TEMP/airship.ksm" "$RUNNER_TEMP/standalone.ksm"
@@ -172,7 +177,19 @@ jobs:
             test -s "$capture/last.png"
           done
           node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/stock-lantern" "$RUNNER_TEMP/native-lantern"
-          kuda run --target=native adapter/kuda/native/meridiancheck -- "$RUNNER_TEMP/native-meridian"
+          fleet="$RUNNER_TEMP/native-meridian"
+          control="$RUNNER_TEMP/full-fleet-trace"
+          full="$RUNNER_TEMP/full-fleet"
+          mkdir "$control"
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$fleet" --control "$control"
+          kuda run adapter/kuda/native/replay -- --trace "$control" "$full"
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$full" --all
+          cmp "$fleet/first.rgba" "$full/first.rgba"
+          cmp "$fleet/last.rgba" "$full/last.rgba"
+          if kuda run --target=native adapter/kuda/native/meridiancheck -- "$full"; then
+            echo "The visibility check accepted a fleet with culling disabled."
+            exit 1
+          fi
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

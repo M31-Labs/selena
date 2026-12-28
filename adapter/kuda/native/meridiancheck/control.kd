@@ -1,0 +1,37 @@
+pkg meridiancheck
+
+import (
+    std.crypto
+    std.wire
+)
+
+func save(dst: str, data: []u8) -> bool uses /fs:rw {
+    let result = fs.write_file(dst, data)
+    return result.err == 0 && result.val == data.len
+}
+
+// Only the two classifiers read the model radius. Enlarge it in the
+// validated first frame so every active pose survives both frusta.
+// The original trace stays on disk and all rendering inputs stay identical.
+func writeControl(dir: str, out: str, mut frames: []mut u8, pipes: []u8, bounds: usize) -> bool uses /fs:rw {
+    var buf: [4096]u8
+    if out == "" || !fs.exists(out) || fs.exists(file(buf[..], out, "frames.bin")) ||
+        fs.exists(file(buf[..], out, "inputs.bin")) || fs.exists(file(buf[..], out, "pipelines.bin")) {
+        return false
+    }
+    var inputs: [396]u8
+    if load(file(buf[..], dir, "inputs.bin"), inputs[..]) != inputs.len {
+        return false
+    }
+    let end = word(frames.as_bytes(), 8) as usize
+    var radius = wire.NewByteWriter(frames[(bounds + 12)..(bounds + 16)])
+    wire.WriteF32LE(&mut radius, 1000000.0f32)
+    var blank = wire.NewByteWriter(frames[56..60])
+    wire.WriteU32LE(&mut blank, 0)
+    let crc = crypto.Crc32cBytes(frames[0..end].as_bytes())
+    var checksum = wire.NewByteWriter(frames[56..60])
+    wire.WriteU32LE(&mut checksum, crc)
+    return save(file(buf[..], out, "inputs.bin"), inputs[..]) &&
+        save(file(buf[..], out, "pipelines.bin"), pipes) &&
+        save(file(buf[..], out, "frames.bin"), frames.as_bytes())
+}

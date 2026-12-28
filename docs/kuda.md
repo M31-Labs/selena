@@ -44,8 +44,9 @@ graph Solstice(size: uvec2) {
 The compiler orders passes by their inputs and keeps presentation last.
 Here `view` samples the depth texture written by `sun`. Both passes run
 on every frame because the sun moves. For fixed lighting, see
-[Meridian](../examples/kuda/meridian/scene.sel). Its `once` passes create a
-shadow map and sky on frame zero. Their textures stay live across frames.
+[Meridian](../examples/kuda/meridian/scene.sel). Its `once` passes select
+shadow casters, draw the shadow map and light the sky on frame zero.
+Both textures stay live across frames.
 
 - Declare each uniform block, buffer and texture before using it. The first
   argument of each shader names its uniform block. A shader can read a
@@ -80,10 +81,11 @@ rejects a graph that already exceeds the limit. The generated frame
 function checks it again with the application's upload counts. The
 96-byte header and bulk data occupy separate space.
 
-For Meridian the graph needs 1,520 command bytes on frame zero. Two texture
-uploads, one mesh and three buffer writes bring it to 2,008 bytes. Later
-frames need 392 command bytes plus 48 for the two writes. The writes
-carry 80 bytes of camera data.
+Meridian needs 1,992 command bytes on frame zero. Two texture uploads,
+one mesh and six buffer writes bring it to 2,552 bytes. Later frames need
+488 command bytes plus 48 for the two writes. The writes carry 80 bytes
+of camera data. The full update occupies 848 bytes including the header,
+alignment and attachment data.
 
 ### Use the generated Kuda functions
 
@@ -91,7 +93,8 @@ carry 80 bytes of camera data.
    containing just the application's `writes`, `meshes` and `textures`.
 2. Call `AllocateMeridian(&mut slots)` with the same starting cursor on
    every frame. On frame zero, upload the external textures, pass their
-   views in `MeridianInputs` to `CreateMeridian`, and upload the mesh.
+   views in `MeridianInputs` to `CreateMeridian`, then upload the mesh,
+   poses, bounding sphere and index count.
 3. Pack and write the uniforms that changed. Call
    `DrawMeridian(out, &scene, tick, mesh)` to run the schedule and submit
    the frame. A zero result signals failure. Start again at frame zero
@@ -570,7 +573,7 @@ radii or adding batches.
   and each `storage` buffer needs exactly one writer. The compiler rejects
   duplicate bindings, unused buffers and dependency cycles.
 - `indirect(poses, draws, 2)` splits the computed `vec4` instances into
-  two equal ranges. Each range needs one record of four `u32` values
+  two equal ranges. For Lantern each range needs four `u32` values
   in `draws` for vertex count, instance count, first vertex and first
   instance. Lantern writes zero for first instance because each draw
   binds its own range. Use 1–16 batches with a single `vec4` instance
@@ -603,6 +606,49 @@ With these shaders, `check` reports 1,344 command bytes at setup and
 560 on subsequent frames. The four initial writes add 96 command bytes.
 Later frames add 24 command bytes for the light update. The full update
 occupies 832 bytes including the header, alignment and attachment data.
+
+### Cull a depth-tested mesh
+
+[Meridian](../examples/kuda/meridian/scene.sel) uses the same `indirect`
+syntax for a textured mesh. Its [hull material](../examples/kuda/meridian/hull.sel)
+declares `instance pose : vec4` and reads mesh attributes in `vertex(geo)`.
+Selena binds the mesh at vertex slot 0 and the index buffer once per
+pass. It binds the compacted poses at slot 1 for each batch. Use a depth
+attachment with depth test or write enabled. A depth-only pass requires
+writes.
+
+```selena
+buffer visible: storage(vec4, 64)
+buffer shipDraw: storage(u32, 5)
+
+pass cullView = compute hull.classify(frame: camera, fleet: fleet,
+    bounds: bounds, indexTotal: indexTotal, instances: visible, args: shipDraw) dispatch(1, 1, 1)
+pass ship = render hull(camera, atlas: atlas, paintMap: paint,
+                        finishMap: finish, skyMap: probe)
+    indirect(visible, shipDraw, 1) -> load(color), depth(depth)
+```
+
+Write five `u32` words per indexed batch in this order.
+
+| Word | Meaning | Meridian value |
+|---|---|---|
+| 0 | Index count | `mesh.indexCount` |
+| 1 | Instance count | Number of surviving poses |
+| 2 | First index | 0 |
+| 3 | Base vertex, interpreted as signed | 0 |
+| 4 | First instance | 0 |
+
+Write all five words even when the count is zero. Each batch binds its own
+pose range, so a first instance of zero works on devices without the
+`indirect-first-instance` feature.
+
+The [Kuda producer](../examples/kuda/meridian/main.kd) uploads 64 translations
+and uniform scales, one local bounding sphere and the index count.
+The kernel tests the scaled spheres against the six clip planes and
+keeps visible poses in source order. The shadow pass runs the same
+kernel once with the light matrix and separate outputs. The camera can
+then move without changing the shadow map. See the [native check](../adapter/kuda/native/README.md#check-mesh-culling)
+to compare the result with a draw of the entire fleet.
 
 ## Try a lit material
 

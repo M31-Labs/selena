@@ -13,18 +13,21 @@ bin/kuda run examples/kuda/meridian/scene.sel
 ```
 
 Open [Meridian](http://127.0.0.1:8000/) in a WebGPU browser. Drag or use the
-arrow keys to orbit a 4,504-triangle airship. Watch the highlights on the
-brass ribs, lacquer and linen as the viewing angle changes.
+arrow keys to orbit a 4,504-triangle airship. Watch the light move across
+the brass ribs, lacquer and linen as the rest of the fleet comes into view.
 
 Kuda [imports the glTF scene](docs/kuda.md#import-a-static-gltf-model) at
 build time. The [producer](examples/kuda/meridian/main.kd) uploads the
-mesh and two PNG maps once. All eight materials share one indexed draw.
-The [hull shader](examples/kuda/meridian/hull.sel) samples a prefiltered
-HDR sky. A final antialiasing pass smooths the silhouette.
+mesh, two PNG maps and 64 poses once. The [hull shader](examples/kuda/meridian/hull.sel)
+tests each ship against the camera frustum. The GPU draws the survivors
+with all eight materials in one depth-tested indexed draw.
 
-The [render graph](examples/kuda/meridian/scene.sel) builds the shadow map
-and HDR sky once. Each later frame draws the backdrop, ship and antialiasing
-pass. Check the [graph](docs/kuda.md#compile-a-render-graph), shader bindings
+The [render graph](examples/kuda/meridian/scene.sel) runs the same test
+from the sun’s viewpoint once and keeps the shadow map and HDR sky.
+Each later frame updates 80 bytes of camera data, culls the fleet, draws
+the sky and ships, then smooths the edges.
+
+Check the [graph](docs/kuda.md#compile-a-render-graph), shader bindings
 and memory budget without opening a browser or a GPU device.
 
 ```sh

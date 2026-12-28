@@ -27,12 +27,6 @@ and motion. The [Solstice check](solsticecheck/main.kd)
 replays the first frame twice. It disables writes to the shadow map and
 then to the camera depth buffer, checking the effect of each on the pixels.
 
-The [Meridian check](meridiancheck/main.kd) verifies two initial texture
-uploads, the cached shadow and HDR environment passes, and two distinct
-opaque images. Each subsequent frame draws the sky, draws the eight
-materials in one indexed call and filters edges with FXAA. Each 752-byte
-frame includes 80 bytes of camera changes.
-
 The recorder builds with `--target=native`. To use it separately, run
 `./producer inputs.bin > frames.bin` in a fresh capture directory.
 The producer writes the pipeline table to `pipelines.bin` and the command
@@ -44,6 +38,32 @@ Append `--size=896` to change the square target, or pass a binary file of
 input packets as the last argument. Each packet is a little-endian `u32`
 side and two `f32` pointer coordinates in [0, 1]. Use x = −1 for idle.
 All 1 to 256 packets must use the same side in [1, 2048].
+
+## Check mesh culling
+
+The [Meridian check](meridiancheck/main.kd) projects the bounding spheres
+of 64 ships using the recorded light and camera matrices. It compares
+the result with all 34 GPU counts, one for the light and 33 for the
+camera. It also checks the two texture uploads, cached shadow and HDR
+passes, and two distinct opaque images. Each later frame culls the fleet,
+draws the sky, draws all eight materials in one indexed call and filters
+edges with FXAA. Each 848-byte frame includes 80 bytes of camera changes.
+
+To check for missing pixels, use the default `dist/airship` capture above
+and run both replays on the same device. Give `--control` an empty
+directory. The checker copies the trace, enlarging only the sphere radius
+used for culling and updating the frame checksum. The `--all` check
+requires every draw to include all 64 ships. Both comparisons should
+produce no output.
+
+```sh
+mkdir dist/full-trace
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/airship --control dist/full-trace
+kuda run adapter/kuda/native/replay -- --trace dist/full-trace dist/full
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/full --all
+cmp dist/airship/first.rgba dist/full/first.rgba
+cmp dist/airship/last.rgba dist/full/last.rgba
+```
 
 ## Run on a Windows GPU from WSL
 
@@ -109,8 +129,11 @@ The native profile supports one resource epoch, one bind group per
 pipeline, up to 16 bindings per group and one compute kernel per
 descriptor. It accepts opaque triangle lists without a vertex buffer,
 with a single `vec4` instance row or with 32-byte mesh vertices containing
-position, normal and UV. Direct and indirect indexed draws support
-16-bit and 32-bit indices. Static index data and CPU-supplied indexed
+position, normal and UV. For instanced meshes, bit 2 of the flags at
+byte offset 4 adds a second vertex stream. The first stream keeps its
+32-byte mesh stride. Slot 1 supplies a 16-byte `vec4` at location 3 per
+instance. Direct and indirect indexed draws support 16-bit and 32-bit
+indices. Static index data and CPU-supplied indexed
 draw arguments must lie within the last contiguous upload to each buffer.
 
 Render into the surface or up to four `rgba16float` attachments.
@@ -180,9 +203,9 @@ Naga translates the shaders to SPIR-V and `spirv-val` checks the binaries.
 On an Apple Silicon Mac with the same Kuda compiler and Apple's
 command-line development tools, run the following from the repository
 root. Both native runners build the Kuda compiler package in a private
-directory. The Metal test links the Solstice and Meridian depth, camera, sky,
-HDR environment and antialiasing pipelines
-and renders the [studio material](../../../examples/kuda/studio.sel)
+directory. The Metal test compiles Meridian’s fleet kernel and links the
+Solstice and Meridian render pipelines, including the two vertex streams
+for the hull and shadow passes. It renders the [studio material](../../../examples/kuda/studio.sel)
 twice to check that the enamel changes color and the inlay stays fixed.
 
 ```sh
@@ -190,7 +213,7 @@ kuda run adapter/kuda/native/check.kd -- metal
 ```
 
 To build the inputs on Linux, use a new output directory. This creates
-ten Metal shaders, seven frame captures and the Objective-C test program.
+fourteen Metal shaders, seven frame captures and the Objective-C test program.
 
 ```sh
 kuda run adapter/kuda/native/check.kd -- metal-prepare "$TMPDIR/metal-probe"

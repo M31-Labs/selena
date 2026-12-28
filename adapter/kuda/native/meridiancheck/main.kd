@@ -58,6 +58,7 @@ struct Capture {
     indexTotal: u32,
     outputs: [256]u32,
     batches: [2]Batch,
+    boundsOffset: usize,
     spheres: [64]Sphere,
     expected: [34]u32,
     counts: usize,
@@ -314,6 +315,7 @@ func fleet(c: &mut Capture, u: &Uploads, b: []u8) -> bool {
     if u.fleet == 0 || u.bounds == 0 || u.indexTotal == 0 || word(b, u.indexTotal) != c.indexBytes / 4 {
         return false
     }
+    c.boundsOffset = u.bounds
     let model = sphere(b, u.bounds)
     if !validSphere(model) || model.radius == 0 {
         return false
@@ -640,9 +642,11 @@ func load(path: str, mut data: []mut u8) -> usize uses /fs:ro {
     return at
 }
 
-func main() -> i32 uses /env:ro, /fs:ro, /io/stderr:wo, /io/stdout:wo {
-    if os.argc() != 2 {
-        eprintln("usage: kuda run adapter/kuda/native/meridiancheck -- DIR")
+func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
+    let all = os.argc() == 3 && os.argv(2) == "--all"
+    let control = os.argc() == 4 && os.argv(2) == "--control"
+    if os.argc() != 2 && !all && !control {
+        eprintln("usage: kuda run --target=native adapter/kuda/native/meridiancheck -- DIR [--control EMPTY-TRACE-DIR | --all]")
         return 2
     }
     let dir = os.argv(1)
@@ -697,10 +701,23 @@ func main() -> i32 uses /env:ro, /fs:ro, /io/stderr:wo, /io/stdout:wo {
             most = actual
         }
     }
+    if all {
+        if capture.expected[0] != 64 || fewest != 64 || most != 64 {
+            eprintln("The control must draw all 64 ships for the light and every camera view")
+            return 1
+        }
+    } else if capture.expected[0] == 0 || capture.expected[0] >= 64 || fewest == 0 || fewest == most || most >= 64 {
+        eprintln("Expected a culled shadow list and varying camera counts below 64")
+        return 1
+    }
     var first: [262144]u8
     var last: [262144]u8
     if load(file(buf[..], dir, "first.rgba"), first[..]) != first.len || load(file(buf[..], dir, "last.rgba"), last[..]) != last.len || !pixels(first[..], last[..]) {
         eprintln("Expected two opaque, distinct 256 x 256 Meridian readbacks")
+        return 1
+    }
+    if control && !writeControl(dir, os.argv(3), frames[0..n], pipes[..], capture.boundsOffset) {
+        eprintln("Could not write the control trace to an empty directory")
         return 1
     }
     println("All 34 indirect counts match CPU projection (light {}, camera {} to {})", capture.expected[0], fewest, most)
