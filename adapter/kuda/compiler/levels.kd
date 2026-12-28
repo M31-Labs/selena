@@ -1,0 +1,94 @@
+pkg selena_compiler
+
+import (
+    std.crypto
+    std.wire
+)
+
+// Only stage a model's optional levels when the producer embeds them.
+// Reuse the import scanner to skip comments and quoted code samples.
+func embedsLevels(src: str) -> bool {
+    var p = ShaderCursor.{ src: src }
+    while p.at < src.len {
+        shaderToken(&mut p)
+        if p.token != "@" { continue; }
+        shaderToken(&mut p)
+        if p.token != "embed_bytes" { continue; }
+        shaderToken(&mut p)
+        if p.token != "(" { continue; }
+        shaderToken(&mut p)
+        if shaderLiteral(p.token) != "levels.bin" { continue; }
+        shaderToken(&mut p)
+        if p.token == ")" { return true; }
+    }
+    return false
+}
+
+// Each additional index count adds one header word and that many indices.
+// Positive counts make the split between the counts and indices unique.
+// The shared GPU index buffer, including the original, is at most 16 MiB.
+func levelIndices(extra: []u8, vertices: u32, full: u32) -> bool {
+    if extra.len < 16 || extra.len % 4 != 0 || extra.len > 16777216 || full > 4194304 {
+        return false
+    }
+    var r = wire.NewByteReader(extra)
+    var limit = full
+    var count: u32
+    for i in 1..16 {
+        let n = wire.ReadU32LE(&mut r)
+        if n == 0 || n >= limit || n % 3 != 0 || n > 4194304 - full - count {
+            return false
+        }
+        count += n
+        limit = n
+        let words = i + (count as usize)
+        if words > extra.len / 4 { return false; }
+        if words == extra.len / 4 {
+            for j in 0..(count as usize) {
+                if wire.ReadU32LE(&mut r) >= vertices { return false; }
+            }
+            return true
+        }
+    }
+    return false
+}
+
+func stageLevels(src: str, app: str, model: []u8, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
+    var pathBuf: [4096]u8
+    let data = fs.mmap_ro(joined(pathBuf[..], src, "levels.bin"))
+    if data.err != 0 {
+        eprintln("cannot read levels.bin beside main.kd")
+        return false
+    }
+    defer fs.munmap(data.val)
+    var r = wire.NewByteReader(model[4..12])
+    let vertices = wire.ReadU32LE(&mut r)
+    let full = wire.ReadU32LE(&mut r)
+    if !levelIndices(data.val, vertices, full) {
+        eprintln("levels.bin requires decreasing triangle index counts and in-range vertex indices")
+        return false
+    }
+    *capacity += data.val.len
+    crypto.Sha256Update(identity, b"selena.levels.v1\n")
+    crypto.Sha256Update(identity, data.val)
+    return emit(app, "levels.bin", data.val)
+}
+
+func levelChecks() -> bool {
+    let src = """
+        // @embed_bytes("levels.bin")
+        let base = @embed_bytes("scene.ksm")
+        """
+    if embedsLevels(src) || !embedsLevels("let lod = @embed_bytes ( \"levels.bin\" )") {
+        return false
+    }
+    var extra: [44]u8
+    var w = wire.NewByteWriter(extra[..])
+    let words = [6u32, 3, 0, 2, 1, 1, 2, 3, 0, 2, 3]
+    for i in 0..words.len { wire.WriteU32LE(&mut w, words[i]); }
+    let data = extra[..].as_bytes()
+    return levelIndices(data, 4, 12) && levelIndices(data[4..20], 4, 6) &&
+        !levelIndices(data, 3, 12) && !levelIndices(data, 4, 6) &&
+        !levelIndices(data, 4, 4194303) && !levelIndices(data[0..40], 4, 12) &&
+        !levelIndices(data[0..43], 4, 12)
+}

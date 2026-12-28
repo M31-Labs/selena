@@ -138,6 +138,111 @@ func records() {
     }
 }
 
+func lodLimits() {
+    // Sixteen triangles down to one. Even a count query for level zero
+    // must reject an invalid count near the end of the table.
+    var data: [480]u8
+    square(data[..])
+    put(data[..], 8, 48)
+    put(data[..], 100, 45)
+    var extra: [1500]u8
+    for j in 0..15 {
+        put(extra[..], j * 4, (45 - j * 3) as u32)
+    }
+    let input = data[..].as_bytes()
+    let lower = extra[..].as_bytes()
+    assert(gpu.ReadMeshLOD(input, lower, 16).indexCount == 408)
+    assert(gpu.MeshLODCount(input, lower, 16, 15) == 3)
+    put(extra[..], 48, 6)
+    put(extra[..], 56, 6)
+    assert(gpu.MeshLODCount(input, lower, 16, 0) == 0)
+}
+
+func lod() {
+    var data: [324]u8
+    square(data[..])
+    put(data[..], 8, 9)
+    put(data[..], 100, 6)
+    put(data[..], 316, 1)
+    put(data[..], 320, 3)
+    var extra: [45]u8
+    let words = [6u32, 3u32, 0u32, 1u32, 2u32, 2u32, 1u32, 3u32, 0u32, 3u32, 2u32]
+    for j in 0..11 {
+        put(extra[..], j * 4, words[j])
+    }
+    let input = data[..].as_bytes()
+    let lower = extra[0..44].as_bytes()
+    let m = gpu.ReadMeshLOD(input, lower, 3)
+    assert(m.indexCount == 18 && m.vertexCount == 4 && m.partCount == 2 && m.radius == 1)
+    for level in 0..3 {
+        assert(gpu.MeshLODCount(input, lower, 3, level as u32) == (9 - level * 3) as u32)
+    }
+    assert(gpu.MeshLODCount(input, lower, 3, 3) == 0)
+    assert(gpu.ReadMeshLOD(input, lower, 0).partCount == 0)
+    assert(gpu.ReadMeshLOD(input, lower, 1).partCount == 0)
+    assert(gpu.ReadMeshLOD(input, lower, 17).partCount == 0)
+    assert(gpu.ReadMeshLOD(input, extra[..].as_bytes(), 3).partCount == 0)
+    for j in 0..44 {
+        assert(gpu.MeshLODCount(input, lower[0..j], 3, 0) == 0)
+    }
+    // Keep the total byte length valid while breaking the count rules.
+    let bad = [0u32, 5u32, 3u32, 9u32]
+    for j in 0..4 {
+        put(extra[..], 0, bad[j])
+        put(extra[..], 4, 9 - bad[j])
+        assert(gpu.ReadMeshLOD(input, lower, 3).partCount == 0)
+    }
+    put(extra[..], 0, 6)
+    put(extra[..], 4, 3)
+    let v: u32 = 0x10001
+    let i: u32 = 0x10002
+    var out: [464]u8
+    var digest: [32]u8
+    var scratch: [73]u8
+    for j in 0..73 {
+        scratch[j] = 0x5a
+    }
+    assert(gpu.GpuBeginFrameV2(out[..], 80, 1, 1, 1, digest[..].as_bytes()))
+    assert(!gpu.GpuUploadMeshLOD(out[..], v, i, input, lower, 3, scratch[..]))
+    assert(gpu.GpuBeginFrameV2(out[..], 152, 1, 1, 1, digest[..].as_bytes()))
+    assert(!gpu.GpuUploadMeshLOD(out[0..463], v, i, input, lower, 3, scratch[..]))
+    assert(!gpu.GpuUploadMeshLOD(out[..], v, i, input, lower, 3, scratch[0..71]))
+    assert(!gpu.GpuUploadMeshLOD(out[..], v, v, input, lower, 3, scratch[..]))
+    assert(!gpu.GpuUploadMeshLOD(out[..], v, i, input, lower[0..43], 3, scratch[..]))
+    put(data[..], 320, 4)
+    assert(!gpu.GpuUploadMeshLOD(out[..], v, i, input, lower, 3, scratch[..]))
+    put(data[..], 320, 3)
+    for j in 2..11 {
+        put(extra[..], j * 4, 4)
+        assert(!gpu.GpuUploadMeshLOD(out[..], v, i, input, lower, 3, scratch[..]))
+        put(extra[..], j * 4, words[j])
+    }
+    assert(get(out[..].as_bytes(), 8) == 256 && get(out[..].as_bytes(), 36) == 0)
+    for j in 96..464 {
+        assert(out[j] == 0)
+    }
+    for j in 0..73 {
+        assert(scratch[j] == 0x5a)
+    }
+    assert(gpu.GpuUploadMeshLOD(out[..], v, i, input, lower, 3, scratch[..]))
+    assert(get(out[..].as_bytes(), 36) == 96 && scratch[72] == 0x5a)
+    assert(gpu.GpuBindMesh(out[..], v, i, m))
+    assert(gpu.GpuOpSubmit(out[..]) == out.len)
+    let f = out[..].as_bytes()
+    assert(get(f, 108) == 128 && get(f, 132) == 72 && get(f, 236) == 72)
+    assert(get(f, 160) == 256 && get(f, 164) == 128 && get(f, 184) == 384 && get(f, 188) == 72)
+    for j in 0..164 {
+        assert(f[256 + j] == data[160 + j])
+    }
+    for j in 0..36 {
+        assert(f[420 + j] == extra[8 + j])
+    }
+    for j in 0..72 {
+        assert(scratch[j] == f[384 + j])
+    }
+    assert(get(f, 456) == 0 && get(f, 460) == 0)
+}
+
 func indexed16() {
     var data: [312]u8
     square(data[..])
@@ -224,6 +329,36 @@ func attachments() {
     }
 }
 
+func texturedLOD(data: []u8) {
+    var out: [448]u8
+    var digest: [32]u8
+    var scratch: [36]u8
+    var extra: [16]u8
+    for j in 0..3 {
+        put(extra[..], 4 + j * 4, 3 + (j as u32))
+    }
+    put(extra[..], 0, 3)
+    let lower = extra[..].as_bytes()
+    assert(gpu.GpuBeginFrameV2(out[..], 104, 1, 1, 1, digest[..].as_bytes()))
+    for j in 0..3 {
+        put(extra[..], 4 + j * 4, 2)
+        assert(!gpu.GpuUploadMeshLOD(out[..], 65537, 65538, data, lower, 2, scratch[..]))
+        put(extra[..], 4 + j * 4, 3 + (j as u32))
+    }
+    assert(get(out[..].as_bytes(), 36) == 0 && get(scratch[..].as_bytes(), 4) == 0)
+    let m = gpu.ReadMeshLOD(data, lower, 2)
+    assert(m.textured && m.indexCount == 9 && m.partCount == 2)
+    assert(gpu.GpuUploadMeshLOD(out[..], 65537, 65538, data, lower, 2, scratch[..]))
+    assert(gpu.GpuOpSubmit(out[..]) == out.len)
+    // Texture records following the base indices stay out of the index buffer.
+    for j in 0..6 {
+        assert(get(out[..].as_bytes(), 400 + j * 4) == (j as u32))
+    }
+    for j in 0..3 {
+        assert(get(out[..].as_bytes(), 424 + j * 4) == 3 + (j as u32))
+    }
+}
+
 // KSM2 ranges cannot share vertices. They can share texture records.
 func textures() {
     var b: [649]u8
@@ -246,6 +381,7 @@ func textures() {
     put(data, 392, 0xff0080ff)
     let input = data.as_bytes()
     assert(gpu.ValidateMesh(input))
+    texturedLOD(input)
     assert(!gpu.ValidateMesh(b[..].as_bytes()))
     assert(!gpu.ValidateMesh(input[0..647]))
     reject(data, 40, 380)
@@ -361,6 +497,8 @@ func camera() {
 func Check() -> u32 {
     reader()
     records()
+    lodLimits()
+    lod()
     indexed16()
     attachments()
     textures()

@@ -192,6 +192,34 @@ func Geometry() -> str {
             return m
         }
 
+        // Level zero is the original KSM. Extra starts with levels - 1
+        // decreasing u32 counts, then all lower-detail u32 triangles in
+        // order. Only read the headers here. Upload checks every index.
+        func ReadMeshLOD(data: []u8, extra: []u8, levels: u32) -> Mesh {
+            var empty: Mesh
+            if levels < 2 || levels > 16 { return empty; }
+            let header = ((levels - 1) * 4) as usize
+            if extra.len < header { return empty; }
+            var m = ReadMesh(data)
+            if m.partCount == 0 { return empty; }
+            let full = m.indexCount
+            var previous = full
+            for i in 0..(header / 4) {
+                let count = word(extra, i * 4)
+                if count == 0 || count % 3 != 0 || count >= previous || count > 4194304 - m.indexCount { return empty; }
+                m.indexCount += count
+                previous = count
+            }
+            if extra.len != header + ((m.indexCount - full) as usize) * 4 { return empty; }
+            return m
+        }
+
+        func MeshLODCount(data: []u8, extra: []u8, levels: u32, level: u32) -> u32 {
+            if level >= levels || ReadMeshLOD(data, extra, levels).partCount == 0 { return 0; }
+            if level == 0 { return word(data, 8); }
+            return word(extra, ((level - 1) as usize) * 4)
+        }
+
         func meshPart(data: []u8, m: Mesh, part: u32) -> MeshPart {
             var empty: MeshPart
             if part >= m.partCount { return empty; }
@@ -353,6 +381,50 @@ func Geometry() -> str {
             let start = (32 + m.partCount * 64) as usize
             let end = start + (m.vertexCount as usize) * 32
             return uploadMeshBuffers(b, vertices, indices, data[start..end], data[end..(end + (m.indexCount as usize) * 4)])
+        }
+
+        // ValidateMesh has established contiguous KSM2 material ranges.
+        // Cache the current range, searching only when triangles change parts.
+        func validMeshLODIndices(data: []u8, m: Mesh, order: []u8) -> bool {
+            var lo: u32 = 0
+            var hi = m.vertexCount
+            if m.textured { hi = 0; }
+            for i in 0..(order.len / 12) {
+                let a = word(order, i * 12)
+                let b = word(order, i * 12 + 4)
+                let c = word(order, i * 12 + 8)
+                if a >= m.vertexCount { return false; }
+                if a < lo || a >= hi {
+                    var left: usize = 0
+                    var right = m.partCount as usize
+                    while left + 1 < right {
+                        let mid = (left + right) / 2
+                        if word(data, 72 + mid * 64) <= a { left = mid; } else { right = mid; }
+                    }
+                    lo = word(data, 72 + left * 64)
+                    hi = lo + word(data, 76 + left * 64)
+                }
+                if b < lo || b >= hi || c < lo || c >= hi { return false; }
+            }
+            return true
+        }
+
+        // One vertex upload and one contiguous index upload, 96 command
+        // bytes total. Scratch needs four bytes per combined index.
+        func GpuUploadMeshLOD(mut b: []mut u8, vertices: u32, indices: u32, data: []u8, extra: []u8, levels: u32, mut scratch: []mut u8) -> bool {
+            let m = ReadMeshLOD(data, extra, levels)
+            if m.partCount == 0 || !meshHandles(vertices, indices) { return false; }
+            let v = m.vertexCount * 32
+            let n = m.indexCount * 4
+            if scratch.len < (n as usize) || !meshSpace(b.as_bytes(), 96, 4, v + ((n + 15) / 16) * 16) { return false; }
+            let lower = extra[(((levels - 1) * 4) as usize)..]
+            if !ValidateMesh(data) || !validMeshLODIndices(data, m, lower) { return false; }
+            let start = (32 + m.partCount * 64) as usize
+            let end = start + (v as usize)
+            let original = (n as usize) - lower.len
+            for i in 0..original { scratch[i] = data[end + i]; }
+            for i in 0..lower.len { scratch[original + i] = lower[i]; }
+            return uploadMeshBuffers(b, vertices, indices, data[start..end], scratch[0..(n as usize)].as_bytes())
         }
 
         // Procedural position/normal/UV vertices and little-endian u16
