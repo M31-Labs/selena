@@ -4,6 +4,26 @@ Selena is Kuda’s shader language. Write materials and compute
 kernels in the same `.sel` file. Selena checks their interfaces and emits GPU
 shaders, typed host bindings and a plan for dispatching kernels and drawing.
 
+## Try Solstice
+
+```sh
+kuda run serve.kd -- solstice
+```
+
+Open [Solstice](http://127.0.0.1:8000/) in a WebGPU browser. Drag across
+the observatory to orbit the camera and move the sun. The [Kuda scene](examples/kuda/solstice/main.kd)
+draws one indexed mesh from the sun and again from a perspective camera.
+Selena's [`sampleShadow`](docs/kuda.md#filter-a-shadow-map) filters the
+depth map to shade the rings, stone arches and dial.
+
+From WSL on an x64 PC, run the same scene on a Windows Vulkan driver with
+the [native playback tools](adapter/kuda/native/README.md#run-on-a-windows-gpu-from-wsl).
+Choose a fresh output directory and open `first.png` or `last.png`.
+
+```sh
+kuda run adapter/kuda/native/replay -- --windows solstice dist/solstice --size=896
+```
+
 ## Try Lantern
 
 ```sh

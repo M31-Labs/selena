@@ -1,8 +1,9 @@
 # Native KGPU playback
 
-From the Selena checkout on little-endian Linux, use stock Kuda 0.13,
-Kuda 0.14 or the integrated CLI. Install GCC, the Vulkan development headers and
-loader, a Vulkan 1.1 driver, Naga and `spirv-val`. The driver needs a
+From the Selena checkout on little-endian Linux, use Kuda 0.14, the 0.15
+self-hosted CLI with its stage 0 companion, or the integrated CLI.
+Install GCC, the Vulkan development headers and loader, a Vulkan 1.1 driver,
+Naga and `spirv-val`. The driver needs a
 graphics and compute queue and support for the image formats the project
 uses. Mesa's Lavapipe works on a CPU. Choose fresh output directories.
 
@@ -10,13 +11,17 @@ uses. Mesa's Lavapipe works on a CPU. Choose fresh output directories.
 kuda run adapter/kuda/native/replay -- tide dist/waves
 kuda run adapter/kuda/native/replay -- lantern dist/dial
 kuda run adapter/kuda/native/lanterncheck -- dist/dial
+kuda run adapter/kuda/native/replay -- solstice dist/observatory
+kuda run adapter/kuda/native/solsticecheck -- dist/observatory dist/controls
 ```
 
-Open `first.png` and `last.png` in either directory. Each run renders 33
-frames at 256 × 256 with a single pointer press on frame two. The check
+Open `first.png` and `last.png` in each replay directory. Each run renders 33
+frames at 256 × 256 with a single pointer press on frame two. The Lantern check
 compares all 132 indirect counts with [Kuda's CPU projection](lanterncheck/main.kd)
 and checks both materials, shadow contrast and motion. It expects the
-default Lantern capture.
+default Lantern capture. The [Solstice check](solsticecheck/main.kd)
+replays the first frame twice. It disables writes to the shadow map and
+then to the camera depth buffer, checking the effect of each on the pixels.
 
 To render another project, replace the demo name with the directory
 containing its [Kuda producer and Selena shaders](../../../docs/kuda.md#build-a-multi-pass-project).
@@ -24,6 +29,37 @@ Append `--size=896` to change the square target, or pass a binary file of
 input packets as the last argument. Each packet is a little-endian `u32`
 side and two `f32` pointer coordinates in [0, 1]. Use x = −1 for idle.
 All 1 to 256 packets must use the same side in [1, 2048].
+
+## Run on a Windows GPU from WSL
+
+Use an x86-64 WSL installation with Windows executable interoperability,
+the Linux build tools above, Zig 0.15.2 and a Windows Vulkan driver.
+The Kuda runner stays in WSL. It uses Zig to build the same C binding
+as a Windows executable, linking against `/mnt/c/Windows/System32/vulkan-1.dll`.
+The Windows driver renders the frames. The runner prints the adapter and
+driver it used. This path needs no Windows Vulkan SDK.
+
+```sh
+kuda run adapter/kuda/native/replay -- --windows solstice dist/windows
+kuda run adapter/kuda/native/replay -- --trace dist/windows dist/linux
+kuda run adapter/kuda/native/compare -- dist/windows dist/linux
+```
+
+Use `--windows=0` or `--windows=1` to select a physical device by its
+zero-based index in Windows Vulkan enumeration order. An unavailable
+index fails the run. With two adapters, replay the exact same recording
+on the second one.
+
+```sh
+kuda run adapter/kuda/native/replay -- --windows=1 --trace dist/windows dist/second
+kuda run adapter/kuda/native/compare -- dist/windows dist/second
+```
+
+[Compare](compare/main.kd) requires identical input, command and pipeline
+bytes and indirect counts. It checks both RGBA readbacks against the
+same tolerances as WebGPU. Alpha must match exactly. Mean absolute RGB
+error must be at most 0.25 on the 0–255 scale and at most 0.1% of RGB
+channels may differ by more than 8.
 
 ## Record once and replay
 
@@ -49,17 +85,25 @@ window or presentation loop.
 |---|---|
 | `inputs.bin` | One 12-byte input per frame |
 | `frames.bin` | Consecutive KGPU v2 frames including the WGSL, each sized by the header at byte 8 |
-| `pipelines.bin` | One 96-byte row per descriptor ID with stage flags, vertex stride, color format, target and binding counts, and compute entry name |
+| `pipelines.bin` | One 96-byte row per descriptor ID with stage flags, vertex stride, color format, target and binding counts, depth flags and compute entry name |
 | `N.wgsl`, `N.spv` | Submitted shader and translated module for artifact N |
 | `first.rgba`, `last.rgba` | Raw RGBA8 bytes in top-to-bottom order |
 | `indirect.bin` | One little-endian `u32` instance count per indirect draw, in frame and draw order |
 
 The native profile supports one resource epoch, one bind group per
 pipeline, up to 16 bindings per group and one compute kernel per
-descriptor. It accepts opaque triangle lists with either no vertex
-buffer or a single `vec4` instance row. Render into the surface or up to
-four `rgba16float` attachments. Buffer-to-texture copies use
-`rgba32float`. Indexed draws, depth and blending are outside this profile.
+descriptor. It accepts opaque triangle lists without a vertex buffer,
+with a single `vec4` instance row or with 32-byte mesh vertices containing
+position, normal and UV. Direct and indirect indexed draws support
+16-bit and 32-bit indices. Static index data and CPU-supplied indexed
+draw arguments must lie within the last contiguous upload to each buffer.
+
+Render into the surface or up to four `rgba16float` attachments.
+Buffer-to-texture copies use `rgba32float`. A `depth32float` attachment
+can be the sole output or accompany color. Pipeline byte offset 28
+contains a little-endian `u32` with bit 0 for a less-than depth test and
+bit 1 for depth writes. Supported values are 0, 1 and 3. Use 3 for a
+shadow pass, store the depth image, then sample it in a later pass.
 
 Set `SELENA` to select an existing compiler. Otherwise the runner builds
 the compiler from the checkout. Set `KUDA`, `KUDA_CC` and `CC` to select
@@ -120,7 +164,8 @@ Naga translates the shaders to SPIR-V and `spirv-val` checks the binaries.
 On an Apple Silicon Mac with the same Kuda compiler and Apple's
 command-line development tools, run the following from the repository
 root. Both native runners build the Kuda compiler package in a private
-directory. The Metal test also renders the [studio material](../../../examples/kuda/studio.sel)
+directory. The Metal test links the Solstice depth and camera pipelines
+and renders the [studio material](../../../examples/kuda/studio.sel)
 twice to check that the enamel changes color and the inlay stays fixed.
 
 ```sh
@@ -128,7 +173,7 @@ kuda run adapter/kuda/native/check.kd -- metal
 ```
 
 To build the inputs on Linux, use a new output directory. This creates
-six Metal shaders, seven frame captures and the Objective-C test program.
+eight Metal shaders, seven frame captures and the Objective-C test program.
 
 ```sh
 KUDA_CC=gcc kuda run adapter/kuda/native/check.kd -- metal-prepare "$TMPDIR/metal-probe"

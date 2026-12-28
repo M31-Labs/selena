@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Solstice · Selena</title>
+<style>
+:root { --paper:#f6f1e5; --ink:#092637; --bronze:#925124; --line:#c6bda8 }
+* { box-sizing:border-box }
+body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.55 system-ui,sans-serif }
+main { width:min(90%,77rem); margin:auto; padding-block:2vh }
+header,footer,aside { display:flex; justify-content:space-between; align-items:center; gap:1rem }
+header,footer,small { font:12px/1.5 ui-monospace,monospace; letter-spacing:.1em; text-transform:uppercase }
+header,footer { padding:1.4em 0 }
+header { border-bottom:1px solid var(--line) }
+b,small { color:var(--bronze) }
+b { font-size:15px; letter-spacing:.18em }
+section { display:grid; grid-template-columns:minmax(20rem,1fr) minmax(0,1.66fr); gap:6%; align-items:center; padding:clamp(1.75rem,4vh,3rem) 0 }
+figure { position:relative; width:min(100%,74vh); margin:0 0 0 auto; aspect-ratio:1; outline:1px solid var(--line); outline-offset:6px; background:var(--ink) }
+canvas { display:block; width:100%; height:auto; cursor:grab; touch-action:none }
+canvas:active { cursor:grabbing }
+h1 { font:400 clamp(5.2rem,8.2vw,7.6rem)/1 Georgia,serif; letter-spacing:-.055em; margin:.08em 0 .22em }
+svg { display:block; width:6.6rem; margin-bottom:2.1rem; color:var(--bronze) }
+p { max-width:32ch; color:#3a5361; font-size:1.08rem; margin:1em 0 1.8em }
+aside { justify-content:flex-start; gap:.75rem }
+button { background:var(--ink); color:var(--paper); border:1px solid var(--ink); border-radius:2px; font:500 1rem system-ui,sans-serif; min-width:7rem; padding:.8em 1.35em; cursor:pointer }
+button + button { color:var(--ink); background:transparent }
+button:enabled:hover { background:#184861; color:white }
+button:disabled { opacity:.62; cursor:default }
+:focus-visible { outline:3px solid #b16628; outline-offset:4px }
+[role=alert] { color:#963727; margin-top:.7em }
+footer { border-top:1px solid var(--line); font-size:11px }
+@media(max-width:800px) {
+  main { padding-block:1vh }
+  section { grid-template-columns:1fr; gap:1.7rem; padding:1.6rem 0 1.1rem }
+  figure { grid-row:1; margin:auto; width:min(calc(100% - 14px),56vh) }
+  header,footer,small { font-size:10px; letter-spacing:.055em }
+  footer span + span { text-align:right }
+  svg { float:right; margin:.6rem 0 0; width:18% }
+  h1 { font-size:clamp(3.65rem,15.8vw,5.4rem); margin:.1em 0 }
+  p { clear:both; font-size:1rem; margin:.6rem 0 1.2rem; max-width:42ch }
+  button { padding:.72em 1em }
+}
+</style>
+<main>
+  <header><b>✦ Selena</b><span>Kuda &nbsp; / &nbsp; Material studies</span></header>
+  <section>
+    <div>
+      <svg viewBox="0 0 114 65" fill="none" stroke="currentColor" aria-hidden="true">
+        <path d="M2 55h110M24 60h66M44 64h26M29 55a28 28 0 1 1 56 0M33 55a24 24 0 1 1 48 0"/>
+        <g id="rays"><path id="ray" d="M57 23V4M57 23V13" /><use href="#ray" transform="rotate(30 57 55)"/><use href="#ray" transform="rotate(60 57 55)"/>
+        <path id="tick" d="M57 23V14" transform="rotate(15 57 55)"/><use href="#tick" transform="rotate(30 57 55)"/><use href="#tick" transform="rotate(60 57 55)"/></g>
+        <use href="#rays" transform="translate(114) scale(-1 1)"/>
+        <path d="M36 44h42m-39-4h36m-32-4h28m-36 12h44m-45 4h46"/>
+      </svg>
+      <small>Study 04 &nbsp; / &nbsp; Perspective</small>
+      <h1>Solstice</h1>
+      <p id="control">Drag across the observatory or use the arrow keys to change your view. Follow the shadows of the brass rings across the dial.</p>
+      <aside>
+        <button type="button" id="pause" disabled>Pause</button>
+        <button type="button" id="orbit" disabled>Reset view</button>
+      </aside>
+      <div role="alert"></div>
+    </div>
+    <figure>
+      <canvas width="896" height="896" tabindex="0" aria-label="A brass armillary sphere on a lapis sundial surrounded by water" aria-describedby="control"></canvas>
+    </figure>
+  </section>
+  <footer><span>1,514 triangles</span><span>Indexed mesh &nbsp; / &nbsp; Shadow map</span></footer>
+</main>
+<script type="module">
+  import {preview} from "./app.mjs";
+  const report = err => document.querySelector("[role=alert]").textContent = err.message;
+  preview(document.querySelector("canvas"),document.querySelector("#pause"),document.querySelector("#orbit"),report).catch(report);
+</script>
+</html>

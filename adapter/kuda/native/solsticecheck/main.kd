@@ -1,0 +1,128 @@
+// Run two controls on the same indexed mesh, matrices, shader and camera.
+// Disable only light-space writes, then only camera-space writes.
+pkg solsticecheck
+
+import (
+    std.path
+    std.wire
+)
+
+func file(mut buf: []mut u8, dir: str, name: str) -> str {
+    let n = path.Join(dir.bytes(), name.bytes(), buf)
+    return str.from_bytes(buf[0..n])
+}
+
+func save(dst: str, bytes: []u8) -> bool uses /fs:rw {
+    let result = fs.write_file(dst, bytes)
+    return result.err == 0 && result.val == bytes.len
+}
+
+func intensity(b: []u8, i: usize) -> i32 {
+    return (b[i] as i32) + (b[i + 1] as i32) + (b[i + 2] as i32)
+}
+
+func measure(expected: []u8, control: []u8, shadow: bool) -> bool uses /io/stdout:wo {
+    if expected.len != 256 * 256 * 4 || control.len != expected.len {
+        return false
+    }
+    var brighter: usize
+    var darker: usize
+    for i in 0..65536 {
+        let p = i * 4
+        if expected[p + 3] != 255 || control[p + 3] != 255 {
+            return false
+        }
+        let diff = intensity(control, p) - intensity(expected, p)
+        if diff > 48 {
+            brighter += 1
+        }
+        if diff < -48 {
+            darker += 1
+        }
+    }
+    if shadow {
+        println("Disabling shadow writes brightened {} pixels and darkened {}", brighter, darker)
+        return brighter > 1000 && darker == 0 && brighter < 32768
+    }
+    println("Disabling camera depth writes changed {} pixels", brighter + darker)
+    return brighter + darker > 1000
+}
+
+func control(dir: str, out: str, frames: []u8, inputs: []u8, table: []u8, expected: []u8, shadow: bool) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var rows: [192]u8
+    for i in 0..rows.len {
+        rows[i] = table[i]
+    }
+    // Row word 7 selects test (bit 0) and write (bit 1).
+    if shadow {
+        rows[28] = 1
+    } else {
+        rows[124] = 1
+    }
+    var tmp: [4096]u8
+    if fs.mkdir_all(dir).err != 0 || !save(file(tmp[..], dir, "frames.bin"), frames) || !save(file(tmp[..], dir, "inputs.bin"), inputs) || !save(file(tmp[..], dir, "pipelines.bin"), rows[..].as_bytes()) {
+        return false
+    }
+    let args = [os.env("KUDA").unwrap_or("kuda"), "run", "adapter/kuda/native/replay", "--", "--trace", dir, out]
+    var log: [4096]u8
+    var n: usize
+    let status = proc.run("/usr/bin/env", args[..], b"", log[..], &mut n, 120000)
+    if status.err != 0 || status.val != 0 {
+        eprint(str.from_bytes(log[0..n]))
+        return false
+    }
+    let raw = fs.mmap_ro(file(tmp[..], out, "first.rgba"))
+    if raw.err != 0 {
+        return false
+    }
+    defer fs.munmap(raw.val)
+    return measure(expected, raw.val, shadow)
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 3 || os.argv(2) == "" || fs.exists(os.argv(2)) {
+        eprintln("usage: kuda run adapter/kuda/native/solsticecheck -- DEFAULT-SOLSTICE-CAPTURE NEW-DIR")
+        return 2
+    }
+    let src = os.argv(1)
+    let root = os.argv(2)
+    var a: [4096]u8
+    var b: [4096]u8
+    let table = fs.mmap_ro(file(a[..], src, "pipelines.bin"))
+    if table.err != 0 {
+        return 1
+    }
+    defer fs.munmap(table.val)
+    let packets = fs.mmap_ro(file(a[..], src, "inputs.bin"))
+    if packets.err != 0 {
+        return 1
+    }
+    defer fs.munmap(packets.val)
+    let data = fs.mmap_ro(file(a[..], src, "frames.bin"))
+    if data.err != 0 {
+        return 1
+    }
+    defer fs.munmap(data.val)
+    let first = fs.mmap_ro(file(a[..], src, "first.rgba"))
+    if first.err != 0 {
+        return 1
+    }
+    defer fs.munmap(first.val)
+    if table.val.len != 192 || table.val[28] != 3 || table.val[124] != 3 || data.val.len < 96 || packets.val.len != 396 || first.val.len != 262144 {
+        return 1
+    }
+    var reader = wire.NewByteReader(data.val[8..12])
+    let end = wire.ReadU32LE(&mut reader) as usize
+    if end < 96 || end > data.val.len || fs.mkdir_all(root).err != 0 {
+        return 1
+    }
+    for i in 0..2 {
+        let inputs = ["light-input", "camera-input"]
+        let outputs = ["no-shadows", "no-occlusion"]
+        if !control(file(a[..], root, inputs[i]), file(b[..], root, outputs[i]), data.val[0..end], packets.val[0..12], table.val, first.val, i == 0) {
+            eprintln("Solstice depth check failed for {}", outputs[i])
+            return 1
+        }
+    }
+    return 0
+}

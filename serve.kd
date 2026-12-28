@@ -1,5 +1,5 @@
 // Embedded by kuda run <scene.sel>. Also runs from the Selena checkout
-// with kuda run serve.kd [-- pulse|cull|opal|tide|lantern|check|directory].
+// with kuda run serve.kd [-- pulse|cull|opal|tide|lantern|solstice|check|directory].
 // Only known browser assets are exposed, even inside a source package.
 pkg preview
 
@@ -72,7 +72,7 @@ func cullAsset(path: []u8) -> str {
 }
 
 func streamStudy(mode: str) -> bool {
-    return mode == "tide" || mode == "lantern"
+    return mode == "tide" || mode == "lantern" || mode == "solstice"
 }
 
 func studyAsset(path: []u8, mode: str) -> str {
@@ -416,6 +416,8 @@ func buildStudy(mode: str, compiler: str, root: str, kuda: str) -> bool uses /pr
         var project = "examples/kuda/tideglass"
         if mode == "lantern" {
             project = "examples/kuda/lantern"
+        } else if mode == "solstice" {
+            project = "examples/kuda/solstice"
         }
         let stream = [compiler, "--stream", project, root]
         return runBuild(stream[..])
@@ -482,7 +484,7 @@ func main() -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro 
             return 1
         }
     } else if (os.argc() > 2 && !checkMode) || arg == "--help" {
-        println("Usage: kuda run serve.kd [-- pulse|cull [check]|opal [check]|tide [check]|lantern [check]|check|directory]")
+        println("Usage: kuda run serve.kd [-- pulse|cull [check]|opal [check]|tide [check]|lantern [check]|solstice [check]|check|directory]")
         if arg == "--help" && os.argc() == 2 {
             return 0
         }

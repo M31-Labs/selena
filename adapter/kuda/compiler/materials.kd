@@ -580,6 +580,21 @@ func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code, compute: &mut Cod
             }
         }
     }
+    if str.contains(p.src, "sampleShadow") {
+        var single = false
+        var layered = false
+        for i in 0..p.shader.textureCount {
+            let ty = p.shader.textures[i].ty
+            single = single || ty == "textureDepth2d"
+            layered = layered || ty == "textureDepth2dArray"
+        }
+        if single {
+            shadowHead(w, m, false)
+        }
+        if layered {
+            shadowHead(w, m, true)
+        }
+    }
     vertexHead(&p.shader, w, false)
     vertexHead(&p.shader, m, true)
     if p.shader.kind == "points" {

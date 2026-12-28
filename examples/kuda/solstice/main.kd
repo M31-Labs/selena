@@ -1,0 +1,397 @@
+pkg solstice
+
+import (
+    std.math as trig
+    std.scene3d as gpu
+    std.wire
+)
+
+const tau: f32 = 6.28318530718f32
+
+const shadowPipe: u32 = 0x10003
+
+const cameraPipe: u32 = 0x10004
+
+const lightBlock: u32 = 0x10005
+
+const cameraBlock: u32 = 0x10006
+
+const vertices: u32 = 0x10007
+
+const indices: u32 = 0x10008
+
+const atlas: u32 = 0x10009
+
+const depth: u32 = 0x1000b
+
+const sunGroup: u32 = 0x1000d
+
+const cameraGroup: u32 = 0x1000e
+
+@export("gpu_plan")
+func Plan(id: u32) -> []u8 {
+    if id == 1 {
+        return @embed_bytes("shadow/plan.json")
+    }
+    if id == 2 {
+        return @embed_bytes("observatory/plan.json")
+    }
+    return b""
+}
+
+@export("gpu_format")
+func Format(id: u32) -> u32 {
+    return 0
+}
+
+// A single static indexed mesh. The last two vertex lanes carry a
+// material number and an optional coordinate along a masonry arch.
+struct Mesh {
+    points: [43008]u8,
+    order: [10240]u8,
+    n: usize,
+    count: usize,
+}
+
+func vertex(m: &mut Mesh, x: f32, y: f32, z: f32, nx: f32, ny: f32, nz: f32, material: f32, t: f32) {
+    var v = wire.NewByteWriter(m.points[(m.n * 32)..])
+    wire.WriteF32LE(&mut v, x)
+    wire.WriteF32LE(&mut v, y)
+    wire.WriteF32LE(&mut v, z)
+    wire.WriteF32LE(&mut v, nx)
+    wire.WriteF32LE(&mut v, ny)
+    wire.WriteF32LE(&mut v, nz)
+    wire.WriteF32LE(&mut v, material)
+    wire.WriteF32LE(&mut v, t)
+    m.n += 1
+}
+
+func triangle(m: &mut Mesh, a: usize, b: usize, c: usize) {
+    var w = wire.NewByteWriter(m.order[(m.count * 2)..])
+    wire.WriteU16LE(&mut w, a as u16)
+    wire.WriteU16LE(&mut w, b as u16)
+    wire.WriteU16LE(&mut w, c as u16)
+    m.count += 3
+}
+
+func quad(m: &mut Mesh, a: usize, b: usize, c: usize, d: usize) {
+    triangle(m, a, b, c)
+    triangle(m, a, c, d)
+}
+
+func band(m: &mut Mesh, x: f32, z: f32, y0: f32, r0: f32, y1: f32, r1: f32, steps: usize, material: f32) {
+    let base = m.n
+    let ny = (r0 - r1) / (y1 - y0)
+    for i in 0..steps {
+        let a = trig.SinCosF32(tau * (i as f32) / (steps as f32))
+        vertex(m, x + r0 * a.cos, y0, z + r0 * a.sin, a.cos, ny, a.sin, material, 0)
+        vertex(m, x + r1 * a.cos, y1, z + r1 * a.sin, a.cos, ny, a.sin, material, 0)
+        let j = base + 2 * i
+        let k = base + 2 * ((i + 1) % steps)
+        quad(m, j, j + 1, k + 1, k)
+    }
+}
+
+func cap(m: &mut Mesh, x: f32, z: f32, y: f32, r: f32, steps: usize, material: f32) {
+    let hub = m.n
+    vertex(m, x, y, z, 0, 1, 0, material, 0)
+    for i in 0..steps {
+        let a = trig.SinCosF32(tau * (i as f32) / (steps as f32))
+        vertex(m, x + r * a.cos, y, z + r * a.sin, 0, 1, 0, material, 0)
+        triangle(m, hub, hub + 1 + (i + 1) % steps, hub + 1 + i)
+    }
+}
+
+// Sweep the four faces of an annular vault. Each face owns a distinct
+// normal at the corners. The spring line rests directly on the capitals.
+func arch(m: &mut Mesh, x: f32) {
+    for i in 0..11 {
+        let t = (i as f32) / 10.0f32
+        let a = trig.SinCosF32(t * 3.14159265f32)
+        let x0 = x + 0.44f32 * a.cos
+        let x1 = x + 0.60f32 * a.cos
+        let y0 = 1.60f32 + 0.44f32 * a.sin
+        let y1 = 1.60f32 + 0.60f32 * a.sin
+        vertex(m, x0, y0, -1.88, 0, 0, 1, 4, t)
+        vertex(m, x1, y1, -1.88, 0, 0, 1, 4, t)
+        vertex(m, x1, y1, -2.16, 0, 0, -1, 4, t)
+        vertex(m, x0, y0, -2.16, 0, 0, -1, 4, t)
+        vertex(m, x0, y0, -2.16, -a.cos, -a.sin, 0, 4, t)
+        vertex(m, x0, y0, -1.88, -a.cos, -a.sin, 0, 4, t)
+        vertex(m, x1, y1, -1.88, a.cos, a.sin, 0, 4, t)
+        vertex(m, x1, y1, -2.16, a.cos, a.sin, 0, 4, t)
+        if i > 0 {
+            for j in 0..4 {
+                let k = m.n - 16 + j * 2
+                quad(m, k, k + 1, k + 9, k + 8)
+            }
+        }
+    }
+}
+
+// Rotate a four-sided brass profile about an inclined axis.
+func hoop(m: &mut Mesh, radius: f32, yaw: f32, tilt: f32) {
+    let a = trig.SinCosF32(yaw)
+    let b = trig.SinCosF32(tilt)
+    let base = m.n
+    for i in 0..32 {
+        let p = trig.SinCosF32(tau * (i as f32) / 32.0f32)
+        let dx = a.cos * p.cos - a.sin * b.sin * p.sin
+        let dy = b.cos * p.sin
+        let dz = a.sin * p.cos + a.cos * b.sin * p.sin
+        for j in 0..4 {
+            let q = trig.SinCosF32(tau * (j as f32) / 4.0f32)
+            let nx = q.cos * dx - q.sin * a.sin * b.cos
+            let ny = q.cos * dy - q.sin * b.sin
+            let nz = q.cos * dz + q.sin * a.cos * b.cos
+            vertex(m, radius * dx + 0.043f32 * nx, 1.34f32 + radius * dy + 0.043f32 * ny, radius * dz + 0.043f32 * nz, nx, ny, nz, 2, 0)
+            let k = base + 4 * i
+            let next = base + 4 * ((i + 1) % 32)
+            let end = (j + 1) % 4
+            quad(m, k + j, next + j, next + end, k + end)
+        }
+    }
+}
+
+func globe(m: &mut Mesh) {
+    let pole = m.n
+    vertex(m, 0, 1.66, 0, 0, 1, 0, 3, 0)
+    vertex(m, 0, 1.02, 0, 0, -1, 0, 3, 0)
+    for j in 0..7 {
+        let b = trig.SinCosF32(tau * ((j + 1) as f32) / 16.0f32)
+        let base = m.n
+        for i in 0..16 {
+            let a = trig.SinCosF32(tau * (i as f32) / 16.0f32)
+            let nx = b.sin * a.cos
+            let nz = b.sin * a.sin
+            vertex(m, 0.32f32 * nx, 1.34f32 + 0.32f32 * b.cos, 0.32f32 * nz, nx, b.cos, nz, 3, 0)
+            let k = base + i
+            let next = base + (i + 1) % 16
+            if j == 0 {
+                triangle(m, pole, next, k)
+            } else {
+                quad(m, k, k - 16, next - 16, next)
+            }
+            if j == 6 {
+                triangle(m, pole + 1, k, next)
+            }
+        }
+    }
+}
+
+func observatory(m: &mut Mesh) {
+    vertex(m, -30, -0.41, -30, 0, 1, 0, 6, 0)
+    vertex(m, -30, -0.41, 30, 0, 1, 0, 6, 0)
+    vertex(m, 30, -0.41, 30, 0, 1, 0, 6, 0)
+    vertex(m, 30, -0.41, -30, 0, 1, 0, 6, 0)
+    quad(m, 0, 1, 2, 3)
+    band(m, 0, 0, -0.42, 3.40, 0, 3.32, 48, 5)
+    cap(m, 0, 0, 0, 3.32, 48, 0)
+    for i in 0..4 {
+        let x = 1.2f32 * (i as f32) - 1.8f32
+        band(m, x, -2.02, 0, 0.226, 0.20, 0.122, 8, 1)
+        band(m, x, -2.02, 0.20, 0.122, 1.48, 0.110, 8, 1)
+        band(m, x, -2.02, 1.48, 0.110, 1.60, 0.215, 8, 1)
+        cap(m, x, -2.02, 1.60, 0.215, 8, 1)
+        if i < 3 {
+            arch(m, x + 0.60f32)
+        }
+    }
+    for i in 0..2 {
+        let x = 5.32f32 * (i as f32) - 2.66f32
+        band(m, x, 0, 0, 0.21, 0.63, 0.126, 8, 1)
+        band(m, x, 0, 0.63, 0.126, 0.72, 0.19, 8, 2)
+        band(m, x, 0, 0.72, 0.19, 1.03, 0.016, 8, 3)
+    }
+    band(m, 0, 0, 0, 0.56, 0.18, 0.43, 16, 3)
+    cap(m, 0, 0, 0.18, 0.43, 16, 2)
+    band(m, 0, 0, 0.18, 0.168, 2.66, 0.004, 12, 2)
+    hoop(m, 1.10, 0.13, 0.16)
+    hoop(m, 0.96, 1.41, -0.77)
+    globe(m)
+}
+
+// Column-major transforms. Z spans [0,1] in both projections. The camera
+// looks at (0,0.68,0) and the sun's orthographic volume is ten units deep.
+func vec(w: &mut wire.ByteWriter, x: f32, y: f32, z: f32, t: f32) {
+    wire.WriteF32LE(w, x)
+    wire.WriteF32LE(w, y)
+    wire.WriteF32LE(w, z)
+    wire.WriteF32LE(w, t)
+}
+
+func normalMatrix(w: &mut wire.ByteWriter) {
+    vec(w, 1, 0, 0, 0)
+    vec(w, 0, 1, 0, 0)
+    vec(w, 0, 0, 1, 0)
+}
+
+func uniforms(mut out: []mut u8, tick: u32, x: f32, y: f32) {
+    let t = (tick % 7200) as f32 * (tau / 7200.0f32)
+    let orbit = trig.SinCosF32(4.0f32 * t)
+    var yaw = 0.30f32 + 0.70f32 * orbit.sin
+    var altitude = 0.63f32 + 0.14f32 * orbit.sin
+    var azimuth = -2.19f32 + 0.92f32 * trig.SinF32(7.0f32 * t)
+    var sunHeight = 0.55f32 + 0.12f32 * trig.SinF32(11.0f32 * t)
+    if x >= 0.0f32 {
+        yaw = 2.62f32 * (x - 0.5f32)
+        altitude = 1.02f32 - 0.60f32 * y
+        azimuth = -2.19f32 + 4.3f32 * (x - 0.5f32)
+        sunHeight = 0.91f32 - 0.60f32 * y
+    }
+    let a = trig.SinCosF32(yaw)
+    let b = trig.SinCosF32(altitude)
+    let c = trig.SinCosF32(azimuth)
+    let d = trig.SinCosF32(sunHeight)
+    let r = 10.6f32
+    let f = 2.61f32
+    let near = 64.0f32 / 63.0f32
+    let distance = r + 0.68f32 * b.sin
+    let dx = a.sin * b.cos
+    let dz = a.cos * b.cos
+    let sx = c.sin * d.cos
+    let sz = c.cos * d.cos
+    var view: [208]u8
+    var v = wire.NewByteWriter(view[..])
+    vec(&mut v, f * a.cos, -f * a.sin * b.sin, -near * dx, -dx)
+    vec(&mut v, 0, f * b.cos, -near * b.sin, -b.sin)
+    vec(&mut v, -f * a.sin, -f * a.cos * b.sin, -near * dz, -dz)
+    vec(&mut v, 0, -0.68f32 * f * b.cos, (distance - 1.0f32) * near, distance)
+    normalMatrix(&mut v)
+    let s = 0.225f32
+    vec(&mut v, s * c.cos, -s * c.sin * d.sin, -0.1f32 * sx, 0)
+    vec(&mut v, 0, s * d.cos, -0.1f32 * d.sin, 0)
+    vec(&mut v, -s * c.sin, -s * c.cos * d.sin, -0.1f32 * sz, 0)
+    vec(&mut v, 0, 0, 0.50, 1)
+    vec(&mut v, sx, d.sin, sz, t * 26.0f32)
+    vec(&mut v, r * dx, 0.68f32 + r * b.sin, r * dz, 1)
+    var light: [112]u8
+    for i in 0..64 {
+        light[i] = view[112 + i]
+    }
+    var w = wire.NewByteWriter(light[64..112])
+    normalMatrix(&mut w)
+    gpu.GpuOpWriteBuffer(out, lightBlock, 0, light[..].as_bytes())
+    gpu.GpuOpWriteBuffer(out, cameraBlock, 0, view[..].as_bytes())
+}
+
+func entry(w: &mut wire.ByteWriter, binding: u32, kind: u32, resource: u32, size: u32) {
+    wire.WriteU32LE(w, binding)
+    wire.WriteU32LE(w, kind)
+    wire.WriteU32LE(w, resource)
+    wire.WriteU32LE(w, 0)
+    wire.WriteU32LE(w, size)
+    wire.WriteU32LE(w, 0)
+}
+
+func resources(mut out: []mut u8, side: u32) -> bool {
+    var mesh: Mesh
+    observatory(&mut mesh)
+    if mesh.n != vertexCount || mesh.count != indexCount {
+        return false
+    }
+    gpu.GpuResShader(out, 0x10001, 1, @embed_bytes("shadow/render.wgsl"))
+    gpu.GpuResShader(out, 0x10002, 2, @embed_bytes("observatory/render.wgsl"))
+    gpu.GpuResPipeline(out, shadowPipe, 0x10001, 1)
+    gpu.GpuResPipeline(out, cameraPipe, 0x10002, 2)
+    gpu.GpuResBuffer(out, lightBlock, 112, 72)
+    gpu.GpuResBuffer(out, cameraBlock, 208, 72)
+    gpu.GpuResBuffer(out, vertices, vertexCount * 32, 40)
+    gpu.GpuResBuffer(out, indices, indexCount * 2, 24)
+    gpu.GpuResTexture(out, atlas, 1024, 1024, 7, 20)
+    gpu.GpuResTextureView(out, atlas + 1, atlas, 7)
+    gpu.GpuResTexture(out, depth, side, side, 7, 16)
+    gpu.GpuResTextureView(out, depth + 1, depth, 7)
+    var entries: [48]u8
+    var w = wire.NewByteWriter(entries[..])
+    entry(&mut w, 0, 1, lightBlock, 112)
+    let light = gpu.GpuBulk(out, entries[0..24].as_bytes())
+    gpu.GpuResBindGroup(out, sunGroup, shadowPipe, 0, 1, light)
+    var v = wire.NewByteWriter(entries[..])
+    entry(&mut v, 0, 1, cameraBlock, 208)
+    entry(&mut v, 1, 4, atlas + 1, 0)
+    let camera = gpu.GpuBulk(out, entries[..].as_bytes())
+    gpu.GpuResBindGroup(out, cameraGroup, cameraPipe, 0, 2, camera)
+    gpu.GpuOpWriteBuffer(out, vertices, 0, mesh.points[0..(mesh.n * 32)].as_bytes())
+    gpu.GpuOpWriteBuffer(out, indices, 0, mesh.order[0..(mesh.count * 2)].as_bytes())
+    return true
+}
+
+const vertexCount: u32 = 1180
+
+const indexCount: u32 = 4542
+
+func render(mut out: []mut u8, pass: u32, pipeline: u32, group: u32, z: u32, color: u32) {
+    var attachment: [32]u8
+    var d = wire.NewByteWriter(attachment[..])
+    wire.WriteU32LE(&mut d, z)
+    wire.WriteU32LE(&mut d, 1)
+    wire.WriteU32LE(&mut d, 0)
+    wire.WriteU32LE(&mut d, 0)
+    vec(&mut d, 1, 0, 0, 0)
+    let depthAddr = gpu.GpuBulk(out, attachment[..].as_bytes())
+    var count: u32 = 0
+    var addr: u32 = 0
+    if color != 0 {
+        var c = wire.NewByteWriter(attachment[..])
+        wire.WriteU32LE(&mut c, color)
+        wire.WriteU32LE(&mut c, 0)
+        wire.WriteU32LE(&mut c, 0)
+        wire.WriteU32LE(&mut c, 0)
+        vec(&mut c, 0.008, 0.026, 0.071, 1)
+        count = 1
+        addr = gpu.GpuBulk(out, attachment[..].as_bytes())
+    }
+    gpu.GpuOpBeginRenderPass(out, pass, count, addr, depthAddr, 1)
+    gpu.GpuOpSetPipeline(out, pipeline)
+    gpu.GpuOpSetBindGroup(out, 0, group, 0, 0)
+    gpu.GpuOpSetVertexBuffer(out, 0, vertices, 0, vertexCount * 32)
+    gpu.GpuOpSetIndexBuffer(out, indices, 0, 0, indexCount * 2)
+    gpu.GpuOpDrawIndexed(out, indexCount, 1, 0, 0, 0)
+    gpu.GpuOpEndPass(out)
+}
+
+@export("scene_frame")
+func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len < 32 || packet.len != 12 {
+        return 0
+    }
+    var input = wire.NewByteReader(packet)
+    let side = wire.ReadU32LE(&mut input)
+    let x = wire.ReadF32LE(&mut input)
+    let y = wire.ReadF32LE(&mut input)
+    if side == 0 || side > 2048 || !trig.IsFiniteF32(x) || !trig.IsFiniteF32(y) {
+        return 0
+    }
+    if (x < 0.0f32 && x != -1.0f32) || x > 1.0f32 || (y < 0.0f32 && !(x == -1.0f32 && y == -1.0f32)) || y > 1.0f32 {
+        return 0
+    }
+    var current = wire.NewByteReader(state.as_bytes())
+    let tick = wire.ReadU32LE(&mut current)
+    let previousSide = wire.ReadU32LE(&mut current)
+    if tick >= 32768 * 65535 || (tick != 0 && previousSide != side) {
+        return 0
+    }
+    var bytes: usize = 16 + 2 * 24 + 2 * 160 + 8
+    if tick == 0 {
+        bytes += 8 * 24 + 4 * 40 + 2 * 32 + 2 * 24
+    }
+    if !gpu.GpuBeginFrameV2(out, bytes, (tick as u64) + 1, 1, 1, @embed_bytes("stream.digest")) {
+        return 0
+    }
+    if tick == 0 && !resources(out, side) {
+        return 0
+    }
+    let view = ((1 + tick % 65535) << 16) | (32768 + tick / 65535)
+    gpu.GpuResSurfaceView(out, view)
+    uniforms(out, tick, x, y)
+    render(out, 1, shadowPipe, sunGroup, atlas + 1, 0)
+    render(out, 2, cameraPipe, cameraGroup, depth + 1, view)
+    let n = gpu.GpuOpSubmit(out)
+    if n != 0 {
+        var next = wire.NewByteWriter(state)
+        wire.WriteU32LE(&mut next, tick + 1)
+        wire.WriteU32LE(&mut next, side)
+    }
+    return n
+}

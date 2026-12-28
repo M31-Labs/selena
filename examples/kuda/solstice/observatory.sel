@@ -1,0 +1,94 @@
+material Observatory {
+    param lightSpace : mat4
+    param sun : vec4
+    param eye : vec4
+    param atlas : textureDepth2d
+
+    surface(geo) -> color {
+        let p = geo.worldPos
+        let n = normalize(geo.worldNormal)
+        let v = normalize(eye.xyz - p)
+        let slope = 1.0 - saturate(dot(n, sun.xyz))
+        let clip = lightSpace * vec4f(p + n * (0.009 + 0.012 * slope), 1.0)
+        let uv = clip.xy * vec2(0.5, -0.5) + vec2(0.5)
+        let z = clip.z - 0.00036
+        let shadow = sampleShadow(atlas, uv, z)
+
+        // A recessed lapis dial with a compass rose, bronze hour lines
+        // and a second, finer scale engraved in the limestone surround.
+        let q = p.xz
+        let r = length(q)
+        let a = atan2(q.y, q.x + 0.000001)
+        let aa = max(0.002, 0.52 * fwidth(r))
+        let hour = abs(fract(a * 3.8197186 + 0.5) - 0.5) * r * 0.2617994
+        let degree = abs(fract(a * 22.918312 + 0.5) - 0.5) * r * 0.0436332
+        let spoke = max(hour, abs(r - 1.45) - 0.42)
+        let tick = max(degree, abs(r - 1.775) - 0.064)
+        let dial = min(abs(r-1.89), min(abs(r-1.67), abs(r-0.73)))
+        let rail = min(abs(r - 2.04), min(abs(r-3.04), abs(r-3.19)))
+        let line = min(min(spoke, tick), min(dial, rail))
+        let engraving = 1.0 - smoothstep(0.008-aa, 0.008+aa, line)
+        let point = (a * 1.2732395 + 0.5)
+        let needle = abs(fract(point) - 0.5) * r
+        let star = 1.0 - smoothstep(0.23-aa, 0.23+aa, needle + 0.149 * r)
+        let facet = step(0.5, fract(point))
+        let grout = min(abs(r - 2.53), abs(fract(a * 3.8197186) - 0.5) * r * 0.2617994)
+        let joint = 1.0 - smoothstep(0.006-aa, 0.006+aa, grout)
+        let azure = vec3(0.012, 0.072, 0.155)
+        let stone = vec3(0.76, 0.60, 0.40)
+        let gold = vec3(0.98, 0.46, 0.092)
+        let disk = mix(azure, stone * (1.0 - 0.69 * joint), step(1.91, r))
+        let base = mix(disk, mix(vec3(0.20, 0.078, 0.020), gold, facet), star)
+        let dialColor = mix(base, gold, engraving)
+
+        // Mesh material codes are constant over every triangle.
+        let code = geo.uv.x
+        let ground = 1.0 - step(0.5, code)
+        let sea = step(5.5, code)
+        let column = 1.0 - step(0.5, abs(code-1.0))
+        let brass = 1.0 - step(0.5, abs(code-2.0))
+        let glaze = 1.0 - step(0.5, abs(code-3.0))
+        let arch = 1.0 - step(0.5, abs(code-4.0))
+        let wall = 1.0 - step(0.5, abs(code-5.0))
+        let edge = min(abs(p.y - 0.195), abs(p.y - 1.48))
+        let band = column * (1.0 - smoothstep(0.030, 0.046, edge))
+        let seams = abs(fract(geo.uv.y * 11.0) - 0.5)
+        let masonry = 1.0 - 0.52 * arch * smoothstep(0.427, 0.490, seams)
+        let ridge = 0.84 + 0.16 * cos(16.0 * atan2(n.x, n.z + 0.00001))
+        let marble = stone * masonry * mix(1.0, ridge, column)
+        let lip = wall * (1.0 - smoothstep(0.015, 0.032, abs(p.y + 0.098)))
+        let trim = max(brass, max(band, lip))
+        let pigment = mix(mix(marble, azure, max(glaze, wall)), gold, trim)
+        let material = mix(pigment, dialColor, ground)
+        // Keep the tile arithmetic exact across Vulkan and WebGPU. Fade out
+        // grooves smaller than a pixel instead of sparkling as the eye moves.
+        let grain = (q + vec2(p.y * 0.3)) * 92.0
+        let cell = floor(grain)
+        let seed = dot(cell, vec2(79.0, 137.0)) + 29.0 * cell.x * cell.y + 13.0 * cell.y * cell.y
+        let chisel = fract(seed * 0.00390625) - 0.5
+        let detail = 1.0 - smoothstep(0.6, 1.8, length(fwidth(grain)))
+        let color = material * (0.99 + 0.18 * chisel * detail)
+        let metal = max(trim, ground * max(engraving, star))
+        let key = vec3(1.77, 1.17, 0.64)
+        let diffuse = max(dot(n, sun.xyz), 0.0)
+        let glossy = max(dot(n, normalize(sun.xyz + v)), 0.0)
+        let rim = pow(1.0 - saturate(dot(v, n)), 3.0)
+        let bounce = reflect(-v, n)
+        let strip = pow(saturate(1.0 - abs(bounce.y)), 5.0)
+        let sky = mix(vec3(0.08, 0.16, 0.28), vec3(0.49, 0.64, 0.81), saturate(n.y))
+        let indirect = color * (0.44 * sky + vec3(0.064, 0.031, 0.018))
+        let reflection = metal * gold * (0.14 + 0.92 * strip + 0.56 * rim)
+        let direct = key * (diffuse * color + vec3((0.15 + 3.25 * metal) * pow(glossy, 95.0)))
+        let lit = indirect + reflection + direct * shadow
+        let wave = 18.0 * p.z + 2.2 * sin(3.0 * p.x + 1.3 * p.z) + sun.w
+        let cross = 8.1 * p.x + 7.6 * p.z - 1.1 * sun.w
+        let fade = 1.0 - smoothstep(1.1, 3.0, fwidth(wave))
+        let swell = fade * (0.32 * sin(wave + 1.42 * sin(cross)) + 0.22 * sin(cross - 0.8 * wave))
+        let crest = pow(saturate(0.56 + 0.89 * swell), 8.0)
+        let water = vec3(0.003, 0.020, 0.043) + vec3(0.009, 0.068, 0.082) * (0.64 + 0.66 * swell + crest) * shadow
+        let ocean = water * (0.18 + 0.82 * smoothstep(3.28, 3.97, r))
+        let h = mix(lit, ocean, sea) * (1.0 - 0.63 * smoothstep(3.0, 7.0, r))
+        let mapped = (h * (2.51*h+vec3(0.03))) / (h * (2.43*h+vec3(0.59)) + vec3(0.14))
+        return pow(clamp(mapped, 0.0, 1.0), vec3(0.45454545))
+    }
+}

@@ -164,6 +164,42 @@ A three-component output uses `rg11b10ufloat` and requires the
 for an RGBA attachment on adapters without it. Call `requiredFeatures(...plans)`
 when requesting a device for multiple pipelines.
 
+## Filter a shadow map
+
+In a Selena material, declare a depth texture and compare the receiver
+depth with nearby texels.
+
+```selena
+material ShadowReceiver {
+    param lightSpace : mat4
+    param atlas : textureDepth2d
+    surface(geo) -> color {
+        let clip = lightSpace * vec4f(geo.worldPos, 1.0)
+        let ndc = clip.xyz / clip.w
+        let uv = ndc.xy * vec2(0.5, -0.5) + vec2(0.5)
+        let lit = sampleShadow(atlas, uv, ndc.z - 0.00036)
+        return vec3(0.15 + 0.85 * lit)
+    }
+}
+```
+
+`sampleShadow(map, uv, depth)` returns the fraction of a 3 × 3 neighborhood
+that sees the light. It uses the actual dimensions of mip level zero,
+clamps taps to the edge and returns 1 outside the unit square or depth
+range [0, 1]. The caller supplies any depth bias. With a
+`textureDepth2dArray`, pass an `i32` layer as the fourth argument. The
+compiler clamps the layer to the available range. Neither form needs a
+sampler binding. Use `sampleDepth` for a single raw depth.
+
+[Solstice](../examples/kuda/solstice/main.kd) uploads a 1,180-vertex mesh
+and 4,542 indices once. A [light pass](../examples/kuda/solstice/shadow.sel)
+draws it into a 1,024 × 1,024 `depth32float` map. The
+[perspective pass](../examples/kuda/solstice/observatory.sel) binds the
+map as input and uses a separate depth buffer for visibility. Each
+subsequent frame uploads 112 bytes for the sun and 208 for the camera
+and material. See [native replay](../adapter/kuda/native/README.md) for
+the matching Vulkan format and the Windows and Linux checks.
+
 ## Batch materials and light them in a later pass
 
 ```sh

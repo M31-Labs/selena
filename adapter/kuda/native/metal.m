@@ -398,6 +398,30 @@ static void culling(void) {
     }
 }
 
+// Link the two Solstice stages against the same mesh and attachment
+// formats as the stream. The KGPU readback tests run on Vulkan and WebGPU.
+static void checkMesh(NSString *file, BOOL depthOnly) {
+    id<MTLLibrary> lib = library(file);
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = [lib newFunctionWithName:@"vertexMain"];
+    desc.fragmentFunction = [lib newFunctionWithName:@"fragmentMain"];
+    CHECK(desc.vertexFunction && desc.fragmentFunction);
+    desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    if (!depthOnly) desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    MTLVertexDescriptor *mesh = [MTLVertexDescriptor vertexDescriptor];
+    mesh.layouts[1].stride = 32; // Vertex buffer 0 holds the camera uniforms.
+    for (NSUInteger i = 0; i < 3; ++i) {
+        mesh.attributes[i].format = i == 2 ? MTLVertexFormatFloat2 : MTLVertexFormatFloat3;
+        mesh.attributes[i].offset = 12 * i;
+        mesh.attributes[i].bufferIndex = 1;
+    }
+    desc.vertexDescriptor = mesh;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&err];
+    if (!pipeline) NSLog(@"%@: %@", file, err);
+    CHECK(pipeline);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 1 || (argc == 2 && chdir(argv[1]) == 0));
     @autoreleasepool {
@@ -411,6 +435,9 @@ int main(int argc, char **argv) {
         desc.usage = MTLTextureUsageRenderTarget;
         target = [device newTextureWithDescriptor:desc];
         CHECK(target && queue);
+        checkMesh(@"shadow.metal", YES);
+        checkMesh(@"observatory.metal", NO);
+        puts("Solstice depth and camera pipelines linked");
         studio();
         pulse();
         scenePaint();

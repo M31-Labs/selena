@@ -24,7 +24,7 @@ func location(s: &Shader, i: usize) -> usize {
 }
 
 func textureCall(t: str) -> bool {
-    return t == "sample" || t == "sampleCube" || t == "sampleLevel" || t == "load" || t == "size" || t == "sampleDepth" || t == "stateAt" || t == "sceneColor" || t == "sceneColorLevel" || t == "sceneSize" || t == "screenSize"
+    return t == "sample" || t == "sampleCube" || t == "sampleLevel" || t == "load" || t == "size" || t == "sampleDepth" || t == "sampleShadow" || t == "stateAt" || t == "sceneColor" || t == "sceneColorLevel" || t == "sceneSize" || t == "screenSize"
 }
 
 func filterableArg(p: &Parser, arg: usize) -> bool {
@@ -73,6 +73,11 @@ func textureResult(p: &Parser, e: &Expr, args: []str) -> str {
     }
     if t == "size" && n == 1 {
         return "vec2"
+    }
+    if t == "sampleShadow" && n >= 3 && args[1] == "vec2" && args[2] == "float" {
+        if (args[0] == "textureDepth2d" && n == 3) || (args[0] == "textureDepth2dArray" && n == 4 && args[3] == "i32") {
+            return "float"
+        }
     }
     if t == "sampleDepth" && n >= 2 && args[1] == "vec2" {
         if args[0] == "textureDepth2d" && n == 2 {
@@ -167,6 +172,44 @@ func dimensions(out: &mut Code, id: str, metal: bool) {
     }
 }
 
+// Compare nine individual texels before averaging. Integer offsets follow
+// the actual map dimensions and require no comparison sampler or derivatives.
+func shadowHead(w: &mut Code, m: &mut Code, layered: bool) {
+    if layered {
+        put(w, "fn selShadowArray(tex: texture_depth_2d_array, uv: vec2f, z: f32, layer: i32) -> f32 {\nlet slice = clamp(layer, 0, i32(textureNumLayers(tex)) - 1);\n")
+        put(m, "inline float selShadowArray(depth2d_array<float> tex, float2 uv, float z, int layer) {\nuint slice = uint(clamp(layer, 0, int(tex.get_array_size()) - 1));\n")
+    } else {
+        put(w, "fn selShadow(tex: texture_depth_2d, uv: vec2f, z: f32) -> f32 {\n")
+        put(m, "inline float selShadow(depth2d<float> tex, float2 uv, float z) {\n")
+    }
+    put(w, """
+        if (any(uv < vec2f(0)) || any(uv > vec2f(1)) || z < 0.0 || z > 1.0) { return 1.0; }
+        let size = vec2i(textureDimensions(tex, 0));
+        let center = min(vec2i(uv * vec2f(size)), size - vec2i(1));
+        var lit = 0.0;
+        for (var y = -1; y <= 1; y++) {
+          for (var x = -1; x <= 1; x++) {
+            let p = clamp(center + vec2i(x, y), vec2i(0), size - vec2i(1));
+            lit += step(z, textureLoad(tex, p,
+        """)
+    put(m, """
+        if (any(uv < float2(0)) || any(uv > float2(1)) || z < 0.0f || z > 1.0f) return 1.0f;
+        int2 size = int2(tex.get_width(), tex.get_height());
+        int2 center = min(int2(uv * float2(size)), size - int2(1));
+        float lit = 0.0f;
+        for (int y = -1; y <= 1; ++y) {
+          for (int x = -1; x <= 1; ++x) {
+            uint2 p = uint2(clamp(center + int2(x, y), int2(0), size - int2(1)));
+            lit += step(z, tex.read(p,
+        """)
+    if layered {
+        put(w, " slice,")
+        put(m, " slice,")
+    }
+    put(w, " 0));\n  }\n}\nreturn lit / 9.0;\n}\n")
+    put(m, " 0));\n  }\n}\nreturn lit / 9.0f;\n}\n")
+}
+
 func writeTexture(p: &Parser, out: &mut Code, e: &Expr, metal: bool) {
     let t = e.text
     if t == "screenSize" {
@@ -178,6 +221,20 @@ func writeTexture(p: &Parser, out: &mut Code, e: &Expr, metal: bool) {
         return
     }
     var id = p.ir.nodes[e.args[0]].text
+    if t == "sampleShadow" {
+        if e.count == 4 {
+            put(out, "selShadowArray(")
+        } else {
+            put(out, "selShadow(")
+        }
+        put(out, id)
+        for i in 1..e.count {
+            put(out, ", ")
+            writeExpr(p, out, e.args[i], metal)
+        }
+        put(out, ")")
+        return
+    }
     var at: usize = 1
     if t == "stateAt" {
         id = p.shader.state

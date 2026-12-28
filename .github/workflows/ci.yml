@@ -95,6 +95,7 @@ jobs:
           kuda run serve.kd -- opal check
           kuda run serve.kd -- tide check
           kuda run serve.kd -- lantern check
+          kuda run serve.kd -- solstice check
           kuda selena testdata/conformance/water-step.sel "$RUNNER_TEMP/feedback"
           test -s "$RUNNER_TEMP/feedback/compute.wgsl"
           test ! -e "$RUNNER_TEMP/feedback/render.wgsl"
@@ -138,7 +139,8 @@ jobs:
           kuda run adapter/kuda/native/check.kd -- vulkan
           export SELENA="$PWD/bin/selena"
           kuda selena --stream examples/kuda/lantern "$RUNNER_TEMP/gpu/lantern"
-          for demo in tide lantern; do
+          kuda selena --stream examples/kuda/solstice "$RUNNER_TEMP/gpu/solstice"
+          for demo in tide lantern solstice; do
             capture="$RUNNER_TEMP/native-$demo"
             kuda run adapter/kuda/native/replay -- "$demo" "$capture"
             kuda run adapter/kuda/native/validate/testdata -- "$capture/frames.bin" "$capture/pipelines.bin"
@@ -148,7 +150,9 @@ jobs:
           done
           node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/stock-lantern" "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
+          kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"
+          kuda run adapter/kuda/native/compare -- "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"
           cmp "$RUNNER_TEMP/native-tide/last.rgba" "$RUNNER_TEMP/repeated/last.rgba"
 
       - name: Test GoSX adapter module

@@ -61,6 +61,14 @@ func valueChecks() -> bool {
 }
 
 func selfTest() -> bool uses /io/stderr:wo {
+    let soft = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleShadow(atlas, geo.uv, 0.5)) } }"
+    let layers = "material Sun { param atlas : textureDepth2dArray surface(geo) -> color { return vec3(sampleShadow(atlas, geo.uv, 0.5, 1i)) } }"
+    let badMap = "material Sun { param atlas : texture2d surface(geo) -> color { return vec3(sampleShadow(atlas, geo.uv, 0.5)) } }"
+    let badLayer = "material Sun { param atlas : textureDepth2dArray surface(geo) -> color { return vec3(sampleShadow(atlas, geo.uv, 0.5)) } }"
+    if !sample(soft, false, 4096, "textureLoad(tex, p, 0)", "selShadowArray") || !sample(soft, true, 4096, "tex.read(p, 0)", "sampler") || !sample(layers, false, 4096, "textureLoad(tex, p, slice, 0)", "sampler") || !sample(layers, true, 4096, "tex.read(p, slice, 0)", "sampler") || !sample(badMap, false, 4096, "", "") || !sample(badLayer, false, 4096, "", "") {
+        eprintln("shadow visibility requires a depth map, receiver depth and the correct layer count")
+        return false
+    }
     if !valueChecks() {
         eprintln("typed loop updates, local arrays and constants")
         return false

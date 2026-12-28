@@ -205,8 +205,8 @@ func check(work: str, kuda: str, cc: str, validate: bool) -> bool uses /fs:rw, /
     if validate && !corpus(work, compiler, kuda) {
         return false
     }
-    let sources = ["examples/kuda/pulse.sel", "examples/kuda/cull.sel", "examples/kuda/scene.sel", "examples/kuda/studio.sel", "examples/kuda/aurora.sel", "examples/kuda/opal.sel", "examples/kuda/tideglass/step.sel", "examples/kuda/tideglass/water.sel", "examples/kuda/tideglass/finish.sel", "examples/scene-lit.sel", "examples/ripple-bands.sel", "examples/tidal-glass.sel", "examples/kuda/lantern/geometry.sel", "examples/kuda/lantern/shadow.sel", "examples/kuda/lantern/lighting.sel"]
-    let names = ["pulse", "cull", "scene", "studio", "aurora", "opal", "ripple", "water", "develop", "scene-lit", "bands", "glass", "lantern", "shadow", "lighting"]
+    let sources = ["examples/kuda/pulse.sel", "examples/kuda/cull.sel", "examples/kuda/scene.sel", "examples/kuda/studio.sel", "examples/kuda/aurora.sel", "examples/kuda/opal.sel", "examples/kuda/tideglass/step.sel", "examples/kuda/tideglass/water.sel", "examples/kuda/tideglass/finish.sel", "examples/scene-lit.sel", "examples/ripple-bands.sel", "examples/tidal-glass.sel", "examples/kuda/lantern/geometry.sel", "examples/kuda/lantern/shadow.sel", "examples/kuda/lantern/lighting.sel", "examples/kuda/solstice/shadow.sel", "examples/kuda/solstice/observatory.sel"]
+    let names = ["pulse", "cull", "scene", "studio", "aurora", "opal", "ripple", "water", "develop", "scene-lit", "bands", "glass", "lantern", "shadow", "lighting", "sun-depth", "solstice"]
     for i in 0..sources.len {
         let dir = join(buf[..], work, names[i])
         let emit = ["PATH=/nonexistent", compiler, sources[i], dir]
