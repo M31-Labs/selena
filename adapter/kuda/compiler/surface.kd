@@ -52,15 +52,28 @@ func helpers(out: &mut Code, metal: bool, src: str) -> bool {
     return p.problem == ""
 }
 
-// The instanced preview uses a view-space normal and a fixed studio rig.
-// An explicit color return bypasses the entire lighting and display path.
-func studio(out: &mut Code, metal: bool) -> bool {
+// Only explicit scene lighting calls opt a color or MRT shader into PBR.
+func sceneLighting(src: str) -> bool {
+    var p: Parser
+    p.src = src
+    advance(&mut p)
+    while p.tok != "" {
+        let id = p.tok
+        advance(&mut p)
+        if p.tok == "(" && (id == "directPBR" || id == "environmentPBR" || id == "displayRGB") {
+            return true
+        }
+    }
+    return false
+}
+
+func lighting(out: &mut Code, metal: bool, preview: bool, manual: bool) -> bool {
     if metal {
         put(out, "struct Surface { float3 baseColor, normal, emissive; float roughness, metallic, occlusion, clearcoat, clearcoatRoughness; };\n")
     } else {
         put(out, "struct Surface { baseColor: vec3f, normal: vec3f, emissive: vec3f, roughness: f32, metallic: f32, occlusion: f32, clearcoat: f32, clearcoatRoughness: f32, };\n")
     }
-    return helpers(out, metal, """
+    if !helpers(out, metal, """
         vec3 selNormal(vec3 v) {
             let d = dot(v,v);
             return mix(vec3(0.0,0.0,1.0),v / sqrt(max(d,0.00000001)),step(0.00000001,d));
@@ -129,10 +142,9 @@ func studio(out: &mut Code, metal: bool) -> bool {
             let vis = nl*sqrt(nv*nv*(1.0-a2)+a2) + nv*sqrt(nl*nl*(1.0-a2)+a2);
             return 0.15915494*a2 / (d*d*max(vis,0.0001));
         }
-        vec3 selLight(Surface s, vec3 l, float variance) {
+        vec3 selLight(Surface s, vec3 v, vec3 l, float variance) {
             let n = s.normal;
-            let v = vec3(0.0,0.0,1.0);
-            let h = normalize(v+l);
+            let h = selNormal(v+l);
             let nv = clamp(dot(n,v),0.0001,1.0);
             let nl = clamp(dot(n,l),0.0,1.0);
             let nh = clamp(dot(n,h),0.0,1.0);
@@ -153,12 +165,48 @@ func studio(out: &mut Code, metal: bool) -> bool {
             let high = 1.055*pow(y,vec3(0.41666667))-vec3(0.055);
             return mix(12.92*y,high,step(vec3(0.0031308),y));
         }
-        vec4 selShade(Surface s) {
+        float selVariance(Surface s) {
             let dx = dpdx(s.normal);
             let dy = dpdy(s.normal);
-            let variance = min(0.18,0.25*(dot(dx,dx)+dot(dy,dy)));
-            let key = selLight(s,normalize(vec3(-0.56,0.72,0.74)),variance);
-            let fill = selLight(s,normalize(vec3(0.81,-0.24,0.39)),variance);
+            return min(0.18,0.25*(dot(dx,dx)+dot(dy,dy)));
+        }
+        """) {
+        return false
+    }
+    // The environment inputs are diffuse irradiance divided by pi and
+    // prefiltered radiance along the reflection. Approximate the integrated
+    // GGX response with the analytic split-sum fit (Lazarov/Karis).
+    if manual && !helpers(out, metal, """
+        vec3 directPBR(Surface s, vec3 viewDir, vec3 lightDir) {
+            return selLight(s,selNormal(viewDir),selNormal(lightDir),selVariance(s));
+        }
+        vec3 selEnvF(vec3 f0, float nv, float rough) {
+            let r = clamp(rough,0.04,1.0)*vec4(-1.0,-0.0275,-0.572,0.022)+vec4(1.0,0.0425,1.04,-0.04);
+            let a = min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;
+            let ab = vec2(-1.04,1.04)*a+r.zw;
+            return clamp(f0*ab.x+vec3(ab.y),vec3(0.0),vec3(1.0));
+        }
+        vec3 environmentPBR(Surface s, vec3 viewDir, vec3 irradiance, vec3 reflection) {
+            let nv = clamp(dot(s.normal,selNormal(viewDir)),0.0,1.0);
+            let m = clamp(s.metallic,0.0,1.0);
+            let f = selEnvF(mix(vec3(0.04),s.baseColor,m),nv,s.roughness);
+            let diffuse = (vec3(1.0)-f)*s.baseColor*(1.0-m)*irradiance;
+            let c = clamp(s.clearcoat,0.0,1.0)*selEnvF(vec3(0.04),nv,s.clearcoatRoughness);
+            let indirect = mix(diffuse+f*reflection,reflection,c);
+            return indirect*clamp(s.occlusion,0.0,1.0)+s.emissive;
+        }
+        vec3 displayRGB(vec3 radiance) {
+            return selDisplay(radiance);
+        }
+        """) {
+        return false
+    }
+    return !preview || helpers(out, metal, """
+        vec4 selShade(Surface s) {
+            let variance = selVariance(s);
+            let v = vec3(0.0,0.0,1.0);
+            let key = selLight(s,v,normalize(vec3(-0.56,0.72,0.74)),variance);
+            let fill = selLight(s,v,normalize(vec3(0.81,-0.24,0.39)),variance);
             let sky = mix(vec3(0.065,0.048,0.036),vec3(0.24,0.32,0.46),s.normal.y*0.5+0.5);
             let ambient = sky*s.baseColor*clamp(s.occlusion,0.0,1.0);
             let lit = key*vec3(3.8,3.35,2.9) + fill*vec3(0.85,1.25,2.0) + ambient;

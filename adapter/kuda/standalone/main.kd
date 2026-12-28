@@ -1,7 +1,7 @@
 pkg standalone
 
 // From the Selena root: kuda run adapter/kuda/standalone/main.kd -- bin/selena
-// Stage only source inputs. @embed_bytes resolves relative to its own module.
+// The distribution embeds the native Kuda translator and runtime files.
 import std.path
 
 func join(mut buf: []mut u8, dir: str, name: str) -> str {
@@ -29,21 +29,28 @@ func stage(dir: str, kuda: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     let player = join(b[..], assets, "kgpu.mjs")
     let file = join(c[..], dir, "assets.kd")
     let extensions = join(d[..], dir, "kgpu")
+    var gltfBuf: [4096]u8
+    let gltfDir = join(gltfBuf[..], dir, "gltf")
+    let models = ["cp", "adapter/kuda/compiler/gltf/kuda.toml", "adapter/kuda/compiler/gltf/import.kd", "adapter/kuda/compiler/gltf/mesh.kd", "adapter/kuda/compiler/gltf/scene.kd", "adapter/kuda/compiler/gltf/transform.kd", gltfDir]
     if fs.mkdir_all(assets).err != 0 || fs.mkdir_all(extensions).err != 0 {
         return false
     }
     let compiler = ["find", "adapter/kuda/compiler", "-maxdepth", "1", "-name", "*.kd", "!", "-name", "assets.kd", "-exec", "cp", "{}", dir, ";"]
     let manifest = ["cp", "adapter/kuda/compiler/kuda.toml", dir]
-    let library = ["cp", "adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", extensions]
+    let library = ["cp", "adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", "adapter/kuda/compiler/kgpu/geometry.kd", extensions]
     let files = ["cp", "adapter/kuda/capture.kd", "adapter/kuda/stdlib/selena.kd", "adapter/kuda/scene.kd", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", "adapter/kuda/scene.mjs", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", assets]
+    var toolBuf: [4096]u8
+    let tool = join(toolBuf[..], assets, "shadernative")
+    let core = [kuda, "build", "--target=native", "--no-cache", "--opt-dce", "-o", tool, "adapter/kuda/compiler/native"]
     let gpu = [kuda, "build", "--target=js", "--gpu-runtime", "--minify=false", "-o", player]
-    if !run(compiler[..]) || !run(manifest[..]) || !run(library[..]) || !run(files[..]) || !run(gpu[..]) {
+    if fs.mkdir_all(gltfDir).err != 0 || !run(models[..]) || !run(compiler[..]) || !run(manifest[..]) || !run(library[..]) || !run(files[..]) || !run(core[..]) || !run(gpu[..]) {
         return false
     }
     let module = """
         pkg selena_compiler
 
         func bundledAsset(file: str) -> []u8 {
+            if file == "shadernative" { return @embed_bytes("assets/shadernative") }
             if file == "commands.kd" { return @embed_bytes("assets/selena.kd") }
             if file == "capture.kd" { return @embed_bytes("assets/capture.kd") }
             if file == "scene.kd" { return @embed_bytes("assets/scene.kd") }

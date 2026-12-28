@@ -1,0 +1,328 @@
+pkg gltf
+
+import (
+    std.json
+    std.text
+    std.math
+    std.wire
+)
+
+const invalid: usize = 0xffffffff
+
+func bad(message: str) -> bool uses /io/stderr:wo {
+    eprintln("glTF: {}", message)
+    return false
+}
+
+func field(obj: []u8, key: str) -> []u8 {
+    if obj.len < 2 || obj[0] != 123 {
+        return obj[0..0]
+    }
+    var pos: usize
+    while pos < obj.len {
+        let name = json.SkipWs(obj, pos + 1)
+        if name >= obj.len || obj[name] != 34 {
+            break
+        }
+        let end = json.SkipValue(obj, name)
+        let at = json.SkipWs(obj, json.SkipWs(obj, end) + 1)
+        let limit = json.SkipValue(obj, at)
+        if end <= name || limit <= at {
+            break
+        }
+        if text.Equal(obj[(name + 1)..(end - 1)], key.bytes()) {
+            return obj[at..limit]
+        }
+        pos = json.SkipWs(obj, limit)
+    }
+    return obj[0..0]
+}
+
+func has(obj: []u8, key: str) -> bool {
+    return field(obj, key).len != 0
+}
+
+func array(data: []u8) -> bool {
+    return data.len >= 2 && data[0] == 91
+}
+
+// The entire document passes SkipValue before any array is visited.
+func next(data: []u8, pos: &mut usize) -> []u8 {
+    if !array(data) {
+        return data[0..0]
+    }
+    let at = json.SkipWs(data, *pos + 1)
+    if at >= data.len || data[at] == 93 {
+        return data[0..0]
+    }
+    let end = json.SkipValue(data, at)
+    *pos = json.SkipWs(data, end)
+    return data[at..end]
+}
+
+func item(data: []u8, id: usize) -> []u8 {
+    var at: usize
+    for i in 0..id {
+        if next(data, &mut at).len == 0 {
+            return data[0..0]
+        }
+    }
+    if !array(data) {
+        return data[0..0]
+    }
+    let start = json.SkipWs(data, at + 1)
+    if start >= data.len || data[start] == 93 {
+        return data[0..0]
+    }
+    return data[start..json.SkipValue(data, start)]
+}
+
+func number(data: []u8, fallback: usize) -> usize {
+    if data.len == 0 {
+        return fallback
+    }
+    if data.len > 10 {
+        return invalid
+    }
+    var n: usize
+    for i in 0..data.len {
+        if data[i] < 48 || data[i] > 57 {
+            return invalid
+        }
+        n = n * 10 + ((data[i] - 48) as usize)
+        if n >= invalid {
+            return invalid
+        }
+    }
+    return n
+}
+
+func integer(obj: []u8, key: str, fallback: usize) -> usize {
+    return number(field(obj, key), fallback)
+}
+
+// SkipValue has checked JSON grammar. Convert the decimal token with a
+// bounded exponent, rejecting non-numbers and float32 overflow.
+func decimal(data: []u8, result: &mut f32) -> bool {
+    if data.len == 0 || data.len > 96 {
+        return false
+    }
+    var i: usize
+    if data[0] == 45 {
+        i += 1
+    }
+    var n: f64
+    var exponent: i32
+    var fraction = false
+    while i < data.len {
+        let c = data[i]
+        if c == 101 || c == 69 {
+            break
+        }
+        if c == 46 {
+            fraction = true
+        } else {
+            if c < 48 || c > 57 {
+                return false
+            }
+            n = n * 10.0 + ((c - 48) as f64)
+            if fraction {
+                exponent -= 1
+            }
+        }
+        i += 1
+    }
+    if i < data.len {
+        i += 1
+        if i >= data.len {
+            return false
+        }
+        let neg = data[i] == 45
+        if neg || data[i] == 43 {
+            i += 1
+        }
+        var e: i32
+        while i < data.len {
+            if data[i] < 48 || data[i] > 57 {
+                return false
+            }
+            if e < 256 {
+                e = e * 10 + ((data[i] - 48) as i32)
+            }
+            i += 1
+        }
+        if neg {
+            exponent -= e
+        } else {
+            exponent += e
+        }
+    }
+    if n == 0 || exponent < -160 {
+        *result = 0.0f32
+        return true
+    }
+    if exponent > 128 {
+        return false
+    }
+    while exponent > 0 {
+        n *= 10.0
+        exponent -= 1
+    }
+    while exponent < 0 {
+        n /= 10.0
+        exponent += 1
+    }
+    if data[0] == 45 {
+        n = -n
+    }
+    *result = n as f32
+    return math.IsFiniteF32(n as f32)
+}
+
+func scalar(data: []u8, fallback: f32) -> f32 {
+    if data.len == 0 {
+        return fallback
+    }
+    var n: f32
+    if !decimal(data, &mut n) {
+        return -1.0f32
+    }
+    return n
+}
+
+func vector(data: []u8, mut dst: []mut f32) -> bool {
+    if data.len == 0 {
+        return true
+    }
+    var at: usize
+    for i in 0..dst.len {
+        let v = next(data, &mut at)
+        if !decimal(v, &mut dst[i]) {
+            return false
+        }
+    }
+    return next(data, &mut at).len == 0
+}
+
+func word(data: []u8, offset: usize) -> usize {
+    var r = wire.NewByteReader(data[offset..])
+    return wire.ReadU32LE(&mut r) as usize
+}
+
+func sibling(mut path: []mut u8, source: str, uri: []u8) -> str {
+    if uri.len < 3 || uri[0] != 34 || uri[uri.len - 1] != 34 {
+        return ""
+    }
+    let name = uri[1..(uri.len - 1)]
+    var start: usize
+    for i in 0..source.len {
+        if source[i] == 47 || source[i] == 92 {
+            start = i + 1
+        }
+    }
+    if start + name.len > path.len || text.Equal(name, b".") || text.Equal(name, b"..") {
+        return ""
+    }
+    for i in 0..start {
+        path[i] = source[i]
+    }
+    for i in 0..name.len {
+        let c = name[i]
+        if c < 32 || c == 47 || c == 92 || c == 58 || c == 37 || c == 63 || c == 35 {
+            return ""
+        }
+        path[start + i] = c
+    }
+    return str.from_bytes(path[0..(start + name.len)])
+}
+
+// Keep bulk storage off the native stack. The compiler imports one
+// model at a time and reuses this space for each source and sibling.
+var input: [37748736]u8
+
+func load(path: str, start: usize) -> usize uses /fs:ro {
+    let file = fs.open_ro(path)
+    if file.err != 0 {
+        return 0
+    }
+    defer fs.close(file.val)
+    let len = fs.fsize(file.val)
+    if len.err != 0 || len.val > ((input.len - start) as u64) {
+        return 0
+    }
+    let n = len.val as usize
+    var at: usize
+    while at < n {
+        let data = fs.pread(file.val, at as u64, input[(start + at)..(start + n)])
+        if data.err != 0 || data.val == 0 {
+            return 0
+        }
+        at += data.val
+    }
+    return n
+}
+
+func document(source: str, dest: str, raw: []u8, embedded: []u8, start: usize) -> bool uses /fs:rw, /io/stderr:wo {
+    let doc = text.TrimAscii(raw)
+    if doc.len == 0 || !text.ValidUTF8(doc) || json.SkipValue(doc, 0) != doc.len || !text.Equal(field(field(doc, "asset"), "version"), b"\"2.0\"") {
+        return bad("expected a valid glTF 2.0 JSON document")
+    }
+    let unsupported = ["textures", "images", "animations", "skins", "extensionsRequired", "extensionsUsed", "extensions"]
+    for i in 0..unsupported.len {
+        if has(doc, unsupported[i]) {
+            eprintln("glTF: unsupported {} in static mesh", unsupported[i])
+            return false
+        }
+    }
+    let buffers = field(doc, "buffers")
+    let first = item(buffers, 0)
+    let size = integer(first, "byteLength", 0)
+    if size == 0 || size == invalid || item(buffers, 1).len != 0 {
+        return bad("expected one buffer with a positive byteLength")
+    }
+    let uri = field(first, "uri")
+    if embedded.len != 0 {
+        if uri.len != 0 || size > embedded.len || embedded.len - size > 3 {
+            return bad("GLB BIN chunk and declared buffer size disagree")
+        }
+        return convert(doc, embedded[0..size], dest)
+    }
+    var path: [4096]u8
+    let file = sibling(path[..], source, uri)
+    if file == "" {
+        return bad("use a single sibling .bin file or an embedded GLB buffer")
+    }
+    let n = load(file, start)
+    if n == 0 || n < size {
+        eprintln("glTF: missing, truncated or oversized buffer {} (36 MiB combined input limit)", file)
+        return false
+    }
+    return convert(doc, input[start..(start + size)].as_bytes(), dest)
+}
+
+// Import flattens the default static glTF scene into a new KSM1 file.
+func Import(source: str, destination: str) -> bool uses /fs:rw, /io/stderr:wo {
+    if fs.exists(destination) {
+        return bad("destination already exists")
+    }
+    let n = load(source, 0)
+    if n == 0 {
+        eprintln("glTF: cannot read {} (36 MiB input limit)", source)
+        return false
+    }
+    return decode(source, destination, input[0..n].as_bytes())
+}
+
+func decode(source: str, destination: str, b: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+    if b.len < 4 || word(b, 0) != 0x46546c67 {
+        return document(source, destination, b, b[0..0], b.len)
+    }
+    if b.len < 28 || word(b, 4) != 2 || word(b, 8) != b.len || word(b, 16) != 0x4e4f534a {
+        return bad("invalid GLB 2.0 header or JSON chunk")
+    }
+    let end = 20 + word(b, 12)
+    if end % 4 != 0 || end > b.len - 8 || word(b, end + 4) != 0x004e4942 || word(b, end) != b.len - end - 8 || b.len % 4 != 0 || end + 8 == b.len {
+        return bad("expected one aligned BIN chunk after GLB JSON")
+    }
+    return document(source, destination, b[20..end], b[(end + 8)..], b.len)
+}

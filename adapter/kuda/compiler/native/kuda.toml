@@ -1,0 +1,8 @@
+[package]
+name = "shadernative"
+
+[dependencies]
+selena_compiler = { path = ".." }
+
+[targets]
+enabled = ["bin", "native"]

@@ -221,7 +221,10 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
   const {instance} = await WebAssembly.instantiate(wasm, {});
   const {memory, scene_frame} = instance.exports;
   const descriptors = streamDescriptors(instance.exports, format);
-  const state = memory.grow(2) * 65536;
+  const capacity = instance.exports.gpu_frame_capacity?.() ?? 65536;
+  if (!Number.isInteger(capacity) || capacity < 96 || capacity > 64*1024*1024)
+    throw new Error("Invalid KGPU frame capacity");
+  const state = memory.grow(Math.ceil((64+capacity)/65536)) * 65536;
   const input = state + 32, output = state + 64;
   // The producer advances speculatively. A rejected first frame must
   // retry resource creation, and a failed update must not flip buffers.
@@ -240,8 +243,8 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
     const args = new Uint8Array(memory.buffer,state,64);
     args.set(committed);
     args.set(packet,32);
-    const n = scene_frame(slice(state,32),slice(input,packet.length),slice(output,65536));
-    if (!n || n > 65536) throw new Error("Kuda rejected the frame");
+    const n = scene_frame(slice(state,32),slice(input,packet.length),slice(output,capacity));
+    if (n <= 0 || n > capacity) throw new Error("Kuda rejected the frame");
     currentView = view;
     try {
       const result = player.replay(new Uint8Array(memory.buffer,output,n));

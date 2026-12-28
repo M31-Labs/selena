@@ -1,0 +1,26 @@
+{
+  "asset":{"version":"2.0"},
+  "scene":0,
+  "scenes":[{"nodes":[0]}],
+  "nodes":[
+    {"translation":[1,2,3],"children":[1,2]},
+    {"mesh":0,"scale":[-2,3,1],"rotation":[0,0,1,0]},
+    {"mesh":0,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,3,0,0,1]}
+  ],
+  "meshes":[{"primitives":[
+    {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0},
+    {"attributes":{"POSITION":0},"indices":3}
+  ]}],
+  "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,0.5,0.3,1],"metallicFactor":4e-1,"roughnessFactor":0.7},"emissiveFactor":[0,0,0.25]}],
+  "buffers":[{"byteLength":90,"uri":"mesh.bin"}],
+  "bufferViews":[
+    {"buffer":0,"byteLength":84,"byteStride":28},
+    {"buffer":0,"byteOffset":84,"byteLength":6}
+  ],
+  "accessors":[
+    {"bufferView":0,"type":"VEC3","componentType":5126,"count":3,"min":[0,0,0],"max":[1,1,0]},
+    {"bufferView":0,"byteOffset":12,"type":"VEC3","componentType":5126,"count":3},
+    {"bufferView":0,"byteOffset":24,"type":"VEC2","componentType":5123,"normalized":true,"count":3},
+    {"bufferView":1,"type":"SCALAR","componentType":5123,"count":3}
+  ]
+}

@@ -1,0 +1,229 @@
+pkg gltf
+
+import std.text
+
+struct Accessor {
+    at: usize,
+    count: usize,
+    stride: usize,
+    width: usize,
+}
+
+struct Part {
+    model: Matrix,
+    position: Accessor,
+    normal: Accessor,
+    uv: Accessor,
+    index: Accessor,
+    base: [4]f32,
+    emission: [3]f32,
+    metallic: f32,
+    roughness: f32,
+    vertices: usize,
+}
+
+struct Scene {
+    parts: [1024]Part,
+    count: usize,
+    vertices: usize,
+    indices: usize,
+}
+
+// Validate both the view against the source buffer and the strided
+// accessor against that view. No component is read before both checks.
+func accessor(doc: []u8, size: usize, id: usize, lanes: usize, a: &mut Accessor) -> bool {
+    let value = item(field(doc, "accessors"), id)
+    let view = item(field(doc, "bufferViews"), integer(value, "bufferView", invalid))
+    if has(value, "sparse") || has(value, "extensions") || has(view, "extensions") || integer(view, "buffer", invalid) != 0 {
+        return false
+    }
+    let at = integer(view, "byteOffset", 0)
+    let len = integer(view, "byteLength", 0)
+    let off = integer(value, "byteOffset", 0)
+    let n = integer(value, "count", 0)
+    if at > size || len > size - at || off >= len || n == 0 || n == invalid {
+        return false
+    }
+    let ty = integer(value, "componentType", 0)
+    let shape = field(value, "type")
+    let norm = field(value, "normalized")
+    if lanes == 1 {
+        if !text.Equal(shape, b"\"SCALAR\"") || (ty != 5121 && ty != 5123 && ty != 5125) || has(view, "byteStride") {
+            return false
+        }
+    } else if lanes == 3 {
+        if !text.Equal(shape, b"\"VEC3\"") || ty != 5126 {
+            return false
+        }
+    } else if !text.Equal(shape, b"\"VEC2\"") || (ty != 5126 && ty != 5121 && ty != 5123) {
+        return false
+    }
+    if lanes == 2 && ty != 5126 {
+        if !text.Equal(norm, b"true") {
+            return false
+        }
+    } else if norm.len != 0 && !text.Equal(norm, b"false") {
+        return false
+    }
+    var width: usize = 4
+    if ty == 5121 {
+        width = 1
+    }
+    if ty == 5123 {
+        width = 2
+    }
+    let span = width * lanes
+    let stride = integer(view, "byteStride", span)
+    if stride < span || stride > 252 || off % width != 0 || (at + off) % width != 0 || (lanes > 1 && ((at + off) % 4 != 0 || stride % 4 != 0)) {
+        return false
+    }
+    if span > len - off || n - 1 > (len - off - span) / stride {
+        return false
+    }
+    a.at = at + off
+    a.width = width
+    a.count = n
+    a.stride = stride
+    return true
+}
+
+func material(mat: []u8, p: &mut Part) -> bool {
+    let pbr = field(mat, "pbrMetallicRoughness")
+    if (pbr.len != 0 && pbr[0] != 123) || has(mat, "extensions") || has(pbr, "extensions") || has(mat, "normalTexture") || has(mat, "occlusionTexture") || has(mat, "emissiveTexture") || has(pbr, "baseColorTexture") || has(pbr, "metallicRoughnessTexture") {
+        return false
+    }
+    if (has(mat, "alphaMode") && !text.Equal(field(mat, "alphaMode"), b"\"OPAQUE\"")) || (has(mat, "doubleSided") && !text.Equal(field(mat, "doubleSided"), b"false")) {
+        return false
+    }
+    for i in 0..4 {
+        p.base[i] = 1.0f32
+    }
+    if !vector(field(pbr, "baseColorFactor"), p.base[..]) || !vector(field(mat, "emissiveFactor"), p.emission[..]) {
+        return false
+    }
+    p.metallic = scalar(field(pbr, "metallicFactor"), 1.0f32)
+    p.roughness = scalar(field(pbr, "roughnessFactor"), 1.0f32)
+    for i in 0..4 {
+        if p.base[i] < 0 || p.base[i] > 1 {
+            return false
+        }
+        if i < 3 && (p.emission[i] < 0 || p.emission[i] > 1) {
+            return false
+        }
+    }
+    return p.metallic >= 0 && p.metallic <= 1 && p.roughness >= 0 && p.roughness <= 1
+}
+
+func primitive(scene: &mut Scene, doc: []u8, size: usize, obj: []u8, model: Matrix) -> bool uses /io/stderr:wo {
+    if integer(obj, "mode", 4) != 4 || has(obj, "targets") || has(obj, "extensions") {
+        return bad("expected static TRIANGLES without morph targets or primitive extensions")
+    }
+    let attrs = field(obj, "attributes")
+    if has(attrs, "COLOR_0") || has(attrs, "JOINTS_0") || has(attrs, "WEIGHTS_0") || has(attrs, "TEXCOORD_1") {
+        return bad("vertex colors, skinning and extra UV sets are unsupported")
+    }
+    var p = Part.{ model: model }
+    if !accessor(doc, size, integer(attrs, "POSITION", invalid), 3, &mut p.position) {
+        return bad("invalid POSITION accessor (expected float VEC3)")
+    }
+    if !accessor(doc, size, integer(obj, "indices", invalid), 1, &mut p.index) || p.index.count % 3 != 0 {
+        return bad("expected indexed triangles with unsigned SCALAR indices")
+    }
+    p.vertices = p.index.count
+    if has(attrs, "NORMAL") {
+        if !accessor(doc, size, integer(attrs, "NORMAL", invalid), 3, &mut p.normal) || p.normal.count != p.position.count {
+            return bad("invalid NORMAL accessor or vertex count")
+        }
+        p.vertices = p.position.count
+    }
+    if has(attrs, "TEXCOORD_0") && (!accessor(doc, size, integer(attrs, "TEXCOORD_0", invalid), 2, &mut p.uv) || p.uv.count != p.position.count) {
+        return bad("invalid TEXCOORD_0 accessor or vertex count")
+    }
+    let mat = item(field(doc, "materials"), integer(obj, "material", invalid))
+    if has(obj, "material") && (mat.len == 0 || mat[0] != 123) {
+        return bad("invalid material reference")
+    }
+    if !material(mat, &mut p) {
+        return bad("expected opaque, single-sided PBR factors without textures")
+    }
+    if scene.count == scene.parts.len || scene.vertices + p.vertices > 524288 || scene.indices + p.index.count > 4194304 {
+        return bad("scene exceeds 1024 parts or 16 MiB per GPU buffer")
+    }
+    scene.parts[scene.count] = p
+    scene.count += 1
+    scene.vertices += p.vertices
+    scene.indices += p.index.count
+    return true
+}
+
+struct Level {
+    model: Matrix,
+    children: []u8,
+    cursor: usize,
+}
+
+func collect(scene: &mut Scene, doc: []u8, size: usize) -> bool uses /io/stderr:wo {
+    let root = item(field(doc, "scenes"), integer(doc, "scene", 0))
+    let nodes = field(doc, "nodes")
+    let meshes = field(doc, "meshes")
+    var stack: [128]Level
+    var seen: [4096]bool
+    var depth: usize
+    stack[0].model = identity()
+    stack[0].children = field(root, "nodes")
+    while true {
+        var cursor = stack[depth].cursor
+        let child = next(stack[depth].children, &mut cursor)
+        if child.len == 0 {
+            if depth == 0 {
+                break
+            }
+            depth -= 1
+            continue
+        }
+        stack[depth].cursor = cursor
+        let id = number(child, invalid)
+        if id >= seen.len || seen[id] {
+            return bad("invalid, duplicate or cyclic node reference (limit 4096)")
+        }
+        seen[id] = true
+        let node = item(nodes, id)
+        if node.len == 0 || node[0] != 123 || has(node, "skin") || has(node, "weights") || has(node, "extensions") {
+            return bad("invalid or unsupported static scene node")
+        }
+        var model: Matrix
+        if !transform(node, stack[depth].model, &mut model) {
+            return bad("invalid, non-affine or singular node transform")
+        }
+        if has(node, "mesh") {
+            let mesh = item(meshes, integer(node, "mesh", invalid))
+            let parts = field(mesh, "primitives")
+            if item(parts, 0).len == 0 || has(mesh, "weights") || has(mesh, "extensions") {
+                return bad("invalid mesh or no static primitives")
+            }
+            var pos: usize
+            while true {
+                let obj = next(parts, &mut pos)
+                if obj.len == 0 {
+                    break
+                }
+                if !primitive(scene, doc, size, obj, model) {
+                    return false
+                }
+            }
+        }
+        if has(node, "children") {
+            if depth + 1 >= stack.len || !array(field(node, "children")) {
+                return bad("invalid children or scene hierarchy too deep")
+            }
+            depth += 1
+            stack[depth].model = model
+            stack[depth].cursor = 0
+            stack[depth].children = field(node, "children")
+        }
+    }
+    if scene.count == 0 {
+        return bad("no indexed meshes in the selected scene")
+    }
+    return true
+}

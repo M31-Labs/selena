@@ -80,6 +80,22 @@ func selfTest() -> bool uses /io/stderr:wo {
             surface(geo) -> color { return rgb(0.125, 0.5, 1.0) }
         }
         """
+    let scene = """
+        material Hull {
+            surface(geo) -> color {
+                let v = vec3(0.0,0.0,1.0)
+                let s = pbr(vec3(0.5),0.5,1.0)
+                let ambient = environmentPBR(s,v,vec3(0.5),vec3(1.0))
+                return displayRGB(ambient + directPBR(s,v,v))
+            }
+        }
+        """
+    let badLight = "material A { surface(geo) -> color { return directPBR(pbr(vec3(1),1,1),vec3(1),0.5) } }"
+    let badEnv = "material A { surface(geo) -> color { return environmentPBR(pbr(vec3(1),1,1),vec3(1),vec3(1)) } }"
+    if !sample(scene, false, 12288, "fn environmentPBR(", "selShade") || !sample(scene, true, 12288, "float3 directPBR(", "selShade") || !sample(badLight, false, 12288, "", "") || !sample(badEnv, false, 12288, "", "") {
+        eprintln("scene lighting requires a surface, directions and linear RGB")
+        return false
+    }
     let coated = """
         material Metal {
             instance pose : vec4

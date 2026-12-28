@@ -10,7 +10,25 @@ import (
 
 // The producer embeds WGSL separately for GpuResShader. Keep it out of
 // the descriptor table and pack the uniform defaults once at build time.
-func streamInputs(dir: str, s: &Shader, render: []u8, digest: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+func writeStage(dir: str, s: &Shader, compute: []u8, render: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+    // A stage may populate only a fresh directory created by the driver.
+    let names = ["compute.wgsl", "render.wgsl", "scene.digest", "plan.json", "defaults.bin"]
+    var buf: [4096]u8
+    for i in 0..names.len {
+        if dir == "" || fs.exists(joined(buf[..], dir, names[i])) {
+            return false
+        }
+    }
+    var full: [65536]u8
+    var all = Code.{ data: full[..], n: 0 }
+    plan(&mut all, s, compute, render)
+    var digest: [32]u8
+    if all.n >= full.len || !crypto.Sha256Into(full[0..all.n], digest[..]) {
+        return false
+    }
+    if compute.len > 0 && !emit(dir, "compute.wgsl", compute) {
+        return false
+    }
     var table: [32768]u8
     var json = Code.{ data: table[..], n: 0 }
     plan(&mut json, s, b"", b"")
@@ -40,7 +58,7 @@ func streamInputs(dir: str, s: &Shader, render: []u8, digest: []u8) -> bool uses
     if render.len != 0 && !emit(dir, "render.wgsl", render) {
         return false
     }
-    return emit(dir, "defaults.bin", defaults[0..s.uniformBytes]) && emit(dir, "scene.digest", digest)
+    return emit(dir, "defaults.bin", defaults[0..s.uniformBytes]) && emit(dir, "scene.digest", digest[..])
 }
 
 // Enumerating the same project on another filesystem must not change
@@ -60,7 +78,21 @@ func (self: &FileOrder) less(a: str, b: str) -> bool {
     return a.len < b.len
 }
 
-func streamShader(file: str, app: str, identity: &mut crypto.Sha256State) -> bool uses /fs:rw, /io/stderr:wo {
+// Source and integrated builds compile the worker once per project.
+// A standalone distribution already carries the native executable.
+func stageCompiler(assets: str, exe: str) -> bool uses /env:ro, /fs:rw, /io/stderr:wo, /proc:exec {
+    let tool = bundledAsset("shadernative")
+    if tool.len != 0 {
+        let wrote = fs.create_executable(exe, tool)
+        return wrote.err == 0 && wrote.val == tool.len
+    }
+    var pathBuf: [4096]u8
+    let source = joined(pathBuf[..], assets, "compiler/native")
+    let build = [os.env("KUDA").unwrap_or("kuda"), "build", "--target=native", "--no-cache", "--opt-dce", "-o", exe, source]
+    return runBuild(build[..])
+}
+
+func streamShader(exe: str, file: str, app: str, identity: &mut crypto.Sha256State) -> bool uses /fs:rw, /io/stderr:wo, /proc:exec {
     let name = path.Basename(file.bytes())
     if name.len <= 4 {
         return false
@@ -73,15 +105,9 @@ func streamShader(file: str, app: str, identity: &mut crypto.Sha256State) -> boo
         }
     }
     var buf: [4096]u8
-    let data = fs.mmap_ro(file)
-    if data.err != 0 {
-        return false
-    }
-    defer fs.munmap(data.val)
     let dir = joined(buf[..], app, stem)
-    var options: OutputOptions
-    options.stream = true
-    if !compile(str.from_bytes(data.val), "", dir, "", options) {
+    let args = [exe, "--stage", file, dir]
+    if fs.exists(dir) || fs.mkdir_all(dir).err != 0 || !runBuild(args[..]) {
         return false
     }
     var tmp: [4096]u8
@@ -95,7 +121,40 @@ func streamShader(file: str, app: str, identity: &mut crypto.Sha256State) -> boo
     return true
 }
 
-func streamShaders(src: str, app: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+// Hash the exact packed model, including external buffers and baked transforms.
+func streamModel(exe: str, src: str, app: str, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo, /proc:exec {
+    var a: [4096]u8
+    var b: [4096]u8
+    var c: [4096]u8
+    var model = joined(a[..], src, "scene.gltf")
+    let binary = joined(b[..], src, "scene.glb")
+    if fs.exists(binary) {
+        if fs.exists(model) {
+            eprintln("stream project must choose either scene.gltf or scene.glb")
+            return false
+        }
+        model = binary
+    } else if !fs.exists(model) {
+        return true
+    }
+    let target = joined(c[..], app, "scene.ksm")
+    let args = [exe, "--gltf", model, target]
+    if !runBuild(args[..]) {
+        return false
+    }
+    let data = fs.mmap_ro(target)
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    // Keep room for the initial mesh upload and per-part groups and uniforms.
+    var header = wire.NewByteReader(data.val[12..16])
+    *capacity += data.val.len + (wire.ReadU32LE(&mut header) as usize) * 512
+    crypto.Sha256Update(identity, data.val)
+    return true
+}
+
+func streamShaders(exe: str, src: str, app: str, pkgName: str) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     var files: [32768]u8
     var n: usize = 0
     let find = ["find", src, "-maxdepth", "1", "-type", "f", "-name", "*.sel", "-print0"]
@@ -126,12 +185,16 @@ func streamShaders(src: str, app: str) -> bool uses /fs:rw, /proc:exec, /io/stde
     var identity: crypto.Sha256State
     crypto.Sha256Init(&mut identity)
     for i in 0..count {
-        if !streamShader(names[i], app, &mut identity) {
+        if !streamShader(exe, names[i], app, &mut identity) {
             eprintln("could not compile {}", names[i])
             return false
         }
     }
     var digest: crypto.Sha256Digest
+    var capacity: usize = 65536
+    if !streamModel(exe, src, app, &mut identity, &mut capacity) || !frameBudget(app, pkgName, capacity) {
+        return false
+    }
     crypto.Sha256Final(&mut identity, &mut digest)
     return emit(app, "stream.digest", digest.bytes[..])
 }
@@ -189,25 +252,22 @@ func streamRuntime(root: str, app: str, player: str) -> bool uses /env:ro, /fs:r
     return kgpu.Edit(joined(tmp[..], app, "kuda.toml"), "[targets]", "[dependencies]\nkgpu_writer = { path = \"../writer\" }\n\n[targets]")
 }
 
+// Publish one allocation size to both the browser and native recorder.
+func frameBudget(app: str, pkgName: str, capacity: usize) -> bool uses /fs:rw, /io/stderr:wo {
+    var source: [512]u8
+    var code = Code.{ data: source[..], n: 0 }
+    put(&mut code, "pkg ")
+    put(&mut code, pkgName)
+    put(&mut code, "\n\nconst FrameBudget: usize = ")
+    number(&mut code, capacity)
+    put(&mut code, "\n\n@export(\"gpu_frame_capacity\")\nfunc FrameCapacity() -> u32 { return FrameBudget as u32; }\n")
+    return emit(app, "budget.kd", source[0..code.n])
+}
+
 // Use the project's own producer functions on the host. Do not load
 // a WebAssembly runtime, emit a JS module, or depend on a browser SDK.
-func nativeStream(app: str, assets: str, root: str, output: str) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
     var pathBuf: [4096]u8
-    let data = fs.mmap_ro(joined(pathBuf[..], app, "main.kd"))
-    if data.err != 0 {
-        return false
-    }
-    defer fs.munmap(data.val)
-    var lexer: Parser
-    lexer.src = str.from_bytes(data.val)
-    advance(&mut lexer)
-    if !take(&mut lexer, "pkg") {
-        return false
-    }
-    let pkgName = name(&mut lexer)
-    if pkgName == "" || pkgName.len > 128 {
-        return false
-    }
     var buf: [512]u8
     var manifest = Code.{ data: buf[..], n: 0 }
     put(&mut manifest, "[package]\nname = \"")
@@ -220,7 +280,7 @@ func nativeStream(app: str, assets: str, root: str, output: str) -> bool uses /e
         return false
     }
     let exe = joined(pathBuf[..], root, "record")
-    let build = [os.env("KUDA").unwrap_or("kuda"), "build", "--target=bin", "--no-cache", "--cc", os.env("KUDA_CC").unwrap_or("gcc"), "-o", exe, app]
+    let build = [os.env("KUDA").unwrap_or("kuda"), "build", "--target=native", "--no-cache", "--opt-dce", "-o", exe, app]
     var dest: [4096]u8
     let create = ["mkdir", output]
     let publish = ["cp", exe, joined(dest[..], output, "producer")]
@@ -240,11 +300,29 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     if !copyInput(app, "main.kd", joined(c[..], src, "main.kd")) {
         return false
     }
-    if !streamShaders(src, app) {
+    var pathBuf: [4096]u8
+    let data = fs.mmap_ro(joined(pathBuf[..], app, "main.kd"))
+    if data.err != 0 {
+        return false
+    }
+    defer fs.munmap(data.val)
+    var lexer: Parser
+    lexer.src = str.from_bytes(data.val)
+    advance(&mut lexer)
+    if !take(&mut lexer, "pkg") {
+        return false
+    }
+    let pkgName = name(&mut lexer)
+    if pkgName == "" || pkgName.len > 128 {
+        return false
+    }
+    var exeBuf: [4096]u8
+    let exe = joined(exeBuf[..], root, "shadernative")
+    if !stageCompiler(assets, exe) || !streamShaders(exe, src, app, pkgName) {
         return false
     }
     if native {
-        return nativeStream(app, assets, root, output)
+        return nativeStream(app, assets, root, output, pkgName)
     }
     if !copyInput(app, "kuda.toml", joined(c[..], src, "kuda.toml")) {
         return false

@@ -1,0 +1,111 @@
+pkg gltf
+
+import std.math
+
+struct Vec {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+// Affine transforms are stored by column, matching glTF.
+struct Matrix {
+    x: Vec,
+    y: Vec,
+    z: Vec,
+    t: Vec,
+}
+
+func vec(x: f32, y: f32, z: f32) -> Vec {
+    return Vec.{ x: x, y: y, z: z }
+}
+
+func finite(v: Vec) -> bool {
+    return math.IsFiniteF32(v.x) && math.IsFiniteF32(v.y) && math.IsFiniteF32(v.z)
+}
+
+func add(a: Vec, b: Vec) -> Vec {
+    return vec(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+func sub(a: Vec, b: Vec) -> Vec {
+    return vec(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+func scale(a: Vec, k: f32) -> Vec {
+    return vec(a.x * k, a.y * k, a.z * k)
+}
+
+func dot(a: Vec, b: Vec) -> f32 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+func cross(a: Vec, b: Vec) -> Vec {
+    return vec(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+func direction(m: Matrix, v: Vec) -> Vec {
+    return add(add(scale(m.x, v.x), scale(m.y, v.y)), scale(m.z, v.z))
+}
+
+func point(m: Matrix, v: Vec) -> Vec {
+    return add(direction(m, v), m.t)
+}
+
+func identity() -> Matrix {
+    return Matrix.{ x: vec(1, 0, 0), y: vec(0, 1, 0), z: vec(0, 0, 1) }
+}
+
+func transform(node: []u8, parent: Matrix, result: &mut Matrix) -> bool {
+    var m: Matrix
+    if has(node, "matrix") {
+        var v: [16]f32
+        if has(node, "translation") || has(node, "rotation") || has(node, "scale") || !vector(field(node, "matrix"), v[..]) {
+            return false
+        }
+        if v[3] != 0 || v[7] != 0 || v[11] != 0 || v[15] != 1 {
+            return false
+        }
+        m.x = vec(v[0], v[1], v[2])
+        m.y = vec(v[4], v[5], v[6])
+        m.z = vec(v[8], v[9], v[10])
+        m.t = vec(v[12], v[13], v[14])
+    } else {
+        var t: [3]f32
+        var s = [1.0f32, 1.0f32, 1.0f32]
+        var q = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        if !vector(field(node, "translation"), t[..]) || !vector(field(node, "scale"), s[..]) || !vector(field(node, "rotation"), q[..]) {
+            return false
+        }
+        let x = q[0]
+        let y = q[1]
+        let z = q[2]
+        let w = q[3]
+        let len2 = x * x + y * y + z * z + w * w
+        if len2 < 0.999f32 || len2 > 1.001f32 {
+            return false
+        }
+        let f = 2.0f32 / len2
+        m.x = scale(vec(1.0f32 - f * (y * y + z * z), f * (x * y + z * w), f * (x * z - y * w)), s[0])
+        m.y = scale(vec(f * (x * y - z * w), 1.0f32 - f * (x * x + z * z), f * (y * z + x * w)), s[1])
+        m.z = scale(vec(f * (x * z + y * w), f * (y * z - x * w), 1.0f32 - f * (x * x + y * y)), s[2])
+        m.t = vec(t[0], t[1], t[2])
+    }
+    result.x = direction(parent, m.x)
+    result.y = direction(parent, m.y)
+    result.z = direction(parent, m.z)
+    result.t = point(parent, m.t)
+    let det = dot(result.x, cross(result.y, result.z))
+    return finite(result.t) && math.IsFiniteF32(det) && det != 0
+}
+
+func normals(m: Matrix) -> Matrix {
+    // Cofactors are proportional to the inverse transpose. Normalization
+    // removes the absolute scale, while reflections reverse the sign.
+    let x = cross(m.y, m.z)
+    var sign = 1.0f32
+    if dot(m.x, x) < 0 {
+        sign = -1.0f32
+    }
+    return Matrix.{ x: scale(x, sign), y: scale(cross(m.z, m.x), sign), z: scale(cross(m.x, m.y), sign) }
+}

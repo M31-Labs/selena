@@ -73,7 +73,7 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
     if count > 1 {
         total += get(frames, n + 8) as usize
     }
-    var scratch: [131072]u8
+    var scratch: [262144]u8
     if total > scratch.len {
         return false
     }

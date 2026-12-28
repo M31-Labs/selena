@@ -18,7 +18,7 @@ func Cat(mut buf: []mut u8, a: str, b: str) -> str {
 // Each upstream insertion must match exactly once. Bound the replacement
 // and check the write before attempting another edit to this private copy.
 func Edit(file: str, old: str, replacement: str) -> bool uses /fs:rw, /io/stderr:wo {
-    arena scratch(128KiB) {
+    arena scratch(256KiB) {
         let loaded = fs.read_file(scratch, file)
         if loaded.err != 0 {
             return false
@@ -35,8 +35,13 @@ func Edit(file: str, old: str, replacement: str) -> bool uses /fs:rw, /io/stderr
             eprintln("ambiguous insertion point in {} near {}", file, old)
             return false
         }
-        var out: [65536]u8
-        var builder = text.NewStringBuilder(out[..])
+        let size = at + replacement.len + suffix.len
+        if size > arena.remaining(scratch) {
+            eprintln("replacement too large for {}", file)
+            return false
+        }
+        let out = arena.alloc_bytes(scratch, size)
+        var builder = text.NewStringBuilder(out)
         if !text.AppendStr(&mut builder, str.from_bytes(data[0..at])) || !text.AppendStr(&mut builder, replacement) || !text.AppendStr(&mut builder, str.from_bytes(suffix)) {
             return false
         }
@@ -80,12 +85,21 @@ func extensionOps() -> str {
         func GpuOpCopyBufferToTexture(mut b: []mut u8, source: u32, destination: u32, bytesPerRow: u32, width: u32, height: u32) {
             record(b, 0x32, 5, source, destination, bytesPerRow, width, height)
         }
+
         """
 }
 
 func ExtendWriter(scene: str) -> bool uses /fs:rw, /io/stderr:wo {
-    var buf: [4096]u8
-    let ops = Cat(buf[..], extensionOps(), "\n\nfunc GpuOpEndPass(")
+    if !Edit(scene, "pkg x.scene3d", "pkg x.scene3d\n\nimport (\n    std.math as trig\n    std.wire\n)") {
+        return false
+    }
+    var geometry: [20480]u8
+    let mesh = Cat(geometry[..], Geometry(), "\n\nfunc GpuOpEndPass(")
+    if mesh == "" {
+        return false
+    }
+    var buf: [24576]u8
+    let ops = Cat(buf[..], extensionOps(), mesh)
     if ops == "" {
         return false
     }

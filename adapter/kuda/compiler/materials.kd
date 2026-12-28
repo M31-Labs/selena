@@ -632,11 +632,15 @@ func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code, compute: &mut Cod
     } else if take(p, "Surface") {
         result = "Surface"
         p.ir.lit = true
-        if !studio(w, false) || !studio(m, true) {
-            return diagnose(p, "studio lighting helpers")
-        }
     } else if !need(p, "color") {
         return false
+    }
+    let manual = sceneLighting(p.src)
+    p.ir.manualLighting = manual
+    if manual || p.ir.lit {
+        if !lighting(w, false, p.ir.lit, manual) || !lighting(m, true, p.ir.lit, manual) {
+            return diagnose(p, "material lighting helpers")
+        }
     }
     if !detail(w, false, p.src) || !detail(m, true, p.src) {
         return diagnose(p, "detail helpers")

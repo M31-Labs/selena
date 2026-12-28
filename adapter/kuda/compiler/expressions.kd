@@ -35,6 +35,7 @@ struct Program {
     written: [12]bool,
     vertex: bool,
     lit: bool,
+    manualLighting: bool,
     helper: bool,
     functions: [16]Signature,
     fnCount: usize,
@@ -250,7 +251,7 @@ func callType(p: &Parser, e: &Expr, args: []str) -> str {
         }
     }
     let result = builtinResult(id, args, !p.ir.vertex && !p.ir.helper && p.shader.kind != "feedback")
-    if result == "Surface" && !p.ir.lit {
+    if result == "Surface" && !p.ir.lit && !p.ir.manualLighting {
         return ""
     }
     return result

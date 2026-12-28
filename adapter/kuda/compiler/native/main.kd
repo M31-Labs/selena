@@ -1,0 +1,9 @@
+pkg shadernative
+
+// This entry point has no process, network or host toolchain dependencies.
+// The stream driver creates each private output directory before invocation.
+import selena_compiler as compiler
+
+func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    return compiler.NativeCommand()
+}

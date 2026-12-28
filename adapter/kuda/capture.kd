@@ -161,7 +161,11 @@ func descriptorRow(mut row: []mut u8, id: u32, data: []u8) -> bool {
     return wire.WriteU32LE(&mut writer, depth)
 }
 
-func recordFrames(packets: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+// The native backend reserves this in zero-initialized storage. Large mesh
+// uploads must not consume the thread's call stack.
+var frame: [FrameBudget]u8
+
+func recordFrames(packets: []u8) -> bool uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
     if packets.len == 0 || packets.len % 12 != 0 || packets.len > 256 * 12 {
         eprintln("expected 1 to 256 twelve-byte frame inputs")
         return false
@@ -179,7 +183,7 @@ func recordFrames(packets: []u8) -> bool uses /fs:rw, /io/stderr:wo {
         }
         used += 96
     }
-    if used == 0 || fs.exists("pipelines.bin") || fs.exists("frames.bin") {
+    if used == 0 || fs.exists("pipelines.bin") {
         eprintln("expected pipeline descriptors and a fresh capture directory")
         return false
     }
@@ -187,40 +191,34 @@ func recordFrames(packets: []u8) -> bool uses /fs:rw, /io/stderr:wo {
     if save.err != 0 || save.val != used {
         return false
     }
-    let file = fs.open_append("frames.bin")
-    if file.err != 0 {
-        return false
-    }
-    defer fs.close(file.val)
+    // Emit one complete packet at a time. The recorder only holds the
+    // current frame, even when capturing the maximum 256 updates.
     var state: [32]u8
-    var frame: [65536]u8
     for i in 0..(packets.len / 12) {
         let n = SceneFrame(state[..], packets[(12 * i)..(12 * i + 12)], frame[..]) as usize
         if n == 0 || n > frame.len {
             eprintln("Kuda rejected frame {}", i + 1)
             return false
         }
-        let saved = fs.append(file.val, frame[0..n])
-        if saved.err != 0 || saved.val != n {
-            return false
-        }
+        print(str.from_bytes(frame[0..n].as_bytes()))
     }
     return true
 }
 
-func main() -> i32 uses /fs:rw, /io/stderr:wo, /env:ro {
+func main() -> i32 uses /fs:rw, /io/stderr:wo, /io/stdout:wo, /env:ro {
     if os.argc() != 2 {
-        eprintln("usage: producer inputs.bin")
+        eprintln("usage: producer inputs.bin > frames.bin")
         return 2
     }
-    let packets = fs.mmap_ro(os.argv(1))
-    if packets.err != 0 {
-        eprintln("cannot open {}", os.argv(1))
-        return 1
-    }
-    defer fs.munmap(packets.val)
-    if !recordFrames(packets.val) {
-        return 1
+    arena input(4KiB) {
+        let packets = fs.read_file(input, os.argv(1))
+        if packets.err != 0 {
+            eprintln("cannot read packet file {}", os.argv(1))
+            return 1
+        }
+        if !recordFrames(packets.val) {
+            return 1
+        }
     }
     return 0
 }

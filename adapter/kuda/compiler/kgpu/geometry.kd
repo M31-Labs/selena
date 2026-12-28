@@ -1,0 +1,233 @@
+pkg kgpu
+
+// This source lives in scene3d so it can share the KGPU record writer
+// and the vertex and index validation used by ScenePutMesh.
+func Geometry() -> str {
+    return """
+        // KSM1 stores a 32-byte header, 64-byte material ranges, packed
+        // position/normal/UV vertices and global little-endian u32 indices.
+        struct Mesh {
+            vertexCount: u32,
+            indexCount: u32,
+            partCount: u32,
+            centerX: f32,
+            centerY: f32,
+            centerZ: f32,
+            radius: f32,
+        }
+
+        struct MeshPart {
+            firstIndex: u32,
+            indexCount: u32,
+            colorR: f32,
+            colorG: f32,
+            colorB: f32,
+            colorA: f32,
+            metallic: f32,
+            roughness: f32,
+            emissiveR: f32,
+            emissiveG: f32,
+            emissiveB: f32,
+        }
+
+        func meshCounts(m: Mesh) -> bool {
+            // Bound each GPU buffer to 16 MiB before any byte arithmetic.
+            return m.vertexCount >= 3 && m.vertexCount <= 524288 && m.indexCount <= 4194304 && m.indexCount % 3 == 0 && m.partCount > 0 && m.partCount <= m.indexCount / 3
+        }
+
+        // Constant-time header and length check. Zero partCount means
+        // invalid input. ValidateMesh checks the contents before upload.
+        func ReadMesh(data: []u8) -> Mesh {
+            var empty: Mesh
+            if data.len < 32 || word(data, 0) != 0x314d534b || !finiteWords(data, 16, 16) {
+                return empty
+            }
+            var m: Mesh
+            m.vertexCount = word(data, 4)
+            m.indexCount = word(data, 8)
+            m.partCount = word(data, 12)
+            if !meshCounts(m) || data.len != (32 + m.partCount * 64 + m.vertexCount * 32 + m.indexCount * 4) as usize {
+                return empty
+            }
+            var r = wire.NewByteReader(data[16..32])
+            m.centerX = wire.ReadF32LE(&mut r)
+            m.centerY = wire.ReadF32LE(&mut r)
+            m.centerZ = wire.ReadF32LE(&mut r)
+            m.radius = wire.ReadF32LE(&mut r)
+            if m.radius <= 0 { return empty; }
+            return m
+        }
+
+        func meshPart(data: []u8, m: Mesh, part: u32) -> MeshPart {
+            var empty: MeshPart
+            if part >= m.partCount { return empty; }
+            let p = 32 + (part as usize) * 64
+            let first = word(data, p)
+            let count = word(data, p + 4)
+            if first % 3 != 0 || count == 0 || count % 3 != 0 || first > m.indexCount || count > m.indexCount - first {
+                return empty
+            }
+            if word(data, p + 8) != 0 || word(data, p + 12) != 0 || word(data, p + 40) != 0 || word(data, p + 44) != 0 || word(data, p + 60) != 0 || !finiteWords(data, p + 16, 48) {
+                return empty
+            }
+            var a: MeshPart
+            a.firstIndex = first
+            a.indexCount = count
+            var r = wire.NewByteReader(data[(p + 16)..(p + 64)])
+            a.colorR = wire.ReadF32LE(&mut r)
+            a.colorG = wire.ReadF32LE(&mut r)
+            a.colorB = wire.ReadF32LE(&mut r)
+            a.colorA = wire.ReadF32LE(&mut r)
+            a.metallic = wire.ReadF32LE(&mut r)
+            a.roughness = wire.ReadF32LE(&mut r)
+            if a.colorR < 0 || a.colorG < 0 || a.colorB < 0 || a.colorA < 0 || a.colorA > 1 || a.metallic < 0 || a.metallic > 1 || a.roughness < 0 || a.roughness > 1 {
+                return empty
+            }
+            var e = wire.NewByteReader(data[(p + 48)..(p + 60)])
+            a.emissiveR = wire.ReadF32LE(&mut e)
+            a.emissiveG = wire.ReadF32LE(&mut e)
+            a.emissiveB = wire.ReadF32LE(&mut e)
+            if a.emissiveR < 0 || a.emissiveG < 0 || a.emissiveB < 0 { return empty; }
+            return a
+        }
+
+        // A missing or malformed part returns zero indexCount.
+        func ReadMeshPart(data: []u8, part: u32) -> MeshPart {
+            return meshPart(data, ReadMesh(data), part)
+        }
+
+        func ValidateMesh(data: []u8) -> bool {
+            let m = ReadMesh(data)
+            if m.partCount == 0 { return false; }
+            var next: u32 = 0
+            for i in 0..(m.partCount as usize) {
+                let a = meshPart(data, m, i as u32)
+                if a.firstIndex != next || a.indexCount == 0 { return false; }
+                next += a.indexCount
+            }
+            if next != m.indexCount { return false; }
+            let start = (32 + m.partCount * 64) as usize
+            let end = start + (m.vertexCount as usize) * 32
+            for i in 0..(m.vertexCount as usize) {
+                let n = start + i * 32 + 12
+                if ((word(data, n) | word(data, n + 4) | word(data, n + 8)) & 0x7fffffff) == 0 { return false; }
+            }
+            return validMesh(data[start..end], data[end..], 1)
+        }
+
+        func meshHandles(v: u32, i: u32) -> bool {
+            return (v >> 16) != 0 && (i >> 16) != 0 && (v & 65535) != 0 && (i & 65535) != 0 && (v & 65535) != (i & 65535)
+        }
+
+        // Reserve space for the whole operation before touching the frame.
+        func meshSpace(b: []u8, commands: u32, records: u32, bytes: u32) -> bool {
+            if b.len < 96 || word(b, 0) != 0x5550474b || word(b, 4) != 0x00600002 || word(b, 60) != 0 { return false; }
+            let used = word(b, 36)
+            let limit = word(b, 40)
+            let start = word(b, 8)
+            if limit > start || start > 67108864 - bytes || start % 16 != 0 || (start + bytes) as usize > b.len { return false; }
+            return word(b, 28) <= 65536 - records && limit >= 96 + commands && used <= limit - 96 - commands
+        }
+
+        // Cold path. Reserve 96 KGPU command bytes and a 16-byte rounded
+        // copy of each packed buffer. Handles must name distinct slots.
+        func GpuUploadMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8) -> bool {
+            if !meshHandles(vertices, indices) || !ValidateMesh(data) { return false; }
+            let m = ReadMesh(data)
+            let v = m.vertexCount * 32
+            let i = m.indexCount * 4
+            if !meshSpace(b.as_bytes(), 96, 4, v + ((i + 15) / 16) * 16) { return false; }
+            let start = (32 + m.partCount * 64) as usize
+            let end = start + (v as usize)
+            GpuResBuffer(b, vertices, v, 40)
+            GpuResBuffer(b, indices, i, 24)
+            GpuOpWriteBuffer(b, vertices, 0, data[start..end])
+            GpuOpWriteBuffer(b, indices, 0, data[end..])
+            return true
+        }
+
+        // Bind the two buffers once per render pass (48 command bytes).
+        func GpuBindMesh(mut b: []mut u8, vertices: u32, indices: u32, m: Mesh) -> bool {
+            if !meshCounts(m) || !meshHandles(vertices, indices) || !meshSpace(b.as_bytes(), 48, 2, 0) { return false; }
+            GpuOpSetVertexBuffer(b, 0, vertices, 0, m.vertexCount * 32)
+            GpuOpSetIndexBuffer(b, indices, 1, 0, m.indexCount * 4)
+            return true
+        }
+
+        // Issue one indexed triangle-list draw (32 command bytes).
+        func GpuDrawMeshPart(mut b: []mut u8, a: MeshPart) -> bool {
+            if a.indexCount == 0 || a.indexCount % 3 != 0 || a.firstIndex % 3 != 0 || a.firstIndex > 4194304 || a.indexCount > 4194304 - a.firstIndex || !meshSpace(b.as_bytes(), 32, 1, 0) { return false; }
+            GpuOpDrawIndexed(b, a.indexCount, 1, a.firstIndex, 0, 0)
+            return true
+        }
+
+        // Form projection * view in f64, then validate all f32 lanes before
+        // committing the column-major matrix. Both projections map depth to
+        // [0,1]. Y is up, with X as the right vector directly above a pole.
+        func meshView(mut dst: []mut u8, eye: []f32, target: []f32, sx: f64, sy: f64, near: f64, far: f64, perspective: bool) -> bool {
+            if dst.len < 64 || eye.len != 3 || target.len != 3 || near < 0 || far <= near || !trig.IsFiniteF64(far) || (sx as f32) <= 0 || (sy as f32) <= 0 { return false; }
+            let ex = eye[0] as f64
+            let ey = eye[1] as f64
+            let ez = eye[2] as f64
+            let x = (target[0] as f64) - ex
+            let y = (target[1] as f64) - ey
+            let z = (target[2] as f64) - ez
+            let distance = sqrt(x * x + y * y + z * z)
+            if distance == 0 || !trig.IsFiniteF64(distance) { return false; }
+            let fx = x / distance
+            let fy = y / distance
+            let fz = z / distance
+            let horizontal = sqrt(x * x + z * z)
+            var rx: f64 = 1
+            var rz: f64 = 0
+            if horizontal > 0 {
+                rx = -z / horizontal
+                rz = x / horizontal
+            }
+            let ux = -rz * fy
+            let uy = rz * fx - rx * fz
+            let uz = rx * fy
+            let forward = -(fx * ex + fy * ey + fz * ez)
+            var scale = 1.0 / (far - near)
+            var m: [16]f32
+            if perspective {
+                scale *= far
+                m[3] = fx as f32
+                m[7] = fy as f32
+                m[11] = fz as f32
+                m[15] = forward as f32
+            } else {
+                m[15] = 1
+            }
+            m[0] = (rx * sx) as f32
+            m[8] = (rz * sx) as f32
+            m[12] = (-(rx * ex + rz * ez) * sx) as f32
+            m[1] = (ux * sy) as f32
+            m[5] = (uy * sy) as f32
+            m[9] = (uz * sy) as f32
+            m[13] = (-(ux * ex + uy * ey + uz * ez) * sy) as f32
+            m[2] = (fx * scale) as f32
+            m[6] = (fy * scale) as f32
+            m[10] = (fz * scale) as f32
+            m[14] = ((forward - near) * scale) as f32
+            for i in 0..16 {
+                if !trig.IsFiniteF32(m[i]) { return false; }
+            }
+            for i in 0..16 { put(dst, i * 4, math.f32_bits(m[i])); }
+            return true
+        }
+
+        // Look at target from eye using a vertical field of view in radians.
+        func Perspective(mut dst: []mut u8, eye: []f32, target: []f32, fovY: f32, aspect: f32, near: f32, far: f32) -> bool {
+            if fovY <= 0 || (fovY as f64) >= 3.141592653589793 || !trig.IsFiniteF32(fovY) || aspect <= 0 || near <= 0 { return false; }
+            let f = 1.0 / trig.TanF64((fovY as f64) * 0.5)
+            return meshView(dst, eye, target, f / (aspect as f64), f, near as f64, far as f64, true)
+        }
+
+        // Width and height are full extents of the orthographic light volume.
+        func Orthographic(mut dst: []mut u8, eye: []f32, target: []f32, width: f32, height: f32, near: f32, far: f32) -> bool {
+            if width <= 0 || height <= 0 { return false; }
+            return meshView(dst, eye, target, 2.0 / (width as f64), 2.0 / (height as f64), near as f64, far as f64, false)
+        }
+        """
+}

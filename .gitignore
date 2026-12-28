@@ -38,3 +38,10 @@
 /adapter/kuda/native/compare/.kuda/
 /adapter/kuda/native/solsticecheck/.kuda/
 /examples/kuda/solstice/.kuda/
+/adapter/kuda/compiler/gltf/testdata/.kuda/
+/adapter/kuda/compiler/native/.kuda/
+/adapter/kuda/compiler/kgpu/.kuda/
+/adapter/kuda/native/meridiancheck/.kuda/
+/adapter/kuda/testdata/geometry/.kuda/
+/examples/kuda/meridian/.kuda/
+/examples/kuda/meridian/model/.kuda/

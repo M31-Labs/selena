@@ -1,0 +1,207 @@
+pkg geometry
+
+import (
+    std.scene3d as gpu
+    std.wire
+)
+
+func put(mut b: []mut u8, p: usize, v: u32) {
+    var w = wire.NewByteWriter(b[p..])
+    assert(wire.WriteU32LE(&mut w, v))
+}
+
+func get(b: []u8, p: usize) -> u32 {
+    var r = wire.NewByteReader(b[p..])
+    return wire.ReadU32LE(&mut r)
+}
+
+// Two materials share two of the four vertices of a unit square.
+func square(mut b: []mut u8) {
+    put(b, 0, 0x314d534b)
+    put(b, 4, 4)
+    put(b, 8, 6)
+    put(b, 12, 2)
+    put(b, 16, math.f32_bits(0.5f32))
+    put(b, 20, math.f32_bits(0.5f32))
+    put(b, 28, math.f32_bits(1.0f32))
+    for i in 0..2 {
+        let p = 32 + i * 64
+        put(b, p, (i * 3) as u32)
+        put(b, p + 4, 3)
+        put(b, p + 16 + 4 * i, math.f32_bits(1.0f32))
+        put(b, p + 28, math.f32_bits(1.0f32))
+        put(b, p + 32, math.f32_bits(0.25f32))
+        put(b, p + 36, math.f32_bits(0.75f32))
+        put(b, p + 56, math.f32_bits(2.0f32))
+    }
+    for i in 0..4 {
+        let p = 160 + i * 32
+        put(b, p, math.f32_bits((i % 2) as f32))
+        put(b, p + 4, math.f32_bits((i / 2) as f32))
+        put(b, p + 20, math.f32_bits(1.0f32))
+    }
+    let indices = [0u32, 1u32, 2u32, 2u32, 1u32, 3u32]
+    for i in 0..6 {
+        put(b, 288 + i * 4, indices[i])
+    }
+}
+
+func reject(mut data: []mut u8, pos: usize, bad: u32) {
+    let saved = get(data.as_bytes(), pos)
+    put(data, pos, bad)
+    assert(!gpu.ValidateMesh(data.as_bytes()))
+    put(data, pos, saved)
+}
+
+func reader() {
+    var b: [313]u8
+    square(b[..])
+    assert(!gpu.ValidateMesh(b[..].as_bytes()))
+    for n in 0..312 {
+        assert(!gpu.ValidateMesh(b[0..n].as_bytes()))
+    }
+    let data = b[0..312]
+    assert(gpu.ValidateMesh(data.as_bytes()))
+    let m = gpu.ReadMesh(data.as_bytes())
+    assert(m.vertexCount == 4 && m.indexCount == 6 && m.partCount == 2)
+    assert(m.centerX == 0.5 && m.centerY == 0.5 && m.centerZ == 0 && m.radius == 1)
+    let a = gpu.ReadMeshPart(data.as_bytes(), 1)
+    assert(a.firstIndex == 3 && a.indexCount == 3)
+    assert(a.colorR == 0 && a.colorG == 1 && a.colorB == 0 && a.colorA == 1)
+    assert(a.metallic == 0.25 && a.roughness == 0.75 && a.emissiveB == 2)
+    let missing = gpu.ReadMeshPart(data.as_bytes(), 0xffffffff)
+    assert(missing.indexCount == 0)
+    reject(data, 0, 0)
+    reject(data, 4, 0xffffffff)
+    reject(data, 8, 0xffffffff)
+    reject(data, 12, 0xffffffff)
+    reject(data, 16, 0x7fc00000)
+    reject(data, 28, 0)
+    reject(data, 32, 3)
+    reject(data, 36, 4)
+    reject(data, 96, 0)
+    reject(data, 100, 6)
+    reject(data, 104, 1)
+    reject(data, 124, 0xff800000)
+    reject(data, 128, math.f32_bits(-0.1f32))
+    reject(data, 132, math.f32_bits(1.1f32))
+    reject(data, 136, 1)
+    reject(data, 152, 0x7f800000)
+    reject(data, 156, 1)
+    reject(data, 160, 0x7f800000)
+    reject(data, 180, 0x80000000)
+    reject(data, 284, 0x7fc00000)
+    reject(data, 308, 4)
+    assert(gpu.ValidateMesh(data.as_bytes()))
+}
+
+func records() {
+    var data: [312]u8
+    square(data[..])
+    let v: u32 = 0x10001
+    let i: u32 = 0x10002
+    var out: [480]u8
+    var digest: [32]u8
+    assert(gpu.GpuBeginFrameV2(out[..], 216, 1, 1, 1, digest[..].as_bytes()))
+    assert(!gpu.GpuUploadMesh(out[0..479], v, i, data[..].as_bytes()))
+    assert(!gpu.GpuUploadMesh(out[..], v, 0x20001, data[..].as_bytes()))
+    put(data[..], 308, 4)
+    assert(!gpu.GpuUploadMesh(out[..], v, i, data[..].as_bytes()))
+    put(data[..], 308, 3)
+    assert(get(out[..].as_bytes(), 8) == 320 && get(out[..].as_bytes(), 36) == 0)
+    for j in 96..480 {
+        assert(out[j] == 0)
+    }
+    let m = gpu.ReadMesh(data[..].as_bytes())
+    let a = gpu.ReadMeshPart(data[..].as_bytes(), 0)
+    let b = gpu.ReadMeshPart(data[..].as_bytes(), 1)
+    assert(gpu.GpuUploadMesh(out[..], v, i, data[..].as_bytes()))
+    assert(gpu.GpuBindMesh(out[..], v, i, m))
+    assert(gpu.GpuDrawMeshPart(out[..], a))
+    assert(gpu.GpuDrawMeshPart(out[..], b))
+    assert(!gpu.GpuDrawMeshPart(out[..], b))
+    assert(gpu.GpuOpSubmit(out[..]) == 480)
+    let f = out[..].as_bytes()
+    assert(get(f, 96) == 16 && get(f, 108) == 128 && get(f, 112) == 40)
+    assert(get(f, 120) == 16 && get(f, 132) == 24 && get(f, 136) == 24)
+    assert(get(f, 144) == 48 && get(f, 160) == 320 && get(f, 164) == 128)
+    assert(get(f, 168) == 48 && get(f, 184) == 448 && get(f, 188) == 24)
+    assert(get(f, 192) == 35 && get(f, 204) == v && get(f, 212) == 128)
+    assert(get(f, 216) == 41 && get(f, 224) == i && get(f, 228) == 1 && get(f, 236) == 24)
+    assert(get(f, 240) == 42 && get(f, 248) == 3 && get(f, 256) == 0)
+    assert(get(f, 272) == 42 && get(f, 284) == 1 && get(f, 288) == 3)
+    for j in 0..152 {
+        assert(f[320 + j] == data[160 + j])
+    }
+    for j in 472..480 {
+        assert(f[j] == 0)
+    }
+}
+
+func lane(b: []u8, i: usize) -> f32 {
+    var r = wire.NewByteReader(b[(i * 4)..])
+    return wire.ReadF32LE(&mut r)
+}
+
+func camera() {
+    let eye = [1.0f32, 2.0f32, 5.0f32]
+    let target = [1.0f32, 2.0f32, 1.0f32]
+    let pole = [1.0f32, 6.0f32, 1.0f32]
+    var b: [64]u8
+    put(b[..], 0, 0x7fc00000)
+    put(b[..], 4, 0x7f800000)
+    let nan = lane(b[..].as_bytes(), 0)
+    let inf = lane(b[..].as_bytes(), 1)
+    let bad = [1.0f32, nan, 2.0f32]
+    for i in 0..64 {
+        b[i] = 0x55
+    }
+    assert(!gpu.Perspective(b[..], eye[..], target[..], nan, 2, 1, 9))
+    assert(!gpu.Orthographic(b[..], eye[..], bad[..], 1, 2, 0, 9))
+    assert(!gpu.Orthographic(b[..], eye[..], target[..], 1, 2, 0, inf))
+    assert(!gpu.Perspective(b[..], eye[..], eye[..], 1, 1, 1, 9))
+    assert(!gpu.Perspective(b[..], eye[..], target[..], 3.15, 1, 1, 9))
+    assert(!gpu.Perspective(b[..], eye[..], target[..], 1, 0, 1, 9))
+    assert(!gpu.Perspective(b[..], eye[..], target[..], 1, 1, 0, 9))
+    assert(!gpu.Perspective(b[..], eye[..], target[..], 1, 1, 9, 9))
+    assert(!gpu.Orthographic(b[..], eye[0..2], target[..], 2, 2, 0, 9))
+    assert(!gpu.Orthographic(b[0..63], eye[..], target[..], 2, 2, 0, 9))
+    assert(!gpu.Orthographic(b[..], eye[..], target[..], 0, 2, 0, 9))
+    assert(!gpu.Orthographic(b[..], eye[..], target[..], 2, 2, 1, 0))
+    for i in 0..64 {
+        assert(b[i] == 0x55)
+    }
+    assert(gpu.Perspective(b[..], eye[..], target[..], 1.5707963, 2, 1, 9))
+    let p = b[..].as_bytes()
+    assert(math.abs(lane(p, 0) - 0.5f32) < 0.00001f32)
+    assert(math.abs(lane(p, 5) - 1.0f32) < 0.00001f32)
+    assert(lane(p, 10) == -1.125 && lane(p, 11) == -1)
+    assert(lane(p, 14) == 4.5 && lane(p, 15) == 5)
+    assert(gpu.Orthographic(b[..], pole[..], target[..], 4, 8, 0, 8))
+    let l = b[..].as_bytes()
+    assert(lane(l, 0) == 0.5 && lane(l, 9) == -0.25 && lane(l, 6) == -0.125)
+    assert(lane(l, 12) == -0.5 && lane(l, 13) == 0.25 && lane(l, 14) == 0.75 && lane(l, 15) == 1)
+    // An oblique eye is five units from the target. Its center ray must
+    // land at (0, 0) with clip.w = 5 and clip.z = (5 - near) * 9 / 8.
+    let slant = [4.0f32, 2.0f32, 5.0f32]
+    assert(gpu.Perspective(b[..], slant[..], target[..], 1, 1, 1, 9))
+    let s = b[..].as_bytes()
+    let projected = [0.0f32, 0.0f32, 4.5f32, 5.0f32]
+    for i in 0..4 {
+        let value = lane(s, i) + 2.0f32 * lane(s, i + 4) + lane(s, i + 8) + lane(s, i + 12)
+        assert(math.abs(value - projected[i]) < 0.00001f32)
+    }
+}
+
+@export("geometry_check")
+func Check() -> u32 {
+    reader()
+    records()
+    camera()
+    return 1
+}
+
+func main() -> i32 {
+    assert(Check() == 1)
+    return 0
+}

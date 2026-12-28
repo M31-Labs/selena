@@ -206,17 +206,23 @@ func stage(root: str, project: str, dest: str, state: &mut crypto.Sha256State) -
     let packageDir = join(compilerBuf[..], runtime, "compiler")
     var gpuBuf: [4096]u8
     let gpuDir = join(gpuBuf[..], packageDir, "kgpu")
+    var gltfBuf: [4096]u8
+    let gltfDir = join(gltfBuf[..], packageDir, "gltf")
+    var workerBuf: [4096]u8
+    let worker = join(workerBuf[..], packageDir, "native")
+    let entry = ["cp", "adapter/kuda/compiler/native/main.kd", "adapter/kuda/compiler/native/kuda.toml", worker]
+    let models = ["cp", "adapter/kuda/compiler/gltf/kuda.toml", "adapter/kuda/compiler/gltf/import.kd", "adapter/kuda/compiler/gltf/mesh.kd", "adapter/kuda/compiler/gltf/scene.kd", "adapter/kuda/compiler/gltf/transform.kd", gltfDir]
     let compiler = ["cp", "adapter/kuda/compiler/kuda.toml", "adapter/kuda/compiler/main.kd", "adapter/kuda/compiler/tokens.kd", "adapter/kuda/compiler/shader.kd", "adapter/kuda/compiler/stages.kd", "adapter/kuda/compiler/plan.kd", "adapter/kuda/compiler/surface.kd", "adapter/kuda/compiler/checks.kd", "adapter/kuda/compiler/portable.kd", "adapter/kuda/compiler/expressions.kd", "adapter/kuda/compiler/materials.kd", "adapter/kuda/compiler/functions.kd", "adapter/kuda/compiler/parameters.kd", "adapter/kuda/compiler/assets.kd", "adapter/kuda/compiler/feedback.kd", "adapter/kuda/compiler/outputs.kd", "adapter/kuda/compiler/textures.kd", "adapter/kuda/compiler/points.kd", "adapter/kuda/compiler/values.kd", "adapter/kuda/compiler/selection.kd", "adapter/kuda/compiler/stream.kd", packageDir]
-    let extensions = ["cp", "adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", gpuDir]
+    let extensions = ["cp", "adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", "adapter/kuda/compiler/kgpu/geometry.kd", gpuDir]
     let assets = ["cp", "adapter/kuda/capture.kd", "adapter/kuda/scene.kd", "adapter/kuda/scene.mjs", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs", runtime]
     let producer = ["cp", "examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html", scene]
     if runtime.len == 0 || scene.len == 0 || fs.exists(runtime) || !run(install[..]) || !run(preview[..]) {
         return false
     }
-    if fs.mkdir_all(scene).err != 0 || fs.mkdir_all(gpuDir).err != 0 || !run(compiler[..]) || !run(extensions[..]) || !run(assets[..]) || !run(producer[..]) {
+    if fs.mkdir_all(scene).err != 0 || fs.mkdir_all(gpuDir).err != 0 || fs.mkdir_all(gltfDir).err != 0 || fs.mkdir_all(worker).err != 0 || !run(entry[..]) || !run(models[..]) || !run(compiler[..]) || !run(extensions[..]) || !run(assets[..]) || !run(producer[..]) {
         return false
     }
-    return hashCopies(state, compiler[..]) && hashCopies(state, extensions[..]) && hashCopies(state, assets[..]) && hashCopies(state, producer[..])
+    return hashCopies(state, compiler[..]) && hashCopies(state, entry[..]) && hashCopies(state, models[..]) && hashCopies(state, extensions[..]) && hashCopies(state, assets[..]) && hashCopies(state, producer[..])
 }
 
 // Use the existing import-privacy pass for the new wasm32 modules. Give
@@ -264,6 +270,10 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
                                   Run until exit or interruption. Set a duration to opt into a deadline
           selena [--material NAME] [--web] [--scene] <file.sel> <new-directory>
                                   Compile an instanced material and compute kernels with the Kuda front end
+          selena --wgsl|--metal [--compute] <shader.sel>
+                                  Print a single compiled stage
+          selena --gltf <model.gltf|model.glb> <new-file.ksm>
+                                  Pack a static glTF scene for std.scene3d
           selena --stream [--native] <project> <new-directory>
                                   Build a browser stream or native KGPU recorder
           shader -o dir [-web] [-scene] [--material NAME] <file.sel>
@@ -349,7 +359,8 @@ func sceneRunner(project: str) -> bool uses /fs:rw, /io/stderr:wo {
         //go:embed selena_preview.kd
         var selenaPreview []byte
 
-        //go:embed selena_src/compiler/*.kd selena_src/compiler/kuda.toml selena_src/compiler/kgpu/*.kd selena_src/compiler/kgpu/kuda.toml
+        //go:embed selena_src/compiler/*.kd selena_src/compiler/kuda.toml selena_src/compiler/kgpu/*.kd selena_src/compiler/kgpu/kuda.toml selena_src/compiler/gltf/*.kd selena_src/compiler/gltf/kuda.toml
+        //go:embed selena_src/compiler/native/*.kd selena_src/compiler/native/kuda.toml
         //go:embed selena_src/*.kd selena_src/*.mjs selena_src/scene/*
         var selenaPackage embed.FS
 
@@ -374,6 +385,9 @@ func sceneRunner(project: str) -> bool uses /fs:rw, /io/stderr:wo {
             if err := os.Setenv("KUDA_SELENA_STDLIB", "1"); err != nil { return 1, err }
             if err := os.Setenv("KUDA_SELENA_ASSETS", src); err != nil { return 1, err }
             if err := os.Setenv("KUDA_SELENA_SCENE", filepath.Join(src, "scene")); err != nil { return 1, err }
+            if len(args) > 0 && (args[0] == "--wgsl" || args[0] == "--metal" || (args[0] == "--gltf" && len(args) == 3)) {
+                return cmdRun(append([]string{"--target=native", filepath.Join(src, "compiler", "native"), "--"}, args...))
+            }
             return cmdRun(append([]string{filepath.Join(src, "compiler"), "--"}, args...))
         }
 

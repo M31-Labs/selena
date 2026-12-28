@@ -1,0 +1,180 @@
+pkg gltf_check
+
+// kuda run adapter/kuda/compiler/gltf/testdata -- EMPTY-DIRECTORY
+import (
+    gltf
+    std.text
+    std.wire
+)
+
+func path(mut buf: []mut u8, dir: str, name: str) -> str {
+    var w = text.NewStringBuilder(buf)
+    if !text.AppendStr(&mut w, dir) || !text.AppendStr(&mut w, "/") || !text.AppendStr(&mut w, name) {
+        return ""
+    }
+    return str.from_bytes(buf[0..(dir.len + name.len + 1)])
+}
+
+func put(file: str, data: []u8) -> bool uses /fs:rw {
+    let result = fs.write_file(file, data)
+    return result.err == 0 && result.val == data.len
+}
+
+func word(data: []u8, at: usize) -> u32 {
+    var r = wire.NewByteReader(data[at..])
+    return wire.ReadU32LE(&mut r)
+}
+
+func near(data: []u8, at: usize, expected: f32) -> bool {
+    var r = wire.NewByteReader(data[at..])
+    let d = wire.ReadF32LE(&mut r) - expected
+    return d > -0.00001f32 && d < 0.00001f32
+}
+
+func layout(data: []u8) -> bool {
+    if data.len != 720 || word(data, 0) != 0x314d534b || word(data, 4) != 12 || word(data, 8) != 12 || word(data, 12) != 4 {
+        return false
+    }
+    if !near(data, 16, 3) || !near(data, 20, 1) || !near(data, 24, 3) || !near(data, 28, 2.8284271) {
+        return false
+    }
+    if !near(data, 52, 0.5) || !near(data, 64, 0.4) || !near(data, 68, 0.7) || !near(data, 88, 0.25) || !near(data, 128, 1) {
+        return false
+    }
+    for i in 0..4 {
+        if word(data, 32 + i * 64) != (3 * i) as u32 || word(data, 36 + i * 64) != 3 {
+            return false
+        }
+    }
+    // Nonuniform reflection of (1,1,0), then a half-turn about Z.
+    if !near(data, 300, 0.8320503) || !near(data, 304, -0.5547002) || !near(data, 320, 3) || !near(data, 344, 1) || !near(data, 380, 1) {
+        return false
+    }
+    if !near(data, 404, 1) || !near(data, 480, 4) {
+        return false
+    }
+    let order = [0u32, 2, 1, 3, 5, 4, 6, 7, 8, 9, 10, 11]
+    for i in 0..order.len {
+        if word(data, 672 + i * 4) != order[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func reject(src: str, dst: str, raw: []u8, old: str, replacement: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let pos = text.IndexOfSub(raw, old.bytes())
+    if pos < 0 {
+        return false
+    }
+    let start = pos as usize
+    var data: [4096]u8
+    var w = text.NewStringBuilder(data[..])
+    if !text.AppendStr(&mut w, str.from_bytes(raw[0..start])) || !text.AppendStr(&mut w, replacement) || !text.AppendStr(&mut w, str.from_bytes(raw[(start + old.len)..])) {
+        return false
+    }
+    let changed = text.BuilderString(&w)
+    return put(src, changed.bytes()) && !gltf.Import(src, dst) && !fs.exists(dst)
+}
+
+func check(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
+    if !fs.exists(dir) {
+        return false
+    }
+    var a: [4096]u8
+    var b: [4096]u8
+    var c: [4096]u8
+    var d: [4096]u8
+    var e: [4096]u8
+    var f: [4096]u8
+    let src = path(a[..], dir, "mesh.gltf")
+    let bin = path(b[..], dir, "mesh.bin")
+    let dest = path(c[..], dir, "mesh.ksm")
+    let glb = path(d[..], dir, "embedded.glb")
+    let packed = path(e[..], dir, "embedded.ksm")
+    let bad = path(f[..], dir, "invalid.ksm")
+    if fs.exists(src) || fs.exists(bin) || fs.exists(dest) || fs.exists(glb) || fs.exists(packed) || fs.exists(bad) {
+        return false
+    }
+    let doc = @embed_bytes("triangle.gltf")
+    var data: [92]u8
+    var writer = wire.NewByteWriter(data[..])
+    let xs = [0.0f32, 1.0f32, 0.0f32]
+    let ys = [0.0f32, 0.0f32, 1.0f32]
+    for i in 0..3 {
+        wire.WriteF32LE(&mut writer, xs[i])
+        wire.WriteF32LE(&mut writer, ys[i])
+        wire.WriteF32LE(&mut writer, 0)
+        wire.WriteF32LE(&mut writer, 0.70710678)
+        wire.WriteF32LE(&mut writer, 0.70710678)
+        wire.WriteF32LE(&mut writer, 0)
+        wire.WriteU16LE(&mut writer, (xs[i] * 65535.0f32) as u16)
+        wire.WriteU16LE(&mut writer, (ys[i] * 65535.0f32) as u16)
+    }
+    for i in 0..3 {
+        wire.WriteU16LE(&mut writer, i as u16)
+    }
+    if !put(src, doc) || !put(bin, data[0..90].as_bytes()) || !gltf.Import(src, dest) || gltf.Import(src, dest) {
+        return false
+    }
+    // The GLB reuses the strided vertex data and includes two pad bytes.
+    var bytes: [4096]u8
+    let aligned = (doc.len + 3) / 4 * 4
+    let uri = ",\"uri\":\"mesh.bin\""
+    let at = text.IndexOfSub(doc, uri.bytes()) as usize
+    var hdr = wire.NewByteWriter(bytes[..])
+    wire.WriteU32LE(&mut hdr, 0x46546c67)
+    wire.WriteU32LE(&mut hdr, 2)
+    wire.WriteU32LE(&mut hdr, (aligned + 120) as u32)
+    wire.WriteU32LE(&mut hdr, aligned as u32)
+    wire.WriteU32LE(&mut hdr, 0x4e4f534a)
+    for i in 0..aligned {
+        bytes[20 + i] = 32
+        if i < doc.len && (i < at || i >= at + uri.len) {
+            bytes[20 + i] = doc[i]
+        }
+    }
+    var chunk = wire.NewByteWriter(bytes[(20 + aligned)..])
+    wire.WriteU32LE(&mut chunk, 92)
+    wire.WriteU32LE(&mut chunk, 0x004e4942)
+    for i in 0..92 {
+        bytes[28 + aligned + i] = data[i]
+    }
+    if !put(glb, bytes[0..(aligned + 120)].as_bytes()) || !gltf.Import(glb, packed) {
+        return false
+    }
+    arena result(4KiB) {
+        let mesh = fs.read_file(result, dest)
+        arena binary(4KiB) {
+            let embedded = fs.read_file(binary, packed)
+            if mesh.err != 0 || embedded.err != 0 || !layout(mesh.val) || !text.Equal(mesh.val, embedded.val) {
+                return false
+            }
+        }
+    }
+    if !put(glb, bytes[0..(aligned + 119)].as_bytes()) || gltf.Import(glb, bad) {
+        return false
+    }
+    if !reject(src, bad, doc, "mesh.bin", "../mesh.bin") || !reject(src, bad, doc, "[1,2]", "[0]") {
+        return false
+    }
+    if !reject(src, bad, doc, "\"scene\":0", "\"textures\":[{}],\"scene\":0") || !reject(src, bad, doc, "[-2,3,1]", "[0,1,1]") {
+        return false
+    }
+    if !reject(src, bad, doc, "\"byteStride\":28", "\"byteStride\":6") || !reject(src, bad, doc, "\"byteOffset\":84", "\"byteOffset\":86") {
+        return false
+    }
+    if !reject(src, bad, doc, "4e-1", "1e999") || !reject(src, bad, doc, "\"indices\":3", "\"mode\":1,\"indices\":3") {
+        return false
+    }
+    data[84] = 3
+    return put(src, doc) && put(bin, data[0..90].as_bytes()) && !gltf.Import(src, bad) && !fs.exists(bad)
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
+    if os.argc() == 2 && check(os.argv(1)) {
+        println("glTF and GLB imports matched. Malformed meshes were rejected.")
+        return 0
+    }
+    return 1
+}

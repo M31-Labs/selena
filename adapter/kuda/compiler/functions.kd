@@ -164,6 +164,14 @@ func builtinThree(id: str, a: str, b: str, c: str) -> str {
 }
 
 func builtinResult(id: str, args: []str, fragment: bool) -> str {
+    if fragment && id == "displayRGB" && args.len == 1 && args[0] == "vec3" {
+        return "vec3"
+    }
+    if fragment && args.len >= 3 && args[0] == "Surface" && args[1] == "vec3" && args[2] == "vec3" {
+        if (id == "directPBR" && args.len == 3) || (id == "environmentPBR" && args.len == 4 && args[3] == "vec3") {
+            return "vec3"
+        }
+    }
     if id == "thinFilm" && fragment && args.len == 3 && args[0] == "float" && args[1] == "float" && args[2] == "float" {
         return "vec3"
     }

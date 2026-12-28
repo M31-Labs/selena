@@ -2,7 +2,7 @@ pkg check_validate
 
 import validate
 
-// Solstice stores one static mesh and draws it from both cameras.
+// Solstice and Meridian draw one static mesh from both cameras.
 // Exercise alternate index formats on the first frame only.
 func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
     var index: usize

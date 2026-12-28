@@ -57,7 +57,7 @@ func cleanup(dir: str) uses /proc:exec, /io/stderr:wo {
 }
 
 func build(kuda: str, source: str, binary: str) -> bool uses /proc:exec, /io/stderr:wo, /env:ro {
-    let args = [kuda, "build", "--no-cache", "--target=bin", "--cc", os.env("KUDA_CC").unwrap_or("gcc"), "-o", binary, source]
+    let args = [kuda, "build", "--no-cache", "--target=bin", "--cc", os.env("KUDA_CC").unwrap_or("auto"), "-o", binary, source]
     return run(args[..])
 }
 
@@ -81,7 +81,13 @@ func record(work: str, kuda: str, project: str, trace: str, input: str) -> bool 
             return false
         }
     }
-    let compile = [compiler, "--stream", "--native", project, trace]
+    var option: [4096]u8
+    if kuda.len + 5 > option.len {
+        return false
+    }
+    let n = text.Put(option[..], 0, b"KUDA=")
+    let end = text.Put(option[..], n, kuda.bytes())
+    let compile = [str.from_bytes(option[0..end]), compiler, "--stream", "--native", project, trace]
     if !run(compile[..]) {
         return false
     }
@@ -95,7 +101,9 @@ func record(work: str, kuda: str, project: str, trace: str, input: str) -> bool 
         eprintln("cannot read packets from {}", input)
         return false
     }
-    let capture = ["-C", trace, "./producer", "inputs.bin"]
+    // Keep data out of proc.run's bounded diagnostic buffer. No paths
+    // or user input are interpolated into the redirection.
+    let capture = ["-C", trace, "sh", "-C", "-c", "exec ./producer inputs.bin > frames.bin"]
     return run(capture[..])
 }
 
@@ -280,7 +288,7 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
     let argc = os.argc() - start
     let recorded = argc > 0 && os.argv(start) == "--trace"
     if argc < 2 || argc > 3 || (recorded && argc != 3) {
-        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] tide|lantern|solstice|PROJECT NEW-DIR [--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR")
+        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] tide|lantern|solstice|meridian|PROJECT NEW-DIR [--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR")
         return 2
     }
     let source = os.argv(start)
@@ -291,6 +299,8 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
         project = "examples/kuda/lantern"
     } else if source == "solstice" {
         project = "examples/kuda/solstice"
+    } else if source == "meridian" {
+        project = "examples/kuda/meridian"
     }
     var output = os.argv(start + 1)
     var input = ""
@@ -311,7 +321,11 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
     }
     defer cleanup(work)
     let trace = join(buf[..], work, "trace")
-    let kuda = os.env("KUDA").unwrap_or("kuda")
+    var tool = "kuda"
+    if fs.exists("bin/kuda") {
+        tool = "bin/kuda"
+    }
+    let kuda = os.env("KUDA").unwrap_or(tool)
     if recorded {
         if !importTrace(os.argv(start + 1), trace) {
             return 1
