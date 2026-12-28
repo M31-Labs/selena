@@ -1,0 +1,56 @@
+pkg culling
+
+import stream
+import selena as cull
+
+// The browser sends a window width and a layout. Zero through two select
+// the grid and both stack orders. Three selects the eight-sphere fixture.
+@export("scene_frame")
+func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len < 9 || packet.len != 2 || packet[1] > 3 {
+        return 0
+    }
+    let layout = packet[1]
+    let value = packet[0] as u32
+    var planes: [96]u8
+    var count: u32 = 1024
+    if layout == 3 {
+        count = 8
+        if !Frustum(planes[..], value) {
+            return 0
+        }
+    } else if !Window(planes[..], value) {
+        return 0
+    }
+    var commands: [60]u8
+    if Frame(commands[..], count) != 60 {
+        return 0
+    }
+    var init: [112]u8
+    var rows: [16384]u8
+    var size: usize = 0
+    let first = state[4] == 0 && state[5] == 0
+    if first && !Defaults(init[..]) {
+        return 0
+    }
+    if first || layout != state[8] {
+        if layout == 3 {
+            if !Candidates(rows[..]) {
+                return 0
+            }
+        } else if layout == 0 {
+            if !Grid(rows[..]) {
+                return 0
+            }
+        } else if !Layers(rows[..], layout == 2) {
+            return 0
+        }
+        size = (count as usize) * 16
+    }
+    let p = stream.Program.{ render: cull.RenderSource(), compute: cull.ComputeSource(), digest: cull.SceneDigest(), count: count, argumentBytes: ArgumentBytes() as u32 }
+    let n = stream.Encode(state[0..8], out, &p, init[..].as_bytes(), rows[0..size].as_bytes(), planes[..].as_bytes(), commands[..].as_bytes())
+    if n > 0 {
+        state[8] = layout
+    }
+    return n
+}

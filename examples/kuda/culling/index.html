@@ -136,12 +136,7 @@
         const n = cols.valueAsNumber;
         app.setLayout(layout.value);
         app.setView(n);
-        const encoder = device.createCommandEncoder();
-        app.record(encoder,{colorAttachments:[{
-          view:context.getCurrentTexture().createView(),loadOp:"clear",storeOp:"store",
-          clearValue:[0.027,0.047,0.063,1],
-        }]});
-        device.queue.submit([encoder.finish()]);
+        app.draw(context.getCurrentTexture().createView());
         canvas.parentElement.style.setProperty("--inset", (32-n)*100/64+"%");
         document.querySelector("#width").value = n+" cells";
         for (const b of buttons) b.setAttribute("aria-pressed",b.value===cols.value);

@@ -131,4 +131,7 @@ func pipeline(out: &mut Code, s: &Shader) {
         put(out, ", 1, 1)\n    if pos == 0 { return 0 }\n")
     }
     put(out, "    return shader.Draw(dst, pos, vertices, instances)\n}\n")
+    if s.dispatches > 0 {
+        put(out, "\nfunc ComputeSource() -> []u8 { return @embed_bytes(\"compute.wgsl\") }\n")
+    }
 }

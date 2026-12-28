@@ -14,6 +14,7 @@
 # Generated Kuda example dependency
 /examples/kuda/pulse/
 /examples/kuda/cull/
+/examples/kuda/stream/.kuda/
 /examples/kuda/culling/.kuda/
 /examples/kuda/culling/*.kdreceipt.json
 /examples/kuda/app/.kuda/

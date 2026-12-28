@@ -374,9 +374,10 @@ node examples/kuda/scene/verify.mjs dist/scene/scene.wasm dist/scene/plan.json
 ## Share data between compute and rendering
 
 [Pulse](../examples/kuda/pulse.sel) changes an instance color in a compute
-kernel. A vertex shader reads the same 16 bytes on the GPU. Selena's WebGPU
-host submits both passes in one command buffer. KGPU v2 handles the render-only
-scene above.
+kernel. A vertex shader reads the same 16 bytes on the GPU. The [Kuda stream encoder](../examples/kuda/stream/stream.kd)
+translates the same commands used for native readback into KGPU v2. ScenePaint,
+Pulse and Cull all use Kuda's WebGPU player. The first frame creates resources
+and binds the compiled shaders. Later frames reuse those handles.
 
 Stop the scene preview and start [Pulse](../examples/kuda/app/main.kd).
 
@@ -387,7 +388,31 @@ kuda run serve.kd -- pulse
 Kuda builds the shader package and application if missing. Visit
 [the app](http://127.0.0.1:8000/app/) and click **Next frame**.
 The application appends another dispatch after the draw, advancing the
-simulation twice per click.
+simulation twice per click. These three passes share a command encoder and
+one queue submission. A warm Pulse frame takes 464 bytes.
+
+### KGPU commands in the integrated compiler
+
+The [bootstrap](../adapter/kuda/bootstrap/gpu.kd) extends `x.scene3d` and the
+matching browser player together. Pass IDs increase from one across both kinds
+of pass. End each pass with `GpuOpEndPass` before beginning the next one.
+Buffer offsets below count bytes and must be multiples of four.
+
+| Kuda call | Opcode | Payload after the record header |
+|---|---:|---|
+| `GpuResComputePipeline` | 18 | Handle, kind 1, shader handle, compute descriptor ID |
+| `GpuOpBeginComputePass` | 38 | Pass ID |
+| `GpuOpDispatch` | 39 | Three workgroup counts |
+| `GpuOpDrawIndirect` | 43 | Argument buffer handle and offset |
+| `GpuOpDrawIndexedIndirect` | 44 | Argument buffer handle and offset |
+| `GpuOpDispatchIndirect` | 45 | Argument buffer handle and offset |
+
+The Kuda CLI includes `kgpu.mjs` in the package from `kuda selena`. Register
+`gpuComputePipelines[id]` as a descriptor factory taking the GPU device and
+shader module. The [browser adapter](../adapter/kuda/device.mjs) derives
+those factories and the render layout from the plan. WebGPU validates usage,
+binding compatibility and buffer bounds. The integrated decoder checks pass
+order, record sizes and indirect offset alignment before replay.
 
 ## Cull instances on the GPU
 
@@ -432,7 +457,9 @@ and `instances` as equally sized storage buffers with one 16-byte
 `(x, y, z, radius)` row per candidate. Give `instances` vertex usage too.
 Allocate `ArgumentBytes()` bytes for `args` with storage and indirect
 usage. The 4,176 bytes hold a 16-byte indirect record, 16 block totals
-and 1,024 local ranks. The same buffers can serve consecutive frames.
+and 1,024 local ranks. The same buffers can serve consecutive frames. Kuda sends a 576-byte
+KGPU frame when the camera changes. Of that, 96 bytes hold the new planes.
+Only a layout change resends the candidate rows.
 
 ## Check native Vulkan and Metal output
 

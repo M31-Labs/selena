@@ -13,4 +13,7 @@ Open [Pulse](http://127.0.0.1:8000/app/) in a WebGPU browser. Select **Next fram
 
 The generated package in `../pulse` exports a shader plan, uniform defaults and a frame function. [main.kd](main.kd) calls that function to dispatch a compute kernel and draw one triangle. It appends another dispatch using `std.selena`, so the color advances twice per click. The two dispatches and the draw share a single instance buffer on the GPU.
 
-[app.mjs](app.mjs) loads the application’s `app.wasm`, decodes its commands and prepares one reusable batch. The page supplies a fresh canvas view on each call to `record`. Prepare another batch if a bound resource or command changes.
+[app.mjs](app.mjs) loads the application’s `app.wasm` and Kuda's generated `kgpu.mjs`.
+[The frame producer](stream.kd) encodes compute, render and compute passes
+in one KGPU v2 stream. The page supplies a new canvas view on each click.
+The player reuses the GPU buffers and submits all three passes together.

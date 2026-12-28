@@ -33,7 +33,8 @@ function addFixture(dir, prefix = "") {
 }
 if (mixed) addFixture(mixed);
 if (cull) {
-  for (const file of ["culling/app.mjs","culling/app.wasm","cull/selena.mjs","cull/device.mjs"]) {
+  for (const file of ["culling/app.mjs","culling/app.wasm","cull/kgpu.mjs","cull/device.mjs",
+    "app/app.mjs","app/app.wasm","pulse/kgpu.mjs","pulse/device.mjs","pulse/selena.mjs"]) {
     files.set("/"+file,path.join(cull,file));
   }
   files.set("/culling/probe.mjs",new URL("./cullcheck.mjs",import.meta.url));

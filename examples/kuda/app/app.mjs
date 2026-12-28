@@ -1,5 +1,6 @@
 import {decodeCommands} from "../pulse/selena.mjs";
-import {createDevicePipeline} from "../pulse/device.mjs";
+import {createGPUPlayer} from "../pulse/kgpu.mjs";
+import {createStream} from "../pulse/device.mjs";
 
 // A Kuda wasm32 slice packs the length above the pointer.
 function slice(ptr, length) {
@@ -24,25 +25,7 @@ export async function loadApp(wasm) {
   };
 }
 
-// Both the simulation and the vertex stage use the same instance buffer.
-// Each record() call advances the simulation twice and draws once.
-export async function createPulse(device, format, wasm) {
-  const app = await loadApp(wasm);
-  const pipeline = await createDevicePipeline(device, app.plan, {format});
-  const instances = device.createBuffer({
-    size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX,
-  });
-  const uniforms = device.createBuffer({
-    size: app.defaults.length, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
-  });
-  function destroy() { instances.destroy(); uniforms.destroy(); }
-  try {
-    device.queue.writeBuffer(instances, 0, new Float32Array([0, 1, 0, 1]));
-    device.queue.writeBuffer(uniforms, 0, app.defaults);
-    const {record} = await pipeline.prepare(app.commands, {instances, uniforms});
-    return {record, destroy};
-  } catch (error) {
-    destroy();
-    throw error;
-  }
+// Keep loadApp for native-command inspection. KGPU owns browser playback.
+export function createPulse(device, format, wasm) {
+  return createStream(createGPUPlayer, device, format, wasm);
 }

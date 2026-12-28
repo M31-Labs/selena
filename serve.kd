@@ -41,6 +41,9 @@ func pulseAsset(path: []u8) -> str {
     if text.Equal(path, b"/pulse/selena.mjs") {
         return "pulse/selena.mjs"
     }
+    if text.Equal(path, b"/pulse/kgpu.mjs") {
+        return "pulse/kgpu.mjs"
+    }
     if text.Equal(path, b"/pulse/device.mjs") {
         return "pulse/device.mjs"
     }
@@ -57,8 +60,8 @@ func cullAsset(path: []u8) -> str {
     if text.Equal(path, b"/app.wasm") {
         return "culling/app.wasm"
     }
-    if text.Equal(path, b"/cull/selena.mjs") {
-        return "cull/selena.mjs"
+    if text.Equal(path, b"/cull/kgpu.mjs") {
+        return "cull/kgpu.mjs"
     }
     if text.Equal(path, b"/cull/device.mjs") {
         return "cull/device.mjs"
@@ -136,7 +139,7 @@ func prepare(mode: str) -> bool uses /fs:ro, /proc:exec, /io/stdout:wo, /env:ro 
         dir = "examples/kuda/culling"
         wasm = "examples/kuda/culling/app.wasm"
     }
-    if !available(bundle, "selena.mjs") {
+    if !available(bundle, "kgpu.mjs") {
         let shader = ["selena", source, bundle]
         if !compile(shader[..]) {
             return false
@@ -317,7 +320,7 @@ func verify(root: str, mode: str) -> bool uses /net/tcp:rw, /fs:ro {
     var wasm = "/scene.wasm"
     if mode == "cull" {
         modules[0] = "/app.mjs"
-        modules[1] = "/cull/selena.mjs"
+        modules[1] = "/cull/kgpu.mjs"
         modules[2] = "/cull/device.mjs"
         wasm = "/app.wasm"
     } else if !probe(root, mode, server.val, addr, "/plan.json?check", 200, b"application/json") {

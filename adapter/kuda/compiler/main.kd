@@ -97,6 +97,10 @@ func compile(src: str, dir: str, assets: str, scene: bool) -> bool uses /fs:rw, 
         }
     }
     var buf: [4096]u8
+    let player = joined(buf[..], assets, "kgpu.mjs")
+    if fs.exists(player) && !asset(dir, "kgpu.mjs", player) {
+        return false
+    }
     if scene && !asset(dir, "scene.mjs", joined(buf[..], assets, "scene.mjs")) {
         return false
     }

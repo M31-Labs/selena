@@ -420,3 +420,44 @@ export async function createDevicePipeline(device, plan, options = {}) {
   }
   return {encode, prepare};
 }
+
+// Connect a Kuda scene_frame producer to the compiler's KGPU v2 player.
+// Kuda owns resource creation, uploads, dispatch order, draws and submission.
+// The host supplies a surface view and resolves descriptor IDs from the plan.
+export async function createStream(createGPUPlayer, device, format, wasm, onGPUBuffer) {
+  const {instance} = await WebAssembly.instantiate(wasm, {});
+  const {memory, plan, scene_frame} = instance.exports;
+  const packed = plan();
+  const bytes = new Uint8Array(memory.buffer, Number(packed & 0xffffffffn), Number(packed >> 32n));
+  const {compute, render} = JSON.parse(new TextDecoder().decode(bytes));
+  const state = memory.grow(2) * 65536;
+  const input = state + 32, output = state + 64;
+  const slice = (p,n) => BigInt(p) | (BigInt(n) << 32n);
+  let currentView, layout, failure;
+  const player = createGPUPlayer({
+    gpuDevice: device, gpuFormat: format, onGPUBuffer,
+    onGPUError(error) { failure = error; },
+    gpuSurfaceView() { return currentView; },
+    gpuPipelines: {1: (d,module) => renderDescriptor(d,render,module,{format})},
+    gpuComputePipelines: compute.kernels.map(({name}) => (d,module) => ({
+      layout: layout ??= pipelineLayout(d,compute,COMPUTE),
+      compute: {module,entryPoint:name},
+    })),
+  });
+  function draw(view, packet = new Uint8Array()) {
+    if (failure) throw failure;
+    if (!view || packet.length > 32) throw new Error("Invalid KGPU frame input");
+    new Uint8Array(memory.buffer,input,packet.length).set(packet);
+    const n = scene_frame(slice(state,32),slice(input,packet.length),slice(output,65536));
+    if (!n || n > 65536) throw new Error("Kuda rejected the frame");
+    currentView = view;
+    try {
+      const result = player.replay(new Uint8Array(memory.buffer,output,n));
+      if (result !== n) throw failure ?? new Error("KGPU replay failed ("+result+")");
+      return n;
+    } finally {
+      currentView = undefined;
+    }
+  }
+  return {draw, destroy: () => player.close()};
+}

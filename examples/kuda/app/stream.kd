@@ -1,0 +1,28 @@
+pkg app
+
+import stream
+import selena as pulse
+import std.selena as pack
+
+@export("scene_frame")
+func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len < 8 || packet.len != 0 {
+        return 0
+    }
+    var commands: [60]u8
+    if Frame(commands[..]) != 60 {
+        return 0
+    }
+    var init: [112]u8
+    var row: [16]u8
+    var size: usize = 0
+    if state[4] == 0 {
+        let green: [4]f32 = [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+        if !Defaults(init[..]) || !pack.PackVec4(row[..], 0, green[..]) {
+            return 0
+        }
+        size = 16
+    }
+    let p = stream.Program.{ render: pulse.RenderSource(), compute: pulse.ComputeSource(), digest: pulse.SceneDigest(), count: 1, argumentBytes: 0 }
+    return stream.Encode(state, out, &p, init[..].as_bytes(), row[0..size].as_bytes(), b"", commands[..].as_bytes())
+}

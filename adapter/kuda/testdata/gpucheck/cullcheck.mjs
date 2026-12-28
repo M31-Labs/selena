@@ -1,3 +1,4 @@
+import {createPulse} from "../app/app.mjs";
 import {createCulling} from "./app.mjs";
 
 // Read back only after the indirect draw. A stale count, missing barrier
@@ -7,10 +8,31 @@ export async function checkCulling(device) {
   const target = device.createTexture({size:[64,64],format:"rgba8unorm",
     usage:GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
   const read = device.createBuffer({size:32768+16, usage:GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
-  const pass = {colorAttachments:[{view:target.createView(),loadOp:"clear",storeOp:"store",clearValue:[0,0,0,1]}]};
+  const view = target.createView();
   const centers = [[20,32],[44,32],[4,32],[60,32],[32,4],[32,60],[32,20],[32,44]];
-  const results = {fixture:[],grid:[],layers:[]};
+  const results = {fixture:[],grid:[],layers:[],pulse:[]};
   try {
+    // Dispatch → draw → dispatch must keep the GPU buffer alive across frames.
+    const source = await (await fetch(new URL("../app/app.wasm",import.meta.url))).arrayBuffer();
+    const pulse = await createPulse(device,"rgba8unorm",source);
+    try {
+      for (let channel=0;channel<3;channel++) {
+        pulse.draw(view);
+        const copy = device.createCommandEncoder();
+        copy.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:256},[64,64]);
+        device.queue.submit([copy.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        const pixels = new Uint8Array(read.getMappedRange());
+        let covered = 0;
+        for (let p=0;p<16384;p+=4) {
+          if (pixels[p+3]!==255 || pixels[p+(channel+1)%3] || pixels[p+(channel+2)%3]) throw Error("Pulse pass order");
+          if (pixels[p+channel]===255) covered++;
+        }
+        read.unmap();
+        if (covered!==2016 && covered!==2080) throw Error("Pulse triangle coverage: "+covered);
+        results.pulse.push(covered);
+      }
+    } finally { pulse.destroy(); }
     for (const fixture of [true,false]) {
       const app = await createCulling(device, "rgba8unorm", wasm, fixture);
       try {
@@ -21,8 +43,8 @@ export async function checkCulling(device) {
           if (!fixture) app.setLayout(layout);
           const layered = layout !== "grid";
           app.setView(value);
+          app.draw(view);
           const encoder = device.createCommandEncoder();
-          app.record(encoder,pass);
           encoder.copyBufferToBuffer(app.args,0,read,16384,16);
           encoder.copyBufferToBuffer(app.instances,0,read,16400,app.instances.size);
           encoder.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:256},[64,64]);

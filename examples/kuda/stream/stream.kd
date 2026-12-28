@@ -1,0 +1,190 @@
+pkg stream
+
+import std.selena as pack
+import x.scene3d as gpu
+
+// One instance stream, shared by compute and draw. The optional culling
+// resources add planes, input rows and a GPU-written indirect argument.
+const renderShader: u32 = 65537
+
+const computeShader: u32 = 65538
+
+const renderPipe: u32 = 65539
+
+const computePipe: u32 = 65540
+
+const uniforms: u32 = 65542
+
+const planes: u32 = 65543
+
+const candidates: u32 = 65544
+
+const instances: u32 = 65545
+
+const arguments: u32 = 65546
+
+const renderGroup: u32 = 65547
+
+const computeGroup: u32 = 65548
+
+struct Program {
+    render: []u8,
+    compute: []u8,
+    digest: []u8,
+    count: u32,
+    argumentBytes: u32,
+}
+
+func word(data: []u8, i: usize) -> u32 {
+    return (data[i] as u32) | ((data[i + 1] as u32) << 8) | ((data[i + 2] as u32) << 16) | ((data[i + 3] as u32) << 24)
+}
+
+func entry(mut entries: []mut u8, slot: u32, handle: u32, size: u32, kind: u32) {
+    let i = (slot as usize) * 24
+    pack.PackU32(entries, i, slot)
+    pack.PackU32(entries, i + 4, kind)
+    pack.PackU32(entries, i + 8, handle)
+    pack.PackU32(entries, i + 12, 0)
+    pack.PackU32(entries, i + 16, size)
+    pack.PackU32(entries, i + 20, 0)
+}
+
+func resources(mut out: []mut u8, p: &Program, defaults: []u8) {
+    let size = p.count * 16
+    gpu.GpuResShader(out, renderShader, 1, p.render)
+    gpu.GpuResShader(out, computeShader, 2, p.compute)
+    gpu.GpuResPipeline(out, renderPipe, renderShader, 1)
+    gpu.GpuResComputePipeline(out, computePipe, computeShader, 0)
+    gpu.GpuResBuffer(out, uniforms, defaults.len as u32, 72)
+    gpu.GpuResBuffer(out, instances, size, 172)
+    var entries: [96]u8
+    entry(entries[..], 0, uniforms, defaults.len as u32, 1)
+    let uniformEntry = gpu.GpuBulk(out, entries[0..24].as_bytes())
+    gpu.GpuResBindGroup(out, renderGroup, renderPipe, 0, 1, uniformEntry)
+    if p.argumentBytes != 0 {
+        gpu.GpuResComputePipeline(out, computePipe + 1, computeShader, 1)
+        gpu.GpuResBuffer(out, planes, 96, 72)
+        gpu.GpuResBuffer(out, candidates, size, 136)
+        gpu.GpuResBuffer(out, arguments, p.argumentBytes, 388)
+        entry(entries[..], 0, planes, 96, 1)
+        entry(entries[..], 1, candidates, size, 2)
+        entry(entries[..], 2, instances, size, 3)
+        entry(entries[..], 3, arguments, p.argumentBytes, 3)
+        let address = gpu.GpuBulk(out, entries[..].as_bytes())
+        gpu.GpuResBindGroup(out, computeGroup, computePipe, 0, 4, address)
+    } else {
+        entry(entries[..], 0, instances, size, 3)
+        let address = gpu.GpuBulk(out, entries[0..24].as_bytes())
+        gpu.GpuResBindGroup(out, computeGroup, computePipe, 0, 1, address)
+    }
+    gpu.GpuOpWriteBuffer(out, uniforms, 0, defaults)
+}
+
+// The same 20-byte Selena commands feed native readback and KGPU. Split
+// dispatches at pass boundaries to publish storage writes before draw.
+func Encode(mut state: []mut u8, mut out: []mut u8, p: &Program, defaults: []u8, rows: []u8, camera: []u8, commands: []u8) -> u32 {
+    if state.len < 8 || commands.len != 60 || p.count == 0 || p.count > 1024 {
+        return 0
+    }
+    let serial = word(state.as_bytes(), 0)
+    let first = serial == 0
+    let culling = p.argumentBytes != 0
+    if serial == 0xffffffff || (!first && p.count != word(state.as_bytes(), 4)) {
+        return 0
+    }
+    if (first && defaults.len != 112) || (culling && camera.len != 96) || (!culling && camera.len != 0) {
+        return 0
+    }
+    if (first || rows.len != 0) && rows.len != (p.count as usize) * 16 {
+        return 0
+    }
+    var bytes: usize = 16 + 8
+    if first {
+        bytes += 2 * 24 + 2 * 24 + 2 * 24 + 2 * 32 + 24
+        if culling {
+            bytes += 4 * 24
+        }
+    }
+    if rows.len != 0 {
+        bytes += 24
+    }
+    if culling {
+        bytes += 24
+    }
+    for i in 0..3 {
+        let pos = i * 20
+        let op = word(commands, pos)
+        if op == 1 {
+            let kernel = word(commands, pos + 4)
+            if kernel > 1 || (!culling && kernel != 0) {
+                return 0
+            }
+            bytes += 16 + 16 + 24 + 24 + 8
+        } else if op == 2 {
+            bytes += 32 + 16 + 24 + 24 + 24 + 8
+        } else if op == 5 && culling {
+            let offset = word(commands, pos + 8)
+            if offset % 4 != 0 || offset > p.argumentBytes || p.argumentBytes - offset < 16 {
+                return 0
+            }
+            bytes += 32 + 16 + 24 + 24 + 16 + 8
+        } else {
+            return 0
+        }
+    }
+    if !gpu.GpuBeginFrameV2(out, bytes, (serial as u64) + 1, 1, 1, p.digest) {
+        return 0
+    }
+    if first {
+        resources(out, p, defaults)
+    }
+    if rows.len != 0 {
+        if culling {
+            gpu.GpuOpWriteBuffer(out, candidates, 0, rows)
+        } else {
+            gpu.GpuOpWriteBuffer(out, instances, 0, rows)
+        }
+    }
+    if culling {
+        gpu.GpuOpWriteBuffer(out, planes, 0, camera)
+    }
+    let view = ((1 + serial % 65535) << 16) | (32768 + serial / 65535)
+    gpu.GpuResSurfaceView(out, view)
+    for i in 0..3 {
+        let pos = i * 20
+        let op = word(commands, pos)
+        let x = word(commands, pos + 8)
+        let y = word(commands, pos + 12)
+        let pass = (i as u32) + 1
+        if op == 1 {
+            gpu.GpuOpBeginComputePass(out, pass)
+            gpu.GpuOpSetPipeline(out, computePipe + word(commands, pos + 4))
+            gpu.GpuOpSetBindGroup(out, 0, computeGroup, 0, 0)
+            gpu.GpuOpDispatch(out, x, y, word(commands, pos + 16))
+        } else {
+            var attachment: [32]u8
+            for j in 0..32 {
+                attachment[j] = 0
+            }
+            pack.PackU32(attachment[..], 0, view)
+            pack.PackF32(attachment[..], 28, 1.0f32)
+            let addr = gpu.GpuBulk(out, attachment[..].as_bytes())
+            gpu.GpuOpBeginRenderPass(out, pass, 1, addr, 0, 1)
+            gpu.GpuOpSetPipeline(out, renderPipe)
+            gpu.GpuOpSetBindGroup(out, 0, renderGroup, 0, 0)
+            gpu.GpuOpSetVertexBuffer(out, 0, instances, 0, p.count * 16)
+            if op == 5 {
+                gpu.GpuOpDrawIndirect(out, arguments, x)
+            } else {
+                gpu.GpuOpDraw(out, x, y, 0, 0)
+            }
+        }
+        gpu.GpuOpEndPass(out)
+    }
+    let size = gpu.GpuOpSubmit(out)
+    if size != 0 {
+        pack.PackU32(state, 0, serial + 1)
+        pack.PackU32(state, 4, p.count)
+    }
+    return size
+}

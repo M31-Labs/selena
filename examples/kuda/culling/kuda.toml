@@ -3,6 +3,7 @@ name = "culling"
 version = "0.1.0"
 
 [dependencies]
+stream = { path = "../stream" }
 selena = { path = "../cull" }
 
 [targets]

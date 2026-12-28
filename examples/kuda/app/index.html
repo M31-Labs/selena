@@ -27,12 +27,7 @@
     if (!wasm.ok) throw new Error("Build app.wasm first.");
     const app = await createPulse(device, format, await wasm.arrayBuffer());
     function draw() {
-      const encoder = device.createCommandEncoder();
-      app.record(encoder, {colorAttachments: [{
-        view: context.getCurrentTexture().createView(), loadOp: "clear",
-        storeOp: "store", clearValue: [0.025, 0.035, 0.05, 1],
-      }]});
-      device.queue.submit([encoder.finish()]);
+      app.draw(context.getCurrentTexture().createView());
     }
     draw();
     button.disabled = false;

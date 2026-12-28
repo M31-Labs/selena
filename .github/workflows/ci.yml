@@ -70,6 +70,9 @@ jobs:
           kuda run --timeout=30s serve.kd -- check
           kuda run serve.kd -- cull check
           node examples/kuda/culling/verify.mjs
+          kuda selena examples/kuda/pulse.sel examples/kuda/pulse
+          kuda build --target=wasm32 -o examples/kuda/app/app.wasm examples/kuda/app
+          node examples/kuda/stream/verify.mjs
           if kuda run examples/kuda/pulse.sel -- check; then
             echo "A mixed compute shader passed the render-only preview check."
             exit 1

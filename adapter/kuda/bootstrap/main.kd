@@ -200,7 +200,7 @@ func edit(file: str, old: str, replacement: str) -> bool uses /fs:rw, /io/stderr
 // Use the existing import-privacy pass for std.selena on wasm32. Give
 // those packages their own cache key and preserve normal CLI parsing.
 func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
-    if !nativeScripts(project) || !sceneRunner(project) {
+    if !nativeScripts(project) || !sceneRunner(project) || !gpuStream(project) {
         return false
     }
     var stdlibBuf: [4096]u8
@@ -307,7 +307,7 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
 func sceneRunner(project: str) -> bool uses /fs:rw, /io/stderr:wo {
     var buf: [4096]u8
     let file = join(buf[..], project, "cmd/kuda/cmd_run.go")
-    if !edit(file, "import (", "import (\n\t\"embed\"\n\t\"os/signal\"\n\t\"syscall\"") {
+    if !edit(file, "import (", "import (\n\t\"embed\"\n\temitjs \"github.com/odvcencio/kuda/emit/js\"\n\t\"os/signal\"\n\t\"syscall\"") {
         return false
     }
     let embedded = """
@@ -323,6 +323,9 @@ func sceneRunner(project: str) -> bool uses /fs:rw, /io/stderr:wo {
             defer os.RemoveAll(work)
             if err := os.CopyFS(work, selenaPackage); err != nil { return 1, err }
             src := filepath.Join(work, "selena_src")
+            player, err := emitjs.EmitGPUV2(false)
+            if err != nil { return 1, err }
+            if err := os.WriteFile(filepath.Join(src, "kgpu.mjs"), player, 0600); err != nil { return 1, err }
             exe, err := os.Executable()
             if err != nil { return 1, err }
             if err := os.Setenv("KUDA", exe); err != nil { return 1, err }
