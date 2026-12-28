@@ -4,15 +4,15 @@ import std.math as trig
 
 func tier(m: &mut Mesh, y0: f32, r0: f32, y1: f32, r1: f32) {
     let start = m.count
-    for i in 0..32 {
-        let a = trig.SinCosF32(tau * (i as f32) / 32.0f32)
+    for i in 0..sectors {
+        let a = trig.SinCosF32(tau * (i as f32) / (sectors as f32))
         let n = v((y1 - y0) * a.cos, r0 - r1, (y1 - y0) * a.sin * 2.0f32)
         point(m, v(r0 * a.cos, y0, r0 * 0.5f32 * a.sin), n)
         point(m, v(r1 * a.cos, y1, r1 * 0.5f32 * a.sin), n)
     }
-    for i in 0..32 {
+    for i in 0..sectors {
         let j = start + 2 * i
-        let k = start + 2 * ((i + 1) % 32)
+        let k = start + 2 * ((i + 1) % sectors)
         quad(m, j, j + 1, k + 1, k)
     }
 }
@@ -23,12 +23,12 @@ func display(m: &mut Mesh) {
         tier(m, -2.45, 2.38, -2.34, 2.22)
         tier(m, -2.30, 2.14, -2.25, 2.02)
         let hub = point(m, v(0, -2.25, 0), v(0, 1, 0))
-        for i in 0..32 {
-            let a = trig.SinCosF32(tau * (i as f32) / 32.0f32)
+        for i in 0..sectors {
+            let a = trig.SinCosF32(tau * (i as f32) / (sectors as f32))
             point(m, v(2.02f32 * a.cos, -2.25, 1.01f32 * a.sin), v(0, 1, 0))
         }
-        for i in 0..32 {
-            triangle(m, hub, hub + 1 + i, hub + 1 + (i + 1) % 32)
+        for i in 0..sectors {
+            triangle(m, hub, hub + 1 + i, hub + 1 + (i + 1) % sectors)
         }
     }
     if m.material == gold {

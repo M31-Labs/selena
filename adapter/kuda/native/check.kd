@@ -321,12 +321,14 @@ func metal(work: str, out: str, kuda: str, nativeCC: str) -> bool uses /proc:exe
     let shadow = ["@compiler", "examples/kuda/solstice/shadow.sel", "@shadow"]
     let observatory = ["@compiler", "examples/kuda/solstice/observatory.sel", "@observatory"]
     let hull = ["@compiler", "examples/kuda/meridian/hull.sel", "@hull"]
+    let resolve = ["@compiler", "examples/kuda/meridian/resolve.sel", "@resolve"]
+    let environment = ["@compiler", "examples/kuda/meridian/environment.sel", "@environment"]
     let sky = ["@compiler", "examples/kuda/meridian/sky.sel", "@sky"]
-    if !step(work, shadow[..], "") || !step(work, observatory[..], "") || !step(work, hull[..], "") || !step(work, sky[..], "") {
+    if !step(work, shadow[..], "") || !step(work, observatory[..], "") || !step(work, hull[..], "") || !step(work, sky[..], "") || !step(work, environment[..], "") || !step(work, resolve[..], "") {
         return false
     }
-    let inputs = ["@studio/render.metal", "@scene-shader/render.metal", "@pulse/render.metal", "@pulse/compute.metal", "@cull/render.metal", "@cull/compute.metal", "@shadow/render.metal", "@observatory/render.metal", "@hull/render.metal", "@sky/render.metal"]
-    let outputs = ["@studio.metal", "@scene.metal", "@pulse.metal", "@advance.metal", "@cull.metal", "@compact.metal", "@shadow.metal", "@observatory.metal", "@hull.metal", "@sky.metal"]
+    let inputs = ["@studio/render.metal", "@scene-shader/render.metal", "@pulse/render.metal", "@pulse/compute.metal", "@cull/render.metal", "@cull/compute.metal", "@shadow/render.metal", "@observatory/render.metal", "@hull/render.metal", "@sky/render.metal", "@environment/render.metal", "@resolve/render.metal"]
+    let outputs = ["@studio.metal", "@scene.metal", "@pulse.metal", "@advance.metal", "@cull.metal", "@compact.metal", "@shadow.metal", "@observatory.metal", "@hull.metal", "@sky.metal", "@environment.metal", "@resolve.metal"]
     for i in 0..inputs.len {
         let copy = ["cp", inputs[i], outputs[i]]
         if !step(work, copy[..], "") {
@@ -335,7 +337,7 @@ func metal(work: str, out: str, kuda: str, nativeCC: str) -> bool uses /proc:exe
     }
     if out != "" {
         let mkdir = ["mkdir", out]
-        let copy = ["cp", "adapter/kuda/native/metal.m", "@studio.metal", "@scene.metal", "@pulse.metal", "@advance.metal", "@pulse.bin", "@scene.bin", "adapter/kuda/native/cull.h", "@cull.metal", "@compact.metal", "@full.bin", "@empty.bin", "@half.bin", "@orange.bin", "@teal.bin", "@shadow.metal", "@observatory.metal", "@hull.metal", "@sky.metal", out]
+        let copy = ["cp", "adapter/kuda/native/metal.m", "@studio.metal", "@scene.metal", "@pulse.metal", "@advance.metal", "@pulse.bin", "@scene.bin", "adapter/kuda/native/cull.h", "@cull.metal", "@compact.metal", "@full.bin", "@empty.bin", "@half.bin", "@orange.bin", "@teal.bin", "@shadow.metal", "@observatory.metal", "@hull.metal", "@sky.metal", "@environment.metal", "@resolve.metal", out]
         if !step(work, mkdir[..], "") {
             return false
         }

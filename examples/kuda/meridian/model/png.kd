@@ -1,0 +1,78 @@
+pkg meridian
+
+import std.wire
+
+func literal(w: &mut wire.ByteWriter, bytes: []u8) {
+    for i in 0..bytes.len {
+        wire.WriteU8(w, bytes[i])
+    }
+}
+
+// RGBA8, filter 0. One uncompressed DEFLATE block per scanline keeps
+// the exact bytes reproducible without an image codec or host tools.
+func checksum(mut dst: []mut u8, data: []u8, table: []u32) {
+    var crc: u32 = 0xffffffff
+    for i in 0..data.len {
+        crc = (crc >> 8) ^ table[((crc ^ (data[i] as u32)) & 255) as usize]
+    }
+    var w = wire.NewByteWriter(dst)
+    wire.WriteU32BE(&mut w, crc ^ 0xffffffff)
+}
+
+func atlas(file: str, finish: bool) -> bool uses /fs:rw {
+    var table: [256]u32
+    for i in 0..256 {
+        var c = i as u32
+        for j in 0..8 {
+            if (c & 1) == 1 {
+                c = (c >> 1) ^ 0xedb88320
+            } else {
+                c = c >> 1
+            }
+        }
+        table[i] = c
+    }
+    // 57 bytes of PNG framing, 6 zlib bytes and 256 rows of 1030 bytes.
+    var bytes: [263743]u8
+    var header = wire.NewByteWriter(bytes[0..29])
+    literal(&mut header, b"\x89PNG\r\n\x1a\n")
+    wire.WriteU32BE(&mut header, 13)
+    literal(&mut header, b"IHDR")
+    wire.WriteU32BE(&mut header, 256)
+    wire.WriteU32BE(&mut header, 256)
+    literal(&mut header, b"\x08\x06\x00\x00\x00")
+    checksum(bytes[29..33], bytes[12..29].as_bytes(), table[..])
+    var block = wire.NewByteWriter(bytes[33..43])
+    wire.WriteU32BE(&mut block, 6 + 256 * 1030)
+    literal(&mut block, b"IDAT\x78\x01")
+    var a: u32 = 1
+    var b: u32 = 0
+    var pos: usize = 43
+    for y in 0..256 {
+        bytes[pos] = 0
+        if y == 255 {
+            bytes[pos] = 1
+        }
+        var w = wire.NewByteWriter(bytes[(pos + 1)..(pos + 5)])
+        wire.WriteU16LE(&mut w, 1025)
+        wire.WriteU16LE(&mut w, 65535 - 1025)
+        bytes[pos + 5] = 0
+        for x in 0..256 {
+            let at = pos + 6 + x * 4
+            pixel(bytes[at..(at + 4)], x, y, finish)
+        }
+        for i in 5..1030 {
+            a = (a + (bytes[pos + i] as u32)) % 65521
+            b = (b + a) % 65521
+        }
+        pos += 1030
+    }
+    var adler = wire.NewByteWriter(bytes[pos..(pos + 4)])
+    wire.WriteU32BE(&mut adler, (b << 16) | a)
+    pos += 4
+    checksum(bytes[pos..(pos + 4)], bytes[37..pos].as_bytes(), table[..])
+    var end = wire.NewByteWriter(bytes[(pos + 4)..])
+    literal(&mut end, b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+    let saved = fs.write_file(file, bytes[..])
+    return saved.err == 0 && saved.val == bytes.len
+}

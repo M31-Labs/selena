@@ -25,10 +25,11 @@ default Lantern capture. The [Solstice check](solsticecheck/main.kd)
 replays the first frame twice. It disables writes to the shadow map and
 then to the camera depth buffer, checking the effect of each on the pixels.
 
-The [Meridian check](meridiancheck/main.kd) verifies the initial shadow
-pass, eight material draws per frame and two distinct opaque images.
-Subsequent frames update only the camera matrix and eye position in each
-material's uniform block. Each frame occupies 1,904 bytes.
+The [Meridian check](meridiancheck/main.kd) verifies two initial texture
+uploads, the cached shadow and HDR environment passes, and two distinct
+opaque images. Each subsequent frame draws the sky, draws the eight
+materials in one indexed call and filters edges with FXAA. Each 752-byte
+frame includes 80 bytes of camera changes.
 
 The recorder builds with `--target=native`. To use it separately, run
 `./producer inputs.bin > frames.bin` in a fresh capture directory.
@@ -111,7 +112,8 @@ position, normal and UV. Direct and indirect indexed draws support
 draw arguments must lie within the last contiguous upload to each buffer.
 
 Render into the surface or up to four `rgba16float` attachments.
-Buffer-to-texture copies use `rgba32float`. A `depth32float` attachment
+Buffer-to-texture copies support `rgba8unorm`, `rgba8unorm-srgb`,
+`rgba16float` and `rgba32float`. A `depth32float` attachment
 can be the sole output or accompany color. Pipeline byte offset 28
 contains a little-endian `u32` with bit 0 for a less-than depth test and
 bit 1 for depth writes. Supported values are 0, 1 and 3. Use 3 for a
@@ -176,7 +178,8 @@ Naga translates the shaders to SPIR-V and `spirv-val` checks the binaries.
 On an Apple Silicon Mac with the same Kuda compiler and Apple's
 command-line development tools, run the following from the repository
 root. Both native runners build the Kuda compiler package in a private
-directory. The Metal test links the Solstice and Meridian depth, camera and sky pipelines
+directory. The Metal test links the Solstice and Meridian depth, camera, sky,
+HDR environment and antialiasing pipelines
 and renders the [studio material](../../../examples/kuda/studio.sel)
 twice to check that the enamel changes color and the inlay stays fixed.
 

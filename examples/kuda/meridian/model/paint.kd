@@ -1,0 +1,199 @@
+pkg meridian
+
+import std.math as trig
+
+// Work in atlas texels. The port and starboard markings mirror each other
+// across the envelope. The display face uses its own elliptical projection.
+func texturePoint(material: usize, p: V, normal: V) -> V {
+    if material == teal {
+        return v(128.0f32 + 51.0f32 * p.x, 56.0f32 - 49.0f32 * p.y, 0)
+    }
+    if material == navy {
+        if p.y < -2.2f32 && normal.y > 0.999f32 {
+            return v(64.0f32 + 30.0f32 * p.x, 184.0f32 + 60.0f32 * p.z, 0)
+        }
+        if p.y < -2.2f32 {
+            return v(192.0f32 + 24.0f32 * p.x, 231.0f32 + 58.0f32 * (p.y + 2.57f32), 0)
+        }
+        return v(192.0f32 + 21.0f32 * p.x, 241.0f32 + 7.0f32 * p.y, 0)
+    }
+    let u = 192.0f32 + 16.0f32 * p.x + 4.0f32 * p.z
+    if material == gold || material == copper {
+        return v(u, 147.0f32 + 10.0f32 * p.y - 3.0f32 * p.z, 0)
+    }
+    return v(u, 198.0f32 + 11.0f32 * p.y + 3.0f32 * p.z, 0)
+}
+
+// Colors are sRGB bytes. Finish channels are linear multipliers for
+// glTF's roughness and metalness factors. Bright enamel inlays share
+// the warm white pigment factor with the dark lapis and teal grounds.
+struct Ink {
+    color: V,
+    rough: f32,
+    metal: f32,
+}
+
+func ink(r: f32, g: f32, b: f32, rough: f32, metal: f32) -> Ink {
+    return Ink.{ color: v(r, g, b), rough: rough, metal: metal }
+}
+
+func gilt() -> Ink {
+    return ink(255, 211, 133, 87, 248)
+}
+
+func lapis() -> Ink {
+    return ink(29, 60, 105, 105, 101)
+}
+
+func repeatDistance(x: f32, period: f32) -> f32 {
+    return math.abs(x - period * trig.RoundF32(x / period))
+}
+
+// Stepped wing feathers grow out of the relief medallion. Each stripe
+// terminates in its own swept tip and a fine shadow under the gold leaf.
+func livery(u: f32, t: f32) -> Ink {
+    let along = 151.0f32 - u
+    let d = math.abs(along)
+    let h = math.abs(t - 56.0f32)
+    let radius = math.sqrt(d * d + h * h)
+    let step = math.max(0.0f32, math.min(7.0f32, d - 28.0f32))
+    let line = h - step
+    let edge = math.abs(radius - 19.5f32)
+    var reach = 104.0f32
+    if along < 0.0f32 {
+        reach = 68.0f32
+    }
+    let wing = d + 2.4f32 * h
+    let feather = math.min(math.abs(line - 4.0f32), math.abs(line - 10.0f32))
+    if edge < 0.86f32 || (wing < reach && feather < 0.84f32) {
+        return gilt()
+    }
+    let speed = math.abs(line - 7.0f32)
+    if wing < reach && speed < 0.7f32 {
+        return ink(184, 241, 252, 142, 45)
+    }
+    if edge < 2.7f32 || (wing < reach + 3.0f32 && speed < 5.1f32) {
+        return lapis()
+    }
+    // Rivets flank staggered longitudinal joints between enamel panels.
+    let seam = repeatDistance(t - 20.0f32, 18)
+    let offset = trig.FloorF32((t - 20.0f32) / 18.0f32) * 8.0f32
+    let rib = repeatDistance(u + offset, 32)
+    let bolt = repeatDistance(u + offset + 4.0f32, 8)
+    let rise = seam - 2.2f32
+    let rivet = bolt * bolt + rise * rise
+    if rivet < 0.52f32 {
+        return ink(245, 192, 108, 100, 245)
+    }
+    if rivet < 1.38f32 || rib < 0.50f32 || seam < 0.52f32 {
+        return ink(12, 91, 119, 187, 86)
+    }
+    if rib < 1.12f32 || seam < 1.14f32 {
+        return ink(70, 178, 194, 83, 118)
+    }
+    if math.abs(h - 22.0f32) < 0.69f32 {
+        return gilt()
+    }
+    let panel = trig.FractF32((u - rib) / 64.0f32)
+    return ink(26, 139.0f32 + 11.0f32 * panel, 169.0f32 + 11.0f32 * panel, 95.0f32 + 20.0f32 * panel, 95)
+}
+
+// Engraved compass rose, degree scale and faceted points on the stand.
+func compass(x: f32, y: f32) -> Ink {
+    let r = math.sqrt(x * x + y * y)
+    let turn = trig.Atan2F32(y, x) / tau
+    let major = repeatDistance(turn * 12.0f32, 1)
+    let fine = repeatDistance(turn * 72.0f32, 1)
+    if math.abs(r - 58.0f32) < 0.58f32 || math.abs(r - 43.0f32) < 0.80f32 || math.abs(r - 29.0f32) < 0.58f32 {
+        return gilt()
+    }
+    if r > 44.0f32 && r < 52.0f32 {
+        if major < 0.044f32 || (fine < 0.125f32 && r > 48.0f32) {
+            return gilt()
+        }
+        if major < 0.15f32 {
+            return ink(6, 31, 54, 208, 35)
+        }
+    }
+    let sector = trig.FractF32(turn * 8.0f32 + 0.5f32)
+    let point = math.abs(sector - 0.5f32) * r * 0.7854f32 + 0.193f32 * r
+    if point < 7.95f32 {
+        if sector < 0.5f32 || point > 7.22f32 {
+            return gilt()
+        }
+        return ink(160, 103, 63, 132, 240)
+    }
+    if r < 29.0f32 {
+        return ink(17, 89, 119, 116, 140)
+    }
+    return lapis()
+}
+
+func paint(x: f32, y: f32) -> Ink {
+    if y < 112.0f32 {
+        return livery(x, y)
+    }
+    if x < 128.0f32 {
+        return compass(x - 64.0f32, y - 184.0f32)
+    }
+    if y < 172.0f32 {
+        // Brushed metal. Most contrast lives in the specular lobe.
+        let grooves = repeatDistance(y - 0.04f32 * x, 4)
+        if grooves < 0.54f32 {
+            return ink(228, 219, 212, 196, 235)
+        }
+        return ink(254, 254, 251, 132, 251)
+    }
+    if y < 222.0f32 {
+        // Fine twill for the ivory flash and painted rudders.
+        let weave = repeatDistance(x + 2.0f32 * y, 6)
+        if weave < 1.06f32 {
+            return ink(237, 235, 234, 220, 224)
+        }
+        return ink(255, 255, 255, 181, 246)
+    }
+    let diamond = math.abs(repeatDistance(x, 12) + math.abs(y - 235.0f32) - 4.0f32)
+    if diamond < 0.66f32 || math.abs(y - 245.0f32) < 0.85f32 {
+        return gilt()
+    }
+    return lapis()
+}
+
+func channel(value: f32) -> u8 {
+    return math.max(0.0f32, math.min(255.0f32, value + 0.5f32)) as u8
+}
+
+func pixel(mut dst: []mut u8, u: usize, t: usize, finish: bool) {
+    var shade: V
+    // Four subtexels retain coverage on the diagonal engraving.
+    for i in 0..4 {
+        let x = (u as f32) + 0.25f32 + 0.50f32 * ((i % 2) as f32)
+        let y = (t as f32) + 0.25f32 + 0.50f32 * ((i / 2) as f32)
+        let mark = paint(x, y)
+        if finish {
+            shade = plus(shade, v(255, mark.rough, mark.metal))
+        } else {
+            shade = plus(shade, mark.color)
+        }
+    }
+    shade = scale(shade, 0.25)
+    // Small variations in polish and a few flecks of exposed undercoat.
+    let seed = ((u + 69) * (t + 43) * 1087 + u * 817 + t * 1231) % 4093
+    let grain = (seed as f32) / 4093.0f32 - 0.5f32
+    if finish {
+        shade.y += 29.0f32 * grain
+        if seed < 26 {
+            shade.y = 214
+            shade.z *= 0.66f32
+        }
+    } else {
+        shade = scale(shade, 1.0f32 + 0.048f32 * grain)
+        if seed < 26 {
+            shade = scale(shade, 0.78)
+        }
+    }
+    dst[0] = channel(shade.x)
+    dst[1] = channel(shade.y)
+    dst[2] = channel(shade.z)
+    dst[3] = 255
+}

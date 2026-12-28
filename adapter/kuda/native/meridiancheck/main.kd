@@ -6,15 +6,15 @@ import (
     validate
 )
 
-// The default capture has one shadow map and 33 views of the same mesh.
+// The default capture bakes lighting once and renders 33 views of the same mesh.
 // validate.Check verifies command lengths, lifetimes and all bulk ranges.
-const lightBlock: u32 = 0x10005
+const lightBlock: u32 = 0x10010
 
-const cameraBlock: u32 = 0x10006
+const cameraBlock: u32 = 0x10011
 
-const vertices: u32 = 0x10007
+const vertices: u32 = 0x10012
 
-const indices: u32 = 0x10008
+const indices: u32 = 0x10013
 
 func word(b: []u8, p: usize) -> u32 {
     var w = wire.NewByteReader(b[p..])
@@ -24,91 +24,88 @@ func word(b: []u8, p: usize) -> u32 {
 struct Capture {
     vertexBytes: u32,
     indexBytes: u32,
-    counts: [8]u32,
     previous: [64]u8,
 }
 
 struct Uploads {
     light: usize,
-    material: [8]bool,
-    view: [8]usize,
-    eye: [8]usize,
+    table: usize,
+    view: usize,
+    eye: usize,
+    maps: u32,
+    copies: u32,
 }
 
 func upload(c: &mut Capture, u: &mut Uploads, b: []u8, p: usize, cold: bool) -> bool {
     let handle = word(b, p + 8)
     let offset = word(b, p + 12)
+    let data = word(b, p + 16) as usize
     let size = word(b, p + 20)
     if handle == cameraBlock {
-        let part = (offset / 256) as usize
-        if part >= 8 {
+        if cold && offset == 0 && size == 208 && u.view == 0 {
+            u.view = data
+            u.eye = data + 192
+        } else if !cold && offset == 0 && size == 64 && u.view == 0 {
+            u.view = data
+        } else if !cold && offset == 192 && size == 16 && u.eye == 0 {
+            u.eye = data
+        } else if cold && offset == 208 && size == 384 && u.table == 0 {
+            u.table = data
+        } else {
             return false
         }
-        let data = word(b, p + 16) as usize
-        if cold && offset % 256 == 0 && size == 208 && u.view[part] == 0 {
-            u.view[part] = data
-            u.eye[part] = data + 192
-            return true
-        }
-        if !cold && offset % 256 == 0 && size == 64 && u.view[part] == 0 {
-            u.view[part] = data
-            return true
-        }
-        if !cold && offset % 256 == 192 && size == 16 && u.eye[part] == 0 {
-            u.eye[part] = data
-            return true
-        }
-        if cold && offset % 256 == 208 && size == 48 && !u.material[part] {
-            u.material[part] = true
-            return true
-        }
-        return false
+        return true
     }
     if !cold || offset != 0 || size == 0 {
         return false
     }
     if handle == lightBlock && u.light == 0 && size == 112 {
-        u.light = word(b, p + 16) as usize
+        u.light = data
     } else if handle == vertices && c.vertexBytes == 0 && size % 32 == 0 {
         c.vertexBytes = size
     } else if handle == indices && c.indexBytes == 0 && size % 12 == 0 {
         c.indexBytes = size
+    } else if handle == 0x1001c && size == 262144 && u.maps == 0 {
+        u.maps = 1
+    } else if handle == 0x1001f && size == 262144 && u.maps == 1 {
+        u.maps = 2
     } else {
         return false
     }
     return true
 }
 
-// All eight material slots must receive the same current camera. A
-// changing timestamp alone cannot stand in for a moving projection.
 func checkViews(c: &mut Capture, u: &Uploads, b: []u8, cold: bool) -> bool {
-    if (u.light != 0) != cold || c.vertexBytes == 0 || c.indexBytes == 0 {
+    if u.view == 0 || u.eye == 0 || c.vertexBytes == 0 || c.indexBytes == 0 {
         return false
     }
-    for part in 0..8 {
-        let addr = u.view[part]
-        if addr == 0 || u.eye[part] == 0 || u.material[part] != cold {
+    if cold {
+        if u.light == 0 || u.table == 0 || u.maps != 2 || u.copies != 2 {
             return false
         }
-        var n: usize = 64
-        if cold {
-            n = 192
-        }
-        for j in 0..16 {
-            if b[u.eye[part] + j] != b[u.eye[0] + j] {
+        // The first six ranges sample both maps. The last two use factors.
+        var end: f32 = 0
+        for i in 0..8 {
+            let row = u.table + 48 * i
+            var r = wire.NewByteReader(b[(row + 24)..(row + 28)])
+            let bound = wire.ReadF32LE(&mut r)
+            var flag: u32 = 0
+            if i < 6 {
+                flag = math.f32_bits(1.0f32)
+            }
+            if !(bound > end) || word(b, row + 28) != flag || word(b, row + 44) != flag {
                 return false
             }
+            end = bound
         }
-        for j in 0..n {
-            if b[addr + j] != b[u.view[0] + j] {
-                return false
-            }
+        if end != ((c.vertexBytes / 32) as f32) {
+            return false
         }
     }
     var changed = false
     for j in 0..64 {
-        let value = b[u.view[0] + j]
-        if cold && b[u.light + j] != b[u.view[0] + 112 + j] {
+        let value = b[u.view + j]
+        if cold && b[u.light + j] != b[u.view + 112 + j] {
             return false
         }
         if value != c.previous[j] {
@@ -121,18 +118,18 @@ func checkViews(c: &mut Capture, u: &Uploads, b: []u8, cold: bool) -> bool {
 
 func frame(c: &mut Capture, b: []u8, cold: bool) -> bool {
     var uploads: Uploads
-    // Number the passes by purpose, including the cached shadow on warm frames.
+    // Number the passes by purpose, including the cached lighting on warm frames.
     var passes: u32
     if !cold {
-        if word(b, 52) != 1 {
+        if b.len != 752 || word(b, 52) != 1 {
             return false
         }
-        passes = 1
+        passes = 2
     }
     var surface: u32
     var group: u32
     var draws: usize
-    var next: u32
+    var maps: u32
     var vertex = false
     var index = false
     var p: usize = 96
@@ -142,6 +139,25 @@ func frame(c: &mut Capture, b: []u8, cold: bool) -> bool {
         if op == 48 {
             if !upload(c, &mut uploads, b, p, cold) {
                 return false
+            }
+        } else if op == 50 {
+            let staging = 0x1001cu32 + 3 * uploads.copies
+            if !cold || uploads.copies >= uploads.maps || word(b, p + 8) != staging || word(b, p + 12) != staging + 1 || word(b, p + 16) != 1024 || word(b, p + 20) != 256 || word(b, p + 24) != 256 {
+                return false
+            }
+            uploads.copies += 1
+        } else if op == 21 {
+            if !cold {
+                return false
+            }
+            let id = word(b, p + 8)
+            let format = word(b, p + 24)
+            if id == 0x10018 && format == 3 && word(b, p + 12) == 256 && word(b, p + 16) == 768 {
+                maps += 1
+            } else if id == 0x1001d && format == 8 {
+                maps += 1
+            } else if id == 0x10020 && format == 1 {
+                maps += 1
             }
         } else if op == 24 {
             surface = word(b, p + 8)
@@ -154,14 +170,21 @@ func frame(c: &mut Capture, b: []u8, cold: bool) -> bool {
                 if colors != 0 || depth == 0 {
                     return false
                 }
+            } else if passes == 2 {
+                if colors != 1 || word(b, addr) != 0x10019 || depth != 0 {
+                    return false
+                }
+            } else if passes == 5 {
+                if colors != 1 || word(b, addr) != surface || depth != 0 {
+                    return false
+                }
             } else {
-                // The sky clears the surface. The material pass loads it.
-                if colors != 1 || word(b, addr) != surface || word(b, addr + 8) != passes - 2 || (depth != 0) != (passes == 3) {
+                // The sky clears the color target. The material pass loads it.
+                if colors != 1 || word(b, addr) != 0x1001b || word(b, addr + 8) != passes - 3 || (depth != 0) != (passes == 4) {
                     return false
                 }
             }
             draws = 0
-            next = 0
             vertex = false
             index = false
             group = 0
@@ -178,34 +201,17 @@ func frame(c: &mut Capture, b: []u8, cold: bool) -> bool {
             }
             index = true
         } else if op == 36 {
-            if passes != 2 || group != 0x10010 || word(b, p + 8) != 3 || word(b, p + 12) != 1 {
+            if !((passes == 2 && group == 0x1000c) || (passes == 3 && group == 0x10009) || (passes == 5 && group == 0x1000f)) || vertex || index || word(b, p + 8) != 3 || word(b, p + 12) != 1 {
                 return false
             }
             draws += 1
         } else if op == 42 {
-            let count = word(b, p + 8)
-            if passes == 2 || !vertex || !index || count == 0 || count % 3 != 0 || word(b, p + 12) != 1 || word(b, p + 16) != next || word(b, p + 20) != 0 || word(b, p + 24) != 0 {
+            if !((passes == 1 && group == 0x10003) || (passes == 4 && group == 0x10006)) || !vertex || !index || word(b, p + 8) != c.indexBytes / 4 || word(b, p + 12) != 1 || word(b, p + 16) != 0 || word(b, p + 20) != 0 || word(b, p + 24) != 0 {
                 return false
             }
-            if passes == 3 {
-                if draws >= 8 || group != 0x10020 + (draws as u32) {
-                    return false
-                }
-                if cold {
-                    c.counts[draws] = count
-                }
-                if count != c.counts[draws] {
-                    return false
-                }
-            }
-            next += count
             draws += 1
         } else if op == 37 {
-            if passes == 2 {
-                if vertex || index || draws != 1 {
-                    return false
-                }
-            } else if next != c.indexBytes / 4 || (passes == 1 && draws != 1) || (passes == 3 && draws != 8) {
+            if draws != 1 {
                 return false
             }
         } else if op >= 32 && op != 33 && op != 40 {
@@ -213,7 +219,7 @@ func frame(c: &mut Capture, b: []u8, cold: bool) -> bool {
         }
         p += word(b, p + 4) as usize
     }
-    return passes == 3 && checkViews(c, &uploads, b, cold)
+    return passes == 5 && (!cold || maps == 3) && checkViews(c, &uploads, b, cold)
 }
 
 func different(a: []u8, i: usize, b: []u8, j: usize, threshold: u32) -> bool {
@@ -287,8 +293,8 @@ func main() -> i32 uses /env:ro, /fs:ro, /io/stderr:wo, /io/stdout:wo {
     var buf: [4096]u8
     // Keep each file in its own bounded slice. Both color readbacks
     // must cover the full 256 x 256 image.
-    var frames: [262144]u8
-    var pipes: [288]u8
+    var frames: [2097152]u8
+    var pipes: [480]u8
     let n = load(file(buf[..], dir, "frames.bin"), frames[..])
     if n == 0 || load(file(buf[..], dir, "pipelines.bin"), pipes[..]) != pipes.len || validate.Check(frames[0..n], pipes[..], 256) != 33 {
         return 1
@@ -309,6 +315,6 @@ func main() -> i32 uses /env:ro, /fs:ro, /io/stderr:wo, /io/stdout:wo {
         eprintln("Expected two opaque, distinct 256 x 256 Meridian readbacks")
         return 1
     }
-    println("One static shadow map, {} vertices, {} triangles and 8 material draws per frame", capture.vertexBytes / 32, capture.indexBytes / 12)
+    println("Static shadows and HDR lighting, {} vertices, {} triangles, 8 materials in one draw and 80 camera bytes per update", capture.vertexBytes / 32, capture.indexBytes / 12)
     return 0
 }

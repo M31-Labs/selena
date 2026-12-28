@@ -320,7 +320,7 @@ func probe(root: str, mode: str, listener: i32, addr: str, path: str, code: usiz
         return false
     }
     handle(peer.val, root, mode)
-    var reply: [262144]u8
+    var reply: [2097152]u8
     var used: usize = 0
     while used < reply.len {
         let read = net.read_timeout(client.val, reply[used..reply.len], 2000)

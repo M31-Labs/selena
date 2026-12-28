@@ -124,6 +124,61 @@ the resources and upload only a 16-byte brush. The water stays on the GPU.
    Bind the scene as `selScene` and its sampler as `sam_selScene`. For
    explicit mip levels use `sceneColorLevel(uv, lod)`.
 
+### Import typed shaders
+
+```kuda
+import shader "shadow.sel" as shadow
+import shader "hull.sel" as hull target rgba16float
+```
+
+Place these declarations after the package name in `main.kd`. The
+[airship](../examples/kuda/meridian/main.kd) uses five such imports.
+Check all the modules together or build a web project.
+
+```sh
+bin/kuda selena --stream --check examples/kuda/meridian
+bin/kuda selena --stream examples/kuda/meridian dist/ship
+```
+
+The Selena stream compiler resolves each declaration to a Kuda package
+and runs Kuda's type checker. This import syntax belongs to `--stream`.
+Use the command above for projects with imports. Stock `kuda check` and
+`kuda fmt` do not parse the declarations directly. The stream compiler
+assigns descriptor IDs in import order and generates `gpu_plan` and
+`gpu_format`. Omit `target` for the surface or a depth-only pass.
+Use `target rgba16float` for a floating-point offscreen color target.
+
+```kuda
+var view = hull.Defaults()
+view.eye = [0.0f32, 0.0f32, 4.0f32, 1.0f32]
+var block: hull.UniformBlock
+if !hull.PackEye(block.bytes[..], &view) { return false; }
+gpu.GpuOpWriteBuffer(out, camera.handle, hull.EyeOffset as u32,
+    block.bytes[0..hull.EyeBytes].as_bytes())
+```
+
+- `hull.Uniforms` stores compact column-major components. `hull.Pack`
+  writes the shader layout including alignment gaps, 16-byte array
+  strides and padded matrix columns. The per-field packers write just
+  that field at the start of the supplied slice. The generated packers
+  check capacity and finite values before writing.
+- Use `@range(0, 1, 0.01) param gain: float = 0.75` to constrain a
+  scalar. `Validate`, `Pack` and `PackGain` enforce the inclusive bounds.
+  Defaults must fit the range. The optional positive step is a UI hint.
+  The generated constants are `GainMin`, `GainMax` and `GainStep`.
+- `hull.Allocate(&mut slots)` reserves a shader, pipeline and default
+  bind group. Pass that pipeline and a `hull.BindGroup` to `hull.Create`
+  during setup. Use `gpu.GpuUseProgram(out, pipe.handle)` during a pass.
+  A `textureDepth2d` requires `gpu.DepthView`. Passing a `gpu.ColorView`
+  fails type checking. Resource lifetimes, handle validity, offsets and
+  buffer sizes still require runtime checks.
+- `hull.Plan()`, `hull.WGSL()` and `hull.MSL()` expose the embedded assets.
+  Shaders with both stages also expose `ComputePipeline`, `ComputeBindGroup`,
+  `AllocateCompute`, `CreateCompute`, `ComputeWGSL` and `ComputeMSL`.
+- A regular `bin/kuda selena input.sel out` build emits a separate
+  `out/bindings` package for the integrated SDK. Its exported names use
+  the material name, such as `MeridianUniforms` and `PackMeridianEye`.
+
 ### Build a multi-pass project
 
 ```sh
@@ -133,8 +188,10 @@ bin/kuda selena --stream examples/kuda/tideglass dist/water
 Give `--stream` a project directory and a fresh output directory. The project
 contains a WASM `kuda.toml`, a `main.kd` that imports `std.scene3d as gpu`,
 `app.mjs`, `index.html` and 1 to 64 `.sel` files. Both single and grouped
-imports work. Use letters, digits,
-underscores and hyphens for shader names. Each `.sel` file gives the
+Kuda imports work. Use letters, digits, underscores and hyphens for
+shader names. The compiler discovers dependencies from shader imports or
+from embedded plan paths. Choose one style per project. Unreferenced
+files do not enter the build. Each referenced `.sel` file gives the
 producer a directory of build inputs. For example, `step.sel` supplies
 `@embed_bytes("step/compute.wgsl")`, `step/plan.json`, `step/defaults.bin`
 and `step/scene.digest`. Render stages supply `render.wgsl`. The plan omits
@@ -143,7 +200,7 @@ the shader text because Kuda sends the WGSL in the first frame. Pass
 whole set of compiled shaders. The digest covers names and plans in
 filename order, followed by the packed model bytes if present.
 
-Export these functions from the producer for
+For embedded plans, export these functions from the producer for
 [`createStream`](../adapter/kuda/device.mjs).
 
 | WASM export | Contract |
@@ -151,6 +208,13 @@ Export these functions from the producer for
 | `gpu_plan(id)` | Return the embedded plan bytes. Use consecutive IDs from 1 through 64 and an empty slice after the last ID. Each compute descriptor selects one kernel. |
 | `gpu_format(id)` | Return a KGPU color format ID for the render targets. Zero selects the canvas format and 3 selects `rgba16float`. |
 | `scene_frame(state, input, out)` | Write a KGPU v2 frame and return its length. The host supplies 32 persistent state bytes, up to 32 input bytes and an output buffer sized by the compiler. Return zero to reject the input. |
+
+Use `gpu.RenderCommands(budget)` for the command bytes of a surface
+frame recorded with the render helpers. Provide resource counts, uniform
+writes, fullscreen passes and single-draw indexed passes in a
+`gpu.RenderBudget`. Mesh and texture uploads include their staging writes.
+The writer rejects a frame if its recorded size disagrees with the
+reserved command area.
 
 Kuda also generates `gpu_frame_capacity()`. It starts with 64 KiB and
 adds the packed model size and 512 bytes for each material range.
@@ -171,7 +235,8 @@ bin/kuda selena --gltf examples/kuda/meridian/scene.gltf airship.ksm
 bin/kuda selena --stream examples/kuda/meridian dist/airship
 ```
 
-The first command packs a model into a new KSM1 file. The second does
+The first command packs untextured models as KSM1 and textured models
+as KSM2. The second command does
 this automatically. Put either `scene.gltf` with one sibling buffer or
 `scene.glb` with one embedded buffer beside `main.kd`. The producer can
 then use `@embed_bytes("scene.ksm")`. No model parser ships in the app.
@@ -181,12 +246,20 @@ corrects mirrored winding and flattens indexed triangles. It keeps the
 first UV set and transforms normals by the inverse transpose. Missing
 normals produce flat shading. Each primitive keeps its linear base color,
 metallic, roughness and emissive factors. The supported profile is opaque
-and single-sided. Textures, skins, animation, morph targets and glTF
-extensions are unsupported.
+and single-sided. Skins, animation, morph targets and glTF extensions
+are unsupported.
+
+For textures, supply a sibling PNG or an embedded image buffer view.
+Use non-interlaced RGB8 or RGBA8, `TEXCOORD_0`, repeat wrapping and
+linear filtering without mipmaps. The importer decodes each referenced
+image once. Base color uses hardware sRGB decoding. Metallic and roughness
+use the linear blue and green channels. Other texture slots are unsupported.
 
 The model and its buffer together may occupy up to 36 MiB. The importer
 allows 4,096 node indices, 1,024 parts and up to 16 MiB each for vertices
-and indices. The Meridian example caps its own bind groups at 192 parts.
+and indices. Each PNG may occupy 18 MiB with at most 16 MiB of decoded
+pixels including row padding. Each dimension must be 1 to 8,192 pixels.
+KSM2 files may occupy up to 48 MiB.
 
 Use `import std.scene3d as gpu`. See the [Meridian producer](../examples/kuda/meridian/main.kd)
 for the full command sequence.
@@ -197,9 +270,22 @@ for the full command sequence.
 | `gpu.ReadMeshPart(data, i)` | Read the index range and PBR factors. Zero indices signals an invalid part. |
 | `gpu.ValidateMesh(data)` | Check range coverage, finite vertices, normals and indices. |
 | `gpu.GpuUploadMesh(out, vertices, indices, data)` | Validate and upload both buffers once. Reserve 96 command bytes and the aligned buffer payloads. |
+| `gpu.ReadMeshTexture(data, part.baseTexture)` | Read the width, height, 256-byte aligned row pitch and pixel offset. Width zero means missing or malformed. |
+| `gpu.GpuUploadMeshTexture(out, staging, texture, view, data, offset, srgb)` | Upload one map. Choose `true` for paint and `false` for metallic and roughness. Reserve 160 command bytes and the padded pixels. |
+| `gpu.WriteMeshBatch(dst, data)` | Pack three `vec4` rows per part. Each slot must reference one shared image or be absent. Zero parts indicates an incompatible batch. |
 | `gpu.GpuBindMesh(out, vertices, indices, mesh)` | Bind 32-byte vertices and unsigned 32-bit indices. Reserve 48 command bytes per pass. |
 | `gpu.GpuDrawMeshPart(out, part)` | Draw one range. Reserve 32 command bytes. |
 
+KSM2 keeps the KSM1 header and 64-byte material rows. Each row stores
+absolute image offsets at bytes 8 and 12 and the first vertex and vertex
+count at bytes 40 and 44. Zero image offsets select the material factors
+alone. Each part owns a contiguous vertex span. This lets the vertex
+shader use `vertexIndex` to look up a material without an extra attribute.
+After the indices, each unique image has four little-endian `u32` values
+(width, height, pitch and zero) followed by the padded RGBA8 pixels.
+
+`gpu.PerspectiveMatrix` and `gpu.OrthographicMatrix` fill 16-element
+`f32` slices such as `view.mvp[..]`. The byte-oriented functions
 `gpu.Perspective(dst, eye, target, fovY, aspect, near, far)` and
 `gpu.Orthographic(dst, eye, target, width, height, near, far)` write
 a column-major view-projection matrix into 64 bytes. Use three-element
@@ -227,8 +313,14 @@ light cosine. Multiply by the light color, intensity and visibility.
 `environmentPBR` takes diffuse irradiance divided by π and prefiltered
 reflection radiance. It applies occlusion and adds emission, so call it
 once per surface. `displayRGB` tone maps the sum and encodes sRGB.
-The [airship shader](../examples/kuda/meridian/hull.sel) evaluates
-the reflection analytically and broadens the light lobes with roughness.
+The [airship shader](../examples/kuda/meridian/hull.sel) uses
+`sampleEnvironment(map, direction, roughness)` for reflections and
+`sampleIrradiance(map, normal)` for diffuse light. Both take a filterable
+2D map and a `vec3` direction. Bind a linear repeat sampler. Stack six
+equal equirectangular images vertically, with +Y at the top. The first
+five cover roughness 0, 0.25, 0.5, 0.75 and 1. The sixth stores diffuse
+irradiance divided by π. The [sky baker](../examples/kuda/meridian/environment.sel)
+renders this map once using 48 samples per texel in a 256 × 768 HDR target.
 
 ### Feedback bindings
 
@@ -770,10 +862,11 @@ Buffer offsets below count bytes and must be multiples of four.
 | `GpuOpCopyBufferToTexture` | 50 | Buffer handle, texture handle, bytes per row, width and height |
 
 Place the copy between passes. It reads from buffer offset zero into the
-origin of a single-sample `rgba32float` texture (format 10). Give the
+origin of a single-sample texture. Supported formats are `rgba8unorm`
+(1), `rgba8unorm-srgb` (8), `rgba16float` (3) and `rgba32float` (10). Give the
 source `COPY_SRC` usage and the destination `COPY_DST` usage. Round the
 row pitch up to a multiple of 256 bytes. The last row only needs
-`width × 16` bytes. The player checks handles, usage, extents and buffer
+`width × bytesPerTexel` bytes (4, 4, 8 or 16 bytes per texel). The player checks handles, usage, extents and buffer
 bounds before it creates resources or writes to the queue.
 
 The integrated CLI includes `kgpu.mjs` in `kuda selena --web` packages. Register

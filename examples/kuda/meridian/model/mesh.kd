@@ -20,6 +20,8 @@ const iron: usize = 6
 
 const lamp: usize = 7
 
+const sectors: usize = 48
+
 struct V {
     x: f32,
     y: f32,
@@ -147,7 +149,7 @@ func section(m: &mut Mesh, center: V, size: V, t: f32, angle: f32, bulge: f32, l
 }
 
 func shell(m: &mut Mesh, center: V, radius: V, rings: usize, steps: usize, hull: bool) {
-    var cached: [768]usize
+    var cached: [1024]usize
     var bulge = 0.0f32
     if hull {
         bulge = 0.19f32
@@ -156,10 +158,11 @@ func shell(m: &mut Mesh, center: V, radius: V, rings: usize, steps: usize, hull:
         for j in 0..steps {
             if hull {
                 var color = teal
-                if j == 8 || j == 15 || j == 2 || j == 21 {
+                let strip = j * 24 / steps
+                if strip == 8 || strip == 15 || strip == 2 || strip == 21 {
                     color = linen
                 }
-                if j >= 9 && j <= 14 {
+                if strip >= 9 && strip <= 14 {
                     color = navy
                 }
                 if i == 3 || i == 13 {

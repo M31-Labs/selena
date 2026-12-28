@@ -96,12 +96,14 @@ jobs:
           kuda run serve.kd -- tide check
           kuda run serve.kd -- lantern check
           kuda run serve.kd -- solstice check
+          kuda selena --stream --check examples/kuda/meridian
           kuda run serve.kd -- meridian check
           mkdir "$RUNNER_TEMP/gltf-fixtures"
           kuda run --target=native adapter/kuda/compiler/gltf/testdata -- "$RUNNER_TEMP/gltf-fixtures"
           kuda selena --wgsl examples/kuda/meridian/hull.sel > "$RUNNER_TEMP/hull.wgsl"
           kuda selena --metal examples/kuda/meridian/hull.sel > "$RUNNER_TEMP/hull.metal"
           bin/selena examples/kuda/meridian/hull.sel "$RUNNER_TEMP/hull"
+          kuda check "$RUNNER_TEMP/hull/bindings"
           cmp "$RUNNER_TEMP/hull/render.wgsl" "$RUNNER_TEMP/hull.wgsl"
           cmp "$RUNNER_TEMP/hull/render.metal" "$RUNNER_TEMP/hull.metal"
           kuda selena --gltf examples/kuda/meridian/scene.gltf "$RUNNER_TEMP/airship.ksm"

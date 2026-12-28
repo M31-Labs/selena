@@ -1,0 +1,33 @@
+// Directional FXAA on display colors. Use explicit LOD so flat
+// regions can skip the four taps along the detected edge.
+fn luma(c: vec3) -> float {
+    return dot(c,vec3(0.299,0.587,0.114))
+}
+
+material Resolve kind post {
+    surface(screen) -> color {
+        let uv = screen.uv
+        let px = vec2(1.0) / sceneSize()
+        let center = sceneColor(uv).rgb
+        let nw = luma(sceneColor(uv-px).rgb)
+        let se = luma(sceneColor(uv+px).rgb)
+        let ne = luma(sceneColor(uv+vec2(px.x,-px.y)).rgb)
+        let sw = luma(sceneColor(uv+vec2(-px.x,px.y)).rgb)
+        let low = min(luma(center),min(min(nw,se),min(ne,sw)))
+        let high = max(luma(center),max(max(nw,se),max(ne,sw)))
+        var color = center
+        if high-low > max(0.031,high*0.093) {
+            let edge = vec2((sw+se)-(nw+ne),(nw+sw)-(ne+se))
+            let bias = max((nw+ne+sw+se)*0.03125,0.0078125)
+            let scale = min(abs(edge.x),abs(edge.y)) + bias
+            let axis = clamp(edge/scale,-6.0,6.0)*px
+            let near = (sceneColorLevel(uv-axis/6.0,0.0).rgb + sceneColorLevel(uv+axis/6.0,0.0).rgb)*0.5
+            let far = near*0.5 + (sceneColorLevel(uv-axis*0.5,0.0).rgb + sceneColorLevel(uv+axis*0.5,0.0).rgb)*0.25
+            color = near
+            if luma(far) >= low && luma(far) <= high {
+                color = far
+            }
+        }
+        return color
+    }
+}

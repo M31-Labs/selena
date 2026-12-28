@@ -1,3 +1,8 @@
+// Low ridgelines use distinct frequencies and parallax speeds.
+fn ridge(x: float) -> float {
+    return 0.029*sin(x*14.0)+0.016*sin(x*37.0)+0.008*sin(x*82.0)+0.003*sin(x*169.0)
+}
+
 // A dusk backdrop with a solar halo. Keep the fine strokes one pixel wide.
 material Dusk kind screen {
     render { blend opaque depth off }
@@ -25,6 +30,14 @@ material Dusk kind screen {
         let center = fract(vec2(dot(cell,vec2(0.231,0.773)),dot(cell,vec2(0.815,0.367))))*0.8+vec2(0.1)
         let star = (1.0-smoothstep(0.0,px*23.0,length(fract(tile)-center))) * center.x * (1.0-disc)
         let stars = (star + 0.52*arc) * (1.0-smoothstep(-0.12,0.18,p.y))
-        return light + stars*vec3(1.0,0.85,0.54) - vec3(0.024,0.033,0.045)*dot(p,p)
+        let heavens = light + stars*vec3(1.0,0.85,0.54)
+        let a = p.y - 0.193 - ridge(p.x + eye.x*0.008)
+        let b = p.y - 0.249 - ridge(p.x*1.24 + 0.27 + eye.x*0.014)
+        let c = p.y - 0.307 - ridge(p.x*0.91 - 0.3 + eye.x*0.023)
+        let mist = vec3(0.77,0.40,0.25) + vec3(0.15,0.055,0.014)*exp(-9.0*d*d)
+        let peaks = mix(heavens,mix(vec3(0.50,0.29,0.28),mist,smoothstep(0.0,0.058,a)),smoothstep(-px,px,a))
+        let hills = mix(peaks,mix(vec3(0.24,0.20,0.27),mist,smoothstep(0.0,0.12,b)),smoothstep(-px,px,b))
+        let valley = mix(vec3(0.11,0.129,0.19),vec3(0.026,0.048,0.102),smoothstep(0.30,0.43,p.y))
+        return mix(hills,valley,smoothstep(-px,px,c)) - vec3(0.024,0.033,0.045)*dot(p,p)
     }
 }

@@ -44,6 +44,15 @@ func pack(w: &mut wire.ByteWriter, part: &mut Part, material: usize) -> bool {
             return false
         }
     }
+    for i in 0..m.count {
+        let uv = texturePoint(material, m.p[i], m.n[i])
+        if uv.x < 1 || uv.x >= 255 || uv.y < 1 || uv.y >= 255 {
+            return false
+        }
+        if !wire.WriteF32LE(w, uv.x / 256.0f32) || !wire.WriteF32LE(w, uv.y / 256.0f32) {
+            return false
+        }
+    }
     for i in 0..m.used {
         if m.order[i] as usize >= m.count || !wire.WriteU16LE(w, m.order[i]) {
             return false
@@ -96,13 +105,16 @@ func header() -> str {
             {"name":"Bracing","mesh":6},
             {"name":"Cabin lights","mesh":7}
           ],
+          "images":[{"uri":"livery.png"},{"uri":"finish.png"}],
+          "samplers":[{"magFilter":9729,"minFilter":9729,"wrapS":10497,"wrapT":10497}],
+          "textures":[{"source":0,"sampler":0},{"source":1,"sampler":0}],
           "materials":[
-            {"name":"Peacock enamel","pbrMetallicRoughness":{"baseColorFactor":[0.009,0.24,0.265,1],"metallicFactor":0.36,"roughnessFactor":0.24}},
-            {"name":"Ivory linen","pbrMetallicRoughness":{"baseColorFactor":[0.95,0.78,0.48,1],"metallicFactor":0.09,"roughnessFactor":0.5}},
-            {"name":"Vermilion lacquer","pbrMetallicRoughness":{"baseColorFactor":[0.79,0.054,0.019,1],"metallicFactor":0.29,"roughnessFactor":0.23}},
-            {"name":"Polished brass","pbrMetallicRoughness":{"baseColorFactor":[1,0.61,0.18,1],"metallicFactor":0.93,"roughnessFactor":0.24}},
-            {"name":"Copper","pbrMetallicRoughness":{"baseColorFactor":[0.82,0.28,0.082,1],"metallicFactor":0.90,"roughnessFactor":0.32}},
-            {"name":"Midnight blue","pbrMetallicRoughness":{"baseColorFactor":[0.012,0.038,0.092,1],"metallicFactor":0.38,"roughnessFactor":0.24}},
+            {"name":"Peacock enamel","pbrMetallicRoughness":{"baseColorFactor":[1,0.865,0.625,1],"metallicFactor":0.96,"roughnessFactor":0.6,"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}}},
+            {"name":"Ivory linen","pbrMetallicRoughness":{"baseColorFactor":[0.98,0.82,0.52,1],"metallicFactor":0.10,"roughnessFactor":0.65,"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}}},
+            {"name":"Vermilion lacquer","pbrMetallicRoughness":{"baseColorFactor":[0.84,0.058,0.021,1],"metallicFactor":0.32,"roughnessFactor":0.31,"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}}},
+            {"name":"Polished brass","pbrMetallicRoughness":{"baseColorFactor":[1,0.64,0.20,1],"metallicFactor":0.96,"roughnessFactor":0.42,"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}}},
+            {"name":"Copper","pbrMetallicRoughness":{"baseColorFactor":[0.88,0.30,0.088,1],"metallicFactor":0.94,"roughnessFactor":0.55,"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}}},
+            {"name":"Midnight blue","pbrMetallicRoughness":{"baseColorFactor":[1,0.865,0.625,1],"metallicFactor":0.96,"roughnessFactor":0.6,"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}}},
             {"name":"Gunmetal","pbrMetallicRoughness":{"baseColorFactor":[0.066,0.086,0.10,1],"metallicFactor":0.74,"roughnessFactor":0.37}},
             {"name":"Amber glass","emissiveFactor":[1,0.46,0.11],"pbrMetallicRoughness":{"baseColorFactor":[1,0.61,0.19,1],"metallicFactor":0,"roughnessFactor":0.21}}
           ],
@@ -117,11 +129,13 @@ func describe(b: &mut text.StringBuilder, parts: []Part, bytes: usize) {
             b.Append(",")
         }
         b.Append("\n    {\"primitives\":[{\"attributes\":{\"POSITION\":")
-        number(b, i * 3)
+        number(b, i * 4)
         b.Append(",\"NORMAL\":")
-        number(b, i * 3 + 1)
+        number(b, i * 4 + 1)
+        b.Append(",\"TEXCOORD_0\":")
+        number(b, i * 4 + 2)
         b.Append("},\"indices\":")
-        number(b, i * 3 + 2)
+        number(b, i * 4 + 3)
         b.Append(",\"material\":")
         number(b, i)
         b.Append(",\"mode\":4}]}")
@@ -138,24 +152,29 @@ func describe(b: &mut text.StringBuilder, parts: []Part, bytes: usize) {
         b.Append(",")
         view(b, p.start + p.count * 12, p.count * 12, 34962)
         b.Append(",")
-        view(b, p.start + p.count * 24, p.indices * 2, 34963)
+        view(b, p.start + p.count * 24, p.count * 8, 34962)
+        b.Append(",")
+        view(b, p.start + p.count * 32, p.indices * 2, 34963)
     }
     b.Append("\n  ],\n  \"accessors\":[")
-    for i in 0..(3 * parts.len) {
-        let p = parts[i / 3]
+    for i in 0..(4 * parts.len) {
+        let p = parts[i / 4]
         if i != 0 {
             b.Append(",")
         }
         b.Append("\n    {\"bufferView\":")
         number(b, i)
-        if i % 3 == 2 {
+        if i % 4 == 3 {
             b.Append(",\"componentType\":5123,\"type\":\"SCALAR\",\"count\":")
             number(b, p.indices)
+        } else if i % 4 == 2 {
+            b.Append(",\"componentType\":5126,\"type\":\"VEC2\",\"count\":")
+            number(b, p.count)
         } else {
             b.Append(",\"componentType\":5126,\"type\":\"VEC3\",\"count\":")
             number(b, p.count)
         }
-        if i % 3 == 0 {
+        if i % 4 == 0 {
             b.Append(",\"min\":")
             xyz(b, p.low)
             b.Append(",\"max\":")
@@ -188,6 +207,9 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo {
     var json = text.NewStringBuilder(doc[..])
     describe(&mut json, parts[..], stream.pos)
     if json.Remaining() < 1024 {
+        return 1
+    }
+    if !atlas("examples/kuda/meridian/livery.png", false) || !atlas("examples/kuda/meridian/finish.png", true) {
         return 1
     }
     let data = fs.write_file("examples/kuda/meridian/scene.bin", raw[0..stream.pos])

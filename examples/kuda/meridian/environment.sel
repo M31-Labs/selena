@@ -1,0 +1,44 @@
+// The sky, sunset and two broad lights are in linear HDR.
+fn radiance(r: vec3) -> vec3 {
+    let sky = mix(vec3(0.035,0.053,0.11), vec3(0.18,0.41,0.74), smoothstep(-0.45,0.45,r.y))
+    let band = (r.y - 0.09) / 0.095
+    let west = max(0.0, dot(r, normalize(vec3(-0.64,0.56,-0.54))))
+    let window = max(0.0, dot(r, normalize(vec3(-0.35,0.79,0.50))))
+    let sunset = vec3(2.3,0.94,0.39) * exp(-band*band)
+    let rim = vec3(8.2,5.4,2.3) * pow(west, 90.0)
+    let key = vec3(4.0,5.8,7.2) * pow(window, 90.0)
+    return sky + sunset + rim + key
+}
+
+// Render once. Each specular band convolves the sky with a GGX lobe
+// assuming view = normal. The last band uses cosine-weighted samples.
+material Skylight kind screen {
+    render { blend opaque depth off }
+    surface(screen) -> color {
+        let band = floor(screen.uv.y * 6.0)
+        let lon = (screen.uv.x - 0.5) * 6.28318531
+        let lat = (0.5 - fract(screen.uv.y * 6.0)) * 3.14159265
+        let n = vec3(cos(lon) * cos(lat),sin(lat),sin(lon) * cos(lat))
+        let x = vec3(-sin(lon),0.0,cos(lon))
+        let y = cross(n,x)
+        let alpha = band * band / 16.0
+        var sum = vec3(0.0)
+        var weight = 0.0
+        for (var i = 0i; i < 48i; i += 1i) {
+            let xi = (float(i) + 0.5) / 48.0
+            let phi = float(i) * 2.39996323
+            let tangent = x * cos(phi) + y * sin(phi)
+            let h = sqrt((1.0-xi)/(1.0-xi+alpha*alpha*xi))
+            var cosine = 2.0*h*h - 1.0
+            var w = max(cosine,0.0)
+            if band > 4.5 {
+                cosine = sqrt(1.0-xi)
+                w = 1.0
+            }
+            let ray = n*cosine + tangent*sqrt(max(0.0,1.0-cosine*cosine))
+            sum += radiance(ray)*w
+            weight += w
+        }
+        return sum / weight
+    }
+}

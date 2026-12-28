@@ -1,25 +1,34 @@
-// A sky dome, a low strip of sunset and two broad studio lights.
-// Widen the lobes with roughness and conserve their approximate energy.
-fn radiance(r: vec3, rough: float) -> vec3 {
-    let sky = mix(vec3(0.04,0.075,0.15), vec3(0.23,0.54,0.88), smoothstep(-0.45,0.45,r.y))
-    let blur = rough*rough
-    let band = (r.y - 0.09) / (0.085 + blur)
-    let west = max(0.0, dot(r, normalize(vec3(-0.64,0.56,-0.54))))
-    let window = max(0.0, dot(r, normalize(vec3(-0.35,0.79,0.50))))
-    let sunset = vec3(2.6,1.1,0.47) * exp(-band*band) / (1.0+blur*6.0)
-    let rim = vec3(7.4,4.7,2.1) * pow(west, 9.0/(blur+0.1)) / (1.0+blur*6.0)
-    let key = vec3(4.0,5.8,7.2) * pow(window, 18.0/(blur+0.2)) / (1.0+blur*4.0)
-    return sky + sunset + rim + key
-}
-
+// Three comparisons select one of eight material rows by global vertex ID.
 material Meridian {
     param lightSpace : mat4
     param sun : vec4
     param eye : vec4
-    param pigment : vec4
-    param finish : vec4
-    param glow : vec4
+    param materials : array<vec4,24>
     param atlas : textureDepth2d
+    param paintMap : texture2d
+    param finishMap : texture2d
+    param skyMap : texture2d format rgba16float
+    varying worldPos : vec3
+    varying worldNormal : vec3
+    varying uv : vec2
+    varying pigment : vec4
+    varying finish : vec4
+    varying glow : vec4
+
+    vertex(geo) -> vec4 {
+        let id = float(vertexIndex)
+        var row = 0u
+        if id >= materials[10u].z { row = 12u }
+        if id >= materials[row+4u].z { row += 6u }
+        if id >= materials[row+1u].z { row += 3u }
+        pigment = materials[row]
+        finish = materials[row+1u]
+        glow = materials[row+2u]
+        worldPos = geo.position
+        worldNormal = normalMatrix * geo.normal
+        uv = geo.uv
+        return mvp * vec4f(geo.position,1.0)
+    }
 
     surface(geo) -> color {
         let p = geo.worldPos
@@ -30,13 +39,16 @@ material Meridian {
         let uv = clip.xy * vec2(0.5,-0.5) + vec2(0.5)
         let shadow = sampleShadow(atlas, uv, clip.z - 0.00028)
 
-        let base = withNormal(pbr(pigment.rgb, finish.y, finish.x), n)
-        let coated = withClearcoat(base, 0.26 * (1.0 - finish.x), 0.18)
-        let s = withEmissive(coated, 3.0 * glow.rgb)
+        // Hardware decodes sRGB paint. The linear map follows glTF's B/G order.
+        let ink = mix(vec3(1.0), sample(paintMap, geo.uv).rgb, geo.finish.w)
+        let mr = geo.finish.xy * mix(vec2(1.0), sample(finishMap, geo.uv).bg, geo.glow.w)
+        let base = withNormal(pbr(geo.pigment.rgb * ink, mr.y, mr.x), n)
+        let coated = withClearcoat(base, 0.26 * (1.0 - mr.x), 0.18)
+        let s = withEmissive(coated, 3.0 * geo.glow.rgb)
         let key = directPBR(s,v,sun.xyz) * vec3(3.9,3.25,2.55) * shadow
         let rim = directPBR(s,v,vec3(-0.62,0.40,-0.7)) * vec3(3.6,1.68,0.86)
-        let sky = mix(vec3(0.12,0.085,0.09),vec3(0.36,0.50,0.75),n.y*0.5+0.5)
-        let env = environmentPBR(s,v,sky,radiance(reflect(-v,n),finish.y))
+        let sky = sampleIrradiance(skyMap,n)
+        let env = environmentPBR(s,v,sky,sampleEnvironment(skyMap,reflect(-v,n),mr.y))
         return displayRGB(key+rim+env)
     }
 }
