@@ -6,6 +6,10 @@
 // degrading it (see scene.customShaderUnservedBackends). It also returns the
 // binding layout the host uses to wire uniforms without hand-packing.
 //
+// New adapts a Selena compute kernel to a GoSX ExternalComputePass. GoSX
+// owns the buffers and schedules the pass. HeadlessExecutor provides CPU
+// execution for the specific instance layout used by ir.CullKernel.
+//
 // This is the only Selena package that depends on GoSX; the core
 // (ir/lower/emit/bindings/hir/parse) stays free of it.
 package gosx
