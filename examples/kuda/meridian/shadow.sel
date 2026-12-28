@@ -1,8 +1,18 @@
 // Orthographic projection has w = 1. The attachment stores clip-space z.
 material SunDepth {
+    instance pose : vec4
+    varying projected : float
     depth z : float
+
+    vertex(geo) -> vec4 {
+        var local = geo.position
+        if pose.w < 1.0 && geo.uv.x >= 1.0 { local = vec3(0.0) }
+        let clip = mvp * vec4f(pose.xyz + local * pose.w, 1.0)
+        projected = clip.z
+        return clip
+    }
+
     surface(geo) -> Fragment {
-        let clip = mvp * vec4f(geo.worldPos, 1.0)
-        return Fragment(clip.z)
+        return Fragment(geo.projected)
     }
 }

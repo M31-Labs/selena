@@ -89,7 +89,9 @@ func crest(m: &mut Mesh, sign: f32) {
 func model(m: &mut Mesh) {
     engines(m)
     gondola(m)
+    m.standStart = m.count
     display(m)
+    m.standEnd = m.count
     crest(m, 1)
     crest(m, -1)
 }

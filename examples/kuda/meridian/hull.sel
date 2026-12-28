@@ -1,3 +1,63 @@
+// One lane per candidate. A pose stores a translation and a uniform scale.
+// Both cameras use zero-to-one clip depth, so the near plane is row z.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read fleet: [64]vec4;
+    @group(0) @binding(2) storage read bounds: [1]vec4;
+    @group(0) @binding(3) storage read indexTotal: [1]u32;
+    @group(0) @binding(4) storage read_write instances: [64]vec4;
+    @group(0) @binding(5) storage read_write args: [5]u32;
+
+    @workgroup(64) kernel classify(gid: global_invocation_id) {
+        shared ranks: [64]u32;
+        let i = gid.x;
+        let pose = fleet[i];
+        let center = vec4f(pose.xyz + bounds[0].xyz * pose.w, 1.0);
+        let radius = bounds[0].w * pose.w;
+        let rows = transpose(frame.mvp);
+        let l = rows[3] + rows[0];
+        let r = rows[3] - rows[0];
+        let b = rows[3] + rows[1];
+        let t = rows[3] - rows[1];
+        let n = rows[2];
+        let f = rows[3] - rows[2];
+        var keep = 0u;
+        if pose.w > 0.0 &&
+            dot(l, center) >= -radius * length(l.xyz) &&
+            dot(r, center) >= -radius * length(r.xyz) &&
+            dot(b, center) >= -radius * length(b.xyz) &&
+            dot(t, center) >= -radius * length(t.xyz) &&
+            dot(n, center) >= -radius * length(n.xyz) &&
+            dot(f, center) >= -radius * length(f.xyz) {
+            keep = 1u;
+        }
+
+        // Compact in source order without atomics. The final lane publishes
+        // all five words of the indexed draw, even for an empty frustum.
+        ranks[i] = keep;
+        barrier;
+        for (var k: u32 = 1u; k < 64u; k = k * 2u) {
+            var add = 0u;
+            if i >= k { add = ranks[i - k]; }
+            barrier;
+            ranks[i] = ranks[i] + add;
+            barrier;
+        }
+        if keep == 1u { instances[ranks[i] - 1u] = pose; }
+        if i == 63u {
+            args[0] = indexTotal[0];
+            args[1] = ranks[i];
+            args[2] = 0u;
+            args[3] = 0u;
+            args[4] = 0u;
+        }
+    }
+}
+
 // Three comparisons select one of eight material rows by global vertex ID.
 material Meridian {
     param lightSpace : mat4
@@ -8,6 +68,7 @@ material Meridian {
     param paintMap : texture2d
     param finishMap : texture2d
     param skyMap : texture2d format rgba16float
+    instance pose : vec4
     varying worldPos : vec3
     varying worldNormal : vec3
     varying uv : vec2
@@ -24,10 +85,15 @@ material Meridian {
         pigment = materials[row]
         finish = materials[row+1u]
         glow = materials[row+2u]
-        worldPos = geo.position
+        // The plinth occupies the next tile in the repeating UV atlas.
+        // Only the full-scale exhibit keeps it. Collapse its triangles on the fleet.
+        var local = geo.position
+        if pose.w < 1.0 && geo.uv.x >= 1.0 { local = vec3(0.0) }
+        let world = pose.xyz + local * pose.w
+        worldPos = world
         worldNormal = normalMatrix * geo.normal
         uv = geo.uv
-        return mvp * vec4f(geo.position,1.0)
+        return mvp * vec4f(world,1.0)
     }
 
     surface(geo) -> color {
@@ -49,6 +115,11 @@ material Meridian {
         let rim = directPBR(s,v,vec3(-0.62,0.40,-0.7)) * vec3(3.6,1.68,0.86)
         let sky = sampleIrradiance(skyMap,n)
         let env = environmentPBR(s,v,sky,sampleEnvironment(skyMap,reflect(-v,n),mr.y))
-        return displayRGB(key+rim+env)
+        // Haze fades the distant fleet into the sky. Preserve the warm
+        // specular highlights on the exhibit inside the camera orbit.
+        let distance = length(eye.xyz - p) / sun.w
+        let haze = smoothstep(3.4, 7.8, distance)
+        let air = mix(vec3(0.89,0.49,0.32),vec3(0.14,0.23,0.38),smoothstep(-0.08,0.16,-v.y))
+        return mix(displayRGB(key+rim+env),air,0.70*haze)
     }
 }

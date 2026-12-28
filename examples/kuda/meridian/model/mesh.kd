@@ -58,6 +58,8 @@ func unit(a: V) -> V {
 
 struct Mesh {
     material: usize,
+    standStart: usize,
+    standEnd: usize,
     p: [4608]V,
     n: [4608]V,
     order: [20000]u16,

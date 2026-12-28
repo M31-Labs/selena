@@ -400,13 +400,13 @@ static void culling(void) {
 
 // Link Solstice and Meridian against the same mesh and attachment
 // formats as the stream. The KGPU readback tests run on Vulkan and WebGPU.
-static void checkPipeline(NSString *file, MTLPixelFormat color, BOOL screen) {
+static void checkPipeline(NSString *file, MTLPixelFormat color, NSUInteger streams) {
     id<MTLLibrary> lib = library(file);
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
     desc.vertexFunction = [lib newFunctionWithName:@"vertexMain"];
     desc.fragmentFunction = [lib newFunctionWithName:@"fragmentMain"];
     CHECK(desc.vertexFunction && desc.fragmentFunction);
-    if (!screen) desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    if (streams) desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     desc.colorAttachments[0].pixelFormat = color;
     MTLVertexDescriptor *mesh = [MTLVertexDescriptor vertexDescriptor];
     mesh.layouts[1].stride = 32; // Vertex buffer 0 holds the camera uniforms.
@@ -415,7 +415,14 @@ static void checkPipeline(NSString *file, MTLPixelFormat color, BOOL screen) {
         mesh.attributes[i].offset = 12 * i;
         mesh.attributes[i].bufferIndex = 1;
     }
-    if (!screen) desc.vertexDescriptor = mesh;
+    if (streams == 2) {
+        mesh.layouts[2].stride = 16;
+        mesh.layouts[2].stepFunction = MTLVertexStepFunctionPerInstance;
+        mesh.layouts[2].stepRate = 1;
+        mesh.attributes[3].format = MTLVertexFormatFloat4;
+        mesh.attributes[3].bufferIndex = 2;
+    }
+    if (streams) desc.vertexDescriptor = mesh;
     NSError *err = nil;
     id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&err];
     if (!pipeline) NSLog(@"%@: %@", file, err);
@@ -435,12 +442,17 @@ int main(int argc, char **argv) {
         desc.usage = MTLTextureUsageRenderTarget;
         target = [device newTextureWithDescriptor:desc];
         CHECK(target && queue);
-        checkPipeline(@"shadow.metal", MTLPixelFormatInvalid, NO);
-        checkPipeline(@"observatory.metal", MTLPixelFormatRGBA8Unorm, NO);
-        checkPipeline(@"hull.metal", MTLPixelFormatRGBA16Float, NO);
-        checkPipeline(@"sky.metal", MTLPixelFormatRGBA16Float, YES);
-        checkPipeline(@"environment.metal", MTLPixelFormatRGBA16Float, YES);
-        checkPipeline(@"resolve.metal", MTLPixelFormatRGBA8Unorm, YES);
+        checkPipeline(@"shadow.metal", MTLPixelFormatInvalid, 1);
+        checkPipeline(@"observatory.metal", MTLPixelFormatRGBA8Unorm, 1);
+        id<MTLFunction> classify = [library(@"fleet.metal") newFunctionWithName:@"classify"];
+        CHECK(classify);
+        id<MTLComputePipelineState> fleet = [device newComputePipelineStateWithFunction:classify error:NULL];
+        CHECK(fleet && fleet.maxTotalThreadsPerThreadgroup >= 64);
+        checkPipeline(@"casters.metal", MTLPixelFormatInvalid, 2);
+        checkPipeline(@"hull.metal", MTLPixelFormatRGBA16Float, 2);
+        checkPipeline(@"sky.metal", MTLPixelFormatRGBA16Float, 0);
+        checkPipeline(@"environment.metal", MTLPixelFormatRGBA16Float, 0);
+        checkPipeline(@"resolve.metal", MTLPixelFormatRGBA8Unorm, 0);
         puts("Solstice and Meridian depth, camera, HDR environment, sky and FXAA pipelines linked");
         studio();
         pulse();

@@ -14,6 +14,37 @@ import (
 
 const tau: f32 = 6.28318530718f32
 
+// One full-size exhibit and three rings of distant airships. The GPU
+// keeps the candidate list and selects a different subset for each view.
+func formation(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh) -> bool {
+    var fleet: MeridianFleet
+    var bounds: MeridianBounds
+    var total: MeridianIndexTotal
+    if !SetMeridianBounds(&mut bounds, 0, [mesh.centerX, mesh.centerY, mesh.centerZ, mesh.radius]) ||
+        !SetMeridianIndexTotal(&mut total, 0, mesh.indexCount) ||
+        !SetMeridianFleet(&mut fleet, 0, [0.0f32, 0.0f32, 0.0f32, 1.0f32]) {
+        return false
+    }
+    for i in 0..63 {
+        let band = (i / 21) as f32
+        let angle = (i % 21) as f32 * (tau / 21.0f32) + 0.13f32 * band
+        let a = trig.SinCosF32(angle)
+        let d = mesh.radius * (2.96f32 + 1.54f32 * band)
+        let h = 0.76f32 + 0.37f32 * band + 0.39f32 * trig.SinF32(angle * 4.0f32 + band)
+        let scale = 0.22f32 - 0.023f32 * band + 0.038f32 * trig.SinF32(angle * 3.0f32)
+        let x = mesh.centerX * (1.0f32 - scale) + d * a.sin
+        let y = mesh.centerY * (1.0f32 - scale) + mesh.radius * h
+        let z = mesh.centerZ * (1.0f32 - scale) + d * a.cos
+        if !SetMeridianFleet(&mut fleet, i + 1, [x, y, z, scale]) {
+            return false
+        }
+    }
+    UploadMeridianFleet(out, s, &fleet)
+    UploadMeridianBounds(out, s, &bounds)
+    UploadMeridianIndexTotal(out, s, &total)
+    return true
+}
+
 // Textures and material data come from the embedded model. The graph
 // owns the targets, shared uniform buffers, samplers and pipeline layouts.
 func resources(mut out: []mut u8, s: &Meridian, slots: &mut gpu.ResourceSlots, side: u32, data: []u8) -> bool {
@@ -53,7 +84,7 @@ func camera(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh, tick: u32, x: f32, 
     let eye = [target[0] + d * a.sin * b.cos, target[1] + d * b.sin, target[2] + d * a.cos * b.cos]
     var view = hull.Defaults()
     view.eye = [eye[0], eye[1], eye[2], 1.0f32]
-    if !gpu.PerspectiveMatrix(view.mvp[..], eye[..], target[..], 0.765, 1, 0.25f32 * r, 5.0f32 * r) {
+    if !gpu.PerspectiveMatrix(view.mvp[..], eye[..], target[..], 0.765, 1, 0.25f32 * r, 7.5f32 * r) {
         return false
     }
     var scratch: hull.UniformBlock
@@ -107,15 +138,17 @@ func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
     }
     var uploads = gpu.RenderBudget.{ writes: 2 }
     if tick == 0 {
-        uploads = gpu.RenderBudget.{ meshes: 1, textures: 2, writes: 3 }
+        uploads = gpu.RenderBudget.{ meshes: 1, textures: 2, writes: 6 }
     }
     if !BeginMeridian(out, tick, side, uploads) {
         return 0
     }
     var slots: gpu.ResourceSlots
     let s = AllocateMeridian(&mut slots)
-    if tick == 0 && !resources(out, &s, &mut slots, side, data) {
-        return 0
+    if tick == 0 {
+        if !resources(out, &s, &mut slots, side, data) || !formation(out, &s, mesh) {
+            return 0
+        }
     }
     if !camera(out, &s, mesh, tick, x, y) {
         return 0

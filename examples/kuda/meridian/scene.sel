@@ -1,8 +1,17 @@
-// Declare the mesh before the sky. Loading color makes the sky run first.
-@budget(vram = 64MiB, commands = 2048, maxSide = 2048)
+// The sun and the camera use the same classifier with independent outputs.
+// Keep the shadow map and its caster list for the life of the scene.
+@budget(vram = 64MiB, commands = 2688, maxSide = 2048)
 graph Meridian(size: uvec2) {
     uniform light: shadow
     uniform camera: hull
+
+    buffer fleet: upload(vec4, 64)
+    buffer bounds: upload(vec4, 1)
+    buffer indexTotal: upload(u32, 1)
+    buffer casters: storage(vec4, 64)
+    buffer shadowDraw: storage(u32, 5)
+    buffer visible: storage(vec4, 64)
+    buffer shipDraw: storage(u32, 5)
 
     resource atlas: textureDepth2d(1024, 1024)
     resource depth: textureDepth2d(size)
@@ -11,10 +20,16 @@ graph Meridian(size: uvec2) {
     external paint: texture2d(rgba8unorm_srgb) repeat
     external finish: texture2d(rgba8unorm) repeat
 
-    pass sun = once render shadow(light) -> depth(atlas)
-    pass ship = render hull(camera, atlas: atlas, paintMap: paint,
-                            finishMap: finish, skyMap: probe) -> load(color), depth(depth)
-    pass dusk = render sky(camera) -> color(color)
+    pass cullLight = once compute hull.classify(frame: light, fleet: fleet,
+        bounds: bounds, indexTotal: indexTotal, instances: casters, args: shadowDraw) dispatch(1, 1, 1)
+    pass sun = once render shadow(light) indirect(casters, shadowDraw, 1) -> depth(atlas)
     pass lighting = once render environment(light) -> color(probe)
+
+    pass cullView = compute hull.classify(frame: camera, fleet: fleet,
+        bounds: bounds, indexTotal: indexTotal, instances: visible, args: shipDraw) dispatch(1, 1, 1)
+    pass dusk = render sky(camera) -> color(color)
+    pass ship = render hull(camera, atlas: atlas, paintMap: paint,
+                            finishMap: finish, skyMap: probe)
+        indirect(visible, shipDraw, 1) -> load(color), depth(depth)
     pass edges = post resolve(light, selScene: color) -> color(swapchain)
 }
