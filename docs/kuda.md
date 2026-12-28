@@ -81,10 +81,10 @@ rejects a graph that already exceeds the limit. The generated frame
 function checks it again with the application's upload counts. The
 96-byte header and bulk data occupy separate space.
 
-Meridian needs 1,992 command bytes on frame zero. Two texture uploads,
-one mesh and six buffer writes bring it to 2,552 bytes. Later frames need
-488 command bytes plus 48 for the two writes. The writes carry 80 bytes
-of camera data. The full update occupies 848 bytes including the header,
+Meridian needs 2,152 command bytes on frame zero. Two texture uploads,
+one mesh and six buffer writes bring it to 2,712 bytes. Later frames need
+568 command bytes plus 48 for the two writes. The writes carry 80 bytes
+of camera data. The full update occupies 928 bytes including the header,
 alignment and attachment data.
 
 ### Use the generated Kuda functions
@@ -94,7 +94,7 @@ alignment and attachment data.
 2. Call `AllocateMeridian(&mut slots)` with the same starting cursor on
    every frame. On frame zero, upload the external textures, pass their
    views in `MeridianInputs` to `CreateMeridian`, then upload the mesh,
-   poses, bounding sphere and index count.
+   poses, bounding sphere, detail thresholds and index counts.
 3. Pack and write the uniforms that changed. Call
    `DrawMeridian(out, &scene, tick, mesh)` to run the schedule and submit
    the frame. A zero result signals failure. Start again at frame zero
@@ -196,6 +196,14 @@ invoke Kuda to type-check the generated producer. `--web`,
 `--stream`, `--wasm` and `--scene` invoke Kuda for WASM. Use `KUDA` to select a
 compiler. `KUDA_CC` selects a backend for the host build driver. The GPU
 recorder and shader translator use `--target=native` independently.
+
+Graph builds need `api --source` and `build --gpu-runtime` to load the
+stock writer and player. If your self-hosted CLI lacks these flags, you
+can select the stage-0 companion for the standalone command.
+
+```sh
+KUDA=kuda-stage0 bin/selena examples/kuda/meridian/scene.sel dist/ship
+```
 
 A file may define several materials. The compiler selects the last one by
 default. Use `--material NAME` to select another one. A derived mesh with
@@ -323,7 +331,8 @@ The writer rejects a frame if its recorded size disagrees with the
 reserved command area.
 
 Kuda also generates `gpu_frame_capacity()`. It starts with 64 KiB and
-adds the packed model size and 512 bytes for each material range.
+adds the packed model size, any embedded `levels.bin` and 512 bytes for
+each material range.
 Graph projects add their first-frame header, aligned command region,
 shader code, bind groups and attachments. Both the recorder and browser
 reserve that space once. Frame capacity cannot exceed 64 MiB.
@@ -378,6 +387,9 @@ for the full command sequence.
 | `gpu.ReadMeshPart(data, i)` | Read the index range and PBR factors. Zero indices signals an invalid part. |
 | `gpu.ValidateMesh(data)` | Check range coverage, finite vertices, normals and indices. |
 | `gpu.GpuUploadMesh(out, vertices, indices, data)` | Validate and upload both buffers once. Reserve 96 command bytes and the aligned buffer payloads. |
+| `gpu.ReadMeshLOD(data, extra, levels)` | Return the mesh with its combined index count. Zero parts signals an invalid header or count table. |
+| `gpu.MeshLODCount(data, extra, levels, i)` | Read one level's index count. Level zero uses the full mesh. An invalid level or header returns zero. |
+| `gpu.GpuUploadMeshLOD(out, vertices, indices, data, extra, levels, scratch)` | Upload the original vertices and all index ranges for 96 command bytes. Provide four scratch bytes per combined index. |
 | `gpu.ReadMeshTexture(data, part.baseTexture)` | Read the width, height, 256-byte aligned row pitch and pixel offset. Width zero means missing or malformed. |
 | `gpu.GpuUploadMeshTexture(out, staging, texture, view, data, offset, srgb)` | Upload one map. Choose `true` for paint and `false` for metallic and roughness. Reserve 160 command bytes and the padded pixels. |
 | `gpu.WriteMeshBatch(dst, data)` | Pack three `vec4` rows per part. Each slot must reference one shared image or be absent. Zero parts indicates an incompatible batch. |
@@ -617,38 +629,75 @@ pass. It binds the compacted poses at slot 1 for each batch. Use a depth
 attachment with depth test or write enabled. A depth-only pass requires
 writes.
 
-```selena
-buffer visible: storage(vec4, 64)
-buffer shipDraw: storage(u32, 5)
+### Choose mesh detail on the GPU
 
-pass cullView = compute hull.classify(frame: camera, fleet: fleet,
-    bounds: bounds, indexTotal: indexTotal, instances: visible, args: shipDraw) dispatch(1, 1, 1)
-pass ship = render hull(camera, atlas: atlas, paintMap: paint,
-                        finishMap: finish, skyMap: probe)
-    indirect(visible, shipDraw, 1) -> load(color), depth(depth)
+Run `bin/kuda run --target=native --no-cache examples/kuda/meridian/model`
+to regenerate the [airship](../examples/kuda/meridian/model/levels.kd).
+The generator keeps the original glTF mesh and writes two shorter
+triangle lists to `levels.bin`. It follows the hull's material seams and
+drops the display stand from both lower levels.
+
+For your own model, export 2–16 levels including the original. Put
+`levels.bin` beside `main.kd` and `scene.gltf` or `scene.glb`. Embed it
+in the [Kuda producer](../examples/kuda/meridian/main.kd) to include it
+in the stream digest and frame budget.
+
+```kuda
+let data = @embed_bytes("scene.ksm")
+let extra = @embed_bytes("levels.bin")
+let mesh = gpu.ReadMeshLOD(data, extra, 3)
+if mesh.partCount == 0 { return 0; }
 ```
 
-Write five `u32` words per indexed batch in this order.
+The file contains little-endian `u32` values. Start with one index count
+per additional level, then append all lower-detail indices in level order.
+Each count must be a positive multiple of three and smaller than the
+preceding count. Use global vertex numbers in the packed mesh. For KSM2,
+all three vertices of a triangle must belong to the same material. The
+combined index buffer can occupy up to 16 MiB.
 
-| Word | Meaning | Meridian value |
-|---|---|---|
-| 0 | Index count | `mesh.indexCount` |
-| 1 | Instance count | Number of surviving poses |
-| 2 | First index | 0 |
-| 3 | Base vertex, interpreted as signed | 0 |
-| 4 | First instance | 0 |
+Call `GpuUploadMeshLOD` once with the two source slices. For each level,
+use `MeshLODCount` to fill the graph's `levels` upload. Pass the combined
+mesh to `DrawMeridian` so the index binding covers every level.
 
-Write all five words even when the count is zero. Each batch binds its own
-pose range, so a first instance of zero works on devices without the
-`indirect-first-instance` feature.
+```selena
+buffer levels: upload(u32, 3)
+buffer visible: storage(vec4, 192)
+buffer shipDraw: storage(u32, 15)
 
-The [Kuda producer](../examples/kuda/meridian/main.kd) uploads 64 translations
-and uniform scales, one local bounding sphere and the index count.
-The kernel tests the scaled spheres against the six clip planes and
-keeps visible poses in source order. The shadow pass runs the same
-kernel once with the light matrix and separate outputs. The camera can
-then move without changing the shadow map. See the [native check](../adapter/kuda/native/README.md#check-mesh-culling)
-to compare the result with a draw of the entire fleet.
+pass cullView = compute hull.classify(frame: camera, fleet: fleet,
+    bounds: bounds, levels: levels, instances: visible, args: shipDraw) dispatch(1, 1, 1)
+pass ship = render hull(camera, atlas: atlas, paintMap: paint,
+                        finishMap: finish, skyMap: probe)
+    indirect(visible, shipDraw, 3) -> load(color), depth(depth)
+```
+
+The [compute shader](../examples/kuda/meridian/hull.sel) tests each sphere
+against the six clip planes. It estimates the sphere's diameter in pixels
+by multiplying its world radius by the length of the vertical projection
+row's XYZ vector and the viewport height, then dividing by clip-space
+`w`. Meridian uses these cutoffs at its 896-pixel canvas size.
+
+| Level | Projected diameter | Triangles | Index count | First index |
+|---|---|---:|---:|---:|
+| Near | At least 160 px | 4,504 | 13,512 | 0 |
+| Medium | 56 px to under 160 px | 1,406 | 4,218 | 13,512 |
+| Far | Under 56 px | 494 | 1,482 | 17,730 |
+
+On smaller targets Kuda caps the cutoffs at 50% and 9.5% of the viewport
+height. A single prefix scan uses one byte per level to count up to 64
+poses each. It preserves source order within each level. The light pass
+reuses the kernel with a separate matrix and output buffers.
+
+Each batch binds a 64-pose range and consumes five `u32` words. Write the
+index count, instance count, first index, signed base vertex bits and
+first instance. Write all five even for an empty batch. Meridian keeps
+both base vertex and first instance at zero, so devices without
+`indirect-first-instance` can run the scene.
+
+The [native checks](../adapter/kuda/native/README.md#check-mesh-culling)
+compare the result with full-detail and unculled draws, then check how
+the GPU changes detail at a larger resolution.
 
 ## Try a lit material
 

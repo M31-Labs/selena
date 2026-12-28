@@ -19,8 +19,11 @@ the brass ribs, lacquer and linen as the rest of the fleet comes into view.
 Kuda [imports the glTF scene](docs/kuda.md#import-a-static-gltf-model) at
 build time. The [producer](examples/kuda/meridian/main.kd) uploads the
 mesh, two PNG maps and 64 poses once. The [hull shader](examples/kuda/meridian/hull.sel)
-tests each ship against the camera frustum. The GPU draws the survivors
-with all eight materials in one depth-tested indexed draw.
+tests each ship against the camera frustum and selects a
+[level of detail](docs/kuda.md#choose-mesh-detail-on-the-gpu) from its
+projected size. Near ships use 4,504 triangles, medium ships use 1,406
+and distant ships use 494. The three draws share one vertex buffer and
+one material table.
 
 The [render graph](examples/kuda/meridian/scene.sel) runs the same test
 from the sun’s viewpoint once and keeps the shadow map and HDR sky.
@@ -34,10 +37,10 @@ and memory budget without opening a browser or a GPU device.
 bin/kuda check examples/kuda/meridian/scene.sel
 ```
 
-To see a compiled stage with stock Kuda's native backend, run
+To inspect the GPU code that selects the detail level, run
 
 ```sh
-kuda run --target=native adapter/kuda/compiler/native -- --wgsl examples/kuda/meridian/hull.sel
+bin/kuda selena --wgsl --compute examples/kuda/meridian/hull.sel
 ```
 
 ## Try Solstice

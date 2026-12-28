@@ -41,20 +41,23 @@ All 1 to 256 packets must use the same side in [1, 2048].
 
 ## Check mesh culling
 
-The [Meridian check](meridiancheck/main.kd) projects the bounding spheres
-of 64 ships using the recorded light and camera matrices. It compares
-the result with all 34 GPU counts, one for the light and 33 for the
-camera. It also checks the two texture uploads, cached shadow and HDR
-passes, and two distinct opaque images. Each later frame culls the fleet,
-draws the sky, draws all eight materials in one indexed call and filters
-edges with FXAA. Each 848-byte frame includes 80 bytes of camera changes.
+The [Meridian check](meridiancheck/main.kd) projects 64 bounding spheres
+using the recorded light and camera matrices. It predicts which ships
+are visible and their [level of detail](../../../docs/kuda.md#choose-mesh-detail-on-the-gpu).
+Three indirect draws per view give 102 GPU counts across one light and
+33 camera views. The checker compares every count, checks the texture
+uploads and cached passes, and requires two distinct opaque images.
+
+The camera triangle total multiplies each level's instance count by its
+triangle count. The full-detail reference uses the same visible ships.
+Each updated frame occupies 928 bytes including 80 bytes of camera data.
 
 To check for missing pixels, use the default `dist/airship` capture above
 and run both replays on the same device. Give `--control` an empty
 directory. The checker copies the trace, enlarging only the sphere radius
 used for culling and updating the frame checksum. The `--all` check
-requires every draw to include all 64 ships. Both comparisons should
-produce no output.
+requires the three levels to include all 64 ships between them in every
+view. Both comparisons should produce no output.
 
 ```sh
 mkdir dist/full-trace
@@ -64,6 +67,37 @@ kuda run --target=native adapter/kuda/native/meridiancheck -- dist/full --all
 cmp dist/airship/first.rgba dist/full/first.rgba
 cmp dist/airship/last.rgba dist/full/last.rgba
 ```
+
+## Check detail and image quality
+
+Use the same device for these runs. The `--detail` control sets both
+detail cutoffs to zero. Visibility stays the same and every surviving
+ship uses the original geometry.
+
+```sh
+mkdir dist/detail-trace
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/airship --detail dist/detail-trace
+kuda run adapter/kuda/native/replay -- --trace dist/detail-trace dist/fine
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/fine --full dist/airship
+```
+
+The [image check](meridiancheck/quality.kd) requires a pixel change on
+both endpoint images and an exact match in the central 96 × 56 hull
+sample. Across the whole image, mean absolute RGB error may reach 0.25
+on a 0–255 scale. At most one pixel in 400 may differ by more than 32
+in any channel.
+
+To test the projected size cutoffs, render the same inputs at 896 × 896.
+
+```sh
+kuda run adapter/kuda/native/replay -- meridian dist/canvas --size=896
+kuda run --target=native adapter/kuda/native/meridiancheck -- dist/canvas --larger dist/airship
+```
+
+The checker projects all 33 views again and compares their GPU counts.
+Visible totals must stay fixed, the cumulative count at each detail
+cutoff must never decrease, and at least one count must increase. This
+test compares the draw decisions across resolutions.
 
 ## Run on a Windows GPU from WSL
 
