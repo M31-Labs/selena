@@ -1,6 +1,6 @@
 // The sun and the camera use the same classifier with independent outputs.
 // Keep the shadow map and its caster list for the life of the scene.
-@budget(vram = 64MiB, commands = 2816, maxSide = 2048)
+@budget(vram = 64MiB, commands = 3584, maxSide = 2048)
 graph Meridian(size: uvec2) {
     uniform light: shadow
     uniform camera: hull
@@ -14,8 +14,11 @@ graph Meridian(size: uvec2) {
     buffer visible: storage(vec4, 192)
     buffer shipDraw: storage(u32, 15)
     buffer viewHistory: history(u32, 64)
+    buffer noDepth: upload(float, 1)
+    buffer pyramid: storage(float, 348161)
 
     resource atlas: textureDepth2d(1024, 1024)
+    resource occlusion: textureDepth2d(size)
     resource depth: textureDepth2d(size)
     resource probe: texture2d(rgba16float, 256, 768) repeat
     resource color: texture2d(rgba16float, size)
@@ -24,13 +27,18 @@ graph Meridian(size: uvec2) {
 
     pass cullLight = once compute hull.classify(frame: light, fleet: fleet,
         bounds: bounds, levels: levels, instances: casters, args: shadowDraw,
-        history: lightHistory) dispatch(1, 1, 1)
+        history: lightHistory, pyramid: noDepth) dispatch(1, 1, 1)
     pass sun = once render shadow(light) indirect(casters, shadowDraw, 3) -> depth(atlas)
     pass lighting = once render environment(light) -> color(probe)
 
+    // Render only the original exhibit, without the two reduced index lists.
+    // The ship pass can reuse its depth allocation once reduction finishes.
+    pass silhouette = render occluder(camera) indexed(13512) -> depth(occlusion)
+    pass buildDepth = compute occluder.reduce(frame: camera, occlusionMap: occlusion,
+        pyramid: pyramid) dispatch(tiles(32), tiles(32), 1)
     pass cullView = compute hull.classify(frame: camera, fleet: fleet,
         bounds: bounds, levels: levels, instances: visible, args: shipDraw,
-        history: viewHistory) dispatch(1, 1, 1)
+        history: viewHistory, pyramid: pyramid) dispatch(1, 1, 1)
     pass dusk = render sky(camera) -> color(color)
     pass ship = render hull(camera, atlas: atlas, paintMap: paint,
                             finishMap: finish, skyMap: probe)

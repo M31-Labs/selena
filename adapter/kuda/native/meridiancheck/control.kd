@@ -21,7 +21,7 @@ func seal(mut frame: []mut u8) {
 // Zero cutoffs keep culling intact. Forced submission preserves the
 // frustum used to reset history when a ship goes out of view.
 // The jitter experiment instead changes the projection throughout the replay.
-func writeControl(dir: str, out: str, mut frames: []mut u8, pipes: []u8, c: &Capture, detail: bool, jitter: bool) -> bool uses /fs:rw {
+func writeControl(dir: str, out: str, mut frames: []mut u8, pipes: []u8, c: &Capture, mode: str) -> bool uses /fs:rw {
     var buf: [4096]u8
     if out == "" || !fs.exists(out) || fs.exists(file(buf[..], out, "frames.bin")) || fs.exists(file(buf[..], out, "inputs.bin")) || fs.exists(file(buf[..], out, "pipelines.bin")) {
         return false
@@ -32,18 +32,65 @@ func writeControl(dir: str, out: str, mut frames: []mut u8, pipes: []u8, c: &Cap
     }
     let end = word(frames.as_bytes(), 8) as usize
     let bounds = c.boundsOffset
-    if jitter {
+    if mode == "--guards" {
+        if !writeGuard(c, frames[..]) {
+            return false
+        }
+    } else if mode == "--jitter" {
         if !writeMotion(c, frames[..]) {
             return false
         }
-    } else if detail {
+    } else if mode == "--detail" {
         var cutoffs = wire.NewByteWriter(frames[(bounds + 20)..(bounds + 28)])
         wire.WriteF32LE(&mut cutoffs, 0.0f32)
         wire.WriteF32LE(&mut cutoffs, 0.0f32)
     } else {
         var flag = wire.NewByteWriter(frames[(bounds + 28)..(bounds + 32)])
-        wire.WriteF32LE(&mut flag, 1.0f32)
+        var value = 1.0f32
+        if mode == "--no-hiz" {
+            value = -1.0f32
+        }
+        wire.WriteF32LE(&mut flag, value)
     }
     seal(frames[0..end])
     return save(file(buf[..], out, "inputs.bin"), inputs[..]) && save(file(buf[..], out, "pipelines.bin"), pipes) && save(file(buf[..], out, "frames.bin"), frames.as_bytes())
+}
+
+func sameFile(path: str, expected: []u8) -> bool uses /fs:ro {
+    let fd = fs.open_ro(path)
+    if fd.err != 0 {
+        return false
+    }
+    defer fs.close(fd.val)
+    let n = fs.fsize(fd.val)
+    if n.err != 0 || n.val != (expected.len as u64) {
+        return false
+    }
+    var buf: [16384]u8
+    var at: usize
+    while at < expected.len {
+        let part = fs.pread(fd.val, at as u64, buf[..])
+        if part.err != 0 || part.val == 0 || part.val > expected.len - at {
+            return false
+        }
+        for i in 0..part.val {
+            if buf[i] != expected[at + i] {
+                return false
+            }
+        }
+        at += part.val
+    }
+    return true
+}
+
+// Undo the single flag in memory. The two replays must otherwise have
+// identical inputs, including meshes, shader modules and camera motion.
+func sameDepthTrace(base: str, dir: str, c: &Capture, mut frames: []mut u8, pipes: []u8) -> bool uses /fs:ro {
+    let end = word(frames.as_bytes(), 8) as usize
+    var flag = wire.NewByteWriter(frames[(c.boundsOffset + 28)..(c.boundsOffset + 32)])
+    wire.WriteF32LE(&mut flag, 0.0f32)
+    seal(frames[0..end])
+    var buf: [4096]u8
+    var inputs: [396]u8
+    return load(file(buf[..], dir, "inputs.bin"), inputs[..]) == inputs.len && sameFile(file(buf[..], base, "inputs.bin"), inputs[..]) && sameFile(file(buf[..], base, "pipelines.bin"), pipes) && sameFile(file(buf[..], base, "frames.bin"), frames.as_bytes())
 }

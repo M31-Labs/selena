@@ -15,9 +15,11 @@ compute {
     @group(0) @binding(4) storage read_write instances: [192]vec4;
     @group(0) @binding(5) storage read_write args: [15]u32;
     @group(0) @binding(6) storage read_write history: [64]u32;
+    @group(0) @binding(7) storage read pyramid: []float;
 
     @workgroup(64) kernel classify(gid: global_invocation_id) {
         shared ranks: [64]u32;
+        shared solid: [1]u32;
         let i = gid.x;
         let pose = fleet[i];
         let center = vec4f(pose.xyz + bounds[0].xyz * pose.w, 1.0);
@@ -76,6 +78,60 @@ compute {
             if phase > 8u { keep = keep + 65536u; }
         }
         history[i] = nextState;
+
+        // The prepass is valid only while the original exhibit is drawn
+        // at its identity pose. Keep every other ship during a hero fade.
+        if i == 0u {
+            solid[0] = 0u;
+            if keep == 1u && inView && all(pose == vec4f(0.0, 0.0, 0.0, 1.0)) {
+                solid[0] = 1u;
+            }
+        }
+        barrier;
+
+        // Hidden ships have already advanced their fades. Skip the exhibit,
+        // the sun (zero extent), and both submission controls.
+        let side = pyramid[0];
+        if keep != 0u && i != 0u && solid[0] != 0u && side > 0.0 && detail.w == 0.0 {
+            let clip = frame.mvp * center;
+            let front = clip.w - radius * length(rows[3].xyz);
+            if front > 0.0001 && clip.z > radius * length(n.xyz) {
+                // Bound the change in each projected coordinate over
+                // the entire sphere using its minimum possible clip w.
+                let ndc = clip.xyz / clip.w;
+                let extent = vec3f(length(rows[0].xyz - ndc.x * rows[3].xyz),
+                                   length(rows[1].xyz - ndc.y * rows[3].xyz),
+                                   length(rows[2].xyz - ndc.z * rows[3].xyz)) * (radius / front);
+                let closest = ndc.z - extent.z;
+                let pixel = (vec2f(0.5) + ndc.xy * vec2f(0.5, -0.5)) * side;
+                let pad = extent.xy * (0.5 * side) + vec2f(0.5);
+                let lo = vec2u(clamp(pixel - pad, vec2f(0.0), vec2f(side - 1.0)));
+                let hi = vec2u(clamp(pixel + pad, vec2f(0.0), vec2f(side - 1.0)));
+
+                // Start with 32px blocks. Refine a failed test only
+                // when a block overhangs the projected rectangle.
+                var base = 344065u;
+                for (var span: u32 = 32u; span >= 4u; span = span >> 1u) {
+                    let pitch = 2048u / span;
+                    var hidden = true;
+                    var exposed = false;
+                    for (var y: u32 = lo.y / span; y <= hi.y / span; y = y + 1u) {
+                        for (var x: u32 = lo.x / span; x <= hi.x / span; x = x + 1u) {
+                            if pyramid[base + y * pitch + x] + 0.0001 >= closest {
+                                hidden = false;
+                                exposed = x * span >= lo.x && (x + 1u) * span <= hi.x + 1u &&
+                                          y * span >= lo.y && (y + 1u) * span <= hi.y + 1u;
+                                break;
+                            }
+                        }
+                        if !hidden { break; }
+                    }
+                    if hidden { keep = 0u; break; }
+                    if exposed || span == 4u { break; }
+                    base = base - 4u * pitch * pitch;
+                }
+            }
+        }
 
         // Three packed counters share a single prefix scan. With 64 lanes
         // no byte can carry into its neighbour. Keep source order per level.

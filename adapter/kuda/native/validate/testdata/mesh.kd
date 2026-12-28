@@ -88,6 +88,67 @@ func checkFleet(mut b: []mut u8, table: []u8, vertices: usize, instances: usize,
     return reject(b, table, 0, draw, 43) && reject(b, table, 0, draw + 12, short)
 }
 
+func declaration(b: []u8, op: u32, handle: u32) -> usize {
+    let end = 96 + (get(b, 36) as usize)
+    var p: usize = 96
+    while p < end {
+        if get(b, p) == op && get(b, p + 8) == handle {
+            return p
+        }
+        p += get(b, p + 4) as usize
+    }
+    return 0
+}
+
+func depthImage(b: []u8, attachment: usize) -> usize {
+    let view = declaration(b, 20, get(b, attachment))
+    if view == 0 {
+        return 0
+    }
+    return declaration(b, 21, get(b, view + 12))
+}
+
+func sampledEntry(b: []u8, handle: u32) -> usize {
+    let group = declaration(b, 19, handle)
+    if group == 0 {
+        return 0
+    }
+    let entries = get(b, group + 24) as usize
+    for i in 0..(get(b, group + 20) as usize) {
+        let at = entries + i * 24
+        if get(b, at + 4) == 4 {
+            return at
+        }
+    }
+    return 0
+}
+
+// The occlusion pass must store its depth before the reduction dispatch.
+// A color view with the same sampled usage cannot take its place.
+func checkDepthRead(mut b: []mut u8, table: []u8, entry: usize, producer: usize, color: u32, sampler: u32) -> bool uses /io/stderr:wo {
+    let view = get(b.as_bytes(), entry + 8)
+    if producer == 0 || get(b.as_bytes(), producer) != view {
+        return false
+    }
+    let image = depthImage(b.as_bytes(), producer)
+    if image == 0 || !reject(b, table, 0, producer + 12, 1) || !reject(b, table, 0, image + 28, 16) {
+        return false
+    }
+    if !reject(b, table, 0, entry + 8, view ^ 65536) || !reject(b, table, 0, entry + 12, 4) || !reject(b, table, 0, entry + 16, 4) {
+        return false
+    }
+    if sampler != 0 {
+        // Supply a valid sampler handle to isolate the forbidden kind.
+        put(b, entry + 8, sampler)
+        let rejected = reject(b, table, 0, entry + 4, 5)
+        put(b, entry + 8, view)
+        if !rejected {
+            return false
+        }
+    }
+    return color == 0 || reject(b, table, 0, entry + 8, color)
+}
+
 // Solstice and Meridian draw one static mesh from both cameras.
 // Exercise alternate index formats on the first frame only.
 func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
@@ -102,8 +163,9 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
     var secondGroup: usize
     var vertices: usize
     var instances: usize
-    var light: usize
-    var cameraImage: usize
+    var color: u32
+    var sampler: u32
+    var producer: usize
     var camera: usize
     var shadow: usize
     let end = 96 + (get(b.as_bytes(), 36) as usize)
@@ -123,7 +185,12 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
             vertices = 0
             instances = 0
         } else if op == 34 && compute {
-            if firstGroup == 0 {
+            let entry = sampledEntry(b.as_bytes(), get(b.as_bytes(), p + 12))
+            if entry != 0 {
+                if !checkDepthRead(b, table, entry, producer, color, sampler) {
+                    return false
+                }
+            } else if firstGroup == 0 {
                 firstGroup = p + 12
             } else {
                 secondGroup = p + 12
@@ -142,13 +209,16 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
             capacity = get(b.as_bytes(), instances + 20) / 16
             // Slot 0 stays bound for every level in this pass.
             instances = 0
-        } else if op == 21 && get(b.as_bytes(), p + 24) == 7 && get(b.as_bytes(), p + 28) == 20 {
-            light = p
-        } else if op == 21 && get(b.as_bytes(), p + 24) == 7 && get(b.as_bytes(), p + 28) == 16 {
-            cameraImage = p
+        } else if op == 22 {
+            sampler = get(b.as_bytes(), p + 8)
+        } else if op == 20 && color == 0 && get(b.as_bytes(), p + 20) != 7 {
+            color = get(b.as_bytes(), p + 8)
         } else if op == 32 && get(b.as_bytes(), p + 20) != 0 {
             if get(b.as_bytes(), p + 12) == 0 {
-                shadow = get(b.as_bytes(), p + 20) as usize
+                producer = get(b.as_bytes(), p + 20) as usize
+                if shadow == 0 {
+                    shadow = producer
+                }
             } else {
                 camera = get(b.as_bytes(), p + 20) as usize
             }
@@ -158,9 +228,13 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
     if shadow == 0 {
         return true
     }
+    // Follow the actual views. The camera can reuse a sampled depth
+    // allocation after compute has finished reading its previous contents.
+    let light = depthImage(b.as_bytes(), shadow)
     if light == 0 || camera == 0 || index == 0 || upload == 0 || binding == 0 || (draw == 0 && indirect == 0) {
         return false
     }
+    let cameraImage = depthImage(b.as_bytes(), camera)
     // Change the actual depth extent. A later fullscreen resolve can
     // present an offscreen color image on a differently sized surface.
     if cameraImage == 0 || !reject(b, table, 0, cameraImage + 12, 255) || !reject(b, table, 0, cameraImage + 16, 255) {

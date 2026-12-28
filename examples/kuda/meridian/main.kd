@@ -5,6 +5,7 @@ import shader "hull.sel" as hull
 import shader "sky.sel" as sky
 import shader "environment.sel" as environment
 import shader "resolve.sel" as resolve
+import shader "occluder.sel" as occluder
 
 import (
     std.math as trig
@@ -18,14 +19,17 @@ const tau: f32 = 6.28318530718f32
 // zero. Keep this scratch outside the WebAssembly call stack.
 var indexScratch: [162144]u8
 
-// One full-size exhibit and three rings of distant airships. The GPU
-// keeps the candidate list and selects a different subset for each view.
+// One full-size exhibit, three rings of airships and a low escort flight.
+// The GPU keeps the candidate list and selects a subset for each view.
 func formation(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh, side: u32, data: []u8, extra: []u8) -> bool {
     var fleet: MeridianFleet
     var bounds: MeridianBounds
     var levels: MeridianLevels
     for i in 0..3 {
         let count = gpu.MeshLODCount(data, extra, 3, i as u32)
+        // The silhouette pass must cover only the original mesh. A
+        // different base count could draw indices from a coarser level.
+        if i == 0 && count != 13512 { return false; }
         if count == 0 || !SetMeridianLevels(&mut levels, i, count) { return false; }
     }
     // Convert pixel thresholds once per surface. Cap them on thumbnails
@@ -39,11 +43,21 @@ func formation(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh, side: u32, data:
     }
     for i in 0..63 {
         let band = (i / 21) as f32
-        let angle = (i % 21) as f32 * (tau / 21.0f32) + 0.13f32 * band
+        let slot = i % 21
+        var angle = (slot as f32) * (tau / 21.0f32) + 0.13f32 * band
+        var d = mesh.radius * (2.96f32 + 1.54f32 * band)
+        var h = 0.76f32 + 0.37f32 * band + 0.39f32 * trig.SinF32(angle * 4.0f32 + band)
+        var scale = 0.22f32 - 0.023f32 * band + 0.038f32 * trig.SinF32(angle * 3.0f32)
+        // Nine escorts fly in three staggered chevrons. They emerge from
+        // behind the hull as the camera orbits the exhibit.
+        if slot >= 1 && slot <= 3 {
+            let wing = (slot as f32) - 2.0f32
+            angle = 3.61f32 + 0.20f32 * wing + 0.03f32 * band
+            d = mesh.radius * (2.2f32 + 0.85f32 * band + 0.25f32 * math.abs(wing))
+            h = -0.27f32 - 0.17f32 * band - 0.05f32 * math.abs(wing)
+            scale = 0.18f32
+        }
         let a = trig.SinCosF32(angle)
-        let d = mesh.radius * (2.96f32 + 1.54f32 * band)
-        let h = 0.76f32 + 0.37f32 * band + 0.39f32 * trig.SinF32(angle * 4.0f32 + band)
-        let scale = 0.22f32 - 0.023f32 * band + 0.038f32 * trig.SinF32(angle * 3.0f32)
         let x = mesh.centerX * (1.0f32 - scale) + d * a.sin
         let y = mesh.centerY * (1.0f32 - scale) + mesh.radius * h
         let z = mesh.centerZ * (1.0f32 - scale) + d * a.cos
@@ -54,6 +68,11 @@ func formation(mut out: []mut u8, s: &Meridian, mesh: gpu.Mesh, side: u32, data:
     UploadMeridianFleet(out, s, &fleet)
     UploadMeridianBounds(out, s, &bounds)
     UploadMeridianLevels(out, s, &levels)
+    // The static light has no camera occluder. A zero extent keeps its
+    // caster selection independent of the moving camera.
+    var noDepth: MeridianNoDepth
+    if !SetMeridianNoDepth(&mut noDepth, 0, 0.0f32) { return false; }
+    UploadMeridianNoDepth(out, s, &noDepth)
     return true
 }
 
@@ -155,7 +174,7 @@ func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
     }
     var uploads = gpu.RenderBudget.{ writes: 2 }
     if tick == 0 {
-        uploads = gpu.RenderBudget.{ meshes: 1, textures: 2, writes: 6 }
+        uploads = gpu.RenderBudget.{ meshes: 1, textures: 2, writes: 7 }
     }
     if !BeginMeridian(out, tick, side, uploads) {
         return 0
@@ -170,7 +189,7 @@ func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
     if !camera(out, &s, mesh, tick, x, y) {
         return 0
     }
-    let n = DrawMeridian(out, &s, tick, mesh)
+    let n = DrawMeridian(out, &s, tick, mesh, side)
     if n != 0 {
         var next = wire.NewByteWriter(state)
         wire.WriteU32LE(&mut next, tick + 1)

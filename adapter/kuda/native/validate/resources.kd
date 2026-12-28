@@ -155,10 +155,15 @@ func binding(s: &Stream, group: &mut Slot, item: []u8) -> bool {
         return false
     }
     if kind == 5 {
-        return lookup(s, id, 22) != 0
+        return !group.compute && lookup(s, id, 22) != 0
     }
     let view = lookup(s, id, 20)
     let image = s.slots[view].texture
+    // Compute accepts textureDepth2d texel reads only. A sampled color
+    // image has the same KGPU resource kind but is not a depth view.
+    if group.compute && s.slots[image].format != 7 {
+        return false
+    }
     group.samples[slot as usize] = image
     return image != 0 && (s.slots[image].usage & 4) != 0
 }

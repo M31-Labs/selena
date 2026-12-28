@@ -1,0 +1,62 @@
+// Each workgroup reduces a 32x32 region of the current camera depth.
+// One lane starts with 4x4 pixels. Keep the farthest depth at each scale
+// so a single uncovered pixel (depth 1) prevents a false rejection.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) textureDepth2d occlusionMap;
+    @group(0) @binding(2) storage read_write pyramid: [348161]float;
+
+    @workgroup(64) kernel reduce(gid: global_invocation_id) {
+        shared tiles: [64]float;
+        let dims = size(occlusionMap);
+        let lane = gid.x & 63u;
+        let blockX = gid.x >> 6u;
+        let x = blockX * 8u + (lane & 7u);
+        let y = gid.y * 8u + (lane >> 3u);
+        if x == 0u && y == 0u { pyramid[0] = float(dims.x); }
+
+        // load clamps partial tiles at the right and bottom edges.
+        var farthest = 0.0;
+        for (var j: u32 = 0u; j < 4u; j = j + 1u) {
+            for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+                farthest = max(farthest, load(occlusionMap, 4u * x + i, 4u * y + j));
+            }
+        }
+        tiles[lane] = farthest;
+        pyramid[1u + y * 512u + x] = farthest;
+        barrier;
+
+        // Every 2x2 group has a single writer at its top left. The four
+        // levels have fixed row strides for surfaces up to 2048 pixels.
+        if (lane & 9u) == 0u {
+            let d = max(max(tiles[lane], tiles[lane+1u]), max(tiles[lane+8u], tiles[lane+9u]));
+            tiles[lane] = d;
+            pyramid[262145u + (y >> 1u) * 256u + (x >> 1u)] = d;
+        }
+        barrier;
+        if (lane & 27u) == 0u {
+            let d = max(max(tiles[lane], tiles[lane+2u]), max(tiles[lane+16u], tiles[lane+18u]));
+            tiles[lane] = d;
+            pyramid[327681u + (y >> 2u) * 128u + (x >> 2u)] = d;
+        }
+        barrier;
+        if lane == 0u {
+            let d = max(max(tiles[0], tiles[4]), max(tiles[32], tiles[36]));
+            pyramid[344065u + gid.y * 64u + blockX] = d;
+        }
+    }
+}
+
+// Pose zero is the full-size exhibit. Use the same mesh and projection
+// as the visible pass and capture the actual rasterized fragment depth.
+material Occluder {
+    depth z : float
+
+    surface(geo) -> Fragment {
+        return Fragment(geo.fragCoord.z)
+    }
+}

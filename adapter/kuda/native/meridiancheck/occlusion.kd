@@ -1,0 +1,261 @@
+pkg meridiancheck
+
+import (
+    std.math as numeric
+    std.wire
+)
+
+// The depth prepass draws precisely the original indexed triangle list.
+// Keep the mesh once for all 33 views. No GPU depth readback is required.
+struct Point {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+struct Hero {
+    vertices: [4241]Point,
+    indices: [13512]u32,
+}
+
+func loadHero(mesh: &mut Hero, b: []u8, vertices: usize, indices: usize) -> bool {
+    if vertices == 0 || indices == 0 {
+        return false
+    }
+    for i in 0..mesh.vertices.len {
+        var r = wire.NewByteReader(b[(vertices + i * 32)..])
+        let x = wire.ReadF32LE(&mut r)
+        let y = wire.ReadF32LE(&mut r)
+        let z = wire.ReadF32LE(&mut r)
+        if !numeric.IsFiniteF32(x) || !numeric.IsFiniteF32(y) || !numeric.IsFiniteF32(z) {
+            return false
+        }
+        mesh.vertices[i] = Point.{ x: x, y: y, z: z }
+    }
+    for i in 0..mesh.indices.len {
+        let v = word(b, indices + i * 4)
+        if (v as usize) >= mesh.vertices.len {
+            return false
+        }
+        mesh.indices[i] = v
+    }
+    return true
+}
+
+struct Pixel {
+    x: i64,
+    y: i64,
+    z: f32,
+}
+
+struct Screen {
+    vertices: [4241]Pixel,
+}
+
+struct DepthGuards {
+    edge: usize,
+    near: usize,
+    corner: bool,
+}
+
+func clip(m: []f32, row: usize, p: Point) -> f32 {
+    return m[row] * p.x + m[4 + row] * p.y + m[8 + row] * p.z + m[12 + row]
+}
+
+// Use eight subpixel bits for integer edge functions at pixel centers.
+func subpixel(v: f32) -> i64 {
+    if v < 0 {
+        return (256.0f32 * v - 0.5f32) as i64
+    }
+    return (256.0f32 * v + 0.5f32) as i64
+}
+
+func projectHero(out: &mut Screen, mesh: &Hero, m: []f32, side: f32) -> bool {
+    for i in 0..mesh.vertices.len {
+        let p = mesh.vertices[i]
+        let w = clip(m, 3, p)
+        if w <= 0 || !numeric.IsFiniteF32(w) {
+            return false
+        }
+        let x = (0.5f32 + 0.5f32 * clip(m, 0, p) / w) * side
+        let y = (0.5f32 - 0.5f32 * clip(m, 1, p) / w) * side
+        let z = clip(m, 2, p) / w
+        if !(math.abs(x) < 65536 && math.abs(y) < 65536 && z >= 0 && z <= 1) {
+            return false
+        }
+        out.vertices[i] = Pixel.{ x: subpixel(x), y: subpixel(y), z: z }
+    }
+    return true
+}
+
+func edge(a: Pixel, b: Pixel, x: i64, y: i64) -> i64 {
+    return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+}
+
+func smaller(x: i64, y: i64) -> i64 {
+    if x < y {
+        return x
+    }
+    return y
+}
+
+func larger(x: i64, y: i64) -> i64 {
+    if x > y {
+        return x
+    }
+    return y
+}
+
+func inside(a: Pixel, b: Pixel, distance: i64) -> bool {
+    return distance > 0 || (distance == 0 && (b.y < a.y || (b.y == a.y && b.x > a.x)))
+}
+
+// A maximum-depth test succeeds iff every sample in the covered tiles
+// has at least one fragment closer than the candidate's nearest depth.
+// Test that predicate directly, independently of the GPU reduction tree.
+func covered(mesh: &Hero, screen: &Screen, x0: i64, y0: i64, x1: i64, y1: i64, nearest: f32) -> bool {
+    var hit: [4096]bool
+    var needed = (x1 - x0 + 1) * (y1 - y0 + 1)
+    for i in 0..(mesh.indices.len / 3) {
+        let a = screen.vertices[mesh.indices[3 * i] as usize]
+        var b = screen.vertices[mesh.indices[3 * i + 1] as usize]
+        var c = screen.vertices[mesh.indices[3 * i + 2] as usize]
+        let left = larger(x0, smaller(a.x, smaller(b.x, c.x)) / 256)
+        let right = smaller(x1, larger(a.x, larger(b.x, c.x)) / 256)
+        let top = larger(y0, smaller(a.y, smaller(b.y, c.y)) / 256)
+        let bottom = smaller(y1, larger(a.y, larger(b.y, c.y)) / 256)
+        if left > right || top > bottom {
+            continue
+        }
+        var area = edge(a, b, c.x, c.y)
+        if area == 0 {
+            continue
+        }
+        if area < 0 {
+            let swap = b
+            b = c
+            c = swap
+            area = -area
+        }
+        var y = top
+        while y <= bottom {
+            let sy = y * 256 + 128
+            var x = left
+            while x <= right {
+                let sx = x * 256 + 128
+                let id = ((y - y0) * 64 + (x - x0)) as usize
+                x += 1
+                if hit[id] {
+                    continue
+                }
+                let ab = edge(a, b, sx, sy)
+                let bc = edge(b, c, sx, sy)
+                let ca = edge(c, a, sx, sy)
+                if inside(a, b, ab) && inside(b, c, bc) && inside(c, a, ca) {
+                    let z = ((ab as f32) * c.z + (bc as f32) * a.z + (ca as f32) * b.z) / (area as f32)
+                    if z + 0.0001f32 < nearest {
+                        hit[id] = true
+                        needed -= 1
+                        if needed == 0 {
+                            return true
+                        }
+                    }
+                }
+            }
+            y += 1
+        }
+    }
+    return false
+}
+
+func extent(m: []f32, k: usize, ndc: f32) -> f32 {
+    let x = m[k] - ndc * m[3]
+    let y = m[4 + k] - ndc * m[7]
+    let z = m[8 + k] - ndc * m[11]
+    return math.sqrt(x * x + y * y + z * z)
+}
+
+// Keep the scene and motion intact except for the last escort. Position
+// its sphere across both the first camera's near and right clip planes.
+func writeGuard(c: &Capture, mut frames: []mut u8) -> bool {
+    var m: [16]f32
+    var r = wire.NewByteReader(frames[c.viewOffsets[0]..].as_bytes())
+    for i in 0..16 {
+        m[i] = wire.ReadF32LE(&mut r)
+    }
+    let row = sphere(frames.as_bytes(), c.eyeOffsets[0])
+    let eye = Point.{ x: row.x, y: row.y, z: row.z }
+    let forward = extent(m[..], 3, 0)
+    let depthScale = extent(m[..], 2, 0)
+    let xScale = extent(m[..], 0, 0)
+    if !c.fixedHero || forward == 0 || depthScale == 0 || xScale == 0 {
+        return false
+    }
+    let near = -clip(m[..], 2, eye) / depthScale
+    let scale = 0.04f32 * near / c.spheres[0].radius
+    if !(scale > 0 && scale < 1) {
+        return false
+    }
+    let center = [c.spheres[0].x, c.spheres[0].y, c.spheres[0].z]
+    let origin = [eye.x, eye.y, eye.z]
+    let at = c.fleetOffset + 63 * 16
+    var dst = wire.NewByteWriter(frames[at..(at + 16)])
+    for i in 0..3 {
+        let axis = m[4 * i + 3] / forward + 0.995f32 * m[4 * i] / (xScale * xScale)
+        let value = origin[i] + 1.01f32 * near * axis - scale * center[i]
+        if !numeric.IsFiniteF32(value) {
+            return false
+        }
+        wire.WriteF32LE(&mut dst, value)
+    }
+    wire.WriteF32LE(&mut dst, scale)
+    return true
+}
+
+func tileOrigin(v: f32, side: f32) -> i64 {
+    let pixel = math.max(0.0f32, math.min(v, side - 1.0f32)) as i64
+    return (pixel / 4) * 4
+}
+
+// Test the complete 4x4 leaf tiles enclosing the projected sphere.
+// The GPU can terminate early on coarser levels only when equivalent.
+func occluded(mesh: &Hero, screen: &Screen, m: []f32, s: Sphere, side: f32, guards: &mut DepthGuards, probe: bool) -> bool {
+    let p = Point.{ x: s.x, y: s.y, z: s.z }
+    let w = clip(m, 3, p)
+    let front = w - s.radius * extent(m, 3, 0)
+    let z = clip(m, 2, p)
+    if front <= 0.0001f32 || z <= s.radius * extent(m, 2, 0) {
+        guards.near += 1
+        if probe && math.abs(w - clip(m, 0, p)) <= s.radius * extent(m, 0, 1) {
+            guards.corner = true
+        }
+        return false
+    }
+    let scale = s.radius / front
+    let nearest = z / w - scale * extent(m, 2, z / w)
+    let x = clip(m, 0, p) / w
+    let y = clip(m, 1, p) / w
+    let px = (0.5f32 + 0.5f32 * x) * side
+    let py = (0.5f32 - 0.5f32 * y) * side
+    let dx = scale * extent(m, 0, x) * (side * 0.5f32) + 0.5f32
+    let dy = scale * extent(m, 1, y) * (side * 0.5f32) + 0.5f32
+    if px - dx < 0 || py - dy < 0 || px + dx >= side || py + dy >= side {
+        guards.edge += 1
+    }
+    let left = tileOrigin(px - dx, side)
+    let top = tileOrigin(py - dy, side)
+    let right = smaller((side as i64) - 1, tileOrigin(px + dx, side) + 3)
+    let bottom = smaller((side as i64) - 1, tileOrigin(py + dy, side) + 3)
+    var row = top
+    while row <= bottom {
+        var column = left
+        while column <= right {
+            if !covered(mesh, screen, column, row, smaller(right, column + 63), smaller(bottom, row + 63), nearest) {
+                return false
+            }
+            column += 64
+        }
+        row += 64
+    }
+    return true
+}

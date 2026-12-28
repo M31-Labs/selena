@@ -96,7 +96,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo {
     if !pack(dest) || !copy(dest, "main.kd", "@embed_bytes(\"levels.bin\")", "@mesh_lod(3)") || !copy(dest, "index.html", "494–4,504 triangles", "Automatic mesh detail") {
         return 1
     }
-    let files = ["kuda.toml", "app.mjs", "scene.sel", "hull.sel", "shadow.sel", "sky.sel", "environment.sel", "resolve.sel", "livery.png", "finish.png"]
+    let files = ["kuda.toml", "app.mjs", "scene.sel", "hull.sel", "shadow.sel", "sky.sel", "environment.sel", "resolve.sel", "occluder.sel", "livery.png", "finish.png"]
     for i in 0..files.len {
         if !copy(dest, files[i], "", "") {
             return 1

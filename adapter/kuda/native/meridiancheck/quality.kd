@@ -58,7 +58,7 @@ func quality(dir: str, base: &Capture, full: &Capture, first: []u8, last: []u8, 
         let near = base.selected[i * 3]
         let middle = base.selected[i * 3 + 1]
         let far = base.selected[i * 3 + 2]
-        if (near | middle | far) != full.selected[i * 3] {
+        if (near | middle | far) != full.selected[i * 3] || base.hidden[i] != full.hidden[i] {
             return false
         }
         if i != 0 {
@@ -95,6 +95,7 @@ func largerSide(base: str, dir: str) -> u32 uses /fs:ro {
 // never hide a demotion or a culling change in another.
 func promoted(base: &Capture, c: &Capture) -> bool uses /io/stdout:wo {
     var finer: u32
+    var drawn: u32
     for view in 1..34 {
         var before: u64
         var after: u64
@@ -105,9 +106,113 @@ func promoted(base: &Capture, c: &Capture) -> bool uses /io/stdout:wo {
             if (before & after) != before || (tier == 2 && before != after) {
                 return false
             }
-            finer += rowCount(after ^ before)
+            let changed = after ^ before
+            finer += rowCount(changed)
+            drawn += rowCount(changed) - rowCount(changed & (base.hidden[view] | c.hidden[view]))
         }
     }
-    println("The {}px camera crossed {} detail thresholds with unchanged visible counts", c.side, finer)
-    return finer > 0
+    println("The {}px camera crossed {} detail thresholds inside the same frustum, {} on ships drawn at both sizes", c.side, finer, drawn)
+    return drawn > 0
+}
+
+// An occluded ship can contribute two submissions while fading. Count
+// removed instances and triangles from the three validated draw ranges.
+func compareDepth(dir: str, base: &Capture, off: &Capture, first: []u8, last: []u8) -> bool uses /fs:ro, /io/stdout:wo {
+    var removed: u32
+    var triangles: u32
+    for i in 0..34 {
+        var delta: u32
+        for tier in 0..3 {
+            let j = 3 * i + tier
+            if base.selected[j] != off.selected[j] || base.expected[j] > off.expected[j] {
+                return false
+            }
+            let saved = off.expected[j] - base.expected[j]
+            delta += saved
+            triangles += saved * (base.indexCounts[tier] / 3)
+        }
+        let hidden = rowCount(base.hidden[i])
+        if delta < hidden || delta > 2 * hidden {
+            return false
+        }
+        removed += delta
+    }
+    var buf: [4096]u8
+    if removed == 0 || (base.side == 256 && (!sameFile(file(buf[..], dir, "first.rgba"), first) || !sameFile(file(buf[..], dir, "last.rgba"), last))) {
+        return false
+    }
+    println("Hi-Z removed {} camera instance submissions and {} color-pass triangles with byte-identical endpoint images", removed, triangles)
+    println("Both replays submitted {} additional depth-prepass triangles", 33 * (base.indexCounts[0] / 3))
+    return true
+}
+
+func depthSide(dir: str) -> u32 uses /fs:ro {
+    var buf: [4096]u8
+    var inputs: [396]u8
+    if load(file(buf[..], dir, "inputs.bin"), inputs[..]) != inputs.len {
+        return 0
+    }
+    let side = word(inputs[..], 0)
+    if side == 0 || side > 2048 {
+        return 0
+    }
+    for i in 1..33 {
+        if word(inputs[..], i * 12) != side {
+            return 0
+        }
+    }
+    return side
+}
+
+// Two 2048-square readbacks would take 32 MiB. Compare them in strips
+// so the verifier's working set stays independent of render resolution.
+func depthImage(path: str, reference: str, bytes: usize, paired: bool) -> bool uses /fs:ro {
+    let fd = fs.open_ro(path)
+    if fd.err != 0 {
+        return false
+    }
+    defer fs.close(fd.val)
+    let other = fs.open_ro(reference)
+    if other.err != 0 {
+        return false
+    }
+    defer fs.close(other.val)
+    let size = fs.fsize(fd.val)
+    let n = fs.fsize(other.val)
+    if size.err != 0 || n.err != 0 || size.val != (bytes as u64) || n.val != size.val {
+        return false
+    }
+    var a: [16384]u8
+    var b: [16384]u8
+    var at: usize
+    while at < bytes {
+        let read = fs.pread(fd.val, at as u64, a[..])
+        if read.err != 0 || read.val == 0 {
+            return false
+        }
+        if paired {
+            let ref = fs.pread(other.val, at as u64, b[0..read.val])
+            if ref.err != 0 || ref.val != read.val {
+                return false
+            }
+        }
+        for i in 0..read.val {
+            if ((at + i) % 4 == 3 && a[i] != 255) || (paired && a[i] != b[i]) {
+                return false
+            }
+        }
+        at += read.val
+    }
+    return true
+}
+
+func depthImages(dir: str, base: str, side: u32, paired: bool) -> bool uses /fs:ro {
+    var buf: [4096]u8
+    var other: [4096]u8
+    var reference = dir
+    if paired {
+        reference = base
+    }
+    let bytes = (side * side * 4) as usize
+    return depthImage(file(buf[..], dir, "first.rgba"), file(other[..], reference, "first.rgba"), bytes, paired) && depthImage(file(buf[..], dir, "last.rgba"), file(other[..], reference, "last.rgba"), bytes, paired)
 }
