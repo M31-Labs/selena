@@ -144,6 +144,7 @@ func tuneMeridian(work: str, kuda: str, project: str, root: str, input: str, win
     let prefix = ["0", "1", "2", "3"]
     let order = [0usize, 1, 2, 3, 7, 6, 5, 4, 8]
     var runs: [9]Trial
+    var limit: usize = 3
     for i in 0..order.len {
         let n = order[i]
         let dir = join(c[..], root, names[n])
@@ -153,13 +154,12 @@ func tuneMeridian(work: str, kuda: str, project: str, root: str, input: str, win
             }
         } else {
             var policy = n
-            var cap: usize = 3
             if n == 8 {
                 policy = 4
-                cap = chooseCap(runs[..])
-                println("Selected adaptive occluder cap {} for this GPU and input", cap)
+                limit = chooseCap(runs[..])
+                println("Selected adaptive occluder cap {} for this GPU and input", limit)
             }
-            if !tuneSource(project, scene, policy, cap) || !record(work, kuda, scene, dir, input) {
+            if !tuneSource(project, scene, policy, limit) || !record(work, kuda, scene, dir, input) {
                 return false
             }
         }
@@ -168,11 +168,15 @@ func tuneMeridian(work: str, kuda: str, project: str, root: str, input: str, win
             eprintln("Cannot calibrate without 32 valid warm device timings for {}", names[n])
             return false
         }
-        if n < 8 {
-            let args = [checker, dir, "--prefix", prefix[n % 4]]
-            if !run(args[..]) {
-                return false
-            }
+        var check = "--prefix"
+        var count = n % 4
+        if n == 8 {
+            check = "--cap"
+            count = limit
+        }
+        let args = [checker, dir, check, prefix[count]]
+        if !run(args[..]) {
+            return false
         }
         if n != 0 {
             for file in ["inputs.bin", "pipelines.bin", "first.rgba", "last.rgba"] {

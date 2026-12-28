@@ -1063,6 +1063,16 @@ func checkCounts(c: &Capture, all: bool, full: bool, orbit: bool, sweep: bool) -
         eprintln("Expected the sweep to disable and resume depth, hide ships behind additional occluders and reveal hidden ships")
         return false
     }
+    // Both standard 256px fixtures cross every prefix and give each
+    // carrier an independent contribution. Other sizes can skip a prefix.
+    if sweep && c.side == 256 {
+        for i in 0..3 {
+            if c.prepasses[i + 1] == 0 || by[i] == 0 {
+                eprintln("Missing occluder prefix or contribution for carrier {}", i + 1)
+                return false
+            }
+        }
+    }
     println("All 102 indirect counts match CPU projection (light sees {}, camera sees {} to {})", light, fewest, most)
     println("Frames with 0, 1, 2 and 3 occluders = {}, {}, {}, {}", c.prepasses[0], c.prepasses[1], c.prepasses[2], c.prepasses[3])
     if all {
@@ -1092,25 +1102,26 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     let paired = os.argc() == 4 && os.argv(2) == "--compare-hiz"
     let guards = os.argc() == 3 && os.argv(2) == "--guards"
     let prefix = os.argc() == 4 && os.argv(2) == "--prefix"
+    let cap = os.argc() == 4 && os.argv(2) == "--cap"
     var expected: usize
-    if prefix {
+    if prefix || cap {
         let arg = os.argv(3).bytes()
         if arg.len != 1 || arg[0] < 48 || arg[0] > 51 {
-            eprintln("Expected --prefix 0, 1, 2 or 3")
+            eprintln("Expected {} 0, 1, 2 or 3", os.argv(2))
             return 2
         }
         expected = (arg[0] - 48) as usize
     }
     let write = control || detail || jitter || noDepth || (os.argc() == 4 && os.argv(2) == "--guards")
-    if os.argc() != 2 && !all && !write && !full && !larger && !motion && !orbit && !sweep && !paired && !guards && !prefix {
-        eprintln("usage: kuda run --target=native adapter/kuda/native/meridiancheck -- DIR [--control EMPTY-TRACE-DIR | --all | --detail EMPTY-TRACE-DIR | --full [LOD-DIR] | --larger BASE-DIR | --jitter EMPTY-TRACE-DIR | --motion | --orbit | --sweep | --prefix N | --no-hiz EMPTY-TRACE-DIR | --compare-hiz BASE-DIR | --guards [EMPTY-TRACE-DIR]]")
+    if os.argc() != 2 && !all && !write && !full && !larger && !motion && !orbit && !sweep && !paired && !guards && !prefix && !cap {
+        eprintln("usage: kuda run --target=native adapter/kuda/native/meridiancheck -- DIR [--control EMPTY-TRACE-DIR | --all | --detail EMPTY-TRACE-DIR | --full [LOD-DIR] | --larger BASE-DIR | --jitter EMPTY-TRACE-DIR | --motion | --orbit | --sweep | --prefix N | --cap N | --no-hiz EMPTY-TRACE-DIR | --compare-hiz BASE-DIR | --guards [EMPTY-TRACE-DIR]]")
         return 2
     }
     let dir = os.argv(1)
     var buf: [4096]u8
     var capture: Capture
     capture.side = 256
-    if noDepth || paired || sweep || prefix {
+    if noDepth || paired || sweep || prefix || cap {
         capture.side = depthSide(dir)
         if capture.side == 0 {
             eprintln("Expected a fixed surface size across 33 input packets")
@@ -1133,6 +1144,14 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     if prefix && capture.prepasses[expected] != capture.schedule.len as u32 {
         eprintln("Expected {} occluders on every frame, matched {} of 33", expected, capture.prepasses[expected])
         return 1
+    }
+    if cap {
+        for i in 0..capture.schedule.len {
+            if capture.schedule[i] > expected {
+                eprintln("Frame {} submitted {} occluders above the measured cap of {}", i, capture.schedule[i], expected)
+                return 1
+            }
+        }
     }
     if guards && (capture.guards.edge == 0 || !capture.guards.corner) {
         eprintln("Expected the last escort to survive the near-plane and viewport-edge intersection")

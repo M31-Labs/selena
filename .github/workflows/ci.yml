@@ -182,6 +182,7 @@ jobs:
           test -f "$VK_ICD_FILENAMES"
           kuda run adapter/kuda/native/check.kd -- vulkan
           export SELENA="$PWD/bin/selena"
+          kuda run adapter/kuda/native/replay -- --self-test
           kuda build examples/kuda/lantern/scene.sel -o "$RUNNER_TEMP/gpu/lantern"
           kuda build examples/kuda/solstice/scene.sel -o "$RUNNER_TEMP/gpu/solstice"
           kuda build examples/kuda/meridian/scene.sel -o "$RUNNER_TEMP/gpu/meridian"
@@ -247,8 +248,32 @@ jobs:
             kuda run adapter/kuda/native/replay -- "$project" "$orbit" --orbit
             kuda run --target=native adapter/kuda/native/meridiancheck -- "$orbit" --orbit
             node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/$demo" "$orbit"
+            kuda run adapter/kuda/native/validate/testdata -- "$orbit/frames.bin" "$orbit/pipelines.bin"
+            sweep="$RUNNER_TEMP/sweep-$demo"
+            kuda run adapter/kuda/native/replay -- --timing "$project" "$sweep" --sweep
+            kuda run --target=native adapter/kuda/native/meridiancheck -- "$sweep" --sweep
+            node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/$demo" "$sweep"
+            test -s "$sweep/timestamps.bin"
+            if [ -f "$sweep/timing.bin" ]; then test "$(wc -c < "$sweep/timing.bin")" -eq 264; fi
           done
-          for source in "$fleet" "$RUNNER_TEMP/native-automatic" "$RUNNER_TEMP/orbit-meridian" "$RUNNER_TEMP/orbit-automatic" "$odd" "$canvas"; do
+          kuda run --target=native adapter/kuda/native/meridiancheck -- "$RUNNER_TEMP/orbit-meridian" --prefix 0
+          sweep="$RUNNER_TEMP/sweep-meridian"
+          if kuda run --target=native adapter/kuda/native/meridiancheck -- "$sweep" --cap 2; then
+            echo "The cap check accepted a sweep that uses three occluders."
+            exit 1
+          fi
+          untimed="$RUNNER_TEMP/untimed"
+          kuda run adapter/kuda/native/replay -- --trace "$sweep" "$untimed"
+          test ! -e "$untimed/timestamps.bin"
+          test ! -e "$untimed/timing.bin"
+          for file in first.rgba last.rgba indirect.bin; do cmp "$sweep/$file" "$untimed/$file"; done
+          if [ -s "$sweep/timing.bin" ]; then
+            profile="$RUNNER_TEMP/profile"
+            kuda run adapter/kuda/native/replay -- --tune meridian "$profile" --sweep
+            kuda build "$profile/scene/scene.sel" -o "$RUNNER_TEMP/tuned"
+            node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/tuned" "$profile/adaptive"
+          fi
+          for source in "$fleet" "$RUNNER_TEMP/native-automatic" "$RUNNER_TEMP/orbit-meridian" "$RUNNER_TEMP/orbit-automatic" "$sweep" "$RUNNER_TEMP/sweep-automatic" "$odd" "$canvas"; do
             mkdir "$source-frustum-trace"
             kuda run --target=native adapter/kuda/native/meridiancheck -- "$source" --no-hiz "$source-frustum-trace"
             kuda run adapter/kuda/native/replay -- --trace "$source-frustum-trace" "$source-frustum"
