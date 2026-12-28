@@ -1,9 +1,49 @@
 # Compile Selena shaders with Kuda
 
 [ScenePaint](../examples/kuda/scene.sel) renders two moving triangles, a grid
-or overlapping stacks through Kuda's `x.scene3d` GPU runtime. Switch modes
+or overlapping stacks through Kuda's `std.scene3d` GPU runtime. Switch modes
 in the browser to see how Kuda groups objects and how many bytes it sends
 each frame.
+
+## Compile with stock Kuda
+
+From this repository with Kuda 0.13 and GCC, run
+
+```sh
+kuda run serve.kd -- opal
+```
+
+Open [Opal](http://127.0.0.1:8000/) in a WebGPU browser. Move the light
+or press **Play**. The [Kuda mesh producer](../examples/kuda/opal/main.kd)
+builds an indexed sphere with 3,968 triangles. The browser uploads the
+mesh once, then writes only 16 bytes of light data per frame. The
+[shader](../examples/kuda/opal.sel) uses `thinFilm(cosTheta, thicknessNm, ior)`
+to compute RGB reflectance for a dielectric film. The function takes a
+viewing cosine, thickness in nanometers and the film's refractive index.
+
+To compile a shader without the preview, choose a fresh output directory.
+
+```sh
+kuda run adapter/kuda/compiler -- --check examples/kuda/opal.sel
+kuda run adapter/kuda/compiler -- examples/kuda/opal.sel dist/opal
+kuda run adapter/kuda/compiler -- --web examples/kuda/opal.sel dist/opal-web
+```
+
+The default package includes private Kuda runtime helpers and has no
+JavaScript dependency. `--web` adds browser modules and a freestanding
+`selena.wasm`. `--scene` builds the [ScenePaint profile](#render-through-stdscene3d)
+and uses the stock runtime's `x.scene3d` import in the generated producer.
+The integrated build uses `std.scene3d` and `std.selena` directly.
+
+Run the numeric film tests and the standalone package checks with
+
+```sh
+kuda run adapter/kuda/testdata/lighting
+kuda run adapter/kuda/testdata/portable/check.kd -- --validate
+```
+
+The second command also needs Naga on PATH. It validates the supported
+conformance sources and builds their generated packages with Kuda.
 
 ## Try a lit material
 
@@ -49,8 +89,7 @@ kuda run examples/kuda/scene.sel
 Open [the scene](http://127.0.0.1:8000/) in a WebGPU browser. Each run
 compiles a fresh preview in a temporary directory and serves it until you
 press Ctrl+C. With `kuda` on your PATH, you can run it from any directory
-by passing the path to a [compatible](#render-through-xscene3d) `.sel` or
-`.sel.json` file. For an HTTP check that uses an ephemeral loopback port
+by passing the path to a [compatible](#render-through-stdscene3d) `.sel` file. For an HTTP check that uses an ephemeral loopback port
 and exits, run `kuda run examples/kuda/scene.sel -- check`.
 
 In the integrated compiler, ordinary scripts and previews run until they
@@ -111,7 +150,7 @@ kuda run serve.kd -- dist/paint
 
 ## Build the compiler
 
-The first build needs Kuda 0.12.0, Go 1.26.11 or later, access to the
+Building the integrated CLI needs Kuda 0.12 or 0.13, Go 1.26.11 or later, access to the
 pinned module and Go dependencies, and a fresh output path. If you have
 `ftlc`, run the Kuda bootstrap from the Selena checkout.
 
@@ -150,38 +189,51 @@ Clang on macOS if `ftlc` is absent. Scripts with `@assert_fact` still
 require `ftlc`.
 
 The compiler build checks Kuda v0.12.0 against its Go module checksum. It uses
-a temporary build directory to link the Selena front end, register `std.selena`,
-route shader commands and let the WASM optimizer remove unused library
-functions. It leaves upstream sources and the cached module intact.
+a temporary directory to register `std.scene3d` and `std.selena`, embed the
+Kuda shader compiler and extend the KGPU player. The Go toolchain builds
+the pinned Kuda CLI. The integrated CLI has no Go Selena or GoSX dependency.
+Upstream sources and the module cache stay intact.
+
 ## Compile directly in Kuda
 
 ```sh
 kuda selena examples/kuda/cull.sel dist/compact
-kuda selena --scene examples/kuda/studio.sel dist/studio
+kuda selena --scene examples/kuda/aurora.sel dist/aurora
 kuda selena --self-test
 ```
 
-The [Kuda compiler package](../adapter/kuda/compiler/) parses the shader
-and emits WGSL, Metal, a resource plan and Kuda bindings. Choose a new
-directory. With `--scene` the browser files live at the root and the
-generated package is in `scene-shader/`. To test local compiler changes
-before rebuilding the CLI, run `kuda run adapter/kuda/compiler -- --self-test`.
+The [Kuda compiler](../adapter/kuda/compiler/) parses each material expression
+once. It resolves locals and parameters, checks types and writes both WGSL
+and Metal from the typed expression. The same layout drives shader uniforms,
+the plan and the generated Kuda defaults. The compute path accepts one
+optional block with consecutive group-zero bindings and one-dimensional
+kernels. It still relies on device compilers for kernel expression checks.
 
-This path accepts one instanced `vec4`, one optional scalar or vector varying,
-an optional `tint: vec4` with four decimal defaults and straight-line material
-expressions. Compute blocks use consecutive group-zero bindings and
-one-dimensional kernels. The Kuda front end checks this structure and
-leaves full shader type checking to the GPU compiler. The native runners
-and the Pulse and Cull preview builders use it directly.
+- For a mesh, omit the vertex function. Pass a 32-byte vertex with position
+  and normal as three floats each and UV as two floats. Positions are in
+  world space. Supply the column-major view-projection matrix at byte 0
+  and a padded normal matrix at byte 64. Depth testing and writes are on.
+- For procedural geometry, supply a vertex function and assign every varying.
+  Declare up to eight scalar or vector instance fields and twelve varyings.
+  A `kind screen` material without a vertex function draws a full-screen
+  triangle. `screen.uv` starts at the top left.
+- Parameters start at byte 112. Use `float`, `vec2`, `vec3`, `vec4`,
+  `color`, `Sun`, numeric arrays, `texture2d` or `textureCube`. Numeric
+  array elements have a 16-byte stride. Read offsets from
+  `plan.layout.uniformBlock.fields`. A texture named `albedo` uses
+  bindings named `albedo` and `sam_albedo`.
+- Use typed functions before the material, immutable `let` or mutable
+  `var`, `if`, `else`, `for`, `break`, early returns and conditional
+  expressions. See [functions](../examples/composed.sel),
+  [texture sampling](../examples/textured.sel) and
+  [uniform arrays](../testdata/conformance/uniform-array-narrow.sel).
 
-For previews, `kuda run` tries this path first for `.sel`. Other layouts and
-`.sel.json` use the existing Go front end and gotreesitter. The general
-`kuda shader`, `kuda check` and `kuda build` shader commands also use that
-front end. Use `kuda selena` for the studio profile. The compiler itself
-still bootstraps with Go. Shipped browser apps use Kuda WASM and JavaScript
-for browser APIs.
+Unsupported inputs produce diagnostics. The older Go compiler remains
+separate. Its linked modules, material inheritance, standalone Elio files,
+feedback passes, post materials and multiple render targets are outside
+this compiler's current profile.
 
-## Render through x.scene3d
+## Render through std.scene3d
 
 `-scene` adds `scene.kd`, `render.wgsl`, `scene.digest` and `scene.mjs` to
 the shader package. The digest is the binary SHA-256 of `plan.json`.
@@ -192,7 +244,7 @@ one build together.
 
 For your own scene, start with a full KSCN v1 snapshot. The
 [Kuda producer](../examples/kuda/scene/batch.kd) accepts it through
-`Batch(state, snapshot, out)`. It calls `x.scene3d.SceneApplyWire` to
+`Batch(state, snapshot, out)`. It calls `std.scene3d.SceneApplyWire` to
 validate the packet and returns the number of KGPU v2 bytes written to
 `out`. Give each player 4,096 zeroed state bytes and keep the state, packet
 and output separate. On invalid input or insufficient space, `Batch` returns
@@ -217,8 +269,8 @@ with a larger buffer and the same frame ID.
 
 ### Draw up to 256 objects
 
-With the integrated compiler, give `x.scene3d.SceneEncodeFrameV2` (KSCN v1)
-or `x.scene3d.SceneEncodeMeshFrameV2` (mesh v2) **16 KiB of zeroed state**
+With the integrated compiler, give `std.scene3d.SceneEncodeFrameV2` (KSCN v1)
+or `std.scene3d.SceneEncodeMeshFrameV2` (mesh v2) **16 KiB of zeroed state**
 per scene. Keep the same state size across frames. The player generated by
 `kuda web-build --scene3d` reserves 16 KiB each for current and pending state.
 If your app shares state with an input handler, keep its data outside the
@@ -260,7 +312,7 @@ Pass a column-major model matrix as 16 floats.
 ```kuda
 pkg updates
 
-import x.scene3d
+import std.scene3d
 import std.selena as shader
 
 func Update28(mut dst: []mut u8, id: u64, epoch: u32, model: []f32) -> usize {
@@ -407,7 +459,7 @@ one queue submission. A warm Pulse frame takes 464 bytes.
 
 ### KGPU commands in the integrated compiler
 
-The [bootstrap](../adapter/kuda/bootstrap/gpu.kd) extends `x.scene3d` and the
+The [bootstrap](../adapter/kuda/bootstrap/gpu.kd) extends `std.scene3d` and the
 matching browser player together. Pass IDs increase from one across both kinds
 of pass. End each pass with `GpuOpEndPass` before beginning the next one.
 Buffer offsets below count bytes and must be multiples of four.
@@ -510,20 +562,18 @@ instance with WebGPU enabled. Use Node 22 or later with built-in WebSocket
 support.
 
 ```sh
-go run ./adapter/kuda/testdata/gpucheck -builtins -effects testdata/conformance/*.sel > dist/plans.json
-mkdir -p dist/mixed
-cp examples/kuda/pulse/selena.mjs examples/kuda/pulse/selena.wasm dist/mixed/
-cp adapter/kuda/testdata/gpucheck/mixed.mjs dist/mixed/
-node adapter/kuda/testdata/gpucheck/run.mjs dist/plans.json \
-  --mixed dist/mixed --scene dist/scene --cull examples/kuda --bench
+node adapter/kuda/testdata/gpucheck/run.mjs --scene dist/scene --cull examples/kuda
+kuda selena --web examples/kuda/opal.sel dist/opal-check
+kuda build --target=wasm32 -o dist/opal-check/producer.wasm examples/kuda/opal
+cp examples/kuda/opal/app.mjs dist/opal-check/
+cp adapter/kuda/testdata/gpucheck/opal.mjs dist/opal-check/mixed.mjs
+node adapter/kuda/testdata/gpucheck/run.mjs --mixed dist/opal-check
 ```
 
-The probe compiles the supplied plans and executes selected workloads.
+The Opal probe compares coverage with the light on either side, then checks that a full light cycle reproduces every pixel.
 `--cull examples/kuda` checks the indirect arguments, compacted rows and
 rendered pixels for all 17 grid widths, both layer orders and a separate
 fixture that tests each plane.
-`--bench` compares host time through submission for dynamic and prepared
-Pulse frames. GPU completion falls outside the timed interval.
 
 To check all 256 mesh positions before and after a visibility edit, run
 the same browser probe with the capacity fixture.
@@ -543,24 +593,13 @@ node adapter/kuda/testdata/gpucheck/run.mjs --mixed dist/capacity
 | `kuda check scene.sel` | Check both stages and their resource bindings in memory |
 | `kuda build scene.sel` | Write a Kuda package to `scene.kuda/` |
 | `kuda build --target=wasm32 -o scene.wasm scene.sel` | Produce a freestanding WASM module with the plan, defaults and command encoder |
-| `kuda shader -web -o out scene.sel Paint` | Write the package, WASM and browser modules for material `Paint` |
+| `kuda shader -web -o out scene.sel` | Write the package, WASM and browser modules |
 | `kuda shader -scene -web -o out scene.sel` | Build a runnable Scene3D app for a compatible pose and tint material |
-| `kuda shader -modules lighting -optimize -o out scene.sel` | Link material helpers and optimize the material IR |
-| `kuda shader -list` | List built-in compute kernels |
-| `kuda shader -builtin scan -web -o prefix` | Compile only the selected kernel |
-
-A `.sel` file can contain materials, top-level `compute { ... }` blocks or
-both. Multiple blocks form one module with shared declarations and distinct
-kernel names. Each parser sees positions in the original file. Use a plain
-`.elio` file for a standalone Elio module. A previously built `.sel.json`
-material needs a WGSL artifact. Its original build options are fixed.
-
-Each output package has a `kuda.toml`, `pipeline.kd`, `plan.json`, `device.mjs`
-and `selena.mjs`. Material packages also provide `bindings.kd`. The
-`-web` flag adds `selena.wasm`. Keep the directory together when compiling
-the Kuda source. For a regular WebGPU deployment, ship both JavaScript
-modules and the WASM file. A Scene3D deployment also needs the scene files
-and plan described above.
+Each file has one material and an optional preceding compute block.
+Choose a new output directory for each build. The Kuda package contains
+`kuda.toml`, `pipeline.kd`, shader sources and `plan.json`. Keep these
+files together when compiling. For browser deployments, ship the generated
+WASM and browser modules along with your app's GPU resources.
 
 ## Author a shared buffer
 
@@ -580,15 +619,9 @@ compute {
 Pair this block with a material declaring `instance tint : vec4` as in
 [Pulse](../examples/kuda/pulse.sel). The host binds a single buffer called
 `instances` with `STORAGE | VERTEX` usage. Add `COPY_DST` to initialize it
-from the CPU. The name `vertices` serves the same role for vertex attributes.
-A point material reads `particles` as position.xyz, size and color.rgba.
-
-Resources share by name. Group and binding numbers are local to each stage.
-The linker checks array stride, numeric types and padding. A storage
-`[]vec3` has 16-byte stride with a fourth padding lane. Use `[]vec4` to feed
-four floats. A storage texture shared with a material must match its declared
-format. Give compute uniforms distinct names from the host blocks
-`uniforms`, `frame`, `grid` and `points`.
+from the CPU. For this shared layout, keep one
+`vec4` instance field per row. Group and binding numbers are local to each
+stage. Give compute uniforms distinct names from the render block `uniforms`.
 
 ## Import the package in Kuda
 
@@ -626,8 +659,8 @@ adds a draw at a four-byte-aligned offset in the argument buffer.
 Calls return the next byte offset or zero on failure.
 `PackF32`, `PackVec4`, `PackMat3` and the other packers
 validate inputs before writing. Matrices are column-major with 16-byte
-columns. Use the generated `DefaultUniforms` and `PackUniforms` for the
-whole material block, including offsets and padding.
+columns. Call the generated `Defaults(dst)` to initialize the uniform block,
+then use the offsets in the descriptor to write matrices and edits.
 
 ## Record a frame on WebGPU
 
@@ -686,7 +719,9 @@ module and creates the pipelines together. `kgpuPipeline(plan)` provides a
 render descriptor callback for KGPU v2. The compute and mixed paths use
 Selena's WebGPU command stream.
 
-## Compute library and other targets
+## Legacy Go tools and other targets
+
+The remaining sections describe the separate Go toolchain and its hosts.
 
 The built-in catalog includes tiled scan, reduction, compaction and sorting,
 skinning, culling, hierarchical depth, particles, FFT, ocean, wake and

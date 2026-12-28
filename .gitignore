@@ -24,3 +24,6 @@
 /examples/kuda/scene/*.kdreceipt.json
 /adapter/kuda/bootstrap/.kuda/
 /adapter/kuda/compiler/.kuda/
+/adapter/kuda/testdata/lighting/.kuda/
+/adapter/kuda/testdata/capacity/.kuda/
+/examples/kuda/opal/.kuda/

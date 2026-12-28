@@ -1,0 +1,96 @@
+pkg lighting
+
+import std.math as trig
+
+// Scalar CPU evaluation of the studio shader, one wavelength at a time.
+func power(a: f32, b: f32, wave: f32) -> f32 {
+    let ab = a * b
+    let divisor = 1.0f32 + ab * ab + 2.0f32 * ab * wave
+    let transmission = (1.0f32 - a * a) * (1.0f32 - b * b) / math.max(divisor, 0.0000001f32)
+    return math.min(1.0f32, math.max(0.0f32, 1.0f32 - transmission))
+}
+
+func reflectance(cosTheta: f32, thicknessNm: f32, filmIor: f32, wavelengthNm: f32) -> f32 {
+    let c = math.max(0.0f32, math.min(1.0f32, cosTheta))
+    let d = math.max(0.0f32, math.min(2000.0f32, thicknessNm))
+    let n = math.max(1.0f32, math.min(3.0f32, filmIor))
+    let n2 = n * n
+    let f = math.sqrt(c * c + (n2 - 1.0f32))
+    let s = math.sqrt(c * c + 4.0625f32)
+    let wave = trig.CosF32(12.56637061f32 * f * d / wavelengthNm)
+    let rs = (c - f) / math.max(c + f, 0.0000001f32)
+    let rp = (n2 * c - f) / math.max(n2 * c + f, 0.0000001f32)
+    let vs = power(rs, (f - s) / (f + s), wave)
+    let vp = power(rp, (5.0625f32 * f - n2 * s) / (5.0625f32 * f + n2 * s), wave)
+    return 0.5f32 * (vs + vp)
+}
+
+// Independent double-precision reference. Compute the complex reflection
+// amplitude (a + b exp(i phase)) / (1 + a b exp(i phase)) and test energy
+// conservation for each polarization before averaging the intensities.
+func square(x: f64) -> f64 {
+    return x * x
+}
+
+func polarized(a: f64, b: f64, phase: f64) -> f64 {
+    let z = trig.SinCosF64(phase)
+    let denominator = square(1.0 + a * b * z.cos) + square(a * b * z.sin)
+    let reflected = (square(a + b * z.cos) + square(b * z.sin)) / denominator
+    let transmitted = (1.0 - a * a) * (1.0 - b * b) / denominator
+    assert(math.abs(reflected + transmitted - 1.0) < 0.0000000001)
+    return reflected
+}
+
+func reference(c: f64, thickness: f64, n: f64, wavelength: f64) -> f64 {
+    if c == 0.0 {
+        return 1.0
+    }
+    let substrate = 2.25
+    let sin2 = 1.0 - c * c
+    let filmCos = math.sqrt(1.0 - sin2 / square(n))
+    let baseCos = math.sqrt(1.0 - sin2 / square(substrate))
+    let phase = 4.0 * 3.141592653589793 * n * thickness * filmCos / wavelength
+    let s0 = (c - n * filmCos) / (c + n * filmCos)
+    let s1 = (n * filmCos - substrate * baseCos) / (n * filmCos + substrate * baseCos)
+    let p0 = (n * c - filmCos) / (n * c + filmCos)
+    let p1 = (substrate * filmCos - n * baseCos) / (substrate * filmCos + n * baseCos)
+    return 0.5 * (polarized(s0, s1, phase) + polarized(p0, p1, phase))
+}
+
+// A quarter-wave film with index sqrt(2.25) cancels the reflection at
+// normal incidence. Half a wave recovers the bare substrate response.
+func endpoints(wavelength: f32) {
+    let bare = square((1.0 - 2.25) / (1.0 + 2.25))
+    let quarter = wavelength / 6.0f32
+    assert(reflectance(1.0f32, quarter, 1.5f32, wavelength) < 0.000001f32)
+    assert(math.abs((reflectance(1.0f32, 2.0f32 * quarter, 1.5f32, wavelength) as f64) - bare) < 0.000001)
+    assert(math.abs((reflectance(1.2f32, -20.0f32, 1.7f32, wavelength) as f64) - bare) < 0.000001)
+    assert(reflectance(-1.0f32, 250.0f32, 1.5f32, wavelength) == 1.0f32)
+    assert(reflectance(0.5f32, 3000.0f32, 4.0f32, wavelength) == reflectance(0.5f32, 2000.0f32, 3.0f32, wavelength))
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    let wavelengths: [3]f32 = [650.0, 540.0, 450.0]
+    let indices: [7]f32 = [1.0, 1.125, 1.5, 1.75, 2.25, 2.5, 3.0]
+    var samples: usize = 0
+    for channel in 0..3 {
+        let w = wavelengths[channel]
+        endpoints(w)
+        for k in 0..indices.len {
+            let n = indices[k]
+            for i in 0..17 {
+                let c = (i as f32) / 16.0f32
+                for j in 0..33 {
+                    let d = (j as f32) * 62.5f32
+                    let value = reflectance(c, d, n, w)
+                    let expected = reference(c as f64, d as f64, n as f64, w as f64)
+                    assert(value >= 0.0f32 && value <= 1.0f32)
+                    assert(math.abs((value as f64) - expected) < 0.00001)
+                    samples += 1
+                }
+            }
+        }
+    }
+    println("Thin film passed {} reflectance and energy checks", samples)
+    return 0
+}

@@ -1,5 +1,5 @@
 // Embedded by kuda run <scene.sel>. Also runs from the Selena checkout
-// with kuda run serve.kd [-- pulse|cull|check|directory].
+// with kuda run serve.kd [-- pulse|cull|opal|check|directory].
 // Only known browser assets are exposed, even inside a source package.
 pkg preview
 
@@ -69,6 +69,21 @@ func cullAsset(path: []u8) -> str {
     return ""
 }
 
+func opalAsset(path: []u8) -> str {
+    if text.Equal(path, b"/") || text.Equal(path, b"/index.html") {
+        return "index.html"
+    }
+    let files = ["app.mjs", "device.mjs", "selena.mjs", "producer.wasm", "selena.wasm", "plan.json"]
+    if path.len > 1 && path[0] == 47 {
+        for i in 0..files.len {
+            if text.Equal(path[1..path.len], files[i].bytes()) {
+                return files[i]
+            }
+        }
+    }
+    return ""
+}
+
 func openAsset(root: str, name: str) -> i32 uses /fs:ro {
     if name.len == 0 {
         return -1
@@ -96,6 +111,19 @@ func available(root: str, name: str) -> bool uses /fs:ro {
     return true
 }
 
+func runBuild(args: []str) -> bool uses /proc:exec, /io/stdout:wo {
+    var log: [8192]u8
+    var used: usize = 0
+    let result = proc.run("/usr/bin/env", args, b"", log[..], &mut used, 60000)
+    if used > 0 {
+        print(str.from_bytes(log[0..used]))
+    }
+    if result.err != 0 {
+        println("Could not run the Kuda compiler. Check KUDA and PATH.")
+    }
+    return result.err == 0 && result.val == 0
+}
+
 func compile(args: []str) -> bool uses /proc:exec, /io/stdout:wo, /fs:ro, /env:ro {
     var compiler = "kuda"
     if fs.exists("bin/kuda") {
@@ -109,16 +137,7 @@ func compile(args: []str) -> bool uses /proc:exec, /io/stdout:wo, /fs:ro, /env:r
     for i in 0..args.len {
         cmd[i + 1] = args[i]
     }
-    var log: [8192]u8
-    var used: usize = 0
-    let result = proc.run("/usr/bin/env", cmd[0..(args.len + 1)], b"", log[..], &mut used, 60000)
-    if used > 0 {
-        print(str.from_bytes(log[0..used]))
-    }
-    if result.err != 0 {
-        println("Could not run the Kuda compiler. Check KUDA and PATH.")
-    }
-    return result.err == 0 && result.val == 0
+    return runBuild(cmd[0..(args.len + 1)])
 }
 
 func prepare(mode: str) -> bool uses /fs:ro, /proc:exec, /io/stdout:wo, /env:ro {
@@ -237,6 +256,12 @@ func handle(client: i32, root: str, mode: str) uses /fs:ro, /net/tcp:rw {
             name = cullAsset(path)
         } else if mode == "pulse" {
             name = pulseAsset(path)
+        } else if mode == "opal" {
+            name = opalAsset(path)
+            if name == "index.html" || name == "app.mjs" {
+                sendFile(client, "examples/kuda/opal", name, msg.method == 5)
+                return
+            }
         } else {
             name = sceneAsset(path)
         }
@@ -323,6 +348,13 @@ func verify(root: str, mode: str) -> bool uses /net/tcp:rw, /fs:ro {
         modules[1] = "/cull/kgpu.mjs"
         modules[2] = "/cull/device.mjs"
         wasm = "/app.wasm"
+    } else if mode == "opal" {
+        modules[0] = "/app.mjs"
+        modules[1] = "/selena.mjs"
+        wasm = "/producer.wasm"
+        if !probe(root, mode, server.val, addr, "/selena.wasm", 200, b"application/wasm") || !probe(root, mode, server.val, addr, "/plan.json?check", 200, b"application/json") {
+            return false
+        }
     } else if !probe(root, mode, server.val, addr, "/plan.json?check", 200, b"application/json") {
         return false
     }
@@ -340,11 +372,62 @@ func verify(root: str, mode: str) -> bool uses /net/tcp:rw, /fs:ro {
     return probe(root, mode, server.val, addr, "/pipeline.kd", 404, b"text/plain")
 }
 
+func child(mut buf: []mut u8, parent: str, name: str) -> str {
+    var n = text.Put(buf, 0, parent.bytes())
+    n = text.Put(buf, n, b"/")
+    n = text.Put(buf, n, name.bytes())
+    if n > buf.len {
+        return ""
+    }
+    return str.from_bytes(buf[0..n])
+}
+
+// Compile from source with the user's Kuda on PATH. Keep all generated
+// files under a fresh private directory, separate from the demo sources.
+func opal(check: bool) -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro {
+    var spec: [2048]u8
+    var tmp: [2048]u8
+    var a: [4096]u8
+    var b: [4096]u8
+    var c: [4096]u8
+    let pattern = child(spec[..], os.env("TMPDIR").unwrap_or("/tmp"), "selena-opal.XXXXXXXX")
+    if !str.starts_with(pattern, "/") || pattern.len + 1 >= tmp.len {
+        return 1
+    }
+    let create = ["mktemp", "-d", pattern]
+    var n: usize = 0
+    let made = proc.run("/usr/bin/env", create[..], b"", tmp[..], &mut n, 5000)
+    if made.err != 0 || made.val != 0 || n != pattern.len + 1 || tmp[n - 1] != 10 {
+        println("Could not create a temporary directory for Opal.")
+        return 1
+    }
+    let work = str.from_bytes(tmp[0..(n - 1)])
+    if !str.starts_with(work, str.slice(pattern, 0, pattern.len - 8)) || str.contains(str.slice(work, work.len - 8, work.len), "/") {
+        return 1
+    }
+    let compiler = child(a[..], work, "selena")
+    let root = child(b[..], work, "opal")
+    let wasm = child(c[..], root, "producer.wasm")
+    let kuda = os.env("KUDA").unwrap_or("kuda")
+    let build = [kuda, "build", "--no-cache", "--target=bin", "--cc", os.env("KUDA_CC").unwrap_or("gcc"), "-o", compiler, "adapter/kuda/compiler"]
+    let shader = ["KUDA_SELENA_STDLIB=0", compiler, "--web", "examples/kuda/opal.sel", root]
+    let producer = [kuda, "build", "--no-cache", "--target=wasm32", "-o", wasm, "examples/kuda/opal"]
+    var status: i32 = 1
+    if runBuild(build[..]) && runBuild(shader[..]) && runBuild(producer[..]) {
+        status = serve(root, "opal", check)
+    }
+    let clean = ["rm", "-rf", work]
+    if !runBuild(clean[..]) {
+        return 1
+    }
+    return status
+}
+
 func main() -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro {
     let arg = os.argv(1)
     let mixed = arg == "pulse" || arg == "cull"
-    let checkCull = arg == "cull" && os.argc() == 3 && os.argv(2) == "check"
-    var check = arg == "check" || checkCull
+    let checkMode = (arg == "cull" || arg == "opal") && os.argc() == 3 && os.argv(2) == "check"
+    var check = arg == "check" || checkMode
     var root: str = "dist/scene"
     if arg == "--scene" {
         check = os.argv(4) == "check"
@@ -355,19 +438,17 @@ func main() -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro 
         root = os.argv(3)
         let source = os.argv(2)
         let native = ["selena", "--scene", source, root]
-        let json = source.len >= 9 && str.slice(source, source.len - 9, source.len) == ".sel.json"
-        if json || !compile(native[..]) {
-            // Keep the general front end for linked programs and other layouts.
-            if fs.exists(root) { return 1 }
-            let args = ["shader", "-scene", "-web", "-o", root, "--", source]
-            if !compile(args[..]) { return 1 }
+        if !compile(native[..]) {
+            return 1
         }
-    } else if (os.argc() > 2 && !checkCull) || arg == "--help" {
-        println("Usage: kuda run serve.kd [-- pulse|cull [check]|check|directory]")
+    } else if (os.argc() > 2 && !checkMode) || arg == "--help" {
+        println("Usage: kuda run serve.kd [-- pulse|cull [check]|opal [check]|check|directory]")
         if arg == "--help" && os.argc() == 2 {
             return 0
         }
         return 2
+    } else if arg == "opal" {
+        return opal(check)
     } else if mixed || check || arg.len == 0 {
         if mixed {
             root = "examples/kuda"
@@ -382,8 +463,12 @@ func main() -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro 
             return 1
         }
     }
+    return serve(root, arg, check)
+}
+
+func serve(root: str, mode: str, check: bool) -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw {
     if check {
-        if !verify(root, arg) {
+        if !verify(root, mode) {
             println("Scene preview check failed.")
             return 1
         }
@@ -402,7 +487,7 @@ func main() -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro 
         if conn.err != 0 {
             return 1
         }
-        handle(conn.val, root, arg)
+        handle(conn.val, root, mode)
         net.close(conn.val)
     }
     return 0

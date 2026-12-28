@@ -1,0 +1,119 @@
+pkg opal
+
+import std.math as trig
+import std.wire
+
+const slices: usize = 64
+
+const stacks: usize = 32
+
+const row: usize = slices + 1
+
+const tau: f32 = 6.28318530718f32
+
+@export("vertex_count")
+func VertexCount() -> usize {
+    return row * (stacks + 1)
+}
+
+@export("index_count")
+func IndexCount() -> usize {
+    return 6 * slices * (stacks - 1)
+}
+
+// One DrawIndexed record. The host supplies the index buffer as "indices".
+@export("commands")
+func Commands(mut dst: []mut u8) -> usize {
+    if dst.len < 20 {
+        return 0
+    }
+    let words: [5]u32 = [3, 0, IndexCount() as u32, 1, 0]
+    var out = wire.NewByteWriter(dst)
+    for i in 0..words.len {
+        wire.WriteU32LE(&mut out, words[i])
+    }
+    return out.pos
+}
+
+// The default mesh layout is position.xyz, normal.xyz, uv. Put the UV
+// seam behind the sphere and repeat its exact position at u=1.
+@export("mesh")
+func Mesh(mut vertices: []mut f32, mut indices: []mut u32) -> bool {
+    if vertices.len < VertexCount() * 8 || indices.len < IndexCount() {
+        return false
+    }
+    var longitudeX: [slices]f32
+    var longitudeZ: [slices]f32
+    for i in 0..slices {
+        let angle = trig.SinCosF32(tau * (i as f32) / (slices as f32))
+        longitudeX[i] = angle.sin
+        longitudeZ[i] = -angle.cos
+    }
+    var cursor: usize = 0
+    for j in 0..(stacks + 1) {
+        let v = (j as f32) / (stacks as f32)
+        let latitude = trig.SinCosF32(tau * 0.5f32 * v)
+        var radius = latitude.sin
+        if j == 0 || j == stacks {
+            radius = 0.0f32
+        }
+        for i in 0..row {
+            let a = j * row + i
+            let pos = 8 * a
+            for k in 0..2 {
+                vertices[pos + 3 * k] = radius * longitudeX[i % slices]
+                vertices[pos + 3 * k + 1] = latitude.cos
+                vertices[pos + 3 * k + 2] = radius * longitudeZ[i % slices]
+            }
+            vertices[pos + 6] = (i as f32) / (slices as f32)
+            vertices[pos + 7] = v
+            if i == slices || j == stacks {
+                continue
+            }
+            // Emit outward winding and omit the collapsed pole triangles.
+            if j != 0 {
+                indices[cursor] = a as u32
+                indices[cursor + 1] = (a + 1) as u32
+                indices[cursor + 2] = (a + row) as u32
+                cursor += 3
+            }
+            if j + 1 != stacks {
+                indices[cursor] = (a + 1) as u32
+                indices[cursor + 1] = (a + row + 1) as u32
+                indices[cursor + 2] = (a + row) as u32
+                cursor += 3
+            }
+        }
+    }
+    return cursor == IndexCount()
+}
+
+// Column-major orthographic MVP, padded identity normal matrix, tint
+// and a key light sweeping through a full cycle every 120 ticks.
+@export("uniforms")
+func Uniforms(mut dst: []mut f32, tick: u32) -> bool {
+    if dst.len < 36 {
+        return false
+    }
+    for i in 0..36 {
+        dst[i] = 0.0f32
+    }
+    dst[0] = 0.86f32
+    dst[5] = 0.86f32
+    dst[10] = -0.4f32
+    dst[14] = 0.5f32
+    dst[15] = 1.0f32
+    dst[16] = 1.0f32
+    dst[21] = 1.0f32
+    dst[26] = 1.0f32
+    dst[28] = 0.08f32
+    dst[29] = 0.49f32
+    dst[30] = 0.63f32
+    dst[31] = 1.0f32
+    let angle = trig.SinCosF32(tau * ((tick % 120) as f32) / 120.0f32)
+    dst[32] = -0.85f32 * angle.cos
+    dst[33] = 0.26f32 + 0.48f32 * angle.sin
+    dst[34] = 0.63f32
+    dst[35] = 1.0f32
+    return true
+}

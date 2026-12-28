@@ -59,9 +59,32 @@ jobs:
           KUDA_STDLIB: "1"
         run: |
           GOBIN="$RUNNER_TEMP" go install github.com/odvcencio/kuda/cmd/kuda@v0.12.0
+          "$RUNNER_TEMP/kuda" build --target=bin --cc=gcc -o "$RUNNER_TEMP/portable" adapter/kuda/testdata/portable/check.kd
+          KUDA="$RUNNER_TEMP/kuda" "$RUNNER_TEMP/portable" --validate
           "$RUNNER_TEMP/kuda" build --target=bin --cc=gcc -o "$RUNNER_TEMP/assemble" adapter/kuda/bootstrap
           "$RUNNER_TEMP/assemble" bin/kuda
           export PATH="$PWD/bin:$PATH"
+          go version -m bin/kuda > "$RUNNER_TEMP/compiler-modules"
+          if grep -Ei 'm31labs.dev/selena|/gosx([[:space:]]|/)' "$RUNNER_TEMP/compiler-modules"; then
+            echo "The integrated compiler linked a legacy renderer or shader front end."
+            exit 1
+          fi
+          kuda api std.scene3d.GpuOpDrawIndirect
+          kuda run adapter/kuda/testdata/lighting
+          kuda run serve.kd -- opal check
+          kuda check examples/kuda/opal.sel
+          printf '%s\n' 'material Broken { surface(geo) -> color { return rgb(unknownGain,0,1) } }' > "$RUNNER_TEMP/undefined.sel"
+          if kuda check "$RUNNER_TEMP/undefined.sel" > "$RUNNER_TEMP/undefined.log" 2>&1; then
+            echo "Kuda accepted an undefined shader identifier."
+            exit 1
+          fi
+          grep "line 1: expected declared value, got 'unknownGain'" "$RUNNER_TEMP/undefined.log"
+          kuda build --target=wasm32 -o "$RUNNER_TEMP/opal.wasm" examples/kuda/opal.sel
+          kuda shader -web -o "$RUNNER_TEMP/opal" examples/kuda/opal.sel
+          cmp "$RUNNER_TEMP/opal.wasm" "$RUNNER_TEMP/opal/selena.wasm"
+          naga "$RUNNER_TEMP/opal/render.wgsl"
+          naga "$RUNNER_TEMP/opal/render.wgsl" "$RUNNER_TEMP/opal.spv"
+          spirv-val --target-env vulkan1.1 "$RUNNER_TEMP/opal.spv"
           kuda run examples/kuda/scene.sel -- check
           kuda selena --scene examples/kuda/studio.sel "$RUNNER_TEMP/studio"
           naga "$RUNNER_TEMP/studio/scene-shader/render.wgsl"

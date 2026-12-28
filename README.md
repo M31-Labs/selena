@@ -1,8 +1,26 @@
 # selena
 
-Selena is a shader language for Kuda and GoSX. Write materials and compute
+Selena is Kuda’s shader language. Write materials and compute
 kernels in the same `.sel` file. Selena checks their interfaces and emits GPU
 shaders, typed host bindings and a plan for dispatching kernels and drawing.
+
+## Try Opal with stock Kuda
+
+From the checkout root with Kuda 0.13 and GCC, run
+
+```sh
+kuda run serve.kd -- opal
+```
+
+Open [the preview](http://127.0.0.1:8000/) in a WebGPU browser. Move the
+light or press **Play**. [Opal](examples/kuda/opal.sel) combines a thin film,
+clearcoat and gold veins on a [Kuda mesh](examples/kuda/opal/main.kd).
+Only the 16-byte light vector crosses to the GPU on each update.
+
+The [standalone compiler](adapter/kuda/compiler/) is written in Kuda.
+It emits WGSL, Metal and Kuda packages without linking the Go shader
+compiler or GoSX. [Compile a material](docs/kuda.md#compile-with-stock-kuda)
+or run `kuda run serve.kd -- opal check` for a loopback test.
 
 ## Render a Selena scene with Kuda
 
@@ -35,7 +53,7 @@ to four while keeping each stack's layers in order. The
 [Kuda scene](examples/kuda/scene/batch.kd) uses `std.selena` to group tints
 and [update changed poses](docs/kuda.md#update-only-changed-poses).
 It sends the [Selena material](examples/kuda/scene.sel) to Kuda's GPU
-runtime through `x.scene3d`.
+runtime through `std.scene3d`.
 
 Each run builds in a temporary directory and serves until you press Ctrl+C.
 Use `kuda run examples/kuda/scene.sel -- check` for a one-shot HTTP check
@@ -53,9 +71,9 @@ The [Kuda shader guide](docs/kuda.md) also covers setup, the scene format,
 [Pulse example](examples/kuda/pulse.sel), which updates colors in a compute
 kernel and draws directly from the same GPU buffer.
 
-The integrated compiler adds Selena to Kuda 0.12.0.
-A stock Kuda binary can consume ordinary packages generated
-by `selena kuda`. Existing `.elio` sources work without a separate Elio installation.
+The integrated build adds `std.scene3d`, `std.selena` and shader commands
+to Kuda 0.12.0. The older Go tools and GoSX adapter below remain separate.
+Their extended language features have not all been implemented in Kuda.
 
 > Named because she is the one who makes the light behave.
 
