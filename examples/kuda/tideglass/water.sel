@@ -65,7 +65,10 @@ material Tideglass kind screen {
         let tileSize = mix(vec2(0.0625, radius * 0.098175), vec2(0.10879), outer)
         let edge = min(inset.x * tileSize.x, inset.y * tileSize.y)
         let tileId = floor(cells)
-        let seed = fract(sin(dot(tileId, vec2(12.9898, 78.233))) * 437.5853)
+        // Integer-valued products and a power-of-two scale give each tile
+        // the same glaze on Vulkan and WebGPU, even with fused operations.
+        let tileCode = dot(tileId, vec2(73.0, 151.0)) + tileId.x * tileId.y * 31.0 + tileId.y * tileId.y * 17.0
+        let seed = fract(tileCode * 0.00390625)
         let parity = step(0.25, fract((tileId.x + tileId.y) * 0.5))
         let tileMask = smoothstep(0.0024 - aa, 0.0024 + aa, edge)
         let motif = outer * (1.0 - smoothstep(-aa, aa, abs(edge - 0.026) - 0.0028))

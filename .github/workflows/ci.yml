@@ -74,6 +74,7 @@ jobs:
           kuda run adapter/kuda/standalone/check.kd -- bin/selena
           kuda run adapter/kuda/testdata/gpucheck/build.kd -- "$RUNNER_TEMP/gpu"
           KUDA="$RUNNER_TEMP/kuda" bin/selena --stream examples/kuda/tideglass "$RUNNER_TEMP/stock-stream"
+          KUDA="$RUNNER_TEMP/kuda" bin/selena --stream examples/kuda/lantern "$RUNNER_TEMP/stock-lantern"
           for file in app.mjs index.html device.mjs kgpu.mjs producer.wasm; do
             test -s "$RUNNER_TEMP/gpu/tide/$file"
             test -s "$RUNNER_TEMP/stock-stream/$file"
@@ -93,6 +94,7 @@ jobs:
           kuda run adapter/kuda/testdata/lighting
           kuda run serve.kd -- opal check
           kuda run serve.kd -- tide check
+          kuda run serve.kd -- lantern check
           kuda selena testdata/conformance/water-step.sel "$RUNNER_TEMP/feedback"
           test -s "$RUNNER_TEMP/feedback/compute.wgsl"
           test ! -e "$RUNNER_TEMP/feedback/render.wgsl"
@@ -134,6 +136,20 @@ jobs:
           export VK_ICD_FILENAMES
           test -f "$VK_ICD_FILENAMES"
           kuda run adapter/kuda/native/check.kd -- vulkan
+          export SELENA="$PWD/bin/selena"
+          kuda selena --stream examples/kuda/lantern "$RUNNER_TEMP/gpu/lantern"
+          for demo in tide lantern; do
+            capture="$RUNNER_TEMP/native-$demo"
+            kuda run adapter/kuda/native/replay -- "$demo" "$capture"
+            kuda run adapter/kuda/native/validate/testdata -- "$capture/frames.bin" "$capture/pipelines.bin"
+            node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/$demo" "$capture"
+            test -s "$capture/first.png"
+            test -s "$capture/last.png"
+          done
+          node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/stock-lantern" "$RUNNER_TEMP/native-lantern"
+          kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
+          kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"
+          cmp "$RUNNER_TEMP/native-tide/last.rgba" "$RUNNER_TEMP/repeated/last.rgba"
 
       - name: Test GoSX adapter module
         working-directory: adapter/gosx

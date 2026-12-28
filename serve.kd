@@ -1,10 +1,12 @@
 // Embedded by kuda run <scene.sel>. Also runs from the Selena checkout
-// with kuda run serve.kd [-- pulse|cull|opal|tide|check|directory].
+// with kuda run serve.kd [-- pulse|cull|opal|tide|lantern|check|directory].
 // Only known browser assets are exposed, even inside a source package.
 pkg preview
 
-import x.web
-import std.text
+import (
+    x.web
+    std.text
+)
 
 func sceneAsset(path: []u8) -> str {
     if text.Equal(path, b"/") || text.Equal(path, b"/index.html") {
@@ -69,11 +71,15 @@ func cullAsset(path: []u8) -> str {
     return ""
 }
 
+func streamStudy(mode: str) -> bool {
+    return mode == "tide" || mode == "lantern"
+}
+
 func studyAsset(path: []u8, mode: str) -> str {
     if text.Equal(path, b"/") || text.Equal(path, b"/index.html") {
         return "index.html"
     }
-    if mode == "tide" {
+    if streamStudy(mode) {
         if text.Equal(path, b"/kgpu.mjs") {
             return "kgpu.mjs"
         }
@@ -271,7 +277,7 @@ func handle(client: i32, root: str, mode: str) uses /fs:ro, /net/tcp:rw {
             name = cullAsset(path)
         } else if mode == "pulse" {
             name = pulseAsset(path)
-        } else if mode == "opal" || mode == "tide" {
+        } else if mode == "opal" || streamStudy(mode) {
             name = studyAsset(path, mode)
             if mode == "opal" && (name == "index.html" || name == "app.mjs") {
                 sendFile(client, "examples/kuda/opal", name, msg.method == 5)
@@ -364,7 +370,7 @@ func verify(root: str, mode: str) -> bool uses /net/tcp:rw, /fs:ro {
         modules[1] = "/cull/kgpu.mjs"
         modules[2] = "/cull/device.mjs"
         wasm = "/app.wasm"
-    } else if mode == "tide" {
+    } else if streamStudy(mode) {
         modules[0] = "/app.mjs"
         modules[1] = "/kgpu.mjs"
         wasm = "/producer.wasm"
@@ -406,8 +412,12 @@ func child(mut buf: []mut u8, parent: str, name: str) -> str {
 }
 
 func buildStudy(mode: str, compiler: str, root: str, kuda: str) -> bool uses /proc:exec, /io/stdout:wo {
-    if mode == "tide" {
-        let stream = [compiler, "--stream", "examples/kuda/tideglass", root]
+    if streamStudy(mode) {
+        var project = "examples/kuda/tideglass"
+        if mode == "lantern" {
+            project = "examples/kuda/lantern"
+        }
+        let stream = [compiler, "--stream", project, root]
         return runBuild(stream[..])
     }
     var target: [4096]u8
@@ -456,7 +466,7 @@ func study(mode: str, check: bool) -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:r
 func main() -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro {
     let arg = os.argv(1)
     let mixed = arg == "pulse" || arg == "cull"
-    let checkMode = (arg == "cull" || arg == "opal" || arg == "tide") && os.argc() == 3 && os.argv(2) == "check"
+    let checkMode = (arg == "cull" || arg == "opal" || streamStudy(arg)) && os.argc() == 3 && os.argv(2) == "check"
     var check = arg == "check" || checkMode
     var root: str = "dist/scene"
     if arg == "--scene" {
@@ -472,12 +482,12 @@ func main() -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro 
             return 1
         }
     } else if (os.argc() > 2 && !checkMode) || arg == "--help" {
-        println("Usage: kuda run serve.kd [-- pulse|cull [check]|opal [check]|tide [check]|check|directory]")
+        println("Usage: kuda run serve.kd [-- pulse|cull [check]|opal [check]|tide [check]|lantern [check]|check|directory]")
         if arg == "--help" && os.argc() == 2 {
             return 0
         }
         return 2
-    } else if arg == "opal" || arg == "tide" {
+    } else if arg == "opal" || streamStudy(arg) {
         return study(arg, check)
     } else if mixed || check || arg.len == 0 {
         if mixed {

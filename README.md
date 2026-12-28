@@ -4,6 +4,30 @@ Selena is Kuda’s shader language. Write materials and compute
 kernels in the same `.sel` file. Selena checks their interfaces and emits GPU
 shaders, typed host bindings and a plan for dispatching kernels and drawing.
 
+## Try Lantern
+
+```sh
+kuda run serve.kd -- lantern
+```
+
+Open [Lantern](http://127.0.0.1:8000/) in a WebGPU browser. Drag to move
+the light, or focus the dial and use the arrow keys. **Reset light** puts
+the light back in orbit.
+
+[Selena](examples/kuda/lantern/geometry.sel) sorts visible orbs and shadow
+casters into brass and ceramic batches on the GPU. Both the shadow and
+geometry passes draw from the same two indirect records. A final
+[lighting pass](examples/kuda/lantern/lighting.sel) reads color, metalness,
+normals and the shadow mask. After setup, [Kuda](examples/kuda/lantern/main.kd)
+uploads one 16-byte light update per frame.
+
+On Linux with the [Vulkan prerequisites](adapter/kuda/native/README.md),
+render the same scene without a browser and open `dist/lantern/last.png`.
+
+```sh
+kuda run adapter/kuda/native/replay -- lantern dist/lantern --size=896
+```
+
 ## Try Tideglass
 
 From the checkout root with Kuda 0.13, run

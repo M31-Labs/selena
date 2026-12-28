@@ -250,3 +250,22 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
   }
   return {draw, destroy: () => player.close()};
 }
+
+// Shared 12-byte input packet for square previews and native recordings.
+export async function createPointerStream(player, device, format, size, url) {
+  if (!Number.isInteger(size) || size < 1 || size > 8192) throw new Error("Invalid canvas size");
+  const response = await fetch(url);
+  if (!response.ok) throw new Error("Could not load the Kuda frame producer");
+  const stream = await createStream(player,device,format,await response.arrayBuffer());
+  const packet = new Uint8Array(12);
+  const input = new DataView(packet.buffer);
+  input.setUint32(0,size,true);
+  return {
+    draw(view,x=-1,y=-1) {
+      input.setFloat32(4,x,true);
+      input.setFloat32(8,y,true);
+      return stream.draw(view,packet);
+    },
+    close:stream.destroy,
+  };
+}

@@ -103,8 +103,9 @@ bin/kuda selena --stream examples/kuda/tideglass dist/water
 ```
 
 Give `--stream` a project directory and a fresh output directory. The project
-contains a WASM `kuda.toml`, a `main.kd` with `import std.scene3d as gpu`,
-`app.mjs`, `index.html` and 1 to 64 `.sel` files. Use letters, digits,
+contains a WASM `kuda.toml`, a `main.kd` that imports `std.scene3d as gpu`,
+`app.mjs`, `index.html` and 1 to 64 `.sel` files. Both single and grouped
+imports work. Use letters, digits,
 underscores and hyphens for shader names. Each `.sel` file gives the
 producer a directory of build inputs. For example, `step.sel` supplies
 `@embed_bytes("step/compute.wgsl")`, `step/plan.json`, `step/defaults.bin`
@@ -129,8 +130,7 @@ clients, import `createDevicePipeline` from `selena.mjs`. The shared
 `device.mjs` now contains only the descriptor helpers and stream host.
 
 Stock Kuda extends a private copy of the SDK writer and player during
-the build.
-The integrated CLI already provides both extensions.
+the build. The integrated CLI already provides both extensions.
 
 ### Feedback bindings
 
@@ -163,6 +163,34 @@ A three-component output uses `rg11b10ufloat` and requires the
 `rg11b10ufloat-renderable` device feature. Use an explicit `vec4` output
 for an RGBA attachment on adapters without it. Call `requiredFeatures(...plans)`
 when requesting a device for multiple pipelines.
+
+## Batch materials and light them in a later pass
+
+```sh
+kuda run serve.kd -- lantern
+```
+
+[Lantern](../examples/kuda/lantern/main.kd) uses four passes in one
+submission. Its 64 candidate orbits stay in GPU storage. Each subsequent
+frame carries 832 bytes of KGPU commands and data, including just one
+16-byte write for light direction, time and pixel size.
+
+1. [Classify](../examples/kuda/lantern/geometry.sel) keeps spheres that
+   touch the canvas or cast a visible shadow. A 64-lane prefix scan
+   computes stable ranks for brass and ceramic separately. Each half
+   of a 32-bit counter can hold the entire workgroup.
+2. [Project shadows](../examples/kuda/lantern/shadow.sel) uses the
+   GPU-written counts at indirect offsets 0 and 16. The vertex shader
+   projects each sphere along the light direction onto the plate.
+3. The geometry pass reuses both draws. Each batch binds its own material
+   and 1,024-byte region of the instance buffer. The two attachments
+   store base color with metalness and signed normals with edge coverage.
+4. [Resolve lighting](../examples/kuda/lantern/lighting.sel) filters
+   the shadow mask and shades the orbs and plate in a fullscreen pass.
+
+These are projected shadows on a plane. The demo has no general shadow
+map or depth test. Keep the non-overlapping orbit layout when changing
+radii or adding batches.
 
 ## Try a lit material
 
@@ -668,6 +696,26 @@ and 1,024 local ranks. The same buffers can serve consecutive frames. Kuda sends
 KGPU frame when the camera changes. Of that, 96 bytes hold the new planes.
 Only a layout change resends the candidate rows.
 
+## Record a native KGPU stream
+
+```sh
+bin/selena --stream --native examples/kuda/lantern dist/recorder
+kuda run adapter/kuda/native/replay -- lantern dist/native
+kuda run adapter/kuda/native/replay -- --trace dist/native dist/repeated
+```
+
+The first command builds a native executable named `producer`. The
+second builds and runs the complete offscreen example. The third
+replays the capture. See the [native guide](../adapter/kuda/native/README.md)
+for Linux dependencies, file formats, supported commands and limits.
+
+Name the Kuda functions behind the three exports `Plan`, `Format` and
+`SceneFrame`. The [native entry point](../adapter/kuda/capture.kd) calls
+them directly. To record without a graphics driver, run the generated
+`producer` in a fresh directory with the path to a packet file as its
+only argument. It writes `frames.bin` and `pipelines.bin`. Keep the
+packets alongside them as `inputs.bin` for playback.
+
 ## Check native Vulkan and Metal output
 
 On a little-endian Linux host with GCC, Vulkan headers and loader, a Vulkan
@@ -694,6 +742,22 @@ The two hosts handle the commands and buffer layouts of these examples.
 They have no window system or general scene loader.
 
 ## Check browser output
+
+Build [the native capture](#record-a-native-kgpu-stream) first. Compare
+the WASM and native commands using Node, then compare first and last
+pixels and every indirect instance count in a WebGPU browser. For the
+browser command set `GPU_CHROME_ENDPOINT` to Chrome's DevTools WebSocket.
+
+```sh
+bin/selena --stream examples/kuda/lantern dist/lantern-web
+node adapter/kuda/testdata/gpucheck/compare.mjs dist/lantern-web dist/native
+node adapter/kuda/testdata/gpucheck/run.mjs --replay dist/lantern-web dist/native
+```
+
+Each frame must match byte for byte. Pixel comparisons allow small
+differences between GPU implementations. The mean absolute RGB error
+must be at most 0.25 on the 0–255 scale, with at most 0.1% of RGB channel
+values differing by more than 8. Alpha and indirect counts must match.
 
 Build the standalone command first. Check the producer and the generated
 player with a simulated WebGPU device.

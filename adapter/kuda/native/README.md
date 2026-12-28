@@ -1,4 +1,71 @@
-# Native Vulkan and Metal readback
+# Native KGPU playback
+
+From the Selena checkout on little-endian Linux, use stock Kuda 0.13,
+Kuda 0.14 or the integrated CLI. Install GCC, the Vulkan development headers and
+loader, a Vulkan 1.1 driver, Naga and `spirv-val`. The driver needs a
+graphics and compute queue and support for the image formats the project
+uses. Mesa's Lavapipe works on a CPU. Choose fresh output directories.
+
+```sh
+kuda run adapter/kuda/native/replay -- tide dist/waves
+kuda run adapter/kuda/native/replay -- lantern dist/dial
+kuda run adapter/kuda/native/lanterncheck -- dist/dial
+```
+
+Open `first.png` and `last.png` in either directory. Each run renders 33
+frames at 256 × 256 with a single pointer press on frame two. The check
+compares all 132 indirect counts with [Kuda's CPU projection](lanterncheck/main.kd)
+and checks both materials, shadow contrast and motion. It expects the
+default Lantern capture.
+
+To render another project, replace the demo name with the directory
+containing its [Kuda producer and Selena shaders](../../../docs/kuda.md#build-a-multi-pass-project).
+Append `--size=896` to change the square target, or pass a binary file of
+input packets as the last argument. Each packet is a little-endian `u32`
+side and two `f32` pointer coordinates in [0, 1]. Use x = −1 for idle.
+All 1 to 256 packets must use the same side in [1, 2048].
+
+## Record once and replay
+
+```sh
+kuda run adapter/kuda/native/replay -- --trace dist/dial dist/rerender
+```
+
+This path reads only `frames.bin`, `pipelines.bin` and `inputs.bin`.
+It needs neither the original project nor the producer executable. The
+[validator](validate/) checks the frame checksums, pass sequence, bindings,
+handles, resource usage and sizes before the driver opens. The [Kuda runner](replay/)
+extracts WGSL from the actual commands, uses Naga to compile each artifact
+and checks the resulting SPIR-V for Vulkan 1.1. The [Vulkan binding](vulkan/player.c)
+replays the commands and reads back the first and last RGBA8 frames and
+indirect instance counts. Kuda writes the PNGs.
+
+Use trusted projects and captures. Validation checks the command format.
+It cannot bound the work a shader performs or predict GPU-written counts.
+This offscreen player waits for each submission to finish. It has no
+window or presentation loop.
+
+| File | Contents |
+|---|---|
+| `inputs.bin` | One 12-byte input per frame |
+| `frames.bin` | Consecutive KGPU v2 frames including the WGSL, each sized by the header at byte 8 |
+| `pipelines.bin` | One 96-byte row per descriptor ID with stage flags, vertex stride, color format, target and binding counts, and compute entry name |
+| `N.wgsl`, `N.spv` | Submitted shader and translated module for artifact N |
+| `first.rgba`, `last.rgba` | Raw RGBA8 bytes in top-to-bottom order |
+| `indirect.bin` | One little-endian `u32` instance count per indirect draw, in frame and draw order |
+
+The native profile supports one resource epoch, one bind group per
+pipeline, up to 16 bindings per group and one compute kernel per
+descriptor. It accepts opaque triangle lists with either no vertex
+buffer or a single `vec4` instance row. Render into the surface or up to
+four `rgba16float` attachments. Buffer-to-texture copies use
+`rgba32float`. Indexed draws, depth and blending are outside this profile.
+
+Set `SELENA` to select an existing compiler. Otherwise the runner builds
+the compiler from the checkout. Set `KUDA`, `KUDA_CC` and `CC` to select
+Kuda, its native backend and the Vulkan binding's C compiler.
+
+## Vulkan and Metal fixture readback
 
 The two probes render into a 64 × 64 image without a window and check
 every pixel on the CPU. Both consume the native Kuda examples' frame data.

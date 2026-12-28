@@ -1,0 +1,77 @@
+// The G-buffer stores linear base color and metalness in one target,
+// signed normals and object coverage in the other. The plate fills holes.
+material Orrery kind screen {
+    render { blend opaque depth off }
+    param sun : vec4
+    param mask : texture2d format rgba16float
+    param albedo : texture2d format rgba16float
+    param relief : texture2d format rgba16float
+
+    surface(screen) -> color {
+        let uv = screen.uv
+        let p = uv - vec2(0.5)
+        let d = length(p)
+        let angle = atan2(p.y, p.x + 0.000001)
+        let pixel = sun.w
+        let light = normalize(vec3(sun.xy, 1.0))
+
+        // Filter the projected silhouettes with two interleaved rings.
+        let spread = max(0.006, pixel * 1.2)
+        let a = vec2(spread, 0.0)
+        let b = vec2(0.5, 0.8660254) * spread
+        let c = vec2(-0.5, 0.8660254) * spread
+        let e = (a + b)
+        let f = (b + c)
+        let g = (c - a)
+        let core = sample(mask, uv).r
+        let inner = sample(mask, uv + a).r + sample(mask, uv - a).r + sample(mask, uv + b).r + sample(mask, uv - b).r + sample(mask, uv + c).r + sample(mask, uv - c).r
+        let outer = sample(mask, uv + e).r + sample(mask, uv - e).r + sample(mask, uv + f).r + sample(mask, uv - f).r + sample(mask, uv + g).r + sample(mask, uv - g).r
+        let shade = 1.0 - (4.0 * core + 2.0 * inner + outer) / 22.0
+
+        // The orbital tracks are cut into concentric flutes on blue slate.
+        let tracks = min(abs(d - 0.267), min(abs(d - 0.404), abs(d - 0.545)))
+        let dial = min(abs(d - 0.187), abs(d - 0.465))
+        let tick = abs(fract(angle * 22.918312 + 0.5) - 0.5) * 0.02029
+        let major = 1.0 - smoothstep(0.45, 0.5, abs(fract(angle * 3.819719 + 0.5) - 0.5) * 6.0)
+        let mark = max(tick, abs(d - 0.450) - 0.005 - major * 0.006)
+        let gold = 1.0 - smoothstep(0.00075 - 0.62 * pixel, 0.00075 + 0.62 * pixel, min(min(dial, tracks), mark))
+        let grooves = 0.5 + 0.5 * cos(d * 833.0 + 1.4 * sin(angle * 30.0 + 91.0 * d))
+        let grain = fract(52.984375 * fract(dot(floor(uv / pixel), vec2(0.067138671875, 0.005859375))))
+        let slate = vec3(0.031, 0.075, 0.103) * (0.68 + 0.22 * grooves + 0.16 * grain)
+        let inlay = mix(slate, vec3(0.56, 0.284, 0.081), gold)
+        let sweep = dot(p, vec2(-light.y, light.x))
+        let streak = exp(-34.0 * sweep * sweep)
+        let hotspot = p - light.xy * 0.45
+        let luster = exp(-13.0 * dot(hotspot, hotspot))
+        let key = vec3(1.0, 0.79, 0.55)
+        let polish = key * (luster * 0.21 + streak * (0.015 + 0.51 * gold))
+        let plate = inlay * vec3(0.085, 0.12, 0.18) + shade * (polish + inlay * (0.66 + 0.44 * streak))
+
+        // Bright source, broad warm key, cool horizon and an edge strip.
+        let dye = sample(albedo, uv)
+        let tile = sample(relief, uv)
+        let n = normalize(tile.xyz + vec3(0.0, 0.0, 1.0 - step(0.0001, tile.w)))
+        let v = vec3(0.0, 0.0, 1.0)
+        let lobe = max(dot(n, normalize(v + light)), 0.0)
+        let diffuse = max(dot(n, light), 0.0)
+        let fresnel = pow(1.0 - saturate(n.z), 3.0)
+        let ray = reflect(-v, n)
+        let sky = smoothstep(-0.26, 0.70, -ray.y)
+        let band = 1.0 - smoothstep(0.012, 0.16, abs(ray.y - 0.35 * ray.x - 0.27))
+        let strip = pow(max(dot(ray, normalize(vec3(0.87, 0.13, -0.48))), 0.0), 23.0)
+        let studio = vec3(0.018, 0.04, 0.08) + vec3(0.42, 0.73, 0.93) * sky + vec3(0.6, 1.5, 1.95) * strip + vec3(1.85, 1.07, 0.55) * band
+        let highlight = key * (pow(lobe, 72.0) * 2.8 + pow(lobe, 260.0) * 7.5)
+        let brass = dye.rgb * (studio + highlight + key * diffuse * 0.33) + fresnel * studio
+        let pulse = 0.90 + 0.10 * sin(1.8 * sun.z)
+        let lightwell = dye.rgb * pulse * (0.15 + 1.85 * pow(n.z, 3.0))
+        let ceramic = lightwell + dye.rgb * key * diffuse + studio * (0.046 + 0.78 * fresnel) + highlight * 0.64
+        let object = mix(ceramic, brass, dye.a)
+
+        // Spill from the central lantern onto the plate and filmic rolloff.
+        let halo = vec3(0.002, 0.115, 0.168) * pulse * exp(-max(0.0, d - 0.158) * 22.0)
+        let vignette = 1.0 - 0.73 * smoothstep(0.35, 0.74, d)
+        let h = mix(plate + halo, object, tile.w) * vignette
+        let mapped = (h * (2.51 * h + vec3(0.03))) / (h * (2.43 * h + vec3(0.59)) + vec3(0.14))
+        return pow(clamp(mapped, 0.0, 1.0), vec3(0.45454545))
+    }
+}

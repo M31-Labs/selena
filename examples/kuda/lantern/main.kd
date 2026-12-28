@@ -1,0 +1,269 @@
+pkg lantern
+
+import (
+    std.math as trig
+    std.scene3d as gpu
+    std.wire
+)
+
+// Slots 1..4 are shader artifacts. The pipeline handles follow pass order.
+const classify: u32 = 0x10005
+
+const shadow: u32 = 0x10006
+
+const geometry: u32 = 0x10007
+
+const lighting: u32 = 0x10008
+
+const sun: u32 = 0x10009
+
+const brass: u32 = 0x1000a
+
+const ceramic: u32 = 0x1000b
+
+const orbits: u32 = 0x1000c
+
+const instances: u32 = 0x1000d
+
+const arguments: u32 = 0x1000e
+
+// Each texture is followed by its view.
+const mask: u32 = 0x1000f
+
+const albedo: u32 = 0x10011
+
+const relief: u32 = 0x10013
+
+const linear: u32 = 0x10015
+
+const classifyGroup: u32 = 0x10016
+
+const shadowGroup: u32 = 0x10017
+
+const brassGroup: u32 = 0x10018
+
+const ceramicGroup: u32 = 0x10019
+
+const lightingGroup: u32 = 0x1001a
+
+@export("gpu_plan")
+func Plan(id: u32) -> []u8 {
+    if id == 1 || id == 3 {
+        return @embed_bytes("geometry/plan.json")
+    }
+    if id == 2 {
+        return @embed_bytes("shadow/plan.json")
+    }
+    if id == 4 {
+        return @embed_bytes("lighting/plan.json")
+    }
+    return b""
+}
+
+@export("gpu_format")
+func Format(id: u32) -> u32 {
+    if id == 2 || id == 3 {
+        return 3
+    }
+    return 0
+}
+
+func entry(mut entries: []mut u8, slot: u32, kind: u32, resource: u32, size: u32) {
+    var w = wire.NewByteWriter(entries[((slot as usize) * 24)..])
+    wire.WriteU32LE(&mut w, slot)
+    wire.WriteU32LE(&mut w, kind)
+    wire.WriteU32LE(&mut w, resource)
+    wire.WriteU32LE(&mut w, 0)
+    wire.WriteU32LE(&mut w, size)
+    wire.WriteU32LE(&mut w, 0)
+}
+
+func bindings(mut out: []mut u8) {
+    var entries: [168]u8
+    entry(entries[..], 0, 1, sun, 128)
+    entry(entries[..], 1, 2, orbits, 1024)
+    entry(entries[..], 2, 3, instances, 2048)
+    entry(entries[..], 3, 3, arguments, 32)
+    let compute = gpu.GpuBulk(out, entries[0..96].as_bytes())
+    gpu.GpuResBindGroup(out, classifyGroup, classify, 0, 4, compute)
+    for i in 0..3 {
+        let id = i as u32
+        entry(entries[..], 1 + id * 2, 4, mask + 1 + id * 2, 0)
+        entry(entries[..], 2 + id * 2, 5, linear, 0)
+    }
+    let resolve = gpu.GpuBulk(out, entries[..].as_bytes())
+    gpu.GpuResBindGroup(out, lightingGroup, lighting, 0, 7, resolve)
+    for i in 0..3 {
+        let id = i as u32
+        var pipeline = geometry
+        if i == 0 {
+            pipeline = shadow
+        }
+        entry(entries[..], 0, 1, sun + id, 128)
+        let addr = gpu.GpuBulk(out, entries[0..24].as_bytes())
+        gpu.GpuResBindGroup(out, shadowGroup + id, pipeline, 0, 1, addr)
+    }
+}
+
+func vector(mut dst: []mut u8, x: f32, y: f32, z: f32, w: f32) {
+    var writer = wire.NewByteWriter(dst)
+    wire.WriteF32LE(&mut writer, x)
+    wire.WriteF32LE(&mut writer, y)
+    wire.WriteF32LE(&mut writer, z)
+    wire.WriteF32LE(&mut writer, w)
+}
+
+// The radii leave a gap between adjacent tracks even at conjunction.
+// A negative radius selects glazed ceramic in the classifier.
+func ring(mut rows: []mut u8, orbit: f32, phase: f32, speed: f32, radius: f32) {
+    let count = rows.len / 16
+    for i in 0..count {
+        let angle = phase + 6.2831853f32 * (i as f32) / (count as f32)
+        var r = radius
+        if i % 3 == 1 {
+            r = -radius * 0.73f32
+        }
+        if i % 3 == 2 {
+            r = radius * 0.38f32
+        }
+        vector(rows[(16 * i)..], orbit, angle, speed, r)
+    }
+}
+
+func resources(mut out: []mut u8, side: u32) {
+    gpu.GpuResShader(out, 0x10001, 1, @embed_bytes("geometry/compute.wgsl"))
+    gpu.GpuResShader(out, 0x10002, 2, @embed_bytes("shadow/render.wgsl"))
+    gpu.GpuResShader(out, 0x10003, 3, @embed_bytes("geometry/render.wgsl"))
+    gpu.GpuResShader(out, 0x10004, 4, @embed_bytes("lighting/render.wgsl"))
+    gpu.GpuResComputePipeline(out, classify, 0x10001, 1)
+    gpu.GpuResPipeline(out, shadow, 0x10002, 2)
+    gpu.GpuResPipeline(out, geometry, 0x10003, 3)
+    gpu.GpuResPipeline(out, lighting, 0x10004, 4)
+    gpu.GpuResBuffer(out, sun, 128, 72)
+    gpu.GpuResBuffer(out, brass, 128, 72)
+    gpu.GpuResBuffer(out, ceramic, 128, 72)
+    gpu.GpuResBuffer(out, orbits, 1024, 136)
+    gpu.GpuResBuffer(out, instances, 2048, 164)
+    gpu.GpuResBuffer(out, arguments, 32, 388)
+    for i in 0..3 {
+        let handle = mask + 2 * (i as u32)
+        gpu.GpuResTexture(out, handle, side, side, 3, 20)
+        gpu.GpuResTextureView(out, handle + 1, handle, 3)
+    }
+    gpu.GpuResSampler(out, linear, 1, 0)
+    bindings(out)
+    var tint: [16]u8
+    vector(tint[..], 0.97f32, 0.49f32, 0.14f32, 1.0f32)
+    gpu.GpuOpWriteBuffer(out, brass, 112, tint[..].as_bytes())
+    vector(tint[..], 0.026f32, 0.52f32, 0.73f32, 0.0f32)
+    gpu.GpuOpWriteBuffer(out, ceramic, 112, tint[..].as_bytes())
+    var rows: [1024]u8
+    vector(rows[0..16], 0.0f32, 0.0f32, 0.0f32, -0.158f32)
+    ring(rows[16..96], 0.267f32, -0.72f32, 0.100f32, 0.082f32)
+    ring(rows[96..288], 0.404f32, 0.040f32, -0.050f32, 0.048f32)
+    ring(rows[288..576], 0.545f32, -0.18f32, 0.06666667f32, 0.062f32)
+    ring(rows[576..1024], 0.666f32, 0.16f32, -0.03333333f32, 0.052f32)
+    gpu.GpuOpWriteBuffer(out, orbits, 0, rows[..].as_bytes())
+}
+
+func update(mut out: []mut u8, side: u32, tick: u32, x: f32, y: f32) {
+    // All tracks complete whole turns in 21600 ticks.
+    let t = (tick % 21600) as f32 * (6.2831853f32 / 360.0f32)
+    var u = (x - 0.5f32) * 2.75f32
+    var v = (y - 0.5f32) * 2.75f32
+    if x < 0.0f32 {
+        let ray = trig.SinCosF32(t * 0.2f32 + 0.76f32)
+        u = -1.15f32 * ray.cos
+        v = -1.15f32 * ray.sin
+    }
+    var source: [16]u8
+    vector(source[..], u, v, t, 1.0f32 / (side as f32))
+    gpu.GpuOpWriteBuffer(out, sun, 112, source[..].as_bytes())
+}
+
+func begin(mut out: []mut u8, pass: u32, pipeline: u32, group: u32, first: u32, second: u32) {
+    var colors: [64]u8
+    for i in 0..64 {
+        colors[i] = 0
+    }
+    var a = wire.NewByteWriter(colors[0..32])
+    wire.WriteU32LE(&mut a, first)
+    var count: u32 = 1
+    if second != 0 {
+        var b = wire.NewByteWriter(colors[32..64])
+        wire.WriteU32LE(&mut b, second)
+        count = 2
+    }
+    let addr = gpu.GpuBulk(out, colors[0..((count as usize) * 32)].as_bytes())
+    gpu.GpuOpBeginRenderPass(out, pass, count, addr, 0, 1)
+    gpu.GpuOpSetPipeline(out, pipeline)
+    gpu.GpuOpSetBindGroup(out, 0, group, 0, 0)
+}
+
+func batches(mut out: []mut u8, materials: bool) {
+    // Keep firstInstance zero. Each draw sees just its own 64-row region.
+    gpu.GpuOpSetVertexBuffer(out, 0, instances, 0, 1024)
+    gpu.GpuOpDrawIndirect(out, arguments, 0)
+    if materials {
+        gpu.GpuOpSetBindGroup(out, 0, ceramicGroup, 0, 0)
+    }
+    gpu.GpuOpSetVertexBuffer(out, 0, instances, 1024, 1024)
+    gpu.GpuOpDrawIndirect(out, arguments, 16)
+    gpu.GpuOpEndPass(out)
+}
+
+@export("scene_frame")
+func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len < 32 || packet.len != 12 {
+        return 0
+    }
+    var input = wire.NewByteReader(packet)
+    let side = wire.ReadU32LE(&mut input)
+    let x = wire.ReadF32LE(&mut input)
+    let y = wire.ReadF32LE(&mut input)
+    if side == 0 || side > 2048 || !trig.IsFiniteF32(x) || !trig.IsFiniteF32(y) {
+        return 0
+    }
+    if (x < 0.0f32 && x != -1.0f32) || x > 1.0f32 || (y < 0.0f32 && !(x == -1.0f32 && y == -1.0f32)) || y > 1.0f32 {
+        return 0
+    }
+    var current = wire.NewByteReader(state.as_bytes())
+    let tick = wire.ReadU32LE(&mut current)
+    let previousSide = wire.ReadU32LE(&mut current)
+    if tick >= 32768 * 65535 || (tick != 0 && previousSide != side) {
+        return 0
+    }
+    // Surface alias, one light update, classify, shadow, geometry, resolve, submit.
+    var bytes: usize = 16 + 24 + 88 + 160 + 184 + 104 + 8
+    if tick == 0 {
+        bytes += 8 * 24 + 6 * 24 + 6 * 40 + 48 + 5 * 32 + 3 * 24
+    }
+    if !gpu.GpuBeginFrameV2(out, bytes, (tick as u64) + 1, 1, 1, @embed_bytes("stream.digest")) {
+        return 0
+    }
+    if tick == 0 {
+        resources(out, side)
+    }
+    let view = ((1 + tick % 65535) << 16) | (32768 + tick / 65535)
+    gpu.GpuResSurfaceView(out, view)
+    update(out, side, tick, x, y)
+    gpu.GpuOpBeginComputePass(out, 1)
+    gpu.GpuOpSetPipeline(out, classify)
+    gpu.GpuOpSetBindGroup(out, 0, classifyGroup, 0, 0)
+    gpu.GpuOpDispatch(out, 1, 1, 1)
+    gpu.GpuOpEndPass(out)
+    begin(out, 2, shadow, shadowGroup, mask + 1, 0)
+    batches(out, false)
+    begin(out, 3, geometry, brassGroup, albedo + 1, relief + 1)
+    batches(out, true)
+    begin(out, 4, lighting, lightingGroup, view, 0)
+    gpu.GpuOpDraw(out, 3, 1, 0, 0)
+    gpu.GpuOpEndPass(out)
+    let n = gpu.GpuOpSubmit(out)
+    if n != 0 {
+        var next = wire.NewByteWriter(state)
+        wire.WriteU32LE(&mut next, tick + 1)
+        wire.WriteU32LE(&mut next, side)
+    }
+    return n
+}

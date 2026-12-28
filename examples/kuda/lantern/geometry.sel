@@ -1,0 +1,99 @@
+// One workgroup. Each row gives orbit, phase, speed and signed radius.
+// The sign selects a material. The output rows hold UV, radius and height.
+compute {
+    struct Frame {
+        reserved: [7]vec4;
+        sun: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read orbits: [64]vec4;
+    @group(0) @binding(2) storage read_write instances: [128]vec4;
+    @group(0) @binding(3) storage read_write args: [8]u32;
+
+    @workgroup(64) kernel classify(gid: global_invocation_id) {
+        shared ranks: [64]u32;
+        let i = gid.x;
+        let row = orbits[i];
+        let phase = row.y + frame.sun.z * row.z;
+        let uv = vec2f(0.5) + row.x * vec2f(cos(phase), sin(phase));
+        let r = abs(row.w);
+        let h = r + 0.013 + 0.008 * sin(phase * 5.0 + frame.sun.z);
+        // Keep offscreen casters whose projected ellipses touch the plate.
+        let slope = frame.sun.xy;
+        let shadow = uv - h * slope;
+        let extent = r * sqrt(vec2f(1.0) + slope * slope);
+        let visible = all(abs(uv - vec2f(0.5)) <= vec2f(0.5 + r));
+        let casts = all(abs(shadow - vec2f(0.5)) <= vec2f(0.5) + extent);
+        var keep = 0u;
+        if visible || casts {
+            keep = 1u;
+            if row.w < 0.0 { keep = 65536u; }
+        }
+        // Inclusive scan on two packed counters. Neither can exceed 64.
+        ranks[i] = keep;
+        barrier;
+        for (var k: u32 = 1u; k < 64u; k = k * 2u) {
+            var add = 0u;
+            if i >= k { add = ranks[i - k]; }
+            barrier;
+            ranks[i] = ranks[i] + add;
+            barrier;
+        }
+        let brass = ranks[i] & 65535u;
+        let glaze = ranks[i] >> 16u;
+        if keep == 1u { instances[brass - 1u] = vec4f(uv, r, h); }
+        if keep == 65536u { instances[64u + glaze - 1u] = vec4f(uv, r, h); }
+        if i == 63u {
+            // Write both complete indirect draws, including empty batches.
+            args[0] = 3u;
+            args[1] = brass;
+            args[2] = 0u;
+            args[3] = 0u;
+            args[4] = 3u;
+            args[5] = glaze;
+            args[6] = 0u;
+            args[7] = 0u;
+        }
+    }
+}
+
+material Lantern {
+    param finish : vec4
+    instance pose : vec4
+    varying plane : vec2
+    output albedo : vec4
+    output relief : vec4
+
+    vertex() -> vec4 {
+        let p = vec2(4.0 * float(vertexIndex & 1u) - 1.0, 4.0 * float(vertexIndex >> 1u) - 1.0)
+        plane = p
+        let uv = pose.xy + pose.z * p
+        return vec4f(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, 0.0, 1.0)
+    }
+
+    surface(geo) -> Fragment {
+        let p = geo.plane
+        let d2 = dot(p, p)
+        let n = vec3(p, sqrt(max(1.0 - d2, 0.0)))
+        // Glazed ceramic shows through the gold ribs of the lantern.
+        // Fade fine marks on the smallest satellites before clipping.
+        let pixel = max(fwidth(p.x), 0.0001)
+        let detail = 1.0 - smoothstep(0.032, 0.093, pixel)
+        let axis = vec3(0.36, -0.48, 0.80)
+        let latitude = dot(n, axis)
+        let angle = atan2(dot(n, vec3(0.48, -0.64, -0.60)), dot(n, vec3(0.80, 0.60, 0.0)) + 0.00001)
+        let reed = abs(sin(8.0 * angle + 3.5 * latitude))
+        let belt = min(abs(latitude - 0.18), abs(latitude - 0.91))
+        let rim = 1.0 - smoothstep(0.009, 0.009 + pixel, belt)
+        let seam = 1.0 - smoothstep(0.035, 0.035 + 8.0 * pixel, reed)
+        let rib = max(seam * 0.76, rim) * detail
+        let enamel = 1.0 - finish.w
+        let gilded = enamel * max(rib, smoothstep(0.906, 0.917, latitude) * detail)
+        let metal = finish.w + gilded
+        let tint = mix(finish.rgb * (1.0 - 0.7 * rib), vec3(0.97, 0.53, 0.13), gilded)
+        let normal = normalize(n + (axis - latitude * n) * (rib * 0.108))
+        let coverage = 1.0 - smoothstep(1.0 - 2.0 * pixel, 1.0, d2)
+        if d2 > 1.0 { discard }
+        return Fragment(vec4f(tint, metal), vec4f(normal, coverage))
+    }
+}

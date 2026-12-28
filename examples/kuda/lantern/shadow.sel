@@ -1,0 +1,23 @@
+// Parallel light rays have direction (sun.xy, 1) toward the source.
+// Projecting a sphere onto z=0 stretches its disk only along the ray.
+material Projection {
+    param sun : vec4
+    instance pose : vec4
+    varying plane : vec2
+    output mask : vec4
+
+    vertex() -> vec4 {
+        let p = vec2(4.0 * float(vertexIndex & 1u) - 1.0, 4.0 * float(vertexIndex >> 1u) - 1.0)
+        let slope = sun.xy
+        let stretch = sqrt(1.0 + dot(slope, slope))
+        let ellipse = p + slope * (dot(slope, p) / (1.0 + stretch))
+        let uv = pose.xy - slope * pose.w + pose.z * ellipse
+        plane = p
+        return vec4f(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, 0.0, 1.0)
+    }
+
+    surface(geo) -> Fragment {
+        if dot(geo.plane, geo.plane) > 1.0 { discard }
+        return Fragment(vec4f(1.0))
+    }
+}

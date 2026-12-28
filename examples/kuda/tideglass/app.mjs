@@ -1,21 +1,8 @@
 import {createGPUPlayer} from "./kgpu.mjs";
-import {createStream} from "./device.mjs";
+import {createPointerStream} from "./device.mjs";
 
-export async function createTideglass(device,format,size) {
-  const response = await fetch(new URL("./producer.wasm",import.meta.url));
-  if (!response.ok) throw new Error("Could not load Tideglass producer");
-  const stream = await createStream(createGPUPlayer,device,format,await response.arrayBuffer());
-  const packet = new Uint8Array(12);
-  const input = new DataView(packet.buffer);
-  input.setUint32(0,size,true);
-  return {
-    draw(view,x=-1,y=-1) {
-      input.setFloat32(4,x,true);
-      input.setFloat32(8,y,true);
-      return stream.draw(view,packet);
-    },
-    close:stream.destroy,
-  };
+export function createTideglass(device,format,size) {
+  return createPointerStream(createGPUPlayer,device,format,size,new URL("./producer.wasm",import.meta.url));
 }
 
 export async function preview(canvas, button, report) {

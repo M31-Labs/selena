@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lantern · Selena</title>
+<style>
+:root { color-scheme:dark; --gold:#f2c17d; --rule:#32404a; --muted:#aec0c8; --teal:#8ad9de }
+* { box-sizing:border-box }
+body { margin:0; color:#fff2d9; background:#0b1219; font:16px/1.55 system-ui,sans-serif }
+main { width:min(91%,77rem); margin:auto; padding:2vh 0 }
+header,footer,aside { display:flex; align-items:center; justify-content:space-between; gap:1rem }
+header,footer,small { color:var(--muted); font:12px/1.5 ui-monospace,monospace; letter-spacing:.11em; text-transform:uppercase }
+header,footer { padding:1.35em 0 }
+header { border-bottom:1px solid var(--rule) }
+b,small { color:var(--gold) }
+b { font-size:15px; letter-spacing:.16em }
+section { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(20rem,1fr); gap:6%; align-items:center; padding:clamp(1.6rem,4vh,3rem) 0 }
+figure { position:relative; margin:auto; width:min(100%,74vh); aspect-ratio:1; outline:1px solid var(--rule) }
+figure::before,figure::after { content:""; position:absolute; width:18px; height:18px; border:solid var(--gold); pointer-events:none }
+figure::before { left:-1px; top:-1px; border-width:1px 0 0 1px }
+figure::after { bottom:-1px; right:-1px; border-width:0 1px 1px 0 }
+canvas { width:100%; height:auto; display:block; touch-action:none; cursor:crosshair }
+h1 { font:400 clamp(4.6rem,8.5vw,7.8rem)/1.08 Georgia,serif; margin:.09em 0 .28em; letter-spacing:-.043em }
+p { max-width:33ch; color:var(--muted); font-size:1.06rem; margin:1em 0 1.7em }
+aside { justify-content:flex-start; gap:.7em }
+button { padding:.82em 1.4em; min-width:7rem; font:500 .96rem system-ui,sans-serif; color:#18222b; background:var(--gold); border:1px solid var(--gold); border-radius:2px; cursor:pointer }
+button + button { color:var(--teal); background:transparent; border-color:#53898f }
+button:enabled:hover { filter:brightness(1.17) }
+:focus-visible { outline:2px solid #fff; outline-offset:5px }
+button:disabled { opacity:.55; cursor:default }
+[role=alert] { margin-top:.8em; color:#ffb693 }
+footer { border-top:1px solid var(--rule); font-size:11px }
+@media(max-width:780px) {
+  main { padding:1vh 0 }
+  section { grid-template-columns:1fr; gap:1.45rem; padding:1.2rem 0 }
+  figure { width:min(100%,58vh) }
+  h1 { font-size:clamp(3.8rem,14vw,5rem); margin:.05em 0 .13em }
+  p { font-size:1rem; margin:.55rem 0 1rem; max-width:42ch }
+  header,footer,small { font-size:10px; letter-spacing:.06em }
+  footer span + span { text-align:right }
+  button { padding:.75em 1em }
+}
+</style>
+<main>
+  <header><b>✦ Selena</b><span>Kuda &nbsp; / &nbsp; Material studies</span></header>
+  <section>
+    <figure>
+      <canvas width="896" height="896" tabindex="0" aria-label="Brass and ceramic orbs above a slate dial" aria-describedby="control"></canvas>
+    </figure>
+    <div>
+      <small>Study 03 &nbsp; / &nbsp; Light</small>
+      <h1>Lantern</h1>
+      <p id="control">Drag across the dial or use the arrow keys to move the light. Watch the shadows shift beneath the brass and ceramic orbs.</p>
+      <aside>
+        <button type="button" id="pause" disabled>Pause</button>
+        <button type="button" id="orbit" disabled>Reset light</button>
+      </aside>
+      <div role="alert"></div>
+    </div>
+  </section>
+  <footer><span>Two materials</span><span>GPU culling &nbsp; / &nbsp; Deferred lighting</span></footer>
+</main>
+<script type="module">
+  import {preview} from "./app.mjs";
+  const report = err => document.querySelector("[role=alert]").textContent = err.message;
+  preview(document.querySelector("canvas"),document.querySelector("#pause"),document.querySelector("#orbit"),report).catch(report);
+</script>
+</html>
