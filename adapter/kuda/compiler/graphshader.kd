@@ -320,6 +320,16 @@ func checkComputeShader(g: &mut Graph, index: usize, sig: &GraphSignature) -> bo
         if source.ty != b.ty || source.count == 0 || (b.count != 0 && b.count != source.count) {
             return graphPassError(g, "storage array with matching element type and count", index)
         }
+        let alternate = p.inputs[j].fallback
+        if alternate != 0 {
+            if p.inputs[j].writable || alternate > g.bufferCount {
+                return graphPassError(g, "a read-only compute buffer with a fallback", index)
+            }
+            let upload = g.buffers[alternate - 1]
+            if !upload.upload || upload.ty != b.ty || (b.count != 0 && b.count != upload.count) {
+                return graphPassError(g, "fallback upload matching the compute array", index)
+            }
+        }
     }
     g.passes[index] = p
     return true
@@ -355,11 +365,15 @@ func checkGraphShader(g: &mut Graph, index: usize, signature: []u8) -> bool {
         } else if sig.vertices != "instances" || sig.depth != "off" {
             return graphPassError(g, "one vec4 instance stream for indirect draws and depth off without a mesh", index)
         }
+    } else if p.instanceLimit != 0 {
+        if sig.kind != "mesh" || sig.vertices != "indexed-instances" || p.indexCount == 0 {
+            return graphPassError(g, "instanced mesh shader for an indexed instance range", index)
+        }
     } else if sig.vertices != "indexed" && sig.vertices != "fullscreen" {
         return graphPassError(g, "indexed mesh or fullscreen shader for direct draws", index)
     }
     p.indexed = sig.vertices == "indexed" || sig.vertices == "indexed-instances"
-    if p.indexCount != 0 && (sig.kind != "mesh" || sig.vertices != "indexed" || p.indirectCount != 0) {
+    if p.indexCount != 0 && (sig.kind != "mesh" || !p.indexed || p.indirectCount != 0) {
         return graphPassError(g, "indexed count requires a direct mesh draw", index)
     }
     if sig.blend != "opaque" {

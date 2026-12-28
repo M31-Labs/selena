@@ -121,6 +121,9 @@ func graphWriters(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
             }
             continue
         }
+        if p.conditional && (p.colorCount != 0 || p.indirectCount != 0) {
+            return graphPassError(g, "conditional render passes require a direct depth-only draw", i)
+        }
         if p.colorCount == 0 && (p.depth == 0 || p.load) {
             return graphPassError(g, "expected a color attachment or a depth clear", i)
         }
@@ -167,10 +170,10 @@ func graphWriters(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
 
 // A read in a kernel and a read by the draw engine observe the same writer.
 // An upload is ready before any pass and never has a graph writer.
-func bufferEdge(g: &mut Graph, deps: &mut GraphDependencies, i: usize, id: usize) -> bool {
+func bufferEdge(g: &mut Graph, deps: &mut GraphDependencies, i: usize, id: usize, fallback: usize) -> bool {
     deps.bufferReads = deps.bufferReads | (1u64 << (id as u64))
     if g.buffers[id].upload {
-        return true
+        return fallback == 0 || graphBufferError(g, "an upload cannot need a fallback", id)
     }
     let writer = deps.bufferWriter[id]
     if writer == 0 {
@@ -178,6 +181,16 @@ func bufferEdge(g: &mut Graph, deps: &mut GraphDependencies, i: usize, id: usize
     }
     if g.passes[i].once && !g.passes[writer - 1].once {
         return graphPassError(g, "once pass reads a per-frame buffer", i)
+    }
+    let needsFallback = g.passes[writer - 1].conditional && !g.passes[i].conditional
+    if needsFallback != (fallback != 0) {
+        return graphBufferError(g, "only an unconditional read of a conditional writer requires a fallback", id)
+    }
+    if fallback != 0 {
+        if fallback > g.bufferCount || !g.buffers[fallback - 1].upload {
+            return graphBufferError(g, "expected a fallback upload", id)
+        }
+        deps.bufferReads = deps.bufferReads | (1u64 << ((fallback - 1) as u64))
     }
     deps.needs[i] = deps.needs[i] | passBit(writer - 1)
     return true
@@ -223,7 +236,7 @@ func indirectEdges(g: &mut Graph, deps: &mut GraphDependencies, i: usize) -> boo
     }
     g.buffers[p.instances].instance = true
     g.buffers[p.arguments].indirect = true
-    return bufferEdge(g, deps, i, p.instances) && bufferEdge(g, deps, i, p.arguments)
+    return bufferEdge(g, deps, i, p.instances, 0) && bufferEdge(g, deps, i, p.arguments, 0)
 }
 
 func graphEdges(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
@@ -249,10 +262,21 @@ func graphEdges(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
         if p.indirectCount != 0 && !indirectEdges(g, deps, i) {
             return false
         }
+        if p.instanceLimit != 0 {
+            if p.instances >= g.bufferCount || !p.indexed || p.indirectCount != 0 {
+                return graphPassError(g, "expected a direct indexed instance range", i)
+            }
+            let b = g.buffers[p.instances]
+            if !b.upload || b.ty != "vec4" || p.instanceLimit > b.count {
+                return graphPassError(g, "indexed instances require a large enough vec4 upload", i)
+            }
+            g.buffers[p.instances].instance = true
+            deps.bufferReads = deps.bufferReads | (1u64 << (p.instances as u64))
+        }
         for j in 0..p.inputCount {
             let id = p.inputs[j].resource
             if p.kind == "compute" && !p.inputs[j].texture {
-                if !p.inputs[j].writable && !bufferEdge(g, deps, i, id) {
+                if !p.inputs[j].writable && !bufferEdge(g, deps, i, id, p.inputs[j].fallback) {
                     return false
                 }
                 continue
@@ -272,6 +296,9 @@ func graphEdges(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
             }
             if p.once && !g.passes[writer - 1].once {
                 return graphPassError(g, "once pass reads a per-frame target", i)
+            }
+            if !p.conditional && g.passes[writer - 1].conditional {
+                return graphPassError(g, "conditional texture requires a conditional reader", i)
             }
             deps.needs[i] = deps.needs[i] | passBit(writer - 1)
             g.resources[id].sampled = true

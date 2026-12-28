@@ -28,6 +28,7 @@ struct GraphInput {
     resource: usize,
     slot: usize,
     sampler: usize,
+    fallback: usize, // one-based index of the upload bound when a producer is skipped
     writable: bool,
     texture: bool,
 }
@@ -41,6 +42,7 @@ struct GraphPass {
     uniformIndex: usize,
     dispatch: [3]usize,
     indexCount: usize,
+    instanceLimit: usize,
     indirectCount: usize,
     instances: usize,
     arguments: usize,
@@ -54,6 +56,8 @@ struct GraphPass {
     depth: usize,
     clear: [4]f32,
     tiled: [3]bool,
+    conditional: bool,
+    alternate: bool,
     hasClear: bool,
     once: bool,
     indexed: bool,
@@ -67,6 +71,8 @@ struct GraphUniform {
 
 struct Graph {
     id: str,
+    gate: str,
+    gateLimit: usize,
     uniforms: [64]GraphUniform,
     uniformCount: usize,
     resources: [64]GraphResource,
@@ -330,6 +336,17 @@ func graphPass(p: &mut Parser, g: &mut Graph) -> bool {
     }
     var stage = GraphPass.{ id: id }
     stage.once = take(p, "once")
+    var gate: str
+    if take(p, "when") {
+        if stage.once || !need(p, "(") {
+            return diagnose(p, "when(count) on a per-frame pass")
+        }
+        gate = name(p)
+        if gate == "" || escapeUniform(gate) || (g.gate != "" && gate != g.gate) || !need(p, ")") {
+            return diagnose(p, "one shared count for conditional passes")
+        }
+        stage.conditional = true
+    }
     stage.kind = name(p)
     let compute = stage.kind == "compute"
     if !compute && stage.kind != "render" && stage.kind != "post" {
@@ -400,6 +417,13 @@ func graphPass(p: &mut Parser, g: &mut Graph) -> bool {
             }
         }
         stage.inputs[stage.inputCount] = GraphInput.{ field: field, resource: resource, texture: texture }
+        if take(p, "or") {
+            if texture || stage.conditional || stage.once {
+                return diagnose(p, "a fallback for a per-frame compute buffer")
+            }
+            stage.inputs[stage.inputCount].fallback = graphBufferRef(p, g) + 1
+            stage.alternate = true
+        }
         stage.inputCount += 1
     }
     if !need(p, ")") {
@@ -454,6 +478,19 @@ func graphPass(p: &mut Parser, g: &mut Graph) -> bool {
                 return diagnose(p, "an indexed render pass")
             }
             stage.indexCount = size(p)
+            if take(p, ",") {
+                stage.instances = graphBufferRef(p, g)
+                if !need(p, ",") {
+                    return false
+                }
+                stage.instanceLimit = size(p)
+                if stage.instanceLimit == 0 {
+                    return diagnose(p, "a positive instance count")
+                }
+                if stage.conditional && (g.gateLimit == 0 || stage.instanceLimit < g.gateLimit) {
+                    g.gateLimit = stage.instanceLimit
+                }
+            }
             if stage.indexCount == 0 || stage.indexCount % 3 != 0 || !need(p, ")") {
                 return diagnose(p, "a positive index count divisible by three")
             }
@@ -512,6 +549,9 @@ func graphPass(p: &mut Parser, g: &mut Graph) -> bool {
             }
             stage.hasClear = true
         }
+    }
+    if stage.conditional {
+        g.gate = gate
     }
     g.passes[g.passCount] = stage
     g.passCount += 1

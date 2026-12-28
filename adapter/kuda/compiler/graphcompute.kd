@@ -72,6 +72,9 @@ func graphStorage(out: &mut Code, g: &Graph) {
         var usage: usize = 128
         if b.upload {
             usage += 8
+            if b.instance {
+                usage += 32
+            }
         } else if b.instance {
             usage += 32 + 4
         } else if b.indirect {
@@ -83,7 +86,7 @@ func graphStorage(out: &mut Code, g: &Graph) {
     }
 }
 
-func graphComputeInputs(out: &mut Code, g: &Graph, p: &GraphPass) {
+func graphComputeInputs(out: &mut Code, g: &Graph, p: &GraphPass, alternate: bool) {
     fieldName(out, GroupField.{ id: p.uniformField })
     graphNumber(out, ": block", p.uniformIndex, "")
     for j in 0..p.inputCount {
@@ -94,7 +97,11 @@ func graphComputeInputs(out: &mut Code, g: &Graph, p: &GraphPass) {
             graphTextureInput(out, g.resources[edge.resource])
             continue
         }
-        let b = g.buffers[edge.resource]
+        var resource = edge.resource
+        if alternate && edge.fallback != 0 {
+            resource = edge.fallback - 1
+        }
+        let b = g.buffers[resource]
         put(out, ": gpu.")
         if !edge.writable {
             put(out, "ReadOnly")

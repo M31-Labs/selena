@@ -40,7 +40,7 @@ func graphTypes(out: &mut Code, g: &Graph) -> bool {
     number(out, g.maxSide)
     graphText(out, "\n\nstruct ", g.id, " {\n")
     for i in 0..g.passCount {
-        for k in 1..g.passes[i].materialCount {
+        for k in 1..passGroups(&g.passes[i]) {
             put(out, "    ")
             graphGroupName(out, i, k)
             put(out, ": u32,\n")
@@ -99,7 +99,7 @@ func graphAllocation(out: &mut Code, g: &Graph) {
     graphNumber(out, "\n    if slots.used > ", 255 - graphSlots(g), " { return s; }\n")
     for i in 0..g.passCount {
         let p = g.passes[i]
-        for k in 1..p.materialCount {
+        for k in 1..passGroups(&p) {
             put(out, "    s.")
             graphGroupName(out, i, k)
             put(out, " = gpu.Reserve(slots, 1)\n")
@@ -218,7 +218,7 @@ func graphBind(out: &mut Code, g: &Graph, i: usize, k: usize) {
     graphSuffix(out, &p)
     put(out, "BindGroup.{ ")
     if p.kind == "compute" {
-        graphComputeInputs(out, g, &p)
+        graphComputeInputs(out, g, &p, k != 0)
     } else {
         graphRenderInputs(out, g, &p, p.materials[k])
     }
@@ -243,7 +243,7 @@ func graphCreate(out: &mut Code, g: &Graph, external: bool) {
     graphStorage(out, g)
     graphTargets(out, g)
     for i in 0..g.passCount {
-        for k in 0..g.passes[i].materialCount {
+        for k in 0..passGroups(&g.passes[i]) {
             graphBind(out, g, i, k)
         }
     }
@@ -257,10 +257,22 @@ func graphBegin(out: &mut Code, g: &Graph) {
     number(out, g.firstCommands)
     graphText(out, "\nconst ", g.id, "FrameCommands: usize = ")
     number(out, g.nextCommands)
-    graphText(out, "\n\nfunc Begin", g.id, "(mut out: []mut u8, tick: u32, side: u32, uploads: gpu.RenderBudget) -> bool {\n")
+    graphText(out, "\n\nfunc Begin", g.id, "(mut out: []mut u8, tick: u32, side: u32, uploads: gpu.RenderBudget")
+    if g.gate != "" {
+        put(out, ", u_count: u32")
+    }
+    put(out, ") -> bool {\n")
     graphText(out, "    if side == 0 || side > ", g.id, "MaxSide || gpu.SurfaceHandle(tick) == 0 { return false; }\n")
     graphText(out, "    var commands = ", g.id, "FrameCommands\n")
     graphText(out, "    if tick == 0 { commands = ", g.id, "FirstCommands; }\n")
+    if g.gateLimit != 0 {
+        graphNumber(out, "    if u_count > ", g.gateLimit, " { return false; }\n")
+    }
+    if g.gate != "" {
+        // The cold setup creates both groups regardless of which path runs.
+        let saved = g.nextCommands - graphCommandBytes(g, false, false)
+        graphNumber(out, "    if u_count == 0 { commands -= ", saved, "; }\n")
+    }
     put(out, "    commands += gpu.UploadCommands(uploads)\n")
     if g.commandLimit != 0 {
         graphNumber(out, "    if commands > ", g.commandLimit, " { return false; }\n")
@@ -278,6 +290,19 @@ func graphView(out: &mut Code, g: &Graph, id: usize) {
 
 func graphUseProgram(out: &mut Code, g: &Graph, index: usize) {
     let p = g.passes[index]
+    if p.alternate {
+        graphText(out, "    gpu.GpuOpSetPipeline(out, s.", g.passes[p.pipeline].id, ".handle)\n")
+        put(out, "    if u_count == 0 {\n        gpu.GpuOpSetBindGroup(out, 0, s.")
+        graphGroupName(out, index, 1)
+        put(out, ", 0, 0)\n    } else {\n        gpu.GpuOpSetBindGroup(out, 0, s.")
+        if p.pipeline == index {
+            graphText(out, "", p.id, ".handle + 1")
+        } else {
+            graphGroupName(out, index, 0)
+        }
+        put(out, ", 0, 0)\n    }\n")
+        return
+    }
     if p.pipeline == index {
         graphText(out, "    gpu.GpuUseProgram(out, s.", p.id, ".handle)\n")
     } else {
@@ -361,6 +386,16 @@ func graphDrawPass(out: &mut Code, g: &Graph, i: usize) {
     }
     if p.indirectCount != 0 {
         graphBatches(out, g, index)
+    } else if p.instanceLimit != 0 {
+        graphText(out, "    gpu.GpuOpSetVertexBuffer(out, 1, s.", g.buffers[p.instances].id, ", 0, ")
+        graphNumber(out, "", p.instanceLimit * 16, ")\n")
+        graphNumber(out, "    gpu.GpuOpDrawIndexed(out, ", p.indexCount, ", ")
+        if p.conditional {
+            put(out, "u_count")
+        } else {
+            number(out, p.instanceLimit)
+        }
+        put(out, ", 0, 0, 0)\n")
     } else if p.indexCount != 0 {
         graphNumber(out, "    gpu.GpuOpDrawIndexed(out, ", p.indexCount, ", 1, 0, 0, 0)\n")
     } else if p.indexed {
@@ -380,7 +415,13 @@ func graphDraw(out: &mut Code, g: &Graph) {
     if g.usesTiles {
         put(out, ", side: u32")
     }
+    if g.gate != "" {
+        put(out, ", u_count: u32")
+    }
     put(out, ") -> u32 {\n")
+    if g.gateLimit != 0 {
+        graphNumber(out, "    if u_count > ", g.gateLimit, " { return 0; }\n")
+    }
     if g.usesTiles {
         graphText(out, "    if side == 0 || side > ", g.id, "MaxSide { return 0; }\n")
     }
@@ -401,9 +442,16 @@ func graphDraw(out: &mut Code, g: &Graph) {
         if g.onceCount != 0 && i == g.onceCount {
             put(out, "    }\n")
         }
+        let conditional = g.passes[g.order[i]].conditional
+        if conditional {
+            put(out, "    if u_count != 0 {\n")
+        }
         graphDrawPass(out, g, i)
         if i + 1 < g.passCount {
             put(out, "    pass += 1\n")
+        }
+        if conditional {
+            put(out, "    }\n")
         }
     }
     put(out, "    return gpu.GpuOpSubmit(out)\n}\n")

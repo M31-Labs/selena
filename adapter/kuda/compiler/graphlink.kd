@@ -96,10 +96,17 @@ func graphSamplers(g: &Graph) -> usize {
     return n
 }
 
+func passGroups(p: &GraphPass) -> usize {
+    if p.alternate {
+        return 2
+    }
+    return p.materialCount
+}
+
 func graphGroups(g: &Graph) -> usize {
     var groups: usize
     for i in 0..g.passCount {
-        groups += g.passes[i].materialCount
+        groups += passGroups(&g.passes[i])
     }
     return groups
 }
@@ -141,7 +148,7 @@ func graphPassBytes(p: &GraphPass) -> usize {
     if p.depth != 0 {
         records += 1
     }
-    return p.materialCount * bindingRound(count * 24, 16) + 32 * records
+    return passGroups(p) * bindingRound(count * 24, 16) + 32 * records
 }
 
 func graphPayload(app: str, file: str, p: &GraphPass, first: bool) -> usize uses /fs:ro {
@@ -163,8 +170,9 @@ func graphPayload(app: str, file: str, p: &GraphPass, first: bool) -> usize uses
     return code + graphPassBytes(p)
 }
 
-func graphCommands(g: &Graph, first: bool) -> usize {
+func graphCommandBytes(g: &Graph, first: bool, enabled: bool) -> usize {
     var budget: kgpu.RenderBudget
+    var vertexBindings: usize
     if first {
         budget.programs = g.programCount as u16
         budget.extraGroups = (graphGroups(g) - g.programCount) as u16
@@ -175,7 +183,7 @@ func graphCommands(g: &Graph, first: bool) -> usize {
     }
     for i in 0..g.passCount {
         let p = g.passes[i]
-        if first || !p.once {
+        if (first || !p.once) && (enabled || !p.conditional) {
             if p.kind == "compute" {
                 budget.compute += 1
             } else if p.indirectCount != 0 {
@@ -188,12 +196,19 @@ func graphCommands(g: &Graph, first: bool) -> usize {
                 budget.materialSwitches += (p.materialCount - 1) as u16
             } else if p.indexed {
                 budget.indexed += 1
+                if p.instanceLimit != 0 {
+                    vertexBindings += 24
+                }
             } else {
                 budget.fullscreen += 1
             }
         }
     }
-    return kgpu.RenderCommands(budget)
+    return kgpu.RenderCommands(budget) + vertexBindings
+}
+
+func graphCommands(g: &Graph, first: bool) -> usize {
+    return graphCommandBytes(g, first, true)
 }
 
 // Reserve a full write of each upload array, then align the entire
@@ -282,9 +297,75 @@ func validateGraph(g: &mut Graph, imports: []ShaderImport, mut formats: []mut u8
     return graphSlots(g) <= 255 || graphSizeError(g, "graph needs more than 255 persistent KGPU slots")
 }
 
+// A skipped prepass must not expose the previous frame's depth. Creation
+// still binds both sources on the first frame, even if it starts inactive.
+func conditionalChecks() -> bool {
+    var parser: Parser
+    parser.src = """
+        graph Optional(size:uvec2) {
+            uniform camera:mesh
+            buffer rows:upload(vec4,4)
+            buffer empty:upload(float,1)
+            buffer values:storage(float,64)
+            buffer state:history(u32,1)
+            resource z:textureDepth2d(size)
+            pass view=compute mesh.use(frame:camera, data:values or empty, dst:state) dispatch(1,1,1)
+            pass reduce=when(count) compute depth.reduce(frame:camera, depth:z, data:values) dispatch(tiles(8),tiles(8),1)
+            pass mask=when(count) render depth(camera) indexed(12,rows,3) -> depth(z)
+            pass display=render sky(camera) -> color(swapchain)
+        }
+        """
+    var g: Graph
+    if !graphBlock(&mut parser, &mut g) || g.gate != "count" || g.gateLimit != 3 {
+        return false
+    }
+    for i in 0..4 {
+        g.passes[i].pipeline = i
+    }
+    for i in 0..2 {
+        g.passes[i].inputs[0].slot = 1
+        g.passes[i].inputs[1].slot = 2
+        g.passes[i].inputs[1].writable = true
+    }
+    g.passes[2].indexed = true
+    g.programCount = 4
+    let imports = [ShaderImport.{ alias: "mesh" }, ShaderImport.{ alias: "depth" }, ShaderImport.{ alias: "sky" }]
+    var formats: [3]u8
+    if !validateGraph(&mut g, imports[..], formats[..]) || g.order[0] != 2 || g.order[1] != 1 || g.order[2] != 0 {
+        return false
+    }
+    if !g.buffers[0].instance || graphGroups(&g) != 5 || g.firstCommands - graphCommandBytes(&g, true, false) != 272 || g.nextCommands - graphCommandBytes(&g, false, false) != 272 {
+        return false
+    }
+    var data: [8192]u8
+    var out = Code.{ data: data[..] }
+    graphBegin(&mut out, &g)
+    graphCreate(&mut out, &g, false)
+    graphDraw(&mut out, &g)
+    let src = str.from_bytes(data[0..out.n])
+    if !str.contains(src, "GpuResBuffer(out, s.rows, 64, 168)") || !str.contains(src, "GpuOpDrawIndexed(out, 12, u_count, 0, 0, 0)") || !str.contains(src, "handle: s.empty, size: 4") || !str.contains(src, "commands -= 272") {
+        return false
+    }
+    g.passes[2].instanceLimit = 5
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[2].instanceLimit = 3
+    g.passes[1].conditional = false
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[1].conditional = true
+    g.passes[0].inputs[0].fallback = 0
+    return scheduleRejected(&mut g)
+}
+
 // The light runs once, before the camera. Both dispatches use hull's
 // kernel with different groups. The camera also uses hull's render stage.
 func graphBatchChecks() -> bool {
+    if !conditionalChecks() {
+        return false
+    }
     var parser: Parser
     parser.src = """
         graph Fleet(size: uvec2) {
@@ -373,6 +454,8 @@ func graphSummary(g: &Graph) uses /io/stderr:wo {
         put(&mut out, p.id)
         if p.once {
             put(&mut out, "*")
+        } else if p.conditional {
+            put(&mut out, "?")
         }
     }
     var logical: usize
@@ -384,6 +467,9 @@ func graphSummary(g: &Graph) uses /io/stderr:wo {
     eprintln("graph {}  {}", g.id, str.from_bytes(names[0..out.n]))
     eprintln("{} passes on the first frame, {} on later frames (* runs once)", g.passCount, g.passCount - g.onceCount)
     eprintln("{} command bytes on the first frame, {} on later frames before uploads", g.firstCommands, g.nextCommands)
+    if g.gate != "" {
+        eprintln("With {} = 0, skip ? passes and use {} first / {} later command bytes", g.gate, graphCommandBytes(g, true, false), graphCommandBytes(g, false, false))
+    }
     eprintln("{} targets in {} allocations, {} bytes at {} x {}", logical, g.targetCount, g.targetBytes, g.maxSide, g.maxSide)
     if g.bufferCount > 0 {
         eprintln("{} buffers, {} bytes, {} total bytes with targets", g.bufferCount, g.bufferBytes, g.bufferBytes + g.targetBytes)
