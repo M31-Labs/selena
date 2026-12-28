@@ -78,6 +78,10 @@ func (a *analysis) resolve(offset int) (symbol, int, int, bool) {
 	if !ok || inComment(a.src, start) {
 		return symbol{}, 0, 0, false
 	}
+	if a.inCompute(start) {
+		sym, ok := a.compute.symbols[word]
+		return sym, start, end, ok
+	}
 	sym, ok := a.resolveWord(word, start, end)
 	return sym, start, end, ok
 }
@@ -490,7 +494,7 @@ func (a *analysis) definition(uri string, pos Position) []Location {
 // signatureHelp answers textDocument/signatureHelp.
 func (a *analysis) signatureHelp(pos Position) *SignatureHelp {
 	offset := offsetAt(a.src, pos)
-	if offset < 0 || offset > len(a.src) || inComment(a.src, offset) {
+	if offset < 0 || offset > len(a.src) || inComment(a.src, offset) || a.inCompute(offset) {
 		return nil
 	}
 	// A comment-masked copy preserves offsets while preventing its punctuation
@@ -612,9 +616,16 @@ func (a *analysis) completion(pos Position) []CompletionItem {
 	if inComment(a.src, offset) {
 		return nil
 	}
+	if a.inCompute(offset) {
+		return a.computeCompletions(offset)
+	}
 	if !a.parsed {
 		// The line being typed is the likeliest syntax error: parse without it.
-		if program, ok := repairedProgram(a.src, offset); ok && len(program.Materials) >= len(a.program.Materials) {
+		src := a.src
+		if a.compute != nil {
+			src = a.compute.material
+		}
+		if program, ok := repairedProgram(src, offset); ok && len(program.Materials) >= len(a.program.Materials) {
 			repaired := *a
 			repaired.program = program
 			a = &repaired
@@ -711,6 +722,11 @@ func (a *analysis) memberCompletions(m hir.Material, inMaterial bool, dot, offse
 }
 
 func (a *analysis) scopeCompletions(m hir.Material, inMaterial bool, offset int, add func(CompletionItem)) {
+	if !inMaterial {
+		if _, inFunc := a.funcAt(offset); !inFunc {
+			add(CompletionItem{Label: "compute", Kind: CompletionKeyword, Detail: "A block of compute kernels and shared bindings."})
+		}
+	}
 	for _, kw := range keywordList {
 		add(CompletionItem{Label: kw, Kind: CompletionKeyword})
 	}

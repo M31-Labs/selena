@@ -1,0 +1,132 @@
+// fit_local_frames.elio — Polar-decomposition local frame extraction (Newton PR #8).
+//
+// Fits an orthogonal rotation R in SO(3) from each vertex's 1-ring CSR
+// rest-to-current neighborhood via 10 iterations of Muller quaternion polar
+// decomposition, then rotates the precomputed rest frame F_rest = [u, v, n]
+// (9 f32 per vertex) into frames[i*9 + 0..8].
+//
+// Shared buffer contract (<= 6 storage buffers):
+//   pos, rest_pos       : []f32 length 3*N
+//   csr_row_ptr         : []u32 length N+1
+//   csr_col_idx         : []u32 length E
+//   rest_frames, frames : []f32 length 9*N
+
+struct FitLocalFramesParams {
+  vertCount: u32;
+  _pad0: u32;
+  _pad1: u32;
+  _pad2: u32;
+}
+
+@group(0) @binding(0) uniform params: FitLocalFramesParams;
+@group(0) @binding(1) storage read pos: []f32;
+@group(0) @binding(2) storage read rest_pos: []f32;
+@group(0) @binding(3) storage read csr_row_ptr: []u32;
+@group(0) @binding(4) storage read csr_col_idx: []u32;
+@group(0) @binding(5) storage read rest_frames: []f32;
+@group(0) @binding(6) storage read_write frames: []f32;
+
+@workgroup(64) kernel fit_local_frames(gid: global_invocation_id) {
+  let i = gid.x;
+  if i >= params.vertCount { return; }
+
+  let b = i * 3u;
+  let p0 = vec3(pos[b], pos[b + 1u], pos[b + 2u]);
+  let r0p = vec3(rest_pos[b], rest_pos[b + 1u], rest_pos[b + 2u]);
+
+  let start = csr_row_ptr[i];
+  let end = csr_row_ptr[i + 1u];
+
+  var a0 = vec3(0.0, 0.0, 0.0);
+  var a1 = vec3(0.0, 0.0, 0.0);
+  var a2 = vec3(0.0, 0.0, 0.0);
+
+  for (var e: u32 = start; e < end; e = e + 1u) {
+    let jb = csr_col_idx[e] * 3u;
+    let dp = vec3(pos[jb], pos[jb + 1u], pos[jb + 2u]) - p0;
+    let dr = vec3(rest_pos[jb], rest_pos[jb + 1u], rest_pos[jb + 2u]) - r0p;
+    a0 = a0 + dp * dr.x;
+    a1 = a1 + dp * dr.y;
+    a2 = a2 + dp * dr.z;
+  }
+
+  var q = vec4(0.0, 0.0, 0.0, 1.0);
+  for (var it: u32 = 0u; it < 10u; it = it + 1u) {
+    let xx = q.x * q.x;
+    let yy = q.y * q.y;
+    let zz = q.z * q.z;
+    let xy = q.x * q.y;
+    let xz = q.x * q.z;
+    let yz = q.y * q.z;
+    let wx = q.w * q.x;
+    let wy = q.w * q.y;
+    let wz = q.w * q.z;
+
+    let rm0 = vec3(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy));
+    let rm1 = vec3(2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx));
+    let rm2 = vec3(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy));
+
+    let num = cross(rm0, a0) + cross(rm1, a1) + cross(rm2, a2);
+    let dotSum = dot(rm0, a0) + dot(rm1, a1) + dot(rm2, a2);
+    let numLen = length(num);
+
+    if numLen >= 0.00000001 {
+      if numLen < 10000000000.0 {
+        let angle = atan2(numLen, dotSum);
+        let halfA = 0.5 * angle;
+        let axis = num / numLen;
+        let sa = sin(halfA);
+        let dq = vec4(axis.x * sa, axis.y * sa, axis.z * sa, cos(halfA));
+        let qn = vec4(
+          dq.w * q.x + dq.x * q.w + dq.y * q.z - dq.z * q.y,
+          dq.w * q.y - dq.x * q.z + dq.y * q.w + dq.z * q.x,
+          dq.w * q.z + dq.x * q.y - dq.y * q.x + dq.z * q.w,
+          dq.w * q.w - dq.x * q.x - dq.y * q.y - dq.z * q.z
+        );
+        let qLen = length(qn);
+        if qLen > 0.00000001 {
+          q = qn / qLen;
+        }
+      }
+    }
+  }
+
+  let xx = q.x * q.x;
+  let yy = q.y * q.y;
+  let zz = q.z * q.z;
+  let xy = q.x * q.y;
+  let xz = q.x * q.z;
+  let yz = q.y * q.z;
+  let wx = q.w * q.x;
+  let wy = q.w * q.y;
+  let wz = q.w * q.z;
+
+  let rm0 = vec3(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy));
+  let rm1 = vec3(2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx));
+  let rm2 = vec3(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy));
+
+  let fb = i * 9u;
+  let ru = vec3(rest_frames[fb], rest_frames[fb + 1u], rest_frames[fb + 2u]);
+  let rv = vec3(rest_frames[fb + 3u], rest_frames[fb + 4u], rest_frames[fb + 5u]);
+  let rn = vec3(rest_frames[fb + 6u], rest_frames[fb + 7u], rest_frames[fb + 8u]);
+
+  var cu = rm0 * ru.x + rm1 * ru.y + rm2 * ru.z;
+  var cv = rm0 * rv.x + rm1 * rv.y + rm2 * rv.z;
+  var cn = rm0 * rn.x + rm1 * rn.y + rm2 * rn.z;
+
+  if dot(cu, cu) < 0.5 {
+    cu = ru;
+    cv = rv;
+    cn = rn;
+  }
+
+  frames[fb] = cu.x;
+  frames[fb + 1u] = cu.y;
+  frames[fb + 2u] = cu.z;
+  frames[fb + 3u] = cv.x;
+  frames[fb + 4u] = cv.y;
+  frames[fb + 5u] = cv.z;
+  frames[fb + 6u] = cn.x;
+  frames[fb + 7u] = cn.y;
+  frames[fb + 8u] = cn.z;
+}

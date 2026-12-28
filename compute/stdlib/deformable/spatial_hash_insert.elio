@@ -1,0 +1,122 @@
+// spatial_hash_insert.elio — Deterministic GPU spatial hash cell assignment
+// for Tier 2 broadphase over vertices (primKind == 0u) or triangles (primKind == 1u)
+// expanded by query radius r_q.
+//
+// Two-phase counting-sort build (ZERO float atomics):
+//   phase == 0u (count): increments cell_counts[h] for every overlapped cell of item i
+//                        and stores the primary cell hash in item_hash[i].
+//   (Host or stdlib.Scan computes exclusive prefix sum cell_offsets and zeroes cell_counts.)
+//   phase == 1u (scatter): allocates slot = atomicAdd(&cell_counts[h], 1u) and writes
+//                          cell_entries[cell_offsets[h] + slot] = i and
+//                          cell_keys[cell_offsets[h] + slot] = h.
+//
+// Hash reduction keeps intermediate products < 2^32 for tableSize <= 65535, so
+// WGSL, GLSL 450, Metal, and the CPU interpreter produce bit-identical bucket IDs.
+
+struct SpatialHashParams {
+  itemCount: u32;
+  tableSize: u32;
+  primKind: u32;
+  phase: u32;
+  invCellSize: f32;
+  queryRadius: f32;
+  maxCellsPerAxis: u32;
+  _pad0: u32;
+}
+
+@group(0) @binding(0) uniform params: SpatialHashParams;
+@group(0) @binding(1) storage read pos: []f32;
+@group(0) @binding(2) storage read tri_v: []u32;
+@group(0) @binding(3) storage read_write cell_counts: []atomic_u32;
+@group(0) @binding(4) storage read cell_offsets: []u32;
+@group(0) @binding(5) storage read_write cell_entries: []u32;
+@group(0) @binding(6) storage read_write cell_keys: []u32;
+@group(0) @binding(7) storage read_write item_hash: []u32;
+
+@workgroup(64) kernel spatial_hash_insert(gid: global_invocation_id) {
+  let i = gid.x;
+  if i >= params.itemCount { return; }
+  let ts = params.tableSize;
+  if ts == 0u { return; }
+
+  var bbMinX = 0.0;
+  var bbMinY = 0.0;
+  var bbMinZ = 0.0;
+  var bbMaxX = 0.0;
+  var bbMaxY = 0.0;
+  var bbMaxZ = 0.0;
+
+  if params.primKind == 0u {
+    let b = i * 3u;
+    bbMinX = pos[b];
+    bbMinY = pos[b + 1u];
+    bbMinZ = pos[b + 2u];
+    bbMaxX = bbMinX;
+    bbMaxY = bbMinY;
+    bbMaxZ = bbMinZ;
+  } else {
+    let tb = i * 3u;
+    let i0 = tri_v[tb] * 3u;
+    let i1 = tri_v[tb + 1u] * 3u;
+    let i2 = tri_v[tb + 2u] * 3u;
+    bbMinX = min(pos[i0], min(pos[i1], pos[i2]));
+    bbMinY = min(pos[i0 + 1u], min(pos[i1 + 1u], pos[i2 + 1u]));
+    bbMinZ = min(pos[i0 + 2u], min(pos[i1 + 2u], pos[i2 + 2u]));
+    bbMaxX = max(pos[i0], max(pos[i1], pos[i2]));
+    bbMaxY = max(pos[i0 + 1u], max(pos[i1 + 1u], pos[i2 + 1u]));
+    bbMaxZ = max(pos[i0 + 2u], max(pos[i1 + 2u], pos[i2 + 2u]));
+  }
+
+  let rq = params.queryRadius;
+  let invC = params.invCellSize;
+  let minX = i32(floor((bbMinX - rq) * invC));
+  let minY = i32(floor((bbMinY - rq) * invC));
+  let minZ = i32(floor((bbMinZ - rq) * invC));
+  var maxX = i32(floor((bbMaxX + rq) * invC));
+  var maxY = i32(floor((bbMaxY + rq) * invC));
+  var maxZ = i32(floor((bbMaxZ + rq) * invC));
+
+  var spanCap: i32 = i32(params.maxCellsPerAxis);
+  if spanCap < 1 { spanCap = 1; }
+  if maxX > minX + spanCap - 1 { maxX = minX + spanCap - 1; }
+  if maxY > minY + spanCap - 1 { maxY = minY + spanCap - 1; }
+  if maxZ > minZ + spanCap - 1 { maxZ = minZ + spanCap - 1; }
+
+  let px = 73856093u % ts;
+  let py = 19349663u % ts;
+  let pz = 83492791u % ts;
+
+  if params.phase == 0u {
+    let cx0 = i32(floor(0.5 * (bbMinX + bbMaxX) * invC));
+    let cy0 = i32(floor(0.5 * (bbMinY + bbMaxY) * invC));
+    let cz0 = i32(floor(0.5 * (bbMinZ + bbMaxZ) * invC));
+    let ux0 = u32(cx0 + 1048576);
+    let uy0 = u32(cy0 + 1048576);
+    let uz0 = u32(cz0 + 1048576);
+    let h0 = (((ux0 % ts) * px) % ts + ((uy0 % ts) * py) % ts + ((uz0 % ts) * pz) % ts) % ts;
+    item_hash[i] = h0;
+  }
+
+  for (var cz: i32 = minZ; cz <= maxZ; cz = cz + 1) {
+    let uz = u32(cz + 1048576);
+    let hz = ((uz % ts) * pz) % ts;
+    for (var cy: i32 = minY; cy <= maxY; cy = cy + 1) {
+      let uy = u32(cy + 1048576);
+      let hy = ((uy % ts) * py) % ts;
+      for (var cx: i32 = minX; cx <= maxX; cx = cx + 1) {
+        let ux = u32(cx + 1048576);
+        let hx = ((ux % ts) * px) % ts;
+        let h = (hx + hy + hz) % ts;
+        if params.phase == 0u {
+          let prevCnt = atomicAdd(&cell_counts[h], 1u);
+          if prevCnt == 4294967295u { return; }
+        } else {
+          let slot = atomicAdd(&cell_counts[h], 1u);
+          let dst = cell_offsets[h] + slot;
+          cell_entries[dst] = i;
+          cell_keys[dst] = h;
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,113 @@
+// grad_tetra_neohookean.elio — Vertex-centric CSR 3D volumetric tetrahedral
+// Stable Neo-Hookean elasticity gradient (Smith et al. 2018, ZERO atomics).
+//
+// Energy density (without log term, inversion-safe):
+//   Psi(F) = 0.5 * mu * (I_C - 3) - mu * (J - 1) + 0.5 * lam * (J - 1)^2
+// where F = Ds * DmInv in R^{3x3}, I_C = |f0|^2 + |f1|^2 + |f2|^2,
+// J = dot(f0, cross(f1, f2)), cofactor columns c0 = f1 x f2, c1 = f2 x f0, c2 = f0 x f1.
+// First Piola-Kirchhoff stress columns:
+//   P_k = mu * f_k + (lam * (J - 1) - mu) * c_k
+// Energy E = V0 * Psi(F), gradient H = V0 * P * DmInv^T = [g1, g2, g3], g0 = -(g1 + g2 + g3).
+//
+// Storage layout:
+//   tet_row_ptr    : []u32 length N+1
+//   tet_inc_idx    : []u32 incident tetrahedron indices per vertex
+//   tet_local_slot : []u32 local corner slot in {0, 1, 2, 3}
+//   tet_v          : []u32 length 4*M ([v0, v1, v2, v3] per tet)
+//   tet_dm_inv     : []f32 length 9*M (row-major 3x3 DmInv)
+//   tet_vol        : []f32 length M   (rest volume V0)
+
+struct TetNeoHookeanParams {
+  vertCount: u32;
+  _pad0: u32;
+  _pad1: u32;
+  _pad2: u32;
+  mu: f32;
+  lam: f32;
+  _pad3: f32;
+  _pad4: f32;
+}
+
+@group(0) @binding(0) uniform params: TetNeoHookeanParams;
+@group(0) @binding(1) storage read pos: []f32;
+@group(0) @binding(2) storage read tet_row_ptr: []u32;
+@group(0) @binding(3) storage read tet_inc_idx: []u32;
+@group(0) @binding(4) storage read tet_local_slot: []u32;
+@group(0) @binding(5) storage read tet_v: []u32;
+@group(0) @binding(6) storage read tet_dm_inv: []f32;
+@group(0) @binding(7) storage read tet_vol: []f32;
+@group(0) @binding(8) storage read_write grad: []f32;
+
+@workgroup(64) kernel grad_tetra_neohookean(gid: global_invocation_id) {
+  let i = gid.x;
+  if i >= params.vertCount { return; }
+
+  let start = tet_row_ptr[i];
+  let end = tet_row_ptr[i + 1u];
+  var acc = vec3(0.0, 0.0, 0.0);
+
+  for (var k: u32 = start; k < end; k = k + 1u) {
+    let t = tet_inc_idx[k];
+    let slot = tet_local_slot[k];
+    let tb = t * 4u;
+
+    let i0 = tet_v[tb] * 3u;
+    let i1 = tet_v[tb + 1u] * 3u;
+    let i2 = tet_v[tb + 2u] * 3u;
+    let i3 = tet_v[tb + 3u] * 3u;
+
+    let x0 = vec3(pos[i0], pos[i0 + 1u], pos[i0 + 2u]);
+    let x1 = vec3(pos[i1], pos[i1 + 1u], pos[i1 + 2u]);
+    let x2 = vec3(pos[i2], pos[i2 + 1u], pos[i2 + 2u]);
+    let x3 = vec3(pos[i3], pos[i3 + 1u], pos[i3 + 2u]);
+
+    let e1 = x1 - x0;
+    let e2 = x2 - x0;
+    let e3 = x3 - x0;
+
+    let db = t * 9u;
+    let b00 = tet_dm_inv[db];
+    let b01 = tet_dm_inv[db + 1u];
+    let b02 = tet_dm_inv[db + 2u];
+    let b10 = tet_dm_inv[db + 3u];
+    let b11 = tet_dm_inv[db + 4u];
+    let b12 = tet_dm_inv[db + 5u];
+    let b20 = tet_dm_inv[db + 6u];
+    let b21 = tet_dm_inv[db + 7u];
+    let b22 = tet_dm_inv[db + 8u];
+
+    let f0 = b00 * e1 + b10 * e2 + b20 * e3;
+    let f1 = b01 * e1 + b11 * e2 + b21 * e3;
+    let f2 = b02 * e1 + b12 * e2 + b22 * e3;
+
+    let c0 = cross(f1, f2);
+    let c1 = cross(f2, f0);
+    let c2 = cross(f0, f1);
+    let jVal = dot(f0, c0);
+
+    let dPsiDJ = params.lam * (jVal - 1.0) - params.mu;
+    let p0 = params.mu * f0 + dPsiDJ * c0;
+    let p1 = params.mu * f1 + dPsiDJ * c1;
+    let p2 = params.mu * f2 + dPsiDJ * c2;
+
+    let vol = tet_vol[t];
+    let g1 = vol * (b00 * p0 + b01 * p1 + b02 * p2);
+    let g2 = vol * (b10 * p0 + b11 * p1 + b12 * p2);
+    let g3 = vol * (b20 * p0 + b21 * p1 + b22 * p2);
+
+    if slot == 0u {
+      acc = acc - g1 - g2 - g3;
+    } else if slot == 1u {
+      acc = acc + g1;
+    } else if slot == 2u {
+      acc = acc + g2;
+    } else {
+      acc = acc + g3;
+    }
+  }
+
+  let bi = i * 3u;
+  grad[bi] = grad[bi] + acc.x;
+  grad[bi + 1u] = grad[bi + 1u] + acc.y;
+  grad[bi + 2u] = grad[bi + 2u] + acc.z;
+}

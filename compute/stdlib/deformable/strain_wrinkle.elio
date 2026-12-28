@@ -1,0 +1,149 @@
+// strain_wrinkle.elio — Vertex-centric CSR membrane principal strain,
+// compression micro-wrinkle intensity, 1-ring concave crease micro-AO, and
+// per-vertex optical speed (ZERO float atomics).
+//
+// For each vertex i:
+//   1. Incident triangles t in [tri_row_ptr[i]..tri_row_ptr[i+1]):
+//        F = [f0, f1] = Ds * DmInv in R^{3x2}
+//        C = F^T F = [[a, b], [b, c]]
+//        sigma_min, sigma_max = sqrt(max((a + c -/+ sqrt((a - c)^2 + 4*b^2)) * 0.5, 0.0))
+//      Averaging over incident triangles gives:
+//        compression = clamp((1.0 - avg_sigma_min) * wrinkleGain, 0.0, 1.0)
+//        stretch     = clamp((avg_sigma_max - 1.0) * stretchGain, 0.0, 1.0)
+//   2. 1-ring CSR neighbors j in [csr_row_ptr[i]..csr_row_ptr[i+1]):
+//        Compare vertex normal normals[i] against neighbor normal normals[j]
+//        and neighbor concavity (pos[j] - pos[i]) . normals[i]:
+//        elev  = max(dot(normalize(pos[j] - pos[i]), n_i), 0.0)
+//        nTurn = max(1.0 - dot(n_i, n_j), 0.0)
+//        concavity_j = elev * (1.0 + 0.5 * nTurn)
+//        crease_ao = clamp(1.0 - aoStrength * avg_concavity, 0.2, 1.0)
+//   3. Optical motion speed:
+//        speed = length(pos[i] - pos_prev[i]) * invDt
+//
+// Output layout:
+//   strain_ao : []f32 length 4*N (16 B stride, [compression, stretch, crease_ao, speed]),
+//               directly bindable as GoSX RoleVertex VertexFormatFloat32x4 (location 9).
+
+struct StrainWrinkleParams {
+  vertCount: u32;
+  _pad0: u32;
+  _pad1: u32;
+  _pad2: u32;
+  wrinkleGain: f32;
+  stretchGain: f32;
+  aoStrength: f32;
+  invDt: f32;
+}
+
+@group(0) @binding(0) uniform params: StrainWrinkleParams;
+@group(0) @binding(1) storage read pos: []f32;
+@group(0) @binding(2) storage read pos_prev: []f32;
+@group(0) @binding(3) storage read normals: []f32;
+@group(0) @binding(4) storage read tri_row_ptr: []u32;
+@group(0) @binding(5) storage read tri_inc_idx: []u32;
+@group(0) @binding(6) storage read tri_v: []u32;
+@group(0) @binding(7) storage read tri_dm_inv: []f32;
+@group(0) @binding(8) storage read csr_row_ptr: []u32;
+@group(0) @binding(9) storage read csr_col_idx: []u32;
+@group(0) @binding(10) storage read_write strain_ao: []f32;
+
+@workgroup(64) kernel strain_wrinkle(gid: global_invocation_id) {
+  let i = gid.x;
+  if i >= params.vertCount { return; }
+
+  let bi = i * 3u;
+  let xi = vec3(pos[bi], pos[bi + 1u], pos[bi + 2u]);
+  let xp = vec3(pos_prev[bi], pos_prev[bi + 1u], pos_prev[bi + 2u]);
+  let ni = vec3(normals[bi], normals[bi + 1u], normals[bi + 2u]);
+
+  let tStart = tri_row_ptr[i];
+  let tEnd = tri_row_ptr[i + 1u];
+  var sigMinSum = 0.0;
+  var sigMaxSum = 0.0;
+  var triCount = 0.0;
+
+  for (var k: u32 = tStart; k < tEnd; k = k + 1u) {
+    let t = tri_inc_idx[k];
+    let tb = t * 3u;
+    let i0 = tri_v[tb] * 3u;
+    let i1 = tri_v[tb + 1u] * 3u;
+    let i2 = tri_v[tb + 2u] * 3u;
+
+    let x0 = vec3(pos[i0], pos[i0 + 1u], pos[i0 + 2u]);
+    let x1 = vec3(pos[i1], pos[i1 + 1u], pos[i1 + 2u]);
+    let x2 = vec3(pos[i2], pos[i2 + 1u], pos[i2 + 2u]);
+
+    let e1 = x1 - x0;
+    let e2 = x2 - x0;
+
+    let db = t * 4u;
+    let b00 = tri_dm_inv[db];
+    let b01 = tri_dm_inv[db + 1u];
+    let b10 = tri_dm_inv[db + 2u];
+    let b11 = tri_dm_inv[db + 3u];
+
+    let dmNorm2 = b00 * b00 + b01 * b01 + b10 * b10 + b11 * b11;
+    if dmNorm2 > 0.000000000001 {
+      let f0 = b00 * e1 + b10 * e2;
+      let f1 = b01 * e1 + b11 * e2;
+
+      let a = dot(f0, f0);
+      let b = dot(f0, f1);
+      let c = dot(f1, f1);
+
+      let diff = a - c;
+      let disc = sqrt(max(diff * diff + 4.0 * b * b, 0.0));
+      let lamMin = max(0.5 * (a + c - disc), 0.0);
+      let lamMax = max(0.5 * (a + c + disc), 0.0);
+
+      sigMinSum = sigMinSum + sqrt(lamMin);
+      sigMaxSum = sigMaxSum + sqrt(lamMax);
+      triCount = triCount + 1.0;
+    }
+  }
+
+  var avgSigMin = 1.0;
+  var avgSigMax = 1.0;
+  if triCount > 0.0 {
+    avgSigMin = sigMinSum / triCount;
+    avgSigMax = sigMaxSum / triCount;
+  }
+  let compression = clamp((1.0 - avgSigMin) * params.wrinkleGain, 0.0, 1.0);
+  let stretch = clamp((avgSigMax - 1.0) * params.stretchGain, 0.0, 1.0);
+
+  let nStart = csr_row_ptr[i];
+  let nEnd = csr_row_ptr[i + 1u];
+  var concSum = 0.0;
+  var nbrCount = 0.0;
+
+  for (var m: u32 = nStart; m < nEnd; m = m + 1u) {
+    let j = csr_col_idx[m];
+    let bj = j * 3u;
+    let xj = vec3(pos[bj], pos[bj + 1u], pos[bj + 2u]);
+    let nj = vec3(normals[bj], normals[bj + 1u], normals[bj + 2u]);
+
+    let d = xj - xi;
+    let dLen = length(d);
+    if dLen > 0.000001 {
+      let dir = d / dLen;
+      let elev = max(dot(dir, ni), 0.0);
+      let nTurn = max(1.0 - dot(ni, nj), 0.0);
+      concSum = concSum + elev * (1.0 + 0.5 * nTurn);
+      nbrCount = nbrCount + 1.0;
+    }
+  }
+
+  var avgConc = 0.0;
+  if nbrCount > 0.0 {
+    avgConc = concSum / nbrCount;
+  }
+  let creaseAO = clamp(1.0 - params.aoStrength * avgConc, 0.2, 1.0);
+
+  let speed = length(xi - xp) * params.invDt;
+
+  let so = i * 4u;
+  strain_ao[so] = compression;
+  strain_ao[so + 1u] = stretch;
+  strain_ao[so + 2u] = creaseAO;
+  strain_ao[so + 3u] = speed;
+}

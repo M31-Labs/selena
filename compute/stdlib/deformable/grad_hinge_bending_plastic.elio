@@ -1,0 +1,163 @@
+// grad_hinge_bending_plastic.elio — Vertex-centric CSR dihedral hinge bending
+// with elastoplastic return mapping (NeDO Eq. 16, ZERO float atomics).
+//
+// Hinge topology:
+//   Shared edge: (v0, v1), e = x1 - x0
+//   Wing 1: (v0, v1, v2), n1 = (x1 - x0) x (x2 - x0)
+//   Wing 2: (v1, v0, v3), n2 = (x3 - x0) x (x1 - x0)
+//   Signed dihedral angle: theta = atan2(dot(cross(n1_hat, n2_hat), e_hat), dot(n1_hat, n2_hat))
+//   Exact dihedral gradients (Tamstorf & Grinspun 2013):
+//     g2 = -(|e| / |n1|^2) * n1
+//     g3 = -(|e| / |n2|^2) * n2
+//     g1 = -(dot(e1, e) / |e|^2) * g2 - (dot(e2, e) / |e|^2) * g3
+//     g0 = -(g1 + g2 + g3)
+//
+// Elastoplastic return mapping (active when thetaYield > 0.0):
+//   trial = theta - p_n
+//   crit  = thetaYield + hardening * alpha_n
+//   if |trial| > crit:
+//     dGamma   = (|trial| - crit) / (1.0 + hardening)
+//     p_new    = p_n + sign(trial) * dGamma
+//     alpha_new = alpha_n + dGamma
+//   dTheta = theta - p_new
+//   grad_s = (kb * hinge_weight[h] * dTheta) * g_s
+//
+// Race-free plastic state buffer (hinge_state, 4 f32 per hinge):
+//   [4*h + 0] = p_n      (read by all 4 corners in commitMode == 0u)
+//   [4*h + 1] = alpha_n  (read by all 4 corners in commitMode == 0u)
+//   [4*h + 2] = p_next   (written exclusively by slot == 0u in commitMode == 0u)
+//   [4*h + 3] = alpha_next
+// In commitMode == 1u, slot == 0u commits (p_next, alpha_next) -> (p_n, alpha_n).
+
+struct HingeBendingParams {
+  vertCount: u32;
+  commitMode: u32;
+  _pad0: u32;
+  _pad1: u32;
+  kb: f32;
+  thetaYield: f32;
+  hardening: f32;
+  _pad2: f32;
+}
+
+@group(0) @binding(0) uniform params: HingeBendingParams;
+@group(0) @binding(1) storage read pos: []f32;
+@group(0) @binding(2) storage read hinge_row_ptr: []u32;
+@group(0) @binding(3) storage read hinge_inc_idx: []u32;
+@group(0) @binding(4) storage read hinge_local_slot: []u32;
+@group(0) @binding(5) storage read hinge_v: []u32;
+@group(0) @binding(6) storage read hinge_weight: []f32;
+@group(0) @binding(7) storage read_write hinge_state: []f32;
+@group(0) @binding(8) storage read_write grad: []f32;
+
+@workgroup(64) kernel grad_hinge_bending_plastic(gid: global_invocation_id) {
+  let i = gid.x;
+  if i >= params.vertCount { return; }
+
+  let start = hinge_row_ptr[i];
+  let end = hinge_row_ptr[i + 1u];
+
+  if params.commitMode != 0u {
+    for (var kc: u32 = start; kc < end; kc = kc + 1u) {
+      if hinge_local_slot[kc] == 0u {
+        let hc = hinge_inc_idx[kc];
+        let sb = hc * 4u;
+        hinge_state[sb] = hinge_state[sb + 2u];
+        hinge_state[sb + 1u] = hinge_state[sb + 3u];
+      }
+    }
+    return;
+  }
+
+  var acc = vec3(0.0, 0.0, 0.0);
+
+  for (var k: u32 = start; k < end; k = k + 1u) {
+    let h = hinge_inc_idx[k];
+    let slot = hinge_local_slot[k];
+    let hb = h * 4u;
+
+    let i0 = hinge_v[hb] * 3u;
+    let i1 = hinge_v[hb + 1u] * 3u;
+    let i2 = hinge_v[hb + 2u] * 3u;
+    let i3 = hinge_v[hb + 3u] * 3u;
+
+    let x0 = vec3(pos[i0], pos[i0 + 1u], pos[i0 + 2u]);
+    let x1 = vec3(pos[i1], pos[i1 + 1u], pos[i1 + 2u]);
+    let x2 = vec3(pos[i2], pos[i2 + 1u], pos[i2 + 2u]);
+    let x3 = vec3(pos[i3], pos[i3 + 1u], pos[i3 + 2u]);
+
+    let e = x1 - x0;
+    let e1 = x2 - x0;
+    let e2 = x3 - x0;
+
+    let eLen2 = dot(e, e);
+    let n1 = cross(e, e1);
+    let n2 = cross(e2, e);
+    let n1Len2 = dot(n1, n1);
+    let n2Len2 = dot(n2, n2);
+
+    if eLen2 > 0.0000000001 {
+      if n1Len2 > 0.0000000001 {
+        if n2Len2 > 0.0000000001 {
+          let eLen = sqrt(eLen2);
+          let n1Len = sqrt(n1Len2);
+          let n2Len = sqrt(n2Len2);
+          let eHat = e / eLen;
+          let n1Hat = n1 / n1Len;
+          let n2Hat = n2 / n2Len;
+
+          let cosTheta = clamp(dot(n1Hat, n2Hat), -1.0, 1.0);
+          let sinTheta = dot(cross(n1Hat, n2Hat), eHat);
+          let theta = atan2(sinTheta, cosTheta);
+
+          let pOld = hinge_state[hb];
+          let alphaOld = hinge_state[hb + 1u];
+          let trial = theta - pOld;
+          var pNew = pOld;
+          var alphaNew = alphaOld;
+
+          if params.thetaYield > 0.0 {
+            let absTrial = abs(trial);
+            let crit = params.thetaYield + params.hardening * alphaOld;
+            if absTrial > crit {
+              let dGamma = (absTrial - crit) / (1.0 + max(params.hardening, 0.0));
+              let dir = select(-1.0, 1.0, trial >= 0.0);
+              pNew = pOld + dir * dGamma;
+              alphaNew = alphaOld + dGamma;
+            }
+          }
+
+          if slot == 0u {
+            hinge_state[hb + 2u] = pNew;
+            hinge_state[hb + 3u] = alphaNew;
+          }
+
+          let dTheta = theta - pNew;
+          let scale = params.kb * hinge_weight[h] * dTheta;
+
+          let g2 = (0.0 - eLen / n1Len2) * n1;
+          let g3 = (0.0 - eLen / n2Len2) * n2;
+          let w1 = dot(e1, e) / eLen2;
+          let w2 = dot(e2, e) / eLen2;
+          let g1 = (0.0 - w1) * g2 - w2 * g3;
+          let g0 = vec3(0.0, 0.0, 0.0) - g1 - g2 - g3;
+
+          if slot == 0u {
+            acc = acc + scale * g0;
+          } else if slot == 1u {
+            acc = acc + scale * g1;
+          } else if slot == 2u {
+            acc = acc + scale * g2;
+          } else {
+            acc = acc + scale * g3;
+          }
+        }
+      }
+    }
+  }
+
+  let bi = i * 3u;
+  grad[bi] = grad[bi] + acc.x;
+  grad[bi + 1u] = grad[bi + 1u] + acc.y;
+  grad[bi + 2u] = grad[bi + 2u] + acc.z;
+}

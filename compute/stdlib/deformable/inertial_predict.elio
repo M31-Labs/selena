@@ -1,0 +1,117 @@
+// inertial_predict.elio — VBD adaptive gravity inertial prediction for NeDO.
+//
+// Saves start-of-step positions pos -> pos_prev and computes the inertial
+// prediction Y = X^t + h * v_damped + adaptive(h^2 * a_g) per vertex.
+//
+// Pinned / kinematic vertices (inv_mass[i] <= 0.0) stay fixed at X^t when
+// hasTargets == 0u or follow target_pos[i] when hasTargets != 0u.
+//
+// Shared buffer contract (stride 3 f32 = 12 B, GoSX RoleVertex slot 0):
+//   pos, vel, pos_prev, pos_y, target_pos, vel_prev : []f32 length 3*N
+//   inv_mass                                        : []f32 length N
+
+struct InertialPredictParams {
+  vertCount: u32;
+  useAdaptive: u32;
+  initPosToY: u32;
+  hasTargets: u32;
+  dt: f32;
+  damping: f32;
+  gravityX: f32;
+  gravityY: f32;
+  gravityZ: f32;
+  _pad0: f32;
+  _pad1: f32;
+  _pad2: f32;
+}
+
+@group(0) @binding(0) uniform params: InertialPredictParams;
+@group(0) @binding(1) storage read_write pos: []f32;
+@group(0) @binding(2) storage read vel: []f32;
+@group(0) @binding(3) storage read_write pos_prev: []f32;
+@group(0) @binding(4) storage read_write pos_y: []f32;
+@group(0) @binding(5) storage read inv_mass: []f32;
+@group(0) @binding(6) storage read target_pos: []f32;
+@group(0) @binding(7) storage read vel_prev: []f32;
+
+@workgroup(64) kernel inertial_predict(gid: global_invocation_id) {
+  let i = gid.x;
+  if i >= params.vertCount { return; }
+  let b = i * 3u;
+  let px = pos[b];
+  let py = pos[b + 1u];
+  let pz = pos[b + 2u];
+  pos_prev[b] = px;
+  pos_prev[b + 1u] = py;
+  pos_prev[b + 2u] = pz;
+
+  let im = inv_mass[i];
+  if im <= 0.0 {
+    var kx = px;
+    var ky = py;
+    var kz = pz;
+    if params.hasTargets != 0u {
+      kx = target_pos[b];
+      ky = target_pos[b + 1u];
+      kz = target_pos[b + 2u];
+    }
+    pos_y[b] = kx;
+    pos_y[b + 1u] = ky;
+    pos_y[b + 2u] = kz;
+    if params.initPosToY != 0u {
+      pos[b] = kx;
+      pos[b + 1u] = ky;
+      pos[b + 2u] = kz;
+    }
+    return;
+  }
+
+  let dt = params.dt;
+  let dampScale = max(1.0 - params.damping * dt, 0.0);
+  let vx = vel[b];
+  let vy = vel[b + 1u];
+  let vz = vel[b + 2u];
+  let vdx = vx * dampScale;
+  let vdy = vy * dampScale;
+  let vdz = vz * dampScale;
+
+  let g = vec3(params.gravityX, params.gravityY, params.gravityZ);
+  let gLen = length(g);
+  var sGrav = 1.0;
+  if params.useAdaptive == 1u {
+    if gLen > 0.000001 {
+      if dt > 0.000001 {
+        let aEst = vec3(
+          (vx - vel_prev[b]) / dt,
+          (vy - vel_prev[b + 1u]) / dt,
+          (vz - vel_prev[b + 2u]) / dt
+        );
+        let aProj = dot(aEst, g) / gLen;
+        sGrav = clamp(aProj / gLen, 0.0, 1.0);
+      }
+    }
+  }
+
+  let dt2s = dt * dt * sGrav;
+  let vxX = px + dt * vdx;
+  let vxY = py + dt * vdy;
+  let vxZ = pz + dt * vdz;
+  let yx = vxX + dt2s * g.x;
+  let yy = vxY + dt2s * g.y;
+  let yz = vxZ + dt2s * g.z;
+
+  pos_y[b] = yx;
+  pos_y[b + 1u] = yy;
+  pos_y[b + 2u] = yz;
+  if params.initPosToY != 0u {
+    if params.useAdaptive == 2u {
+      pos[b] = vxX;
+      pos[b + 1u] = vxY;
+      pos[b + 2u] = vxZ;
+    } else {
+      pos[b] = yx;
+      pos[b + 1u] = yy;
+      pos[b + 2u] = yz;
+    }
+  }
+}

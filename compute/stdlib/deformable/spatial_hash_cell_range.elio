@@ -1,0 +1,46 @@
+// spatial_hash_cell_range.elio — Computes [cell_start[h], cell_end[h]) bucket
+// ranges from sorted cell_keys produced by spatial_hash_insert or radix/bitonic sort.
+//
+// Each bucket boundary is unique in sorted order, so every cell_start[h] and
+// cell_end[h] is written by at most one invocation (ZERO atomics, ZERO races).
+// Callers zero-initialize cell_start and cell_end before dispatch so empty
+// buckets naturally have start == end == 0.
+
+struct SpatialHashRangeParams {
+  entryCount: u32;
+  tableSize: u32;
+  _pad0: u32;
+  _pad1: u32;
+}
+
+@group(0) @binding(0) uniform params: SpatialHashRangeParams;
+@group(0) @binding(1) storage read cell_keys: []u32;
+@group(0) @binding(2) storage read_write cell_start: []u32;
+@group(0) @binding(3) storage read_write cell_end: []u32;
+
+@workgroup(64) kernel spatial_hash_cell_range(gid: global_invocation_id) {
+  let k = gid.x;
+  if k >= params.entryCount { return; }
+
+  let key = u32(cell_keys[k]);
+  if key >= params.tableSize { return; }
+
+  if k == 0u {
+    cell_start[key] = 0u;
+  } else {
+    let prevKey = u32(cell_keys[k - 1u]);
+    if prevKey != key {
+      cell_start[key] = k;
+    }
+  }
+
+  let nextIdx = k + 1u;
+  if nextIdx == params.entryCount {
+    cell_end[key] = nextIdx;
+  } else {
+    let nextKey = u32(cell_keys[nextIdx]);
+    if nextKey != key {
+      cell_end[key] = nextIdx;
+    }
+  }
+}

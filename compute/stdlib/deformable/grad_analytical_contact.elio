@@ -1,0 +1,171 @@
+// grad_analytical_contact.elio — Tier 1 analytical collider contacts +
+// smoothed Coulomb friction (NeDO Eq. 10, 14-15, ZERO float atomics).
+//
+// ColliderRecord layout (48 bytes = 3 x vec4<f32>, matches GoSX physics.GPUColliderRecord):
+//   a.xyz = center / p0 / plane normal
+//   a.w   = kind (0 = plane, 1 = sphere, 2 = capsule, 3 = box)
+//   b.xyz = p1 (capsule) / halfExtents (box) / (planeOffset, 0, 0) (plane)
+//   b.w   = radius (sphere, capsule, or box rounding radius)
+//   c.x   = stiffness kc (> 0 active)
+//   c.y   = Coulomb friction coefficient mu_f
+//   c.z   = contact radius rc
+//   c.w   = flags (< -0.5 disables collider)
+//
+// Energy (active when signed distance d_p < r_c):
+//   E_p = kc * (r_c - d_p)^3
+//   grad E_p = -3 * kc * (r_c - d_p)^2 * n_p,   N_p = 3 * kc * (r_c - d_p)^2
+//   u_p = (x - x_prev) - dot(x - x_prev, n_p) * n_p,   s = |u_p|
+//   psi'(s) / s = (2 - s / eps) / eps   if s < eps   else 1 / s
+//   grad E_{f,p} = mu_f * N_p * (psi'(s) / s) * u_p
+
+struct ColliderRecord {
+  a: vec4;
+  b: vec4;
+  c: vec4;
+}
+
+struct AnalyticalContactParams {
+  vertCount: u32;
+  colliderCount: u32;
+  _pad0: u32;
+  _pad1: u32;
+  frictionEps: f32;
+  _pad2: f32;
+  _pad3: f32;
+  _pad4: f32;
+}
+
+@group(0) @binding(0) uniform params: AnalyticalContactParams;
+@group(0) @binding(1) storage read pos: []f32;
+@group(0) @binding(2) storage read pos_prev: []f32;
+@group(0) @binding(3) storage read colliders: []ColliderRecord;
+@group(0) @binding(4) storage read_write grad: []f32;
+
+@workgroup(64) kernel grad_analytical_contact(gid: global_invocation_id) {
+  let i = gid.x;
+  if i >= params.vertCount { return; }
+
+  let bi = i * 3u;
+  let x = vec3(pos[bi], pos[bi + 1u], pos[bi + 2u]);
+  let xPrev = vec3(pos_prev[bi], pos_prev[bi + 1u], pos_prev[bi + 2u]);
+  let dxStep = x - xPrev;
+  let eps = max(params.frictionEps, 0.00000001);
+
+  var acc = vec3(0.0, 0.0, 0.0);
+
+  for (var ci: u32 = 0u; ci < params.colliderCount; ci = ci + 1u) {
+    let col = colliders[ci];
+    let kc = col.c.x;
+    let muF = col.c.y;
+    let rc = col.c.z;
+    let flags = col.c.w;
+
+    if kc > 0.0 {
+      if flags >= -0.5 {
+        let kind = u32(col.a.w + 0.5);
+        var dist = 1000000.0;
+        var nrm = vec3(0.0, 1.0, 0.0);
+
+        if kind == 0u {
+          // Half-space plane: dot(n, x) - planeOffset >= 0.
+          let nRaw = col.a.xyz;
+          let nLen = length(nRaw);
+          if nLen > 0.00000001 {
+            nrm = nRaw / nLen;
+            dist = dot(nrm, x) - col.b.x;
+          }
+        } else if kind == 1u {
+          // Sphere: center = a.xyz, radius = b.w.
+          let diff = x - col.a.xyz;
+          let dLen = length(diff);
+          if dLen > 0.00000001 {
+            nrm = diff / dLen;
+            dist = dLen - col.b.w;
+          } else {
+            nrm = vec3(0.0, 1.0, 0.0);
+            dist = 0.0 - col.b.w;
+          }
+        } else if kind == 2u {
+          // Capsule: segment [p0 = a.xyz, p1 = b.xyz], radius = b.w.
+          let p0 = col.a.xyz;
+          let ab = col.b.xyz - p0;
+          let ab2 = dot(ab, ab);
+          var tSeg = 0.0;
+          if ab2 > 0.000000000001 {
+            tSeg = clamp(dot(x - p0, ab) / ab2, 0.0, 1.0);
+          }
+          let closest = p0 + tSeg * ab;
+          let diff = x - closest;
+          let dLen = length(diff);
+          if dLen > 0.00000001 {
+            nrm = diff / dLen;
+            dist = dLen - col.b.w;
+          } else {
+            nrm = vec3(0.0, 1.0, 0.0);
+            dist = 0.0 - col.b.w;
+          }
+        } else if kind == 3u {
+          // Axis-aligned box: center = a.xyz, halfExtents = b.xyz, bevel radius = b.w.
+          let rel = x - col.a.xyz;
+          let he = col.b.xyz;
+          let qx = abs(rel.x) - he.x;
+          let qy = abs(rel.y) - he.y;
+          let qz = abs(rel.z) - he.z;
+          let ox = max(qx, 0.0);
+          let oy = max(qy, 0.0);
+          let oz = max(qz, 0.0);
+          let outLen = sqrt(ox * ox + oy * oy + oz * oz);
+          let sx = select(-1.0, 1.0, rel.x >= 0.0);
+          let sy = select(-1.0, 1.0, rel.y >= 0.0);
+          let sz = select(-1.0, 1.0, rel.z >= 0.0);
+          if outLen > 0.00000001 {
+            dist = outLen - col.b.w;
+            nrm = vec3(sx * ox, sy * oy, sz * oz) / outLen;
+          } else {
+            var bestQ = qx;
+            var bx = sx;
+            var by = 0.0;
+            var bz = 0.0;
+            if qy > bestQ {
+              bestQ = qy;
+              bx = 0.0;
+              by = sy;
+              bz = 0.0;
+            }
+            if qz > bestQ {
+              bestQ = qz;
+              bx = 0.0;
+              by = 0.0;
+              bz = sz;
+            }
+            dist = bestQ - col.b.w;
+            nrm = vec3(bx, by, bz);
+          }
+        }
+
+        if dist < rc {
+          let gap = rc - dist;
+          let normalMag = 3.0 * kc * gap * gap;
+          let gContact = (0.0 - normalMag) * nrm;
+          acc = acc + gContact;
+
+          if muF > 0.0 {
+            let uTan = dxStep - dot(dxStep, nrm) * nrm;
+            let slip = length(uTan);
+            var fScale = 0.0;
+            if slip < eps {
+              fScale = (2.0 - slip / eps) / eps;
+            } else {
+              fScale = 1.0 / slip;
+            }
+            acc = acc + (muF * normalMag * fScale) * uTan;
+          }
+        }
+      }
+    }
+  }
+
+  grad[bi] = grad[bi] + acc.x;
+  grad[bi + 1u] = grad[bi + 1u] + acc.y;
+  grad[bi + 2u] = grad[bi + 2u] + acc.z;
+}

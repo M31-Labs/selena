@@ -1,0 +1,263 @@
+// grad_mesh_contact.elio — Tier 2 vertex-centric mesh-mesh contact evaluation
+// over active Vertex-Triangle (VT, kind == 0u) and Edge-Edge (EE, kind == 1u)
+// pairs (ZERO float atomics).
+//
+// Evaluates exact closest-point distance d_p and unit contact normal n_p:
+//   - VT: point v0 vs triangle (v1, v2, v3) via Ericson Voronoi closest point
+//         alpha = (+1, -wa, -wb, -wc)
+//   - EE: edge (v0, v1) vs edge (v2, v3) via Ericson closest segment points
+//         alpha = (+(1-s), +s, -(1-t), -t)
+//
+// When d_p < r_c:
+//   E_p = kc * (r_c - d_p)^3,   N_p = 3 * kc * (r_c - d_p)^2
+//   grad_{v_s} E_p   = -N_p * alpha_s * n_p
+//   dx_rel           = sum_k alpha_k * (x_{v_k} - x_prev_{v_k})
+//   u_p              = dx_rel - dot(dx_rel, n_p) * n_p
+//   grad_{v_s} E_f,p = mu_f * N_p * (psi'(|u_p|) / |u_p|) * alpha_s * u_p
+
+struct MeshContactParams {
+  vertCount: u32;
+  _pad0: u32;
+  _pad1: u32;
+  _pad2: u32;
+  kc: f32;
+  muF: f32;
+  rc: f32;
+  frictionEps: f32;
+}
+
+@group(0) @binding(0) uniform params: MeshContactParams;
+@group(0) @binding(1) storage read pos: []f32;
+@group(0) @binding(2) storage read pos_prev: []f32;
+@group(0) @binding(3) storage read contact_row_ptr: []u32;
+@group(0) @binding(4) storage read contact_inc_idx: []u32;
+@group(0) @binding(5) storage read contact_local_slot: []u32;
+@group(0) @binding(6) storage read contact_v: []u32;
+@group(0) @binding(7) storage read contact_kind: []u32;
+@group(0) @binding(8) storage read_write grad: []f32;
+
+@workgroup(64) kernel grad_mesh_contact(gid: global_invocation_id) {
+  let i = gid.x;
+  if i >= params.vertCount { return; }
+
+  let start = contact_row_ptr[i];
+  let end = contact_row_ptr[i + 1u];
+  let eps = max(params.frictionEps, 0.00000001);
+  var acc = vec3(0.0, 0.0, 0.0);
+
+  for (var k: u32 = start; k < end; k = k + 1u) {
+    let c = contact_inc_idx[k];
+    let slot = contact_local_slot[k];
+    let kind = contact_kind[c];
+    let cb = c * 4u;
+
+    let i0 = contact_v[cb] * 3u;
+    let i1 = contact_v[cb + 1u] * 3u;
+    let i2 = contact_v[cb + 2u] * 3u;
+    let i3 = contact_v[cb + 3u] * 3u;
+
+    let x0 = vec3(pos[i0], pos[i0 + 1u], pos[i0 + 2u]);
+    let x1 = vec3(pos[i1], pos[i1 + 1u], pos[i1 + 2u]);
+    let x2 = vec3(pos[i2], pos[i2 + 1u], pos[i2 + 2u]);
+    let x3 = vec3(pos[i3], pos[i3 + 1u], pos[i3 + 2u]);
+
+    var a0 = 0.0;
+    var a1 = 0.0;
+    var a2 = 0.0;
+    var a3 = 0.0;
+    var rVec = vec3(0.0, 0.0, 0.0);
+    var fbNrm = vec3(0.0, 1.0, 0.0);
+
+    if kind == 0u {
+      // Vertex-Triangle: point x0 vs triangle (x1, x2, x3).
+      let ab = x2 - x1;
+      let ac = x3 - x1;
+      let ap = x0 - x1;
+      let d1 = dot(ab, ap);
+      let d2 = dot(ac, ap);
+
+      var wa = 0.0;
+      var wb = 0.0;
+      var wc = 0.0;
+      var done = false;
+
+      if d1 <= 0.0 {
+        if d2 <= 0.0 {
+          wa = 1.0;
+          done = true;
+        }
+      }
+
+      if !done {
+        let bp = x0 - x2;
+        let d3 = dot(ab, bp);
+        let d4 = dot(ac, bp);
+        if d3 >= 0.0 {
+          if d4 <= d3 {
+            wb = 1.0;
+            done = true;
+          }
+        }
+        if !done {
+          let vc = d1 * d4 - d3 * d2;
+          if vc <= 0.0 {
+            if d1 >= 0.0 {
+              if d3 <= 0.0 {
+                let vAB = d1 / max(d1 - d3, 0.000000000001);
+                wa = 1.0 - vAB;
+                wb = vAB;
+                done = true;
+              }
+            }
+          }
+          if !done {
+            let cp = x0 - x3;
+            let d5 = dot(ab, cp);
+            let d6 = dot(ac, cp);
+            if d6 >= 0.0 {
+              if d5 <= d6 {
+                wc = 1.0;
+                done = true;
+              }
+            }
+            if !done {
+              let vb = d5 * d2 - d1 * d6;
+              if vb <= 0.0 {
+                if d2 >= 0.0 {
+                  if d6 <= 0.0 {
+                    let wAC = d2 / max(d2 - d6, 0.000000000001);
+                    wa = 1.0 - wAC;
+                    wc = wAC;
+                    done = true;
+                  }
+                }
+              }
+              if !done {
+                let va = d3 * d6 - d5 * d4;
+                if va <= 0.0 {
+                  if (d4 - d3) >= 0.0 {
+                    if (d5 - d6) >= 0.0 {
+                      let wBC = (d4 - d3) / max((d4 - d3) + (d5 - d6), 0.000000000001);
+                      wb = 1.0 - wBC;
+                      wc = wBC;
+                      done = true;
+                    }
+                  }
+                }
+                if !done {
+                  let denom = 1.0 / max(va + vb + vc, 0.000000000001);
+                  wb = vb * denom;
+                  wc = vc * denom;
+                  wa = 1.0 - wb - wc;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      a0 = 1.0;
+      a1 = 0.0 - wa;
+      a2 = 0.0 - wb;
+      a3 = 0.0 - wc;
+      rVec = x0 - (wa * x1 + wb * x2 + wc * x3);
+      let fnRaw = cross(ab, ac);
+      let fnLen = length(fnRaw);
+      if fnLen > 0.00000001 {
+        fbNrm = fnRaw / fnLen;
+      }
+    } else {
+      // Edge-Edge: edge (x0, x1) vs edge (x2, x3).
+      let ed1 = x1 - x0;
+      let ed2 = x3 - x2;
+      let rE = x0 - x2;
+      let aa = dot(ed1, ed1);
+      let ee = dot(ed2, ed2);
+      let ff = dot(ed2, rE);
+
+      var sP = 0.0;
+      var tP = 0.0;
+
+      if aa <= 0.000000000001 {
+        if ee > 0.000000000001 {
+          tP = clamp(ff / ee, 0.0, 1.0);
+        }
+      } else {
+        let cc = dot(ed1, rE);
+        if ee <= 0.000000000001 {
+          sP = clamp((0.0 - cc) / aa, 0.0, 1.0);
+        } else {
+          let bb = dot(ed1, ed2);
+          let denom = aa * ee - bb * bb;
+          if denom > 0.000000000001 {
+            sP = clamp((bb * ff - cc * ee) / denom, 0.0, 1.0);
+          } else {
+            sP = 0.0;
+          }
+          tP = (bb * sP + ff) / ee;
+          if tP < 0.0 {
+            tP = 0.0;
+            sP = clamp((0.0 - cc) / aa, 0.0, 1.0);
+          } else if tP > 1.0 {
+            tP = 1.0;
+            sP = clamp((bb - cc) / aa, 0.0, 1.0);
+          }
+        }
+      }
+
+      a0 = 1.0 - sP;
+      a1 = sP;
+      a2 = 0.0 - (1.0 - tP);
+      a3 = 0.0 - tP;
+      rVec = ((1.0 - sP) * x0 + sP * x1) - ((1.0 - tP) * x2 + tP * x3);
+      let enRaw = cross(ed1, ed2);
+      let enLen = length(enRaw);
+      if enLen > 0.00000001 {
+        fbNrm = enRaw / enLen;
+      }
+    }
+
+    let dist = length(rVec);
+    if dist < params.rc {
+      var nrm = fbNrm;
+      if dist > 0.00000001 {
+        nrm = rVec / dist;
+      }
+
+      var aSlot = a3;
+      if slot == 0u {
+        aSlot = a0;
+      } else if slot == 1u {
+        aSlot = a1;
+      } else if slot == 2u {
+        aSlot = a2;
+      }
+
+      let gap = params.rc - dist;
+      let normalMag = 3.0 * params.kc * gap * gap;
+      acc = acc + (0.0 - normalMag * aSlot) * nrm;
+
+      if params.muF > 0.0 {
+        let dx0 = x0 - vec3(pos_prev[i0], pos_prev[i0 + 1u], pos_prev[i0 + 2u]);
+        let dx1 = x1 - vec3(pos_prev[i1], pos_prev[i1 + 1u], pos_prev[i1 + 2u]);
+        let dx2 = x2 - vec3(pos_prev[i2], pos_prev[i2 + 1u], pos_prev[i2 + 2u]);
+        let dx3 = x3 - vec3(pos_prev[i3], pos_prev[i3 + 1u], pos_prev[i3 + 2u]);
+        let dxRel = a0 * dx0 + a1 * dx1 + a2 * dx2 + a3 * dx3;
+        let uTan = dxRel - dot(dxRel, nrm) * nrm;
+        let slip = length(uTan);
+        var fScale = 0.0;
+        if slip < eps {
+          fScale = (2.0 - slip / eps) / eps;
+        } else {
+          fScale = 1.0 / slip;
+        }
+        acc = acc + (params.muF * normalMag * fScale * aSlot) * uTan;
+      }
+    }
+  }
+
+  let bi = i * 3u;
+  grad[bi] = grad[bi] + acc.x;
+  grad[bi + 1u] = grad[bi + 1u] + acc.y;
+  grad[bi + 2u] = grad[bi + 2u] + acc.z;
+}

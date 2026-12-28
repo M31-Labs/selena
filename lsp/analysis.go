@@ -70,6 +70,7 @@ type analysis struct {
 	results  map[string]selena.Result
 	diags    []Diagnostic
 	parseErr error
+	compute  *computeAnalysis
 }
 
 var (
@@ -80,8 +81,15 @@ var (
 )
 
 func analyze(src []byte, opts Options) *analysis {
+	return analyzeDocument(src, opts, false)
+}
+
+func analyzeDocument(src []byte, opts Options, standalone bool) *analysis {
 	hash := sha256.Sum256(src)
 	key := hex.EncodeToString(hash[:])
+	if standalone {
+		key = "elio/" + key
+	}
 	for _, module := range opts.Modules {
 		key += "\\x00" + string(module)
 	}
@@ -92,7 +100,7 @@ func analyze(src []byte, opts Options) *analysis {
 		return cached
 	}
 	analysisCacheMu.Unlock()
-	a := analyzeUncached(src, opts)
+	a := analyzeUncached(src, opts, standalone)
 	analysisCacheMu.Lock()
 	if existing := analysisCache[key]; existing != nil {
 		a = existing
@@ -108,8 +116,13 @@ func analyze(src []byte, opts Options) *analysis {
 	return a
 }
 
-func analyzeUncached(src []byte, opts Options) *analysis {
+func analyzeUncached(src []byte, opts Options, standalone bool) *analysis {
 	a := &analysis{src: src, results: map[string]selena.Result{}}
+	src = a.analyzeCompute(standalone)
+	if src == nil {
+		a.parsed = a.parseErr == nil
+		return a
+	}
 	program, err := parse.Program(src)
 	if err != nil {
 		a.parseErr = err

@@ -1,0 +1,28 @@
+// Compute writes one vec4 per instance. The draw consumes the same buffer
+// using a 16-byte instance stride. Only the first three vertices are used.
+compute {
+    @group(0) @binding(0) storage read_write instances: []vec4;
+
+    @workgroup(64) kernel advance(gid: global_invocation_id) {
+        let i = gid.x;
+        if i >= arrayLength(&instances) { return; }
+        let previous = instances[i];
+        instances[i] = vec4(previous.y, previous.z, previous.x, 1.0);
+    }
+}
+
+material Pulse {
+    instance tint : vec4
+    varying vColor : vec4
+
+    vertex() -> vec4 {
+        let x = float(vertexIndex & 1u) * 2.0 - 1.0
+        let y = float(vertexIndex >> 1u) * 2.0 - 1.0
+        vColor = tint
+        return vec4f(x, y, 0.0, 1.0)
+    }
+
+    surface(geo) -> color {
+        return rgb(geo.vColor.r, geo.vColor.g, geo.vColor.b)
+    }
+}

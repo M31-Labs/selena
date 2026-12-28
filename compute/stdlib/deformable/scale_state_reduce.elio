@@ -1,0 +1,87 @@
+// scale_state_reduce.elio — Single-workgroup grid-stride reduction over
+// vert_metrics[] into scale_state[4] = [s_curr, rms_curr, max_anchor_disp, trunc_ratio]
+// for NeDO scale correction Pi_s and broadphase anchor invalidation (ZERO float atomics).
+//
+// Dispatch exactly 1 workgroup (64 invocations). All barriers sit in uniform
+// control flow and read/write disjoint shared indices in each halving stage.
+
+struct ScaleReduceParams {
+  vertCount: u32;
+  resetScale: u32;
+  _pad0: u32;
+  _pad1: u32;
+  minScale: f32;
+  maxScale: f32;
+  emaBeta: f32;
+  _pad2: f32;
+}
+
+@group(0) @binding(0) uniform params: ScaleReduceParams;
+@group(0) @binding(1) storage read vert_metrics: []vec4;
+@group(0) @binding(2) storage read_write scale_state: []f32;
+
+@workgroup(64) kernel scale_state_reduce(lid: local_invocation_id) {
+  shared sMaxDisp: [64]f32;
+  shared sSumDx: [64]f32;
+  shared sSumPred: [64]f32;
+  shared sSumGrad: [64]f32;
+
+  let tid = lid.x;
+  var lMax = 0.0;
+  var lDx = 0.0;
+  var lPred = 0.0;
+  var lGrad = 0.0;
+
+  for (var i: u32 = tid; i < params.vertCount; i = i + 64u) {
+    let m = vert_metrics[i];
+    lMax = max(lMax, m.x);
+    lDx = lDx + m.y;
+    lPred = lPred + m.z;
+    lGrad = lGrad + m.w;
+  }
+
+  sMaxDisp[tid] = lMax;
+  sSumDx[tid] = lDx;
+  sSumPred[tid] = lPred;
+  sSumGrad[tid] = lGrad;
+  barrier;
+
+  var stride: u32 = 32u;
+  while stride > 0u {
+    if tid < stride {
+      let other = tid + stride;
+      sMaxDisp[tid] = max(sMaxDisp[tid], sMaxDisp[other]);
+      sSumDx[tid] = sSumDx[tid] + sSumDx[other];
+      sSumPred[tid] = sSumPred[tid] + sSumPred[other];
+      sSumGrad[tid] = sSumGrad[tid] + sSumGrad[other];
+    }
+    barrier;
+    stride = stride / 2u;
+  }
+
+  if tid == 0u {
+    let denom = max(3.0 * f32(params.vertCount), 1.0);
+    let rmsGrad = sqrt(sSumGrad[0] / denom);
+    let rmsDx = sqrt(sSumDx[0] / denom);
+    let rmsPred = sqrt(sSumPred[0] / denom);
+    var truncRatio = 1.0;
+    if rmsPred > 0.00000001 {
+      truncRatio = clamp(rmsDx / rmsPred, 0.0, 1.0);
+    }
+
+    let lo = max(params.minScale, 0.000001);
+    let hi = max(params.maxScale, lo);
+    var sNext = clamp(rmsGrad, lo, hi);
+    if params.resetScale == 0u {
+      let sPrev = scale_state[0];
+      let beta = clamp(params.emaBeta, 0.0, 1.0);
+      let sBlend = (1.0 - beta) * sPrev + beta * max(rmsGrad, lo);
+      sNext = clamp(sBlend, lo, hi);
+    }
+
+    scale_state[0] = sNext;
+    scale_state[1] = rmsGrad;
+    scale_state[2] = sMaxDisp[0];
+    scale_state[3] = truncRatio;
+  }
+}

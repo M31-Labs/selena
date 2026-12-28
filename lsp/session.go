@@ -12,7 +12,7 @@ import (
 	"m31labs.dev/selena/bindings"
 )
 
-// Session holds the open .sel documents of one client.
+// Session holds the open .sel and .elio documents of one client.
 type Session struct {
 	opts Options
 	docs map[string]*analysis
@@ -24,17 +24,20 @@ func NewSession(opts Options) *Session {
 }
 
 // IsSelena reports whether a document URI names a Selena source.
-func IsSelena(uri string) bool { return strings.HasSuffix(strings.ToLower(uri), ".sel") }
+func IsSelena(uri string) bool {
+	uri = strings.ToLower(uri)
+	return strings.HasSuffix(uri, ".sel") || strings.HasSuffix(uri, ".elio")
+}
 
 // Update stores a document's text, analyzes it and returns its diagnostics.
 // The result is never nil, so it publishes an empty set when the file is clean.
 func (s *Session) Update(uri, text string) []Diagnostic {
-	a := analyze([]byte(text), s.opts)
+	a := analyzeDocument([]byte(text), s.opts, strings.HasSuffix(strings.ToLower(uri), ".elio"))
 	if prev := s.docs[uri]; prev != nil && !a.parsed && prev.parsed && len(a.program.Materials) < len(prev.program.Materials) {
 		// Keep the last parsed program for hover and completion while the
 		// user types through a syntax error; diagnostics are the new ones.
 		keep := *prev
-		keep.src, keep.diags = a.src, a.diags
+		keep.src, keep.diags, keep.compute = a.src, a.diags, a.compute
 		a = &keep
 	}
 	s.docs[uri] = a

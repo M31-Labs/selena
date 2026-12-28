@@ -1,0 +1,173 @@
+// dat_truncate_and_update.elio — Divide-and-Truncate (DAT) planar truncation,
+// anchor allowance clamping, position update, K_his=3 history ring buffer shift,
+// and per-vertex metric recording for NeDO scale correction Pi_s (NeDO Sec. 4.2-4.3).
+//
+// Separating planes:
+//   plane_row_ptr[i] .. plane_row_ptr[i+1] indexes planes[] where each entry is
+//   vec4(nx, ny, nz, offset) representing the safe half-space dot(n, x) >= offset.
+//   Zero-normal planes (length^2 <= 1e-12) are ignored.
+//
+// Conservative truncation fraction alpha in [0, 1]:
+//   1. For every active plane with dot(n, dx) < -1e-10:
+//        d0 = dot(n, x) - offset
+//        alpha = min(alpha, gamma * max(d0, 0) / (-dot(n, dx)))
+//   2. Anchor allowance ball (when useAnchorLimit != 0u and queryRadius > 0):
+//        |(x + alpha * dx) - x_anchor| <= 0.5 * gamma * queryRadius
+//
+// History ring buffers (K_his = 3, length 9*N, vertex-contiguous [slot0, slot1, slot2]):
+//   slot 2 <- slot 1, slot 1 <- slot 0, slot 0 <- current (grad_i / dx_actual)
+//
+// Per-vertex metrics (vert_metrics[i], reduced into scale_state[4] by scale_state_reduce):
+//   x = |x_new - x_anchor|  (anchor displacement)
+//   y = |dx_actual|^2       (post-DAT displacement squared norm)
+//   z = |dx_cand|^2         (pre-DAT candidate displacement squared norm)
+//   w = |grad_i|^2          (gradient squared norm)
+
+struct DATParams {
+  vertCount: u32;
+  useAnchorLimit: u32;
+  _pad0: u32;
+  _pad1: u32;
+  gamma: f32;
+  queryRadius: f32;
+  stepScale: f32;
+  _pad2: f32;
+}
+
+@group(0) @binding(0) uniform params: DATParams;
+@group(0) @binding(1) storage read_write pos: []f32;
+@group(0) @binding(2) storage read pos_anchor: []f32;
+@group(0) @binding(3) storage read dx_pred: []f32;
+@group(0) @binding(4) storage read grad: []f32;
+@group(0) @binding(5) storage read inv_mass: []f32;
+@group(0) @binding(6) storage read plane_row_ptr: []u32;
+@group(0) @binding(7) storage read planes: []vec4;
+@group(0) @binding(8) storage read_write grad_hist: []f32;
+@group(0) @binding(9) storage read_write dx_hist: []f32;
+@group(0) @binding(10) storage read_write vert_metrics: []vec4;
+
+@workgroup(64) kernel dat_truncate_and_update(gid: global_invocation_id) {
+  let i = gid.x;
+  if i >= params.vertCount { return; }
+
+  let b = i * 3u;
+  let hb = i * 9u;
+  let x = vec3(pos[b], pos[b + 1u], pos[b + 2u]);
+  let xAnchor = vec3(pos_anchor[b], pos_anchor[b + 1u], pos_anchor[b + 2u]);
+  let g = vec3(grad[b], grad[b + 1u], grad[b + 2u]);
+
+  let im = inv_mass[i];
+  if im <= 0.0 {
+    // Shift history rings with zero for pinned vertices so neural features stay clean.
+    grad_hist[hb + 6u] = grad_hist[hb + 3u];
+    grad_hist[hb + 7u] = grad_hist[hb + 4u];
+    grad_hist[hb + 8u] = grad_hist[hb + 5u];
+    grad_hist[hb + 3u] = grad_hist[hb];
+    grad_hist[hb + 4u] = grad_hist[hb + 1u];
+    grad_hist[hb + 5u] = grad_hist[hb + 2u];
+    grad_hist[hb] = 0.0;
+    grad_hist[hb + 1u] = 0.0;
+    grad_hist[hb + 2u] = 0.0;
+
+    dx_hist[hb + 6u] = dx_hist[hb + 3u];
+    dx_hist[hb + 7u] = dx_hist[hb + 4u];
+    dx_hist[hb + 8u] = dx_hist[hb + 5u];
+    dx_hist[hb + 3u] = dx_hist[hb];
+    dx_hist[hb + 4u] = dx_hist[hb + 1u];
+    dx_hist[hb + 5u] = dx_hist[hb + 2u];
+    dx_hist[hb] = 0.0;
+    dx_hist[hb + 1u] = 0.0;
+    dx_hist[hb + 2u] = 0.0;
+
+    vert_metrics[i] = vec4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  let dxCand = params.stepScale * vec3(dx_pred[b], dx_pred[b + 1u], dx_pred[b + 2u]);
+  let gamma = clamp(params.gamma, 0.01, 0.999);
+  var alpha = 1.0;
+
+  let pStart = plane_row_ptr[i];
+  let pEnd = plane_row_ptr[i + 1u];
+  for (var p: u32 = pStart; p < pEnd; p = p + 1u) {
+    let pl = planes[p];
+    let n = pl.xyz;
+    let nLen2 = dot(n, n);
+    if nLen2 > 0.000000000001 {
+      let vn = dot(n, dxCand);
+      if vn < -0.0000000001 {
+        let d0 = dot(n, x) - pl.w;
+        if d0 <= 0.0 {
+          alpha = 0.0;
+        } else {
+          let aPlane = gamma * d0 / (0.0 - vn);
+          alpha = min(alpha, aPlane);
+        }
+      }
+    }
+  }
+
+  if params.useAnchorLimit != 0u {
+    if params.queryRadius > 0.0 {
+      let rAllow = 0.5 * gamma * params.queryRadius;
+      let dA = x - xAnchor;
+      let candOffset = dA + alpha * dxCand;
+      let candLen2 = dot(candOffset, candOffset);
+      let rAllow2 = rAllow * rAllow;
+      if candLen2 > rAllow2 {
+        let qa = dot(dxCand, dxCand);
+        if qa > 0.000000000001 {
+          let qb = dot(dA, dxCand);
+          let qc = dot(dA, dA) - rAllow2;
+          if qc <= 0.0 {
+            let disc = max(qb * qb - qa * qc, 0.0);
+            let tBall = ((0.0 - qb) + sqrt(disc)) / qa;
+            alpha = min(alpha, max(tBall, 0.0));
+          } else {
+            if qb < 0.0 {
+              let tIn = (0.0 - qb) / qa;
+              alpha = min(alpha, max(tIn, 0.0));
+            } else {
+              alpha = 0.0;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  alpha = clamp(alpha, 0.0, 1.0);
+  let dxActual = alpha * dxCand;
+  let xNew = x + dxActual;
+
+  pos[b] = xNew.x;
+  pos[b + 1u] = xNew.y;
+  pos[b + 2u] = xNew.z;
+
+  // Shift K_his = 3 ring buffers (newest in slot 0).
+  grad_hist[hb + 6u] = grad_hist[hb + 3u];
+  grad_hist[hb + 7u] = grad_hist[hb + 4u];
+  grad_hist[hb + 8u] = grad_hist[hb + 5u];
+  grad_hist[hb + 3u] = grad_hist[hb];
+  grad_hist[hb + 4u] = grad_hist[hb + 1u];
+  grad_hist[hb + 5u] = grad_hist[hb + 2u];
+  grad_hist[hb] = g.x;
+  grad_hist[hb + 1u] = g.y;
+  grad_hist[hb + 2u] = g.z;
+
+  dx_hist[hb + 6u] = dx_hist[hb + 3u];
+  dx_hist[hb + 7u] = dx_hist[hb + 4u];
+  dx_hist[hb + 8u] = dx_hist[hb + 5u];
+  dx_hist[hb + 3u] = dx_hist[hb];
+  dx_hist[hb + 4u] = dx_hist[hb + 1u];
+  dx_hist[hb + 5u] = dx_hist[hb + 2u];
+  dx_hist[hb] = dxActual.x;
+  dx_hist[hb + 1u] = dxActual.y;
+  dx_hist[hb + 2u] = dxActual.z;
+
+  let anchorDisp = length(xNew - xAnchor);
+  let dxActSq = dot(dxActual, dxActual);
+  let dxCandSq = dot(dxCand, dxCand);
+  let gradSq = dot(g, g);
+  vert_metrics[i] = vec4(anchorDisp, dxActSq, dxCandSq, gradSq);
+}
