@@ -237,7 +237,7 @@ func indexedIndirect(s: &mut Stream, pass: &Pass, frames: []u8, d: Descriptor, w
         if checked.size == pass.indexSize && checked.offset == pass.indexOffset && checked.width == pass.indexWidth && checked.vertexBytes == pass.vertexBytes {
             return true
         }
-        let full = [pass.indexSize / pass.indexWidth, 1u32, 0, 0, 0]
+        let full: [5]u32 = [pass.indexSize / pass.indexWidth, 1u32, 0, 0, 0]
         if !indexed(s, pass, frames, d, full[..]) {
             return false
         }

@@ -1,0 +1,208 @@
+pkg meshletcheck
+
+struct View {
+    matrix: [16]f32,
+    planes: [24]f32,
+    lengths: [6]f32,
+    height: f32,
+}
+
+struct Phase {
+    valid: bool,
+    target: usize,
+    step: usize,
+}
+
+struct Interval {
+    low: u32,
+    high: u32,
+}
+
+struct Projection {
+    ships: [3]Interval,
+    clusters: [64]Interval,
+    fades: usize,
+}
+
+func length(x: f32, y: f32, z: f32) -> f32 {
+    return squareRoot(x * x + y * y + z * z)
+}
+
+func perspective(v: &mut View, b: []u8, offset: usize) -> bool {
+    for i in 0..16 {
+        let f = number(b, offset + 4 * i)
+        if !f32Finite(f) {
+            return false
+        }
+        v.matrix[i] = f
+    }
+    // Column-major input, with the near plane at clip z = 0.
+    for i in 0..6 {
+        let p = 4 * i
+        for j in 0..4 {
+            let axis = v.matrix[4 * j + i / 2]
+            let w = v.matrix[4 * j + 3]
+            if i == 4 {
+                v.planes[p + j] = axis
+            } else if i % 2 == 0 {
+                v.planes[p + j] = w + axis
+            } else {
+                v.planes[p + j] = w - axis
+            }
+        }
+        let mag = length(v.planes[p], v.planes[p + 1], v.planes[p + 2])
+        if !f32Finite(mag) || mag == 0 {
+            return false
+        }
+        v.lengths[i] = mag
+    }
+    v.height = length(v.matrix[1], v.matrix[5], v.matrix[9])
+    return f32Finite(v.height) && v.height > 0
+}
+
+func world(p: Sphere, local: Sphere) -> Sphere {
+    return Sphere.{ x: p.x + local.x * p.radius, y: p.y + local.y * p.radius, z: p.z + local.z * p.radius, radius: local.radius * p.radius }
+}
+
+func inside(v: &View, s: Sphere) -> bool {
+    for i in 0..6 {
+        let p = 4 * i
+        let d = v.planes[p] * s.x + v.planes[p + 1] * s.y + v.planes[p + 2] * s.z + v.planes[p + 3]
+        if d < -s.radius * v.lengths[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// Track source rows, not GPU-compacted positions. An offscreen ship loses
+// history. A depth-hidden one continues to advance by one eighth per tick.
+func phase(v: &View, body: Sphere, detail: Sphere, scale: f32, prev: Phase, pin: bool) -> Phase {
+    if !inside(v, body) {
+        return Phase.{  }
+    }
+    let w = body.x * v.matrix[3] + body.y * v.matrix[7] + body.z * v.matrix[11] + v.matrix[15]
+    let diameter = detail.x * scale * v.height / maximum(0.0001f32, w)
+    var next = Phase.{ valid: true }
+    let limits: [2]f32 = [detail.y, detail.z]
+    for i in 0..2 {
+        var gate = limits[i]
+        if prev.valid && i >= prev.target {
+            gate *= 0.92f32
+        } else if prev.valid {
+            gate *= 1.08f32
+        }
+        if !pin && diameter < gate {
+            next.target = i + 1
+        }
+    }
+    next.step = next.target * 8
+    if prev.valid && prev.step < next.step {
+        next.step = prev.step + 1
+    } else if prev.valid && prev.step > next.step {
+        next.step = prev.step - 1
+    }
+    return next
+}
+
+func shadowCounts(m: &Model, view: &View, counts: []u8) -> bool uses /io/stderr:wo {
+    var expected: [48]u32
+    for i in 0..m.fleet.len {
+        let pose = m.fleet[i]
+        let tier = phase(view, world(pose, m.body), m.detail, pose.radius, Phase.{  }, false)
+        if tier.valid {
+            expected[3 * (i / 64) + tier.target] += 1
+        }
+    }
+    for i in 0..48 {
+        let got = word(counts, i * 4)
+        if got != expected[i] {
+            eprintln("Shadow page {} tier {} expected {} ships, got {}", i / 3, i % 3, expected[i], got)
+            return false
+        }
+    }
+    return true
+}
+
+func include(interval: &mut Interval, guaranteed: bool) {
+    interval.high += 1
+    if guaranteed {
+        interval.low += 1
+    }
+}
+
+func clusterVisible(v: &View, pose: Sphere, c: Cluster) -> bool {
+    var s = c.local
+    if pose.radius < 1 {
+        if c.flags == 1 {
+            return false
+        }
+        if c.flags == 2 {
+            // Collapsed stand vertices move to the local origin.
+            s.radius = maximum(s.radius, length(s.x, s.y, s.z) + 0.00001f32)
+        }
+    }
+    return inside(v, world(pose, s))
+}
+
+// With the depth pyramid disabled these intervals collapse to exact counts.
+// Otherwise the opaque prefix cannot self-occlude. All other survivors
+// must fit both the CPU frustum bound and the GPU's uncropped parent tier.
+func project(m: &Model, v: &View, casters: usize, mut history: []mut Phase, out: &mut Projection) {
+    var depth = casters != 0
+    for i in 0..m.fleet.len {
+        let pose = m.fleet[i]
+        let p = phase(v, world(pose, m.body), m.detail, pose.radius, history[i], i == 1 || i == 2)
+        history[i] = p
+        if i < casters && (!p.valid || p.step != 0) {
+            depth = false
+        }
+    }
+    let starts: [4]usize = [0usize, 36usize, 54usize, 64usize]
+    for i in 0..history.len {
+        let p = history[i]
+        if !p.valid {
+            continue
+        }
+        let guaranteed = i < casters || !depth
+        var pose = m.fleet[i]
+        let substep = p.step % 8
+        if substep != 0 {
+            out.fades += 1
+            // The classifier stores this tag as f32. Reproduce the rounding
+            // in the decoded scale before testing individual cluster bounds.
+            let tag = (substep as f32) + pose.radius * 0.5f32
+            pose.radius = (tag - (substep as f32)) * 2.0f32
+        }
+        let first = p.step / 8
+        let last = (p.step + 7) / 8
+        for tier in first..(last + 1) {
+            include(&mut out.ships[tier], i >= 64 || guaranteed)
+            for j in starts[tier]..starts[tier + 1] {
+                if clusterVisible(v, pose, m.clusters[j]) {
+                    include(&mut out.clusters[j], guaranteed)
+                }
+            }
+        }
+    }
+}
+
+func maximum(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+// The self-hosted native target has no sqrt intrinsic. Seed Newton's
+// iteration by halving the exponent and round to f32 only at the end.
+func squareRoot(value: f32) -> f32 {
+    if value == 0 {
+        return value
+    }
+    var x = math.f32_from_bits((math.f32_bits(value) >> 1) + 0x1fc00000) as f64
+    for i in 0..4 {
+        x = 0.5 * (x + (value as f64) / x)
+    }
+    return x as f32
+}

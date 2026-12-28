@@ -1,0 +1,269 @@
+pkg meshletcheck
+
+// validate.Check establishes command, resource, binding and upload bounds.
+// Follow the actual handles through the compute graph and indexed draws.
+struct Resources {
+    sizes: [256]u32,
+    groups: [256]usize,
+    entries: [256]u32,
+    light: u32,
+    camera: u32,
+    fleet: u32,
+    bounds: u32,
+    levels: u32,
+    clusters: u32,
+    sentinel: u32,
+    pyramid: u32,
+    vertices: u32,
+    indices: u32,
+}
+
+struct Uploads {
+    light: usize,
+    view: usize,
+    eye: usize,
+    vertices: usize,
+    indices: usize,
+    indexBytes: usize,
+    fleet: usize,
+    bounds: usize,
+    levels: usize,
+    clusters: usize,
+    sentinel: usize,
+}
+
+struct Frame {
+    view: usize,
+    casters: u32,
+}
+
+struct Trace {
+    side: u32,
+    model: Model,
+    light: usize,
+    frames: [33]Frame,
+}
+
+func slot(id: u32) -> usize {
+    return (id & 255) as usize
+}
+
+func declare(r: &mut Resources, b: []u8, p: usize) {
+    let id = word(b, p + 8)
+    let size = word(b, p + 12)
+    let usage = word(b, p + 16)
+    r.sizes[slot(id)] = size
+    if usage == 72 && size == 208 {
+        r.light = id
+    } else if usage == 72 && size == 592 {
+        r.camera = id
+    } else if usage == 40 && size == 4241 * 32 {
+        r.vertices = id
+    } else if usage == 24 {
+        r.indices = id
+    } else if usage == 168 && size == 16384 {
+        r.fleet = id
+    } else if usage == 136 && size == 32 {
+        r.bounds = id
+    } else if usage == 136 && size == 12 {
+        r.levels = id
+    } else if usage == 136 && size == 2048 {
+        r.clusters = id
+    } else if usage == 136 && size == 4 {
+        r.sentinel = id
+    } else if usage == 128 && size == 348161 * 4 {
+        r.pyramid = id
+    }
+}
+
+func upload(r: &Resources, u: &mut Uploads, b: []u8, p: usize, cold: bool) -> bool {
+    let id = word(b, p + 8)
+    let offset = word(b, p + 12)
+    let data = word(b, p + 16) as usize
+    let size = word(b, p + 20)
+    if id == r.camera {
+        if cold && offset == 0 && size == 208 && u.view == 0 {
+            u.view = data
+            u.eye = data + 192
+        } else if !cold && offset == 0 && size == 64 && u.view == 0 {
+            u.view = data
+        } else if !cold && offset == 192 && size == 16 && u.eye == 0 {
+            u.eye = data
+        } else {
+            return cold && offset == 208 && size == 384
+        }
+    } else if !cold || offset != 0 || size != r.sizes[slot(id)] {
+        return false
+    } else if id == r.light && u.light == 0 {
+        u.light = data
+    } else if id == r.vertices && u.vertices == 0 {
+        u.vertices = data
+    } else if id == r.indices && u.indices == 0 {
+        u.indices = data
+        u.indexBytes = size as usize
+    } else if id == r.fleet && u.fleet == 0 {
+        u.fleet = data
+    } else if id == r.bounds && u.bounds == 0 {
+        u.bounds = data
+    } else if id == r.levels && u.levels == 0 {
+        u.levels = data
+    } else if id == r.clusters && u.clusters == 0 {
+        u.clusters = data
+    } else if id == r.sentinel && u.sentinel == 0 && word(b, data) == 0 {
+        u.sentinel = data
+    } else {
+        return size == 262144
+    }
+    return true
+}
+
+struct Results {
+    poses: u32,
+    args: u32,
+    history: u32,
+}
+
+// A zero-occluder frame must bind the one-word sentinel to BOTH kernels.
+// The cluster dispatch consumes the classifier's poses, history and counts.
+func dispatch(r: &Resources, result: &mut Results, frames: []u8, group: usize, x: u32, y: u32, side: u32, stage: usize, active: bool) -> bool {
+    let p = r.groups[group]
+    let n = r.entries[group]
+    if p == 0 || (n != 3 && n != 8) {
+        return false
+    }
+    var ids: [8]u32
+    for i in 0..(n as usize) {
+        let at = p + 24 * i
+        let id = word(frames, at + 8)
+        if word(frames, at) != (i as u32) || word(frames, at + 12) != 0 || word(frames, at + 16) != r.sizes[slot(id)] {
+            return false
+        }
+        ids[i] = id
+    }
+    if stage == 1 {
+        return active && x == (side + 31) / 32 && x == y && n == 3 && ids[0] == r.camera && ids[2] == r.pyramid
+    }
+    if n != 8 || y != 1 || word(frames, p + 100) != 3 || word(frames, p + 124) != 3 {
+        return false
+    }
+    var depth = r.sentinel
+    if active {
+        depth = r.pyramid
+    }
+    if stage == 3 {
+        if x != 64 || ids[0] != r.camera || ids[1] != result.poses || ids[2] != result.history || ids[3] != r.clusters || ids[6] != depth || ids[7] != result.args || r.sizes[slot(ids[4])] != 65536 * 16 || r.sizes[slot(ids[5])] != 320 * 4 {
+            return false
+        }
+    } else {
+        var projection = r.camera
+        if stage == 0 {
+            projection = r.light
+        }
+        if x != 16 || ids[0] != projection || ids[1] != r.fleet || ids[2] != r.bounds || ids[3] != r.levels || ids[7] != depth || r.sizes[slot(ids[4])] != 3072 * 16 || r.sizes[slot(ids[5])] != 240 * 4 || r.sizes[slot(ids[6])] != 1024 * 4 {
+            return false
+        }
+        result.history = ids[6]
+    }
+    result.poses = ids[4]
+    result.args = ids[5]
+    return true
+}
+
+func scan(t: &mut Trace, r: &mut Resources, frames: []u8, start: usize, tick: usize) -> bool {
+    let b = frames[start..]
+    let cold = tick == 0
+    var stage: usize
+    var warm: u32
+    if !cold {
+        stage = 1
+        warm = 1
+    }
+    var u: Uploads
+    var result: Results
+    var group: usize
+    var casters: u32
+    var draws: u32
+    var shadow: u32
+    var mesh = false
+    var index = false
+    var instances = false
+    var p: usize = 96
+    let end = p + (word(b, 36) as usize)
+    while p < end {
+        let op = word(b, p)
+        if op < 24 && !cold {
+            return false
+        }
+        if op == 16 {
+            declare(r, b, p)
+        } else if op == 19 {
+            let id = slot(word(b, p + 8))
+            r.groups[id] = word(b, p + 24) as usize
+            r.entries[id] = word(b, p + 20)
+        } else if op == 48 {
+            if !upload(r, &mut u, b, p, cold) {
+                return false
+            }
+        } else if op == 34 {
+            group = slot(word(b, p + 12))
+        } else if op == 39 {
+            if stage == 1 && casters == 0 {
+                stage = 2
+            }
+            if stage > 3 || word(b, p + 16) != 1 || !dispatch(r, &mut result, frames, group, word(b, p + 8), word(b, p + 12), t.side, stage, casters != 0) {
+                return false
+            }
+            stage += 1
+        } else if op == 37 && stage == 1 && draws != 0 {
+            shadow += draws
+            draws = 0
+        } else if op == 32 {
+            mesh = false
+            index = false
+            instances = false
+        } else if op == 35 {
+            let id = word(b, p + 12)
+            let pos = word(b, p + 16)
+            let size = word(b, p + 20)
+            if word(b, p + 8) == 0 {
+                mesh = id == r.vertices && pos == 0 && size == 4241 * 32
+            } else if id == r.fleet {
+                instances = pos == 0 && size == 48 && stage == 1 && draws == 0
+            } else {
+                var stride: u32 = 1024
+                if stage == 4 {
+                    stride = 16384
+                }
+                instances = id == result.poses && size == stride && pos == stride * draws
+            }
+        } else if op == 41 {
+            index = word(b, p + 8) == r.indices && word(b, p + 12) == 1 && word(b, p + 16) == 0 && word(b, p + 20) == r.sizes[slot(r.indices)]
+        } else if op == 42 {
+            if casters != 0 || !mesh || !index || !instances || word(b, p + 8) != 13512 || word(b, p + 16) != 0 || word(b, p + 20) != 0 || word(b, p + 24) != 0 {
+                return false
+            }
+            casters = word(b, p + 12)
+            if casters == 0 || casters > 3 {
+                return false
+            }
+        } else if op == 44 {
+            if !mesh || !index || !instances || (stage != 1 && stage != 4) || word(b, p + 8) != result.args || word(b, p + 12) != draws * 20 {
+                return false
+            }
+            instances = false
+            draws += 1
+        }
+        p += word(b, p + 4) as usize
+    }
+    if (cold && shadow != 48) || (!cold && shadow != 0) || stage != 4 || draws != 64 || u.view == 0 || u.eye == 0 || word(b, u.eye + 12) != math.f32_bits((2 * casters + warm) as f32) {
+        return false
+    }
+    if cold {
+        if u.light == 0 || u.sentinel == 0 || word(b, u.light + 204) != 0 || !readModel(&mut t.model, b, &u) {
+            return false
+        }
+        t.light = u.light
+    }
+    t.frames[tick] = Frame.{ view: start + u.view, casters: casters }
+    return true
+}

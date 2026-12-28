@@ -1,0 +1,9 @@
+[package]
+name = "meshletcheck"
+version = "0.1.0"
+
+[dependencies]
+validate = { path = "../validate" }
+
+[targets]
+enabled = ["bin"]

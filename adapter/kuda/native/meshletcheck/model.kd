@@ -1,0 +1,163 @@
+pkg meshletcheck
+
+import std.wire
+
+struct Sphere {
+    x: f32,
+    y: f32,
+    z: f32,
+    radius: f32,
+}
+
+struct Cluster {
+    local: Sphere,
+    tier: usize,
+    flags: u32,
+    triangles: u32,
+}
+
+struct Model {
+    body: Sphere,
+    detail: Sphere,
+    fleet: [1024]Sphere,
+    clusters: [64]Cluster,
+    marker: usize,
+    control: bool,
+}
+
+func word(b: []u8, at: usize) -> u32 {
+    var r = wire.NewByteReader(b[at..])
+    return wire.ReadU32LE(&mut r)
+}
+
+func number(b: []u8, at: usize) -> f32 {
+    var r = wire.NewByteReader(b[at..])
+    return wire.ReadF32LE(&mut r)
+}
+
+func vector(b: []u8, at: usize) -> Sphere {
+    var r = wire.NewByteReader(b[at..])
+    return Sphere.{ x: wire.ReadF32LE(&mut r), y: wire.ReadF32LE(&mut r), z: wire.ReadF32LE(&mut r), radius: wire.ReadF32LE(&mut r) }
+}
+
+func f32Finite(value: f32) -> bool {
+    return (math.f32_bits(value) & 0x7fffffff) < 0x7f800000
+}
+
+func finite(s: Sphere) -> bool {
+    return f32Finite(s.x) && f32Finite(s.y) && f32Finite(s.z) && f32Finite(s.radius)
+}
+
+// Check the actual indexed triangles rather than trusting the uploaded flag.
+// U >= 1 tags stand geometry collapsed to the origin on small instances.
+func checkRange(b: []u8, vertices: usize, indices: usize, count: usize, c: Cluster) -> bool {
+    var tagged: usize
+    var farthest: f32
+    var low: [3]f32
+    var high: [3]f32
+    for i in 0..count {
+        let id = word(b, indices + i * 4)
+        if id >= 4241 {
+            return false
+        }
+        let at = vertices + (id as usize) * 32
+        let x = number(b, at) - c.local.x
+        let y = number(b, at + 4) - c.local.y
+        let z = number(b, at + 8) - c.local.z
+        let u = number(b, at + 24)
+        let d = x * x + y * y + z * z
+        if !f32Finite(d) || !f32Finite(u) {
+            return false
+        }
+        let delta: [3]f32 = [x, y, z]
+        for axis in 0..3 {
+            if i == 0 || low[axis] > delta[axis] {
+                low[axis] = delta[axis]
+            }
+            if i == 0 || high[axis] < delta[axis] {
+                high[axis] = delta[axis]
+            }
+        }
+        farthest = maximum(farthest, d)
+        if u >= 1 {
+            tagged += 1
+        }
+    }
+    var flag: u32
+    if tagged == count {
+        flag = 1
+    } else if tagged != 0 {
+        flag = 2
+    }
+    // Each axis must straddle the supplied center symmetrically. Allow
+    // f32 rounding and the compiler's small outward radius expansion.
+    for axis in 0..3 {
+        let gap = high[axis] + low[axis]
+        if gap < -0.000001f32 || gap > 0.000001f32 {
+            return false
+        }
+    }
+    let radius = squareRoot(farthest)
+    return flag == c.flags && radius <= c.local.radius && c.local.radius <= radius * 1.000016f32 + 0.00000002f32
+}
+
+// The second vec4 of each pair must partition its LOD exactly. Compare
+// integer-valued fields as floats before converting them to native indices.
+func readModel(m: &mut Model, b: []u8, u: &Uploads) -> bool {
+    if u.fleet == 0 || u.bounds == 0 || u.levels == 0 || u.clusters == 0 || u.vertices == 0 || u.indices == 0 {
+        return false
+    }
+    m.body = vector(b, u.bounds)
+    m.detail = vector(b, u.bounds + 16)
+    if !finite(m.body) || m.body.radius <= 0 || !finite(m.detail) || m.detail.x <= 0 || m.detail.y <= m.detail.z || m.detail.z <= 0 || m.detail.radius != 0 {
+        return false
+    }
+    for i in 0..m.fleet.len {
+        let pose = vector(b, u.fleet + i * 16)
+        if !finite(pose) || pose.radius <= 0 || pose.radius > 1 {
+            return false
+        }
+        m.fleet[i] = pose
+    }
+    m.marker = u.clusters + 15
+    m.control = number(b, u.clusters + 12) < 0
+    let boundaries: [4]usize = [0usize, 36usize, 54usize, 64usize]
+    var limit: u32 = 13513
+    var first: usize
+    for tier in 0..3 {
+        let level = word(b, u.levels + 4 * tier)
+        if (tier == 0 && level != 13512) || level == 0 || level >= limit || level % 3 != 0 {
+            return false
+        }
+        limit = level
+        let end = first + (level as usize)
+        if end * 4 > u.indexBytes {
+            return false
+        }
+        for i in boundaries[tier]..boundaries[tier + 1] {
+            let at = u.clusters + 32 * i
+            var s = vector(b, at)
+            if i == 0 && m.control {
+                s.radius = -s.radius
+            }
+            let row = vector(b, at + 16)
+            if !finite(s) || s.radius <= 0 || !finite(row) || row.x != (first as f32) || row.y < 3 || row.y > ((end - first) as f32) || row.z != (tier as f32) || (row.radius != 0 && row.radius != 1 && row.radius != 2) {
+                return false
+            }
+            let count = row.y as usize
+            if row.y != (count as f32) || count % 3 != 0 {
+                return false
+            }
+            let cluster = Cluster.{ local: s, tier: tier, flags: row.radius as u32, triangles: (count / 3) as u32 }
+            if !checkRange(b, u.vertices, u.indices + first * 4, count, cluster) {
+                return false
+            }
+            m.clusters[i] = cluster
+            first += count
+        }
+        if first != end {
+            return false
+        }
+    }
+    return first * 4 == u.indexBytes
+}

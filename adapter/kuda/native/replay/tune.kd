@@ -58,7 +58,22 @@ func chooseCap(runs: []Trial) -> usize {
     return best
 }
 
+func tuneChecker(preset: str) -> str {
+    if fleetPreset(preset) {
+        return "adapter/kuda/native/meshletcheck"
+    }
+    if preset == "meridian" {
+        return "adapter/kuda/native/meridiancheck"
+    }
+    return ""
+}
+
 func tuningChecks() {
+    assert(tuneChecker("meridian") == "adapter/kuda/native/meridiancheck")
+    assert(tuneChecker("fleet") == "adapter/kuda/native/meshletcheck")
+    assert(tuneChecker("fleet-auto") == tuneChecker("fleet"))
+    assert(tuneChecker("fleet/scene") == "")
+    assert(tuneChecker("lantern") == "")
     var runs: [8]Trial
     for i in 0..8 {
         runs[i] = Trial.{ median: 100, tail: 200 }
@@ -117,7 +132,7 @@ func tuneSource(project: str, scene: str, policy: usize, limit: usize) -> bool u
     }
 }
 
-func tuneMeridian(work: str, kuda: str, project: str, root: str, input: str, windows: bool, device: str) -> bool uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+func tuneMeridian(work: str, kuda: str, preset: str, project: str, root: str, input: str, windows: bool, device: str) -> bool uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
     if input != "" && !str.starts_with(input, "--") {
         eprintln("tuning expects a 33-frame preset, such as --size=896 or --sweep")
         return false
@@ -130,12 +145,15 @@ func tuneMeridian(work: str, kuda: str, project: str, root: str, input: str, win
     let scene = join(a[..], root, "scene")
     let reference = join(b[..], root, "off")
     let checker = join(e[..], work, "check")
-    let compile = [kuda, "build", "--no-cache", "--target=native", "-o", checker, "adapter/kuda/native/meridiancheck"]
+    let compile = [kuda, "build", "--no-cache", "--target=native", "-o", checker, tuneChecker(preset)]
     if fs.mkdir_all(scene).err != 0 || !run(compile[..]) {
         return false
     }
-    let files = ["kuda.toml", "app.mjs", "index.html", "scene.sel", "hull.sel", "shadow.sel", "sky.sel", "environment.sel", "resolve.sel", "occluder.sel", "livery.png", "finish.png", "levels.bin", "scene.gltf", "scene.bin"]
+    let files = ["kuda.toml", "app.mjs", "index.html", "scene.sel", "hull.sel", "shadow.sel", "sky.sel", "environment.sel", "resolve.sel", "occluder.sel", "livery.png", "finish.png", "levels.bin", "scene.gltf", "scene.bin", "meshlets.sel"]
     for i in 0..files.len {
+        if (files[i] == "meshlets.sel" && !fleetPreset(preset)) || (files[i] == "levels.bin" && preset == "fleet-auto") {
+            continue
+        }
         if !copyFile(join(c[..], project, files[i]), join(d[..], scene, files[i])) {
             return false
         }

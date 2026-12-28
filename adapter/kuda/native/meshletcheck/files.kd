@@ -1,0 +1,135 @@
+pkg meshletcheck
+
+import (
+    std.crypto
+    std.path
+    std.text
+    std.wire
+)
+
+func file(mut buf: []mut u8, dir: str, name: str) -> str {
+    let n = path.Join(dir.bytes(), name.bytes(), buf)
+    return str.from_bytes(buf[0..n])
+}
+
+func read(dir: str, name: str, mut data: []mut u8) -> usize uses /fs:ro {
+    var buf: [4096]u8
+    let fd = fs.open_ro(file(buf[..], dir, name))
+    if fd.err != 0 {
+        return 0
+    }
+    defer fs.close(fd.val)
+    let size = fs.fsize(fd.val)
+    if size.err != 0 || size.val > (data.len as u64) {
+        return 0
+    }
+    var at: usize
+    while at < (size.val as usize) {
+        let chunk = fs.pread(fd.val, at as u64, data[at..(size.val as usize)])
+        if chunk.err != 0 || chunk.val == 0 {
+            return 0
+        }
+        at += chunk.val
+    }
+    return at
+}
+
+func save(dir: str, name: str, data: []u8) -> bool uses /fs:rw {
+    var buf: [4096]u8
+    let result = fs.write_file(file(buf[..], dir, name), data)
+    return result.err == 0 && result.val == data.len
+}
+
+func writeTrace(dir: str, frames: []u8, inputs: []u8, pipes: []u8) -> bool uses /fs:rw {
+    var buf: [4096]u8
+    if dir == "" || !fs.exists(dir) || fs.exists(file(buf[..], dir, "frames.bin")) || fs.exists(file(buf[..], dir, "inputs.bin")) || fs.exists(file(buf[..], dir, "pipelines.bin")) {
+        return false
+    }
+    return save(dir, "inputs.bin", inputs) && save(dir, "pipelines.bin", pipes) && save(dir, "frames.bin", frames)
+}
+
+// The paired trace differs by a single sign bit and the cold frame CRC.
+func toggle(mut frames: []mut u8, marker: usize) {
+    frames[marker] = frames[marker] ^ 128
+    let end = word(frames.as_bytes(), 8) as usize
+    var blank = wire.NewByteWriter(frames[56..60])
+    wire.WriteU32LE(&mut blank, 0)
+    let crc = crypto.Crc32cBytes(frames[0..end].as_bytes())
+    var checksum = wire.NewByteWriter(frames[56..60])
+    wire.WriteU32LE(&mut checksum, crc)
+}
+
+func sameFile(dir: str, name: str, data: []u8) -> bool uses /fs:ro {
+    var pathBuf: [4096]u8
+    let fd = fs.open_ro(file(pathBuf[..], dir, name))
+    if fd.err != 0 {
+        return false
+    }
+    defer fs.close(fd.val)
+    let size = fs.fsize(fd.val)
+    if size.err != 0 || size.val != (data.len as u64) {
+        return false
+    }
+    var buf: [16384]u8
+    var at: usize
+    while at < data.len {
+        let n = fs.pread(fd.val, at as u64, buf[..])
+        if n.err != 0 || n.val == 0 || n.val > data.len - at || !text.Equal(data[at..(at + n.val)], buf[0..n.val]) {
+            return false
+        }
+        at += n.val
+    }
+    return true
+}
+
+// Compare endpoints in bounded strips, including at 2048 square. Reject
+// empty, flat, transparent, truncated or padded readbacks even without a pair.
+func image(dir: str, base: str, name: str, side: u32) -> bool uses /fs:ro {
+    var buf: [4096]u8
+    let fd = fs.open_ro(file(buf[..], dir, name))
+    if fd.err != 0 {
+        return false
+    }
+    defer fs.close(fd.val)
+    let other = fs.open_ro(file(buf[..], base, name))
+    if other.err != 0 {
+        return false
+    }
+    defer fs.close(other.val)
+    let expected = (side * side * 4) as usize
+    let aSize = fs.fsize(fd.val)
+    let bSize = fs.fsize(other.val)
+    if aSize.err != 0 || bSize.err != 0 || aSize.val != (expected as u64) || bSize.val != aSize.val {
+        return false
+    }
+    var a: [16384]u8
+    var b: [16384]u8
+    var first: [4]u8
+    var varied = false
+    var at: usize
+    while at < expected {
+        let n = fs.pread(fd.val, at as u64, a[..])
+        if n.err != 0 || n.val == 0 {
+            return false
+        }
+        if dir != base {
+            let m = fs.pread(other.val, at as u64, b[0..n.val])
+            if m.err != 0 || m.val != n.val || !text.Equal(a[0..n.val], b[0..n.val]) {
+                return false
+            }
+        }
+        for i in 0..n.val {
+            let channel = (at + i) % 4
+            if channel == 3 && a[i] != 255 {
+                return false
+            }
+            if at + i < 4 {
+                first[channel] = a[i]
+            } else if first[channel] != a[i] {
+                varied = true
+            }
+        }
+        at += n.val
+    }
+    return varied
+}

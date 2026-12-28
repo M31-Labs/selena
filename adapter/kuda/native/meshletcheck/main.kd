@@ -1,0 +1,191 @@
+pkg meshletcheck
+
+import validate
+
+struct Total {
+    instances: u32,
+    triangles: u32,
+}
+
+func matches(n: u32, bound: Interval) -> bool {
+    return n >= bound.low && n <= bound.high
+}
+
+// In the control, every meshlet in the same LOD sees exactly the same
+// number of parent instances. The optimized draw can only remove instances.
+func compareFrame(m: &Model, tick: usize, expected: &Projection, actual: []u8, control: []u8, kept: &mut Total, before: &mut Total) -> bool uses /io/stderr:wo {
+    var parents: [3]u32
+    let at = (48 + tick * 64) * 4
+    for i in 0..64 {
+        let c = m.clusters[i]
+        let n = word(actual, at + i * 4)
+        let bound = expected.clusters[i]
+        if !matches(n, bound) {
+            eprintln("Frame {} meshlet {} expected {}..{} instances, got {}", tick, i, bound.low, bound.high, n)
+            return false
+        }
+        kept.instances += n
+        kept.triangles += n * c.triangles
+        if control.len != 0 {
+            let count = word(control, at + i * 4)
+            if i == 0 || c.tier != m.clusters[i - 1].tier {
+                parents[c.tier] = count
+            }
+            if count != parents[c.tier] || !matches(count, expected.ships[c.tier]) || count < n {
+                eprintln("Frame {} meshlet {} has {} instances for {} control ships, expected {}..{} ships of tier {}", tick, i, n, count, expected.ships[c.tier].low, expected.ships[c.tier].high, c.tier)
+                return false
+            }
+            before.instances += count
+            before.triangles += count * c.triangles
+        }
+    }
+    return true
+}
+
+func check(t: &Trace, b: []u8, actual: []u8, control: []u8, sweep: bool) -> bool uses /io/stderr:wo, /io/stdout:wo {
+    var view: View
+    if !perspective(&mut view, b, t.light) || !shadowCounts(&t.model, &view, actual) || (control.len != 0 && !shadowCounts(&t.model, &view, control)) {
+        return false
+    }
+    var history: [1024]Phase
+    var kept: Total
+    var before: Total
+    var schedule: [4]usize
+    var paused = false
+    var resumed = false
+    var fades: usize
+    var exact: usize
+    for tick in 0..33 {
+        let frame = t.frames[tick]
+        if !perspective(&mut view, b, frame.view) {
+            return false
+        }
+        let n = frame.casters as usize
+        schedule[n] += 1
+        if n == 0 {
+            exact += 1
+            if exact < tick + 1 {
+                paused = true
+            }
+        } else if paused {
+            resumed = true
+        }
+        var bounds: Projection
+        project(&t.model, &view, n, history[..], &mut bounds)
+        if !compareFrame(&t.model, tick, &bounds, actual, control, &mut kept, &mut before) {
+            return false
+        }
+        fades += bounds.fades
+    }
+    if sweep {
+        // The thumbnail crosses detail thresholds. At larger sizes the
+        // same flight can stay at one level for the whole round trip.
+        if !resumed || (t.side == 256 && fades == 0) {
+            eprintln("Expected depth to stop and resume, with LOD transitions at 256 pixels")
+            return false
+        }
+        for i in 0..16 {
+            if word(b, t.frames[0].view + 4 * i) != word(b, t.frames[32].view + 4 * i) {
+                eprintln("The camera sweep must return to its starting view")
+                return false
+            }
+        }
+    }
+    println("Prepass frames by prefix 0..3 = {}, {}, {}, {}. Fading ships summed across frames = {}", schedule[0], schedule[1], schedule[2], schedule[3], fades)
+    println("Camera submitted {} meshlet instances and {} triangles", kept.instances, kept.triangles)
+    if control.len != 0 {
+        if kept.instances >= before.instances || kept.triangles >= before.triangles {
+            eprintln("Expected fewer meshlet instances and triangles than the control")
+            return false
+        }
+        println("Control submitted {} meshlet instances and {} triangles. Saved {} instances and {} triangles", before.instances, before.triangles, before.instances - kept.instances, before.triangles - kept.triangles)
+    }
+    return kept.instances != 0
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
+    let sweep = os.argc() == 3 && os.argv(2) == "--sweep"
+    let prefix = os.argc() == 4 && os.argv(2) == "--prefix"
+    let cap = os.argc() == 4 && os.argv(2) == "--cap"
+    let create = os.argc() == 4 && os.argv(2) == "--control"
+    let paired = os.argc() == 4 && os.argv(2) == "--compare"
+    if os.argc() != 2 && !sweep && !prefix && !cap && !create && !paired {
+        eprintln("usage: kuda run --target=native adapter/kuda/native/meshletcheck -- DIR [--sweep | --prefix N | --cap N | --control EMPTY-DIR | --compare BASE]")
+        return 2
+    }
+    var limit: u32 = 3
+    if prefix || cap {
+        let arg = os.argv(3).bytes()
+        if arg.len != 1 || arg[0] < 48 || arg[0] > 51 {
+            eprintln("Expected {} 0, 1, 2 or 3", os.argv(2))
+            return 2
+        }
+        limit = (arg[0] - 48) as u32
+    }
+    let dir = os.argv(1)
+    var t: Trace
+    var inputs: [396]u8
+    var pipes: [672]u8
+    var frames: [2097152]u8
+    let n = read(dir, "frames.bin", frames[..])
+    if read(dir, "inputs.bin", inputs[..]) != inputs.len || read(dir, "pipelines.bin", pipes[..]) != pipes.len {
+        eprintln("Expected 33 packets and seven pipeline descriptors")
+        return 1
+    }
+    t.side = word(inputs[..], 0)
+    if t.side == 0 || t.side > 2048 || validate.Check(frames[0..n], pipes[..], t.side) != 33 {
+        eprintln("Expected a valid 33-frame KGPU stream")
+        return 1
+    }
+    var r: Resources
+    var start: usize
+    for i in 0..33 {
+        if word(inputs[..], i * 12) != t.side || !scan(&mut t, &mut r, frames[0..n], start, i) {
+            eprintln("Unexpected mesh, dispatch, draw or camera in frame {}", i)
+            return 1
+        }
+        if t.frames[i].casters > limit || (prefix && t.frames[i].casters != limit) {
+            eprintln("Frame {} selected {} occluders for {} {}", i, t.frames[i].casters, os.argv(2), limit)
+            return 1
+        }
+        start += word(frames[..], start + 8) as usize
+    }
+    if paired != t.model.control {
+        eprintln("Use --compare BASE on the negative-radius control replay only")
+        return 1
+    }
+    if create || paired {
+        toggle(frames[0..n], t.model.marker)
+    }
+    if create {
+        if !writeTrace(os.argv(3), frames[0..n], inputs[..], pipes[..]) {
+            eprintln("Expected a writable, empty trace directory")
+            return 1
+        }
+        return 0
+    }
+    var base = dir
+    var control: [8640]u8
+    var size: usize
+    if paired {
+        base = os.argv(3)
+        size = read(dir, "indirect.bin", control[..])
+        if size != control.len || !sameFile(base, "inputs.bin", inputs[..]) || !sameFile(base, "pipelines.bin", pipes[..]) || !sameFile(base, "frames.bin", frames[0..n]) {
+            eprintln("Expected the same replay with only the first meshlet radius negated")
+            return 1
+        }
+    }
+    var actual: [8640]u8
+    if read(base, "indirect.bin", actual[..]) != actual.len {
+        eprintln("Expected 48 shadow and 2112 camera counts in indirect.bin")
+        return 1
+    }
+    if !image(dir, base, "first.rgba", t.side) || !image(dir, base, "last.rgba", t.side) {
+        eprintln("Expected matching opaque first and last readbacks at {} square", t.side)
+        return 1
+    }
+    if !check(&t, frames[0..n], actual[..], control[0..size], sweep) {
+        return 1
+    }
+    return 0
+}
