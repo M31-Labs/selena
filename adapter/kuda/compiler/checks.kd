@@ -291,6 +291,32 @@ func valueChecks() -> bool {
     return true
 }
 
+func fieldChecks() -> bool {
+    let scene = """
+        material Fields {
+            surface(geo) -> color {
+                let p = geo.worldPos
+                let ball = fieldSphere(p,0.6)
+                let rod = fieldCapsule(p,vec3(0.1),vec3(-0.5),0.4)
+                let d = fieldUnion(ball,rod,0.2)
+                let w = fieldWeight(p,vec3(0.4,0.3,0.5))
+                let pull = vec3(0.0,0.12,0.1)
+                let n = deformNormal(d.xyz,pull*w.x,pull*w.y,pull*w.z)
+                let f = fresnelSchlick(1.0,1.50,0.9)
+                let s = ggxDielectric(0.8,0.5,0.6,f,0.3)
+                let albedo = transmittance(vec3(0.4),w.w)
+                return diffuseWrap(n.y,vec3(0.2))*albedo+vec3(s+d.w)
+            }
+        }
+        """
+    let invalid = "material A { surface(geo) -> color { return fieldWeight(geo.uv,vec3(1.0)).xyz } }"
+    let own = "fn fieldSphere(x: float) -> float { return x } material A { surface(geo) -> color { return vec3(fieldSphere(1.0)) } }"
+    return sample(scene, false, 12288, "fn deformNormal(", "sdRevolve") &&
+           sample(scene, true, 12288, "float4 fieldWeight(", "selGGX") &&
+           sample(own, false, 4096, "fn fieldSphere(v_x", "fieldWeight") &&
+           sample(invalid, false, 4096, "", "")
+}
+
 func shapeChecks() -> bool {
     let model = """
         material Gauge {
@@ -320,7 +346,7 @@ func shapeChecks() -> bool {
 }
 
 func selfTest() -> bool uses /io/stderr:wo {
-    if !shapeChecks() {
+    if !fieldChecks() || !shapeChecks() {
         eprintln("shape function checks failed")
         return false
     }

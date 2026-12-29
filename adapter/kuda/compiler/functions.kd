@@ -187,7 +187,7 @@ func builtinResult(id: str, args: []str, fragment: bool) -> str {
     return ""
 }
 
-// Signed distances have negative interiors. Compile only the requested
+// Compile only the requested geometry, differential and lighting
 // primitives as typed Selena functions so both back ends share one body.
 // A user declaration with the same name takes precedence.
 func shapeFunctions(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
@@ -206,8 +206,20 @@ func shapeFunctions(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
         "sdSubtract(a: float, b: float, k: float) -> float { if k <= 0.0 { return max(a,-b) } let h = max(k-abs(a+b),0.0)/k return max(a,-b)+0.25*k*h*h }",
         "sdExtrude(d: float, z: float, halfHeight: float) -> float { let h = abs(z)-halfHeight return min(max(d,h),0.0)+length(max(vec2(d,h),0.0)) }",
         "sdRevolve(q: vec3, offset: float) -> vec2 { return vec2(length(q.xz)-offset,q.y) }",
-        "bezier3(a: vec3, b: vec3, c: vec3, d: vec3, t: float) -> vec3 { let e = mix(b,c,t) return mix(mix(mix(a,b,t),e,t),mix(e,mix(c,d,t),t),t) }"
+        "bezier3(a: vec3, b: vec3, c: vec3, d: vec3, t: float) -> vec3 { let e = mix(b,c,t) return mix(mix(mix(a,b,t),e,t),mix(e,mix(c,d,t),t),t) }",
+        // A differential field packs its spatial gradient in xyz and value
+        // in w. Keep the gradient unnormalized when composing operations.
+        "fieldSphere(q: vec3, r: float) -> vec4 { let d = length(q) return vec4(q/max(d,0.000000000001),d-r) }",
+        "fieldCapsule(q: vec3, a: vec3, b: vec3, r: float) -> vec4 { let ab = b-a let t = saturate(dot(q-a,ab)/max(dot(ab,ab),0.000000000000000000000001)) let v = q-a-ab*t let d = length(v) return vec4(v/max(d,0.000000000001),d-r) }",
+        "fieldUnion(a: vec4, b: vec4, k: float) -> vec4 { if k <= 0.0 { if a.w <= b.w { return a } return b } let h = saturate(0.5+0.5*(b.w-a.w)/k) return vec4(mix(b.xyz,a.xyz,h),mix(b.w,a.w,h)-k*h*(1.0-h)) }",
+        "fieldWeight(q: vec3, radii: vec3) -> vec4 { if min(min(radii.x,radii.y),radii.z) <= 0.0 { return vec4(0.0) } let v = q/radii let r = length(v) if r >= 1.0 { return vec4(0.0) } let s = 1.0-r let k = s*s*s return vec4((-20.0*k)*v/radii,k*s*(1.0+4.0*r)) }",
+        "deformNormal(n: vec3, dx: vec3, dy: vec3, dz: vec3) -> vec3 { let x = dx+vec3(1.0,0.0,0.0) let y = dy+vec3(0.0,1.0,0.0) let z = dz+vec3(0.0,0.0,1.0) let v = n.x*cross(y,z)+n.y*cross(z,x)+n.z*cross(x,y) if dot(v,v) < 0.000000000001 { return n } return normalize(v) }",
+        "ggxDielectric(nh: float, nl: float, nv: float, fresnel: float, slope: float) -> float { if nl <= 0.0 || nv <= 0.0 { return 0.0 } let a2 = clamp(slope*slope,0.0001,1.0) let x = saturate(nh) let d = (1.0-x*x)+a2*x*x let masking = nl*sqrt(nv*nv*(1.0-a2)+a2) let shadowing = nv*sqrt(nl*nl*(1.0-a2)+a2) return saturate(fresnel)*a2/(6.28318531*d*d*max(0.000001,masking+shadowing)) }",
+        "fresnelSchlick(incident: float, transmitted: float, cosine: float) -> float { let r = (incident-transmitted)/max(0.000001,incident+transmitted) return mix(r*r,1.0,pow(1.0-saturate(cosine),5.0)) }",
+        "transmittance(absorption: vec3, distance: float) -> vec3 { return exp(-absorption*distance) }",
+        "diffuseWrap(cosine: float, wrap: vec3) -> vec3 { let scale = vec3(1.0)+wrap return max(vec3(0.0),vec3(cosine)+wrap)/(3.14159265*scale*scale) }"
     ]
+    if defs.len > 32 { return diagnose(p, "at most 32 intrinsic functions"); }
     var used: u32
     var own: u32
     var scan = ShaderCursor.{ src: p.src, at: p.at - p.tok.len }
@@ -215,7 +227,7 @@ func shapeFunctions(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
     var before = ""
     while scan.at < scan.src.len {
         shaderToken(&mut scan)
-        if scan.token == "(" && previous.len >= 3 && (str.starts_with(previous,"sd") || previous == "bezier3") {
+        if scan.token == "(" && previous.len >= 3 {
             for i in 0..defs.len {
                 if defs[i].len > previous.len && defs[i][previous.len] == 40 && str.starts_with(defs[i], previous) {
                     if before == "fn" { own |= 1u32 << (i as u32); }
