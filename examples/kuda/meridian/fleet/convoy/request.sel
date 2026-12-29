@@ -1,5 +1,5 @@
 // The first 2,880 vertices are pinned. Suballocate the following 5,760
-// vertices in 48-vertex quanta, keeping all six ranges in GPU feedback.
+// vertices in 48-vertex quanta, keeping all eight ranges in GPU feedback.
 compute {
     struct Frame {
         mvp: mat4;
@@ -12,8 +12,8 @@ compute {
     @group(0) @binding(1) storage read poses: [104448]vec4;
     @group(0) @binding(2) storage read clock: [4]u32;
     @group(0) @binding(3) storage read_write queue: [16]u32;
-    @group(0) @binding(4) storage read cuts: [18]u32;
-    @group(0) @binding(5) storage read_write moves: [6]u32;
+    @group(0) @binding(4) storage read cuts: [24]u32;
+    @group(0) @binding(5) storage read_write moves: [8]u32;
 
     @workgroup(1) kernel request(gid: global_invocation_id) {
         let tick = clock[0];
@@ -28,24 +28,26 @@ compute {
         let lens = length(rows[1].xyz);
         var free = 5760u;
         var need = 0u;
-        var requestID = 0u;
+        var pending = 0u;
+        var shift = 0u;
         var arrival = 0u;
-        if tick != 0u && offer > 0u && offer <= 6u {
-            if vertices == (cuts[11u + offer] >> 16u) && vertices > 0u && vertices <= 2880u && (vertices % 3u) == 0u {
+        if tick != 0u && offer > 0u && offer <= 8u {
+            if vertices == (cuts[15u + offer] >> 16u) && vertices > 0u && vertices <= 2880u && (vertices % 3u) == 0u {
                 arrival = offer;
             }
         }
         // Rank visible leaders by projected radius with a small preference
         // for the previous choices. Fill any remaining space with smaller
-        // models and ask Kuda for the highest-priority missing model.
+        // models. Enqueue every missing model as a one-based nibble,
+        // highest priority first. Each tick supersedes stale requests.
         if clock[3] >= 128u {
-            for (var rank: u32 = 0u; rank < 6u; rank = rank + 1u) {
+            for (var rank: u32 = 0u; rank < 8u; rank = rank + 1u) {
                 var best = 0.0;
                 var chosen = 0u;
                 var size = 0u;
-                for (var id: u32 = 0u; id < 6u; id = id + 1u) {
+                for (var id: u32 = 0u; id < 8u; id = id + 1u) {
                     let bit = 1u << id;
-                    let count = cuts[12u + id] >> 16u;
+                    let count = cuts[16u + id] >> 16u;
                     let space = ((count + 47u) / 48u) * 48u;
                     if (need & bit) != 0u || space > free { continue; }
                     let leader = poses[id];
@@ -65,17 +67,18 @@ compute {
                 let bit = 1u << chosen;
                 need = need | bit;
                 free = free - size;
-                if requestID == 0u && (live & bit) == 0u && arrival != chosen + 1u {
-                    requestID = chosen + 1u;
+                if (live & bit) == 0u && arrival != chosen + 1u {
+                    pending = pending | ((chosen + 1u) << shift);
+                    shift = shift + 4u;
                 }
             }
         }
         queue[2] = 0u;
         queue[3] = need;
-        queue[8] = tick + 1u;
-        queue[15] = requestID;
+        queue[14] = tick + 1u;
+        queue[15] = pending;
         if tick == 0u {
-            queue[2] = 7u;
+            queue[2] = 9u;
             return;
         }
         if arrival == 0u { return; }
@@ -91,12 +94,15 @@ compute {
         var processed = 0u;
         var kept = 0u;
         var moved = 0u;
-        for (var j: u32 = 0u; j < 6u; j = j + 1u) {
+        // Three wrapping 10-bit counters fit in one feedback word.
+        var evicted = (queue[5] >> 10u) & 1023u;
+        var compactions = (queue[5] >> 20u) & 1023u;
+        for (var j: u32 = 0u; j < 8u; j = j + 1u) {
             var offset = 8640u;
             var model = 0u;
-            for (var id: u32 = 0u; id < 6u; id = id + 1u) {
+            for (var id: u32 = 0u; id < 8u; id = id + 1u) {
                 let bit = 1u << id;
-                let start = queue[9u + id] & 65535u;
+                let start = queue[6u + id] & 65535u;
                 if (live & bit) != 0u && (processed & bit) == 0u && start < offset {
                     offset = start;
                     model = id;
@@ -106,30 +112,30 @@ compute {
             if offset == 8640u { continue; }
             let bit = 1u << model;
             processed = processed | bit;
-            let count = queue[9u + model] >> 16u;
+            let count = queue[6u + model] >> 16u;
             let span = ((count + 47u) / 48u) * 48u;
             if required > 5760u && (need & bit) == 0u {
                 required = required - span;
-                queue[9u + model] = 0u;
-                queue[6] = queue[6] + 1u;
+                queue[6u + model] = 0u;
+                evicted = (evicted + 1u) & 1023u;
             } else {
                 if cursor < offset {
                     moves[j] = (offset << 16u) | model;
                     moved = moved + count;
                 }
                 kept = kept | bit;
-                queue[9u + model] = (count << 16u) | cursor;
+                queue[6u + model] = (count << 16u) | cursor;
                 cursor = cursor + span;
             }
         }
         if moved > 0u {
             queue[4] = queue[4] + moved;
-            queue[5] = queue[5] + 1u;
+            compactions = (compactions + 1u) & 1023u;
         }
         queue[0] = kept | incoming;
         queue[1] = required;
         queue[2] = arrival;
-        queue[7] = queue[7] + 1u;
-        queue[8u + arrival] = (vertices << 16u) | cursor;
+        queue[5] = ((queue[5] + 1u) & 1023u) | (evicted << 10u) | (compactions << 20u);
+        queue[5u + arrival] = (vertices << 16u) | cursor;
     }
 }

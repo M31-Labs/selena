@@ -18,7 +18,7 @@ func coneCorner(data: []u8, offset: usize) -> AirVec {
 // A cosine >= 0.8 bounds the sine by 0.6. Reject only for the second
 // group and only on the single-sided camera pass.
 func splitCone(mut data: []mut u8, count: usize) -> u32 {
-    var sorted: [81920]u8
+    var sorted: [pageBytes]u8
     var at: usize
     var split: usize
     for group in 0..2 {
@@ -81,6 +81,6 @@ func convoyCulling(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     if !swap(dir, "main.kd", anchor, both) {
         return false
     }
-    // Move the hierarchy control off the six demand bits.
+    // Move the hierarchy control off the eight demand bits.
     return swap(dir, "traverse.sel", "mode == 3u", "(mode & 536870912u) != 0u")
 }

@@ -108,12 +108,13 @@ func pinned(b: []u8, indices: []u8, cuts: []u32) -> bool {
             return false
         }
     }
-    return variants(b, 96 * 32, cuts[0..models]) && variants(b[(models * 96 * 32)..], 384 * 32, cuts[models..(2 * models)])
+    let start = models * coarseVertices * 32
+    return variants(b, coarseVertices * 32, cuts[0..models]) && variants(b[start..], middleVertices * 32, cuts[models..(2 * models)])
 }
 
 struct Bank {
     cuts: [parts]u32,
-    offsets: [7]usize,
+    offsets: [boundaries]usize,
     first: [models]usize,
     lengths: [models]usize,
     transferred: usize,

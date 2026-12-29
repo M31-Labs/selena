@@ -87,6 +87,17 @@ func aircraftOutlines() -> str {
                     let floats = length(vec2((p.x-0.08)*1.42,(p.y+0.66)*6.6))
                     edge = min(bow, min(floats,fin))
                 }
+                if aircraft == 6.0 {
+                    let dart = length(p * vec2(1.02,5.1))
+                    let deltaWing = max(abs(p.x+0.14)*1.52,abs(p.y)*1.9 + p.x+0.38)
+                    edge = min(dart, min(deltaWing,fin))
+                }
+                if aircraft == 7.0 {
+                    let boom = length(vec2(p.x*1.21,(abs(p.y)-0.32)*7.2))
+                    let spar = max(abs(p.x-0.21)*5.5,abs(p.y)*1.04)
+                    let cockpit = length(vec2((p.x-0.25)*2.4,p.y*4.0))
+                    edge = min(boom,min(spar,cockpit))
+                }
         """
 }
 
@@ -102,7 +113,7 @@ func convoyShaders(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     // Reserve three unused scale bits for the asset ID on promotions. The
     // IDs originate before compaction and remain stable when a page moves.
     // Exclude the tag from bounds and strip it before rendering.
-    if !swap(dir, "farscatter.sel", "var ship = poses[id];", "var ship = poses[id];\n                    ship.w = ship.w + float((id % 6u) << 20u);") ||
+    if !swap(dir, "farscatter.sel", "var ship = poses[id];", "var ship = poses[id];\n                    ship.w = ship.w + float((id % 8u) << 20u);") ||
         !swap(dir, "animate.sel", "let coverage = word >> 16u;", "let coverage = (word >> 16u) & 15u;") ||
         !swap(dir, "animate.sel", "var fade = 0u;", "var fade = 0u;\n        var model = 0u;") ||
         !swap(dir, "animate.sel", "fade = coverage & 7u;", "fade = coverage & 7u;\n                model = (word >> 20u) & 7u;") ||
@@ -128,26 +139,26 @@ func convoyShaders(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     // Both traversals publish the same residency mask. Missing fine
     // meshes clamp previous LOD history as well as the target.
     let residency = """
-        var model = i % 6u;
+        var model = i % 8u;
                     if i >= 100352u { model = word & 7u; }
                     var minimum = 1u;
                     if (pages[2] & (1u << model)) != 0u { minimum = 0u; }
                     tier = max(tier, minimum);
         """
-    // Publish six heap ranges after the packed page IDs. Reusing the
+    // Publish eight heap ranges after the packed page IDs. Reusing the
     // traversal binding keeps both meshlet kernels within eight bindings.
     let ranges = """
         pages[3] = queue[1];
-                    for (var j: u32 = 0u; j < 6u; j = j + 1u) {
-                        pages[3268u + j] = queue[9u + j];
+                    for (var j: u32 = 0u; j < 8u; j = j + 1u) {
+                        pages[3268u + j] = queue[6u + j];
                     }
         """
     return swap(dir, "traverse.sel", "queue: [8]u32", "queue: [16]u32") &&
-        swap(dir, "traverse.sel", "pages: [3268]u32", "pages: [3274]u32") &&
+        swap(dir, "traverse.sel", "pages: [3268]u32", "pages: [3276]u32") &&
         swap(dir, "traverse.sel", "pages[3] = clock[3];", ranges) &&
-        swap(dir, "visibility.sel", "pages: [3268]u32", "pages: [3274]u32") &&
+        swap(dir, "visibility.sel", "pages: [3268]u32", "pages: [3276]u32") &&
         swap(dir, "visibility.sel", "let scale = float(word & 8191u)", "var units = word & 8191u;\n        if i >= 100352u { units = units & 8184u; }\n        let scale = float(units)") &&
-        swap(dir, "visibility.sel", "i > 0u && i < 3u", "i < 6u") &&
+        swap(dir, "visibility.sel", "i > 0u && i < 3u", "i < 8u") &&
         swap(dir, "visibility.sel", "tier = max(tier, pages[2]);", residency) &&
         swap(dir, "visibility.sel", "pages[2] * 8u", "minimum * 8u")
 }

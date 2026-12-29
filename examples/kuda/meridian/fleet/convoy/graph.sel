@@ -1,4 +1,4 @@
-// Six models share one compacting heap of fine vertices.
+// Eight models share one compacting heap of fine vertices.
 @budget(vram = 128MiB, commands = 12288, maxSide = 2048)
 graph Meridian(size: uvec2) {
     uniform light: shadow
@@ -9,23 +9,23 @@ graph Meridian(size: uvec2) {
     buffer clock: upload(u32, 4)
     buffer window: mapped(vec4, 5760)
     buffer requests: feedback(u32, 16)
-    buffer moves: storage(u32, 6)
+    buffer moves: storage(u32, 8)
     buffer resident: history(vec4, 17280)
     buffer poses: storage(vec4, 104448)
     buffer leaves: storage(vec4, 1632)
     buffer branches: storage(vec4, 204)
-    buffer cuts: upload(u32, 18)
-    buffer leaders: storage(vec4, 6)
-    buffer leadDraw: storage(u32, 30)
+    buffer cuts: upload(u32, 24)
+    buffer leaders: storage(vec4, 8)
+    buffer leadDraw: storage(u32, 40)
     buffer pyramid: storage(float, 348161)
-    buffer sunPages: storage(u32, 3274)
+    buffer sunPages: storage(u32, 3276)
     buffer lightHistory: history(u32, 104448)
-    buffer casters: storage(vec4, 755712)
-    buffer shadowDraw: storage(u32, 180)
-    buffer viewPages: storage(u32, 3274)
+    buffer casters: storage(vec4, 798720)
+    buffer shadowDraw: storage(u32, 240)
+    buffer viewPages: storage(u32, 3276)
     buffer viewHistory: history(u32, 104448)
-    buffer pieces: storage(vec4, 755712)
-    buffer clusterDraw: storage(u32, 180)
+    buffer pieces: storage(vec4, 798720)
+    buffer clusterDraw: storage(u32, 240)
 
     buffer farPoses: storage(vec4, 948224)
     buffer farLeaves: storage(vec4, 14816)
@@ -72,7 +72,7 @@ graph Meridian(size: uvec2) {
     // crossing a detail boundary cannot contribute until fully solid.
     pass chooseDepth = compute depthdraw.selectDepth(frame: camera, poses: poses,
         history: viewHistory, queue: requests, leaders: leaders, args: leadDraw) dispatch(1, 1, 1)
-    pass silhouette = render occluder(camera) indirect(leaders, leadDraw, 6) vertices(resident) -> depth(occlusion)
+    pass silhouette = render occluder(camera) indirect(leaders, leadDraw, 8) vertices(resident) -> depth(occlusion)
     pass buildDepth = compute occluder.reduce(frame: camera, occlusionMap: occlusion,
         pyramid: pyramid) dispatch(tiles(32), tiles(32), 1)
     pass lightTree = compute traverse.traverse(frame: light, branches: branches, leaves: leaves,
@@ -81,14 +81,14 @@ graph Meridian(size: uvec2) {
         bounds: bounds, pages: sunPages, history: lightHistory) dispatch(1632, 1, 1)
     pass cullCasters = compute meshlets.cullClusters(frame: light, fleet: poses,
         history: lightHistory, cuts: cuts, instances: casters, args: shadowDraw,
-        pages: sunPages, pyramid: pyramid) dispatch(36, 1, 1)
-    pass sun = render shadow(light) indirect(casters, shadowDraw, 36) vertices(resident) -> depth(atlas)
+        pages: sunPages, pyramid: pyramid) dispatch(48, 1, 1)
+    pass sun = render shadow(light) indirect(casters, shadowDraw, 48) vertices(resident) -> depth(atlas)
     pass cullPieces = compute meshlets.cullClusters(frame: camera, fleet: poses,
         history: viewHistory, cuts: cuts, instances: pieces, args: clusterDraw,
-        pages: viewPages, pyramid: pyramid) dispatch(36, 1, 1)
+        pages: viewPages, pyramid: pyramid) dispatch(48, 1, 1)
     pass dusk = render sky(camera) -> color(color)
     pass horizon = render impostor(camera) indirect(farInstances, farDraw, 1) -> load(color)
     pass ship = render hull(camera, atlas: atlas, skyMap: probe)
-        indirect(pieces, clusterDraw, 36) vertices(resident) -> load(color), depth(depth)
+        indirect(pieces, clusterDraw, 48) vertices(resident) -> load(color), depth(depth)
     pass edges = post resolve(light, selScene: color) -> color(swapchain)
 }

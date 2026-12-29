@@ -18,7 +18,7 @@ func shift(phase: usize, time: usize) -> f32 {
     return ((wave(phase + time) as f32) - (wave(phase) as f32)) / 8388608.0f32
 }
 
-// Only the six leaders establish cache priority. All are in flight
+// Only the leaders establish cache priority. All are in flight
 // zero, with their pivot at the origin and unit model radius.
 func sizeAt(scale: f32, id: usize, tick: usize) -> f32 {
     let pulse = wave(73 * id + 57 + 5 * tick)
@@ -36,7 +36,7 @@ func sizeAt(scale: f32, id: usize, tick: usize) -> f32 {
     return (q as f32) / 4096.0f32
 }
 
-// Check the GPU mask independently against the six animated leaders,
+// Check both the GPU mask and every queued ID against the animated leaders,
 // including the edge falloff and 2.5% preference for retained demand.
 // Spend the heap in descending score order, breaking ties by model ID.
 func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tick: usize, side: u32, prior: u32, c: &Cache, bank: &Bank) -> bool {
@@ -75,7 +75,8 @@ func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tic
         }
     }
     var expected: u32
-    var hint: u32
+    var queue: u32
+    var shiftBy: u32
     var available = heapVertices
     for rank in 0..models {
         var best: usize
@@ -93,9 +94,10 @@ func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tic
         available -= size
         let flag = 1u32 << (best as u32)
         expected |= flag
-        if hint == 0 && (c.live & flag) == 0 {
-            hint = (best as u32) + 1
+        if (c.live & flag) == 0 {
+            queue |= ((best as u32) + 1) << shiftBy
+            shiftBy += 4
         }
     }
-    return c.demand == expected && c.hint == hint
+    return c.demand == expected && c.queue == queue
 }

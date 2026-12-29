@@ -16,6 +16,13 @@ const midnight: u8 = 5
 const steel: u8 = 6
 const glass: u8 = 7
 
+// Match the pinned strides and the largest transfer in @mesh_bank.
+const coarseVertices: usize = 96
+const pinnedStride: usize = coarseVertices + 264
+const pageVertices: usize = 2880
+const pageBytes: usize = pageVertices * 32
+const modelBytes: usize = pinnedStride * 32 + pageBytes
+
 struct AirVec {
     x: f32,
     y: f32,
@@ -30,8 +37,8 @@ struct AirPoint {
 struct Airframe {
     detail: usize,
     used: usize,
-    points: [2560]AirPoint,
-    paint: [2560]u8,
+    points: [pageVertices]AirPoint,
+    paint: [pageVertices]u8,
     invalid: bool,
 }
 
@@ -314,8 +321,8 @@ func salon(m: &mut Airframe) {
 }
 
 func dirigible(m: &mut Airframe) {
-    let rings = [4usize, 7, 14]
-    let sides = [4usize, 7, 16]
+    let rings = [4usize, 5, 14]
+    let sides = [4usize, 5, 16]
     shell(m, xyz(0.028, 0.115, 0), xyz(0.942, 0.301, 0.323), rings[m.detail], sides[m.detail], 0.18, enamel)
     salon(m)
     if m.detail == 0 {
@@ -364,8 +371,8 @@ func undercarriage(m: &mut Airframe, side: f32) {
 }
 
 func biplane(m: &mut Airframe) {
-    let rings = [3usize, 6, 10]
-    let sides = [4usize, 6, 10]
+    let rings = [3usize, 4, 10]
+    let sides = [4usize, 5, 10]
     shell(m, xyz(-0.049, 0, 0), xyz(0.763, 0.133, 0.122), rings[m.detail], sides[m.detail], 0.48, lacquer)
     fin(m, xyz(-0.618, 0.053, 0), xyz(-0.739, 0.324, 0), 0.174, 0.087, enamel)
     if m.detail < 2 {
@@ -417,12 +424,8 @@ func biplane(m: &mut Airframe) {
             let axle = xyz(0.194, -0.077, 0.092f32 * s)
             let join = xyz(0.066, 0, 0)
             pennant(m, p, add(axle, join), sub(axle, join), bronze)
-            for j in 1..5 {
-                let u = circle(j, 6)
-                let v = circle(j + 1, 6)
-                pennant(m, add(p, xyz(0.102, 0, 0)), add(p, xyz(u.y * 0.102f32, u.z * 0.102f32, 0)),
-                    add(p, xyz(v.y * 0.102f32, v.z * 0.102f32, 0)), steel)
-            }
+            pennant(m, add(p, xyz(0, -0.102, 0)), add(p, xyz(0.104, 0.069, 0)),
+                add(p, xyz(-0.104, 0.069, 0)), steel)
         } else {
             undercarriage(m, s)
             fin(m, xyz(-0.582, 0.034, 0), xyz(-0.713, 0.057, 0.38f32 * s), 0.196, 0.081, enamel)
@@ -445,8 +448,8 @@ func biplane(m: &mut Airframe) {
 
 // Two buoyant outriggers carry a suspended mail packet between them.
 func packet(m: &mut Airframe) {
-    let rings = [3usize, 5, 7]
-    let sides = [3usize, 5, 8]
+    let rings = [3usize, 4, 7]
+    let sides = [3usize, 4, 8]
     for k in 0..2 {
         let s = 1.0f32 - 2.0f32 * (k as f32)
         let z = 0.416f32 * s
@@ -489,7 +492,7 @@ func packet(m: &mut Airframe) {
 // twin pusher screws and splayed tip rudders.
 func racer(m: &mut Airframe) {
     let rings = [2usize, 4, 6]
-    let sides = [4usize, 5, 6]
+    let sides = [4usize, 4, 6]
     shell(m, xyz(0.102, 0, 0), xyz(0.552, 0.122, 0.149), rings[m.detail], sides[m.detail], 0.15, midnight)
     let ribs = [rib(0.56, -0.227, 0, 0, 0.087),
         rib(0.409, -0.189, -0.021, 0.183, 0.093),
@@ -510,8 +513,8 @@ func racer(m: &mut Airframe) {
             continue
         }
         if m.detail == 1 {
-            wing(m, ribs[0], ribs[2], s, midnight, false, false)
-            wing(m, ribs[2], ribs[4], s, enamel, false, false)
+            wing(m, ribs[0], ribs[2], s, midnight, true, false)
+            wing(m, ribs[2], ribs[4], s, enamel, true, false)
             wing(m, ribs[4], ribs[7], s, lacquer, false, true)
             continue
         }
@@ -540,8 +543,8 @@ func racer(m: &mut Airframe) {
 
 // A sailplane with high aspect ratio wings and a raised T-tail.
 func glider(m: &mut Airframe) {
-    let rings = [3usize, 5, 8]
-    let sides = [4usize, 6, 8]
+    let rings = [3usize, 4, 8]
+    let sides = [4usize, 5, 8]
     shell(m, xyz(-0.02, 0, 0), xyz(0.726, 0.088, 0.074), rings[m.detail], sides[m.detail], 0.53, ivory)
     let rudder = xyz(-0.572, 0.015, 0)
     let head = xyz(-0.672, 0.208, 0)
@@ -559,7 +562,7 @@ func glider(m: &mut Airframe) {
             continue
         }
         fin(m, head, tip, 0.073, 0.044, enamel)
-        wing(m, ribs[0], ribs[1], s, ivory, false, false)
+        wing(m, ribs[0], ribs[1], s, ivory, m.detail == 1, false)
         if m.detail == 1 {
             wing(m, ribs[1], ribs[3], s, lacquer, false, true)
             continue
@@ -580,7 +583,7 @@ func seaplane(m: &mut Airframe) {
     let sides = [4usize, 6, 8]
     shell(m, xyz(-0.021, 0.049, 0), xyz(0.761, 0.154, 0.134), rings[m.detail], sides[m.detail], 0.39, lacquer)
     let floats = [2usize, 3, 5]
-    let sections = [3usize, 4, 6]
+    let sections = [3usize, 3, 6]
     let root = rib(0.331, -0.107, 0.196, 0, 0.065)
     let fold = rib(0.331, -0.107, 0.211, 0.648, 0.055)
     let tip = rib(0.252, -0.061, 0.251, 0.933, 0.043)
@@ -595,7 +598,7 @@ func seaplane(m: &mut Airframe) {
         }
         fin(m, xyz(-0.564, 0.033, 0), xyz(-0.686, 0.068, 0.349f32 * s), 0.135, 0.094, ivory)
         if m.detail == 1 {
-            wing(m, root, tip, s, ivory, false, true)
+            wing(m, root, tip, s, ivory, true, true)
             continue
         }
         wing(m, root, fold, s, ivory, false, false)
@@ -610,11 +613,89 @@ func seaplane(m: &mut Airframe) {
     let cockpit = xyz(0.274, 0.165, 0)
     let size = xyz(0.246, 0.138, 0.127)
     if m.detail == 1 {
-        shell(m, cockpit, size, 3, 4, 0.22, glass)
+        shell(m, cockpit, size, 2, 4, 0.22, glass)
         return
     }
     shell(m, cockpit, size, 4, 6, 0.22, glass)
     propeller(m, xyz(0.746, 0.049, 0), 0.321, 3)
+}
+
+// A dart with a single tall rudder, broad delta wing and paired jet pipes.
+func interceptor(m: &mut Airframe) {
+    let rings = [3usize, 5, 10]
+    let sides = [4usize, 5, 10]
+    shell(m, xyz(0.135, 0, 0), xyz(0.855, 0.102, 0.113), rings[m.detail], sides[m.detail], -0.21, midnight)
+    fin(m, xyz(-0.451, 0.081, 0), xyz(-0.702, 0.389, 0), 0.253, 0.083, lacquer)
+    let ribs = [rib(0.601, -0.627, -0.021, 0, 0.086),
+        rib(0.233, -0.628, -0.014, 0.283, 0.069),
+        rib(-0.093, -0.611, -0.001, 0.52, 0.053),
+        rib(-0.174, -0.601, 0.015, 0.578, 0.047),
+        rib(-0.315, -0.587, 0.027, 0.671, 0.039),
+        rib(-0.434, -0.573, 0.058, 0.74, 0.021)]
+    let colors = [ivory, midnight, brass, ivory, lacquer]
+    for j in 0..2 {
+        let side = 1.0f32 - 2.0f32 * (j as f32)
+        let core = xyz(-0.417, -0.039, 0.165f32 * side)
+        if m.detail == 0 {
+            wing(m, ribs[0], ribs[5], side, ivory, true, false)
+        } else if m.detail == 1 {
+            wing(m, ribs[0], ribs[2], side, ivory, true, false)
+            wing(m, ribs[2], ribs[5], side, lacquer, true, false)
+            shell(m, core, xyz(0.372, 0.094, 0.11), 2, 3, 0, steel)
+        } else {
+            for i in 0..5 { wing(m, ribs[i], ribs[i + 1], side, colors[i], false, i == 4); }
+            shell(m, core, xyz(0.372, 0.094, 0.11), 5, 6, -0.28, steel)
+            shell(m, add(core, xyz(-0.305, 0, 0)), xyz(0.121, 0.069, 0.067), 3, 5, 0, bronze)
+            shell(m, add(core, xyz(-0.404, 0, 0)), xyz(0.057, 0.052, 0.052), 2, 4, 0, glass)
+        }
+    }
+    if m.detail == 0 {
+        pennant(m, xyz(0.487, 0.077, 0), xyz(0.132, 0.064, 0), xyz(0.276, 0.178, 0), glass)
+    } else {
+        shell(m, xyz(0.288, 0.087, 0), xyz(0.252, 0.088, 0.081), rings[m.detail] / 2, sides[m.detail] - 1, 0.03, glass)
+    }
+}
+
+// A central mail cabin under straight wings with a tailplane connecting
+// the two long engine booms. Each engine pulls its own three-blade screw.
+func courier(m: &mut Airframe) {
+    let rings = [2usize, 4, 7]
+    let sides = [4usize, 5, 8]
+    shell(m, xyz(0.207, -0.035, 0), xyz(0.409, 0.178, 0.159), rings[m.detail], sides[m.detail], 0.13, enamel)
+    let root = rib(0.336, -0.064, 0.047, 0, 0.075)
+    let joint = rib(0.316, -0.061, 0.047, 0.312, 0.067)
+    let stripe = rib(0.207, -0.014, 0.079, 0.748, 0.045)
+    let tip = rib(0.153, 0.021, 0.102, 0.995, 0.022)
+    let sections = [3usize, 4, 7]
+    let booms = [2usize, 3, 7]
+    let tail = xyz(-0.691, 0.068, 0)
+    for k in 0..2 {
+        let side = 1.0f32 - 2.0f32 * (k as f32)
+        let shift = xyz(0, 0, 0.312f32 * side)
+        let boom = add(shift, xyz(-0.154, 0.029, 0))
+        shell(m, boom, xyz(0.689, 0.101, 0.086), booms[m.detail], sections[m.detail], 0.68, lacquer)
+        let rudder = add(tail, shift)
+        let crest = add(rudder, xyz(-0.058, 0.252, 0))
+        if m.detail == 0 {
+            pennant(m, add(rudder, xyz(0.233, -0.05, 0)), add(rudder, xyz(-0.142, -0.05, 0)), crest, lacquer)
+        } else {
+            fin(m, rudder, crest, 0.157, 0.068, lacquer)
+        }
+        if m.detail < 2 {
+            wing(m, root, tip, side, ivory, true, false)
+        } else {
+            wing(m, root, joint, side, enamel, false, false)
+            wing(m, joint, stripe, side, ivory, false, false)
+            wing(m, stripe, tip, side, lacquer, false, true)
+            propeller(m, add(boom, xyz(0.683, 0, 0)), 0.221, 3)
+        }
+    }
+    if m.detail > 0 {
+        fin(m, add(tail, xyz(0, 0, -0.343)), add(tail, xyz(0, 0, 0.343)), 0.102, 0.102, ivory)
+    }
+    if m.detail == 2 {
+        shell(m, xyz(0.434, 0.059, 0), xyz(0.161, 0.132, 0.121), 4, 6, 0.25, glass)
+    }
 }
 
 func flightModel(m: &mut Airframe, kind: usize, detail: usize, mut dst: []mut u8) -> bool {
@@ -627,6 +708,8 @@ func flightModel(m: &mut Airframe, kind: usize, detail: usize, mut dst: []mut u8
     if kind == 3 { racer(m); }
     if kind == 4 { glider(m); }
     if kind == 5 { seaplane(m); }
+    if kind == 6 { interceptor(m); }
+    if kind == 7 { courier(m); }
     if m.invalid || m.used == 0 || m.used * 32 > dst.len { return false; }
     var low = m.points[0].p
     var high = low
@@ -659,11 +742,11 @@ func flightModel(m: &mut Airframe, kind: usize, detail: usize, mut dst: []mut u8
 }
 
 func convoyModels(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
-    let names = ["mesh0.bin", "mesh1.bin", "mesh2.bin", "mesh3.bin", "mesh4.bin", "mesh5.bin"]
-    let cuts = [0usize, 96, 480, 3040]
-    var descriptors: [18]u32
+    let names = ["mesh0.bin", "mesh1.bin", "mesh2.bin", "mesh3.bin", "mesh4.bin", "mesh5.bin", "mesh6.bin", "mesh7.bin"]
+    let cuts = [0usize, coarseVertices, pinnedStride, pinnedStride + pageVertices]
+    var descriptors: [24]u32
     var m: Airframe
-    var data: [97280]u8
+    var data: [modelBytes]u8
     for kind in 0..names.len {
         for tier in 0..3 {
             if !flightModel(&mut m, kind, tier, data[(cuts[tier] * 32)..(cuts[tier + 1] * 32)]) {

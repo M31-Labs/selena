@@ -2,8 +2,8 @@ pkg convoycheck
 
 func firstVertex(c: &Cache, part: usize) -> u32 {
     let id = part % models
-    if part < models { return (id * 96) as u32; }
-    if part < 2 * models { return (models * 96 + id * 384) as u32; }
+    if part < models { return (id * coarseVertices) as u32; }
+    if part < 2 * models { return (models * coarseVertices + id * middleVertices) as u32; }
     return c.offsets[id]
 }
 
@@ -12,8 +12,8 @@ func firstVertex(c: &Cache, part: usize) -> u32 {
 func depthRange(c: &Cache, bank: &Bank, id: usize, instances: u32, first: u32, length: u32) -> bool {
     if instances == 0 { return first == 0 && length == 0; }
     if instances != 1 { return false; }
-    if first == firstVertex(c, id) { return length == 96; }
-    if first == firstVertex(c, models + id) { return length == 384; }
+    if first == firstVertex(c, id) { return length == coarseVertices as u32; }
+    if first == firstVertex(c, models + id) { return length == middleVertices as u32; }
     return c.offsets[id] != 0 && first == c.offsets[id] && length == (bank.lengths[id] / 32) as u32
 }
 

@@ -7,10 +7,13 @@ import (
     validate
 )
 
-const ticks: usize = 33
+const ticks: usize = 64
 
-const models: usize = 6
-const maskAll: u32 = 63
+const models: usize = 8
+const maskAll: u32 = 255
+const boundaries: usize = models + 1
+const coarseVertices: usize = 96
+const middleVertices: usize = 264
 const parts: usize = 3 * models
 const batches: usize = 2 * parts
 const silhouettes: usize = models + batches
@@ -18,7 +21,9 @@ const cameraStart: usize = silhouettes + 1
 const draws: usize = cameraStart + batches
 const drawBytes: usize = ticks * draws * 4
 const argumentBytes: usize = draws * ticks * 20
-const batchSize: u32 = 20992
+const feedbackBytes: usize = ticks * 64
+const inputBytes: usize = ticks * 12
+const batchSize: u32 = 16640
 
 // Check the backing allocations, including the upload window, feedback
 // record, sequential indices and both pinned tiers, against 400 KiB.
@@ -129,15 +134,15 @@ func images(dir: str, base: str, firstName: str, lastName: str, side: u32, ident
 }
 
 func verify(dir: str, fallback: bool, revisit: bool, mode: u32, paired: bool, other: str) -> bool uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
-    var inputs: [396]u8
+    var inputs: [inputBytes]u8
     var counts: [drawBytes]u8
     var args: [argumentBytes]u8
-    var feedback: [2112]u8
+    var feedback: [feedbackBytes]u8
     var table: [6144]u8
     var buf: [4096]u8
     if read(dir, "inputs.bin", inputs[..]) != inputs.len || read(dir, "indirect.bin", counts[..]) != counts.len ||
         read(dir, "arguments.bin", args[..]) != args.len || read(dir, "feedback.bin", feedback[..]) != feedback.len {
-        eprintln("Expected 33 inputs with 79 indirect counts, 79 draw arguments and 16 feedback words per frame")
+        eprintln("Expected {} inputs with {} indirect counts, {} draw arguments and 16 feedback words per frame", ticks, draws, draws)
         return false
     }
     let side = word(inputs[..], 0)
@@ -197,6 +202,11 @@ func verify(dir: str, fallback: bool, revisit: bool, mode: u32, paired: bool, ot
 }
 
 func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
+    if os.argc() == 2 && os.argv(1) == "--self-test" {
+        if !cacheChecks() { return 1; }
+        println("GPU queue delay, priority, cancellation and out-of-order delivery checks passed")
+        return 0
+    }
     let fallback = os.argc() == 3 && os.argv(2) == "--fallback"
     let revisit = os.argc() == 3 && os.argv(2) == "--revisit"
     let paired = os.argc() == 4 && os.argv(2) == "--compare"
@@ -211,11 +221,11 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
         }
     }
     if (os.argc() != 2 && !fallback && !revisit && !paired && mode == 0) || os.argv(1).len == 0 || os.argv(1).len > 4000 || (os.argc() == 4 && (other.len == 0 || other.len > 4000)) {
-        eprintln("usage: convoycheck DIR [--fallback | --revisit | --no-hiz EMPTY-DIR | --no-cones EMPTY-DIR | --compare BASE]")
+        eprintln("usage: convoycheck --self-test | DIR [--fallback | --revisit | --no-hiz EMPTY-DIR | --no-cones EMPTY-DIR | --compare BASE]")
         return 2
     }
     if !cacheChecks() || !verify(os.argv(1), fallback, revisit, mode, paired, other) {
-        eprintln("Invalid 33-frame convoy capture in {}", os.argv(1))
+        eprintln("Invalid {}-frame convoy capture in {}", ticks, os.argv(1))
         return 1
     }
     return 0

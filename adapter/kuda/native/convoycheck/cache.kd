@@ -22,8 +22,8 @@ struct Cache {
     admissions: u32,
     admitted: u32,
     reloaded: u32,
-    hint: u32,
-    pending: u32,
+    queue: u32,
+    peakQueue: u32,
     demand: u32,
     leaders: u32,
     coneCulls: u32,
@@ -35,24 +35,6 @@ func bits(mask: u32) -> u32 {
         count += (mask >> (i as u32)) & 1
     }
     return count
-}
-
-// A completion must match both the outstanding ticket and the GPU's
-// highest-priority missing model. Page reads may take multiple frames.
-func requested(c: &mut Cache, wanted: u32, ready: u32) -> bool {
-    if wanted != c.demand || ready > models as u32 {
-        return false
-    }
-    if ready == 0 {
-        c.pending = c.hint
-        return true
-    }
-    if ready != c.pending || ready != c.hint {
-        return false
-    }
-    c.pending = 0
-    c.uploads += 1
-    return true
 }
 
 func aligned(vertices: u32) -> u32 {
@@ -108,20 +90,23 @@ func admit(c: &mut Cache, bank: &Bank, id: usize) -> bool {
 
 func update(c: &mut Cache, bank: &Bank, q: []u8, tick: u32, ready: u32) -> bool {
     c.demand = word(q, 12)
-    c.hint = word(q, 60)
+    c.queue = word(q, 60)
     var transfer: u32
     if tick == 0 {
         transfer = (models as u32) + 1
     } else if ready != 0 {
+        c.uploads += 1
         let flag = 1u32 << (ready - 1)
         if (c.demand & flag) != 0 && (c.live & flag) == 0 {
             transfer = ready
             if !admit(c, bank, (ready - 1) as usize) { return false; }
         }
     }
+    let queued = bits(c.demand & (maskAll ^ c.live))
+    if queued > c.peakQueue { c.peakQueue = queued; }
+    let counters = c.admissions | (c.evictions << 10) | (c.compactions << 20)
     if word(q, 0) != c.live || word(q, 4) != c.used || word(q, 8) != transfer ||
-        word(q, 16) != c.moved || word(q, 20) != c.compactions ||
-        word(q, 24) != c.evictions || word(q, 28) != c.admissions || word(q, 32) != tick + 1 {
+        word(q, 16) != c.moved || word(q, 20) != counters || word(q, 56) != tick + 1 {
         return false
     }
     for i in 0..models {
@@ -130,32 +115,16 @@ func update(c: &mut Cache, bank: &Bank, q: []u8, tick: u32, ready: u32) -> bool 
             let vertices = (bank.lengths[i] / 32) as u32
             descriptor = (vertices << 16) | c.offsets[i]
         }
-        if word(q, 36 + i * 4) != descriptor { return false; }
+        if word(q, 24 + i * 4) != descriptor { return false; }
     }
     return true
-}
-
-func cacheChecks() -> bool {
-    var c: Cache
-    c.demand = 3
-    c.hint = 1
-    if !requested(&mut c, 3, 0) || !requested(&mut c, 3, 1) { return false; }
-    c.hint = 2
-    if !requested(&mut c, 3, 0) { return false; }
-    // Model 2 became obsolete while pending. A late reply cannot
-    // satisfy the replacement request for model 3.
-    c.demand = 5
-    c.hint = 3
-    if requested(&mut c, 3, 0) || requested(&mut c, 5, 2) || requested(&mut c, 5, 3) {
-        return false
-    }
-    return requested(&mut c, 5, 0) && requested(&mut c, 5, 3)
 }
 
 func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, side: u32, fallback: bool, revisit: bool, control: &mut Control) -> bool uses /io/stderr:wo, /io/stdout:wo {
     var r: Resources
     var c: Cache
     var bank: Bank
+    var stream: Stream
     var start: usize
     for tick in 0..ticks {
         var f: Frame
@@ -167,13 +136,13 @@ func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, sid
         let ticket = word(b, at + 4)
         let ready = ticket & 255
         let flags = word(b, at + 8)
-        let wanted = flags & maskAll
         control.flags[tick] = at + 8
         if tick == 0 {
             control.mode = flags & (noDepth | noCones)
         }
-        if word(b, at) != tick as u32 || flags != (wanted | control.mode) || control.mode == (noDepth | noCones) || word(b, at + 12) != side || !requested(&mut c, wanted, ready) {
-            eprintln("Unexpected clock or request on tick {}", tick)
+        if word(b, at) != tick as u32 || control.mode == (noDepth | noCones) || word(b, at + 12) != side ||
+            !requested(&mut stream, tick, feedback, flags ^ control.mode, ready) {
+            eprintln("Unexpected clock or request on tick {} (flags {}, ready {})", tick, flags, ready)
             return false
         }
         if tick == 0 {
@@ -181,7 +150,7 @@ func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, sid
                 bank.cuts[i] = word(b, r.cutsData + i * 4)
             }
             if pages.len != 0 && !directory(&mut bank, pages) {
-                eprintln("Expected six packed triangle lists in KMB2 scene.pages")
+                eprintln("Expected eight packed triangle lists in KMB2 scene.pages")
                 return false
             }
             if ticket != 0 || word(b, r.bodyData) != 0 || word(b, r.bodyData + 4) != 0 || word(b, r.bodyData + 8) != 0 || scalar(b, r.bodyData + 12) != 1 || !pinned(b[f.page..(f.page + pinnedBytes)], b[f.indices..(f.indices + (indexBytes as usize))], bank.cuts[..]) {
@@ -198,17 +167,18 @@ func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, sid
                 return false
             }
         }
+        let priorDemand = c.demand
         if !update(&mut c, &bank, feedback[(tick * 64)..], tick as u32, ready) {
             eprintln("Invalid GPU feedback or heap allocation on tick {}", tick)
             return false
         }
         var visible: [models]bool
-        if !priorities(visible[..], b, r.seedData, start + f.view, tick, side, wanted, &c, &bank) {
-            eprintln("Unexpected GPU demand {} on tick {}", c.demand, tick)
+        if !priorities(visible[..], b, r.seedData, start + f.view, tick, side, priorDemand, &c, &bank) {
+            eprintln("Unexpected GPU demand {} or ranked queue {} on tick {}", c.demand, c.queue, tick)
             return false
         }
         if !drawsFit(&mut c, &bank, indirect[(tick * draws * 4)..], args[(tick * draws * 20)..], visible[..], ready, control.mode) {
-            eprintln("Impossible draw counts or residency on tick {} (ready {}, wanted {})", tick, ready, wanted)
+            eprintln("Impossible draw counts or residency on tick {} (ready {}, wanted {})", tick, ready, c.demand)
             return false
         }
         start += word(b, start + 8) as usize
@@ -218,16 +188,21 @@ func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, sid
         return false
     }
     println("Checked {} draw arguments and {} of 409600 geometry bytes", ticks * draws, geometryBytes(&r))
+    println("Feedback delay (frames) = {}, peak queue = {}, peak pending = {}, frames with two pending = {}", stream.delay, c.peakQueue, stream.peakPending, stream.concurrentFrames)
     if fallback {
         if side >= 128 || c.uploads != 0 || c.seen != 0 {
             eprintln("Fallback replay must use only the pinned geometry")
             return false
         }
-        println("Verified all six assets on pinned geometry for 33 frames without fine uploads")
+        println("Verified all eight assets on pinned geometry for {} frames without fine uploads", ticks)
         return true
     }
+    if c.peakQueue < 2 || stream.peakPending != 2 {
+        eprintln("Expected two requests in flight from the GPU queue")
+        return false
+    }
     if c.seen != maskAll || c.stable == 0 || c.fallback == 0 || c.evictions < 2 {
-        eprintln("Expected all six models in camera fine draws, persistent residency and pinned fallback. Saw mask {}", c.seen)
+        eprintln("Expected all eight models in camera fine draws, persistent residency and pinned fallback. Saw mask {}", c.seen)
         return false
     }
     if revisit && c.reloaded == 0 {

@@ -146,7 +146,7 @@ func upload(f: &mut Frame, r: &mut Resources, b: []u8, p: usize, cold: bool) -> 
 // must consume the same queue, pyramid, physical cache and sector cuts.
 func dispatch(f: &mut Frame, r: &mut Resources, b: []u8, group: usize, x: u32, y: u32, side: u32) -> bool {
     let tiles = (side + 31) / 32
-    let widths = [14816u32, 29, 232, 1, 232, 1632, 4, 1, 1, 1, 1632, 1, tiles, 1, 1632, 36, 36]
+    let widths = [14816u32, 29, 232, 1, 232, 1632, 4, 1, 1, 1, 1632, 1, tiles, 1, 1632, batches as u32, batches as u32]
     let stage = f.dispatches
     let n = r.entries[group] as usize
     if stage >= widths.len || widths[stage] != x || r.groups[group] == 0 || n > 8 {
@@ -210,7 +210,7 @@ func dispatch(f: &mut Frame, r: &mut Resources, b: []u8, group: usize, x: u32, y
     }
     if stage == 9 || stage == 13 {
         f.pages[view] = id[3]
-        return n == 6 && writable == 8 && id[4] == r.clock && id[5] == r.queue && r.sizes[slot(id[3])] == 3274 * 4
+        return n == 6 && writable == 8 && id[4] == r.clock && id[5] == r.queue && r.sizes[slot(id[3])] == (3268 + models) as u32 * 4
     }
     if stage == 10 || stage == 14 {
         f.visibility[view] = id[4]
@@ -241,7 +241,7 @@ func dispatch(f: &mut Frame, r: &mut Resources, b: []u8, group: usize, x: u32, y
     return true
 }
 
-// Count geometry allocations once, including the six mappings appended
+// Count geometry allocations once, including the mappings appended
 // to each traversal table. The tables' ordinary visibility entries are
 // independent of the geometry heap.
 func geometryBytes(r: &Resources) -> u32 {

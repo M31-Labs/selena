@@ -12,10 +12,10 @@ compute {
     @group(0) @binding(1) storage read poses: [104448]vec4;
     @group(0) @binding(2) storage read history: [104448]u32;
     @group(0) @binding(3) storage read queue: [16]u32;
-    @group(0) @binding(4) storage read_write leaders: [6]vec4;
-    @group(0) @binding(5) storage read_write args: [30]u32;
+    @group(0) @binding(4) storage read_write leaders: [8]vec4;
+    @group(0) @binding(5) storage read_write args: [40]u32;
 
-    @workgroup(6) kernel selectDepth(gid: global_invocation_id) {
+    @workgroup(8) kernel selectDepth(gid: global_invocation_id) {
         let model = gid.x;
         let state = history[model];
         let phase = state >> 2u;
@@ -24,12 +24,12 @@ compute {
         var offset = 0u;
         if state != 0u {
             if phase == 0u {
-                let mapping = queue[9u + model];
+                let mapping = queue[6u + model];
                 count = mapping >> 16u;
                 offset = mapping & 65535u;
             } else if phase == 8u {
-                count = 384u;
-                offset = 576u + model * 384u;
+                count = 264u;
+                offset = 768u + model * 264u;
             } else if phase == 16u {
                 count = 96u;
                 offset = model * 96u;

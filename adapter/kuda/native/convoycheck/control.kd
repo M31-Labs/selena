@@ -12,7 +12,7 @@ const noCones: u32 = 0x40000000
 
 struct Control {
     mode: u32,
-    flags: [33]usize,
+    flags: [ticks]usize,
 }
 
 // Change only the control bits. The request mask and the recorded
@@ -21,7 +21,7 @@ func setMode(mut frames: []mut u8, control: &Control, mode: u32) {
     var start: usize
     for tick in 0..ticks {
         let at = control.flags[tick]
-        let mask = word(frames.as_bytes(), at) & maskAll
+        let mask = word(frames.as_bytes(), at) & 0x3fffffff
         var flags = wire.NewByteWriter(frames[at..(at + 4)])
         wire.WriteU32LE(&mut flags, mode | mask)
         let end = start + (word(frames.as_bytes(), start + 8) as usize)
@@ -72,7 +72,7 @@ func same(dir: str, name: str, data: []u8) -> bool uses /fs:ro {
 
 func compare(dir: str, base: str, mode: u32, counts: []u8, feedback: []u8, side: u32) -> bool uses /fs:ro, /io/stderr:wo, /io/stdout:wo {
     var enabled: [drawBytes]u8
-    var requests: [2112]u8
+    var requests: [feedbackBytes]u8
     if read(base, "indirect.bin", enabled[..]) != counts.len || read(base, "feedback.bin", requests[..]) != feedback.len {
         return false
     }
@@ -89,7 +89,7 @@ func compare(dir: str, base: str, mode: u32, counts: []u8, feedback: []u8, side:
             let p = (tick * draws + draw) * 4
             let after = word(enabled[..], p)
             let before = word(counts, p)
-            // Six leaders, 36 shadow draws and the distant silhouettes
+            // Leaders, shadow draws and the distant silhouettes
             // are unchanged. Only camera suffixes can lose a cone.
             if after > before || (draw < cameraStart && before != after) || (mode == noCones && draw < cameraStart + parts && before != after) {
                 eprintln("Unexpected control count on tick {} draw {}", tick, draw)

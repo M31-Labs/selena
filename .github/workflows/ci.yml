@@ -154,6 +154,8 @@ jobs:
             bash -o pipefail -C -c './producer inputs.bin --async 3>&1 >frames.bin | ./producer --page-worker'
             grep -Fx "32 pending frames, stale reply discarded, corrupt page rejected" frames.bin
             test "$(wc -c < page.reply)" -eq 81936
+            bash -o pipefail -C -c '{ ./producer inputs.bin --queue 3>&1 >queue.bin | ./producer --slow-worker 5>&-; } 5>&1 | ./producer --page-worker2'
+            grep -Fx 'Two pending reads, out-of-order completion, stale cancellation, one staged page and bad digest checks passed' queue.bin
           )
           kuda build --target=wasm32 --no-cache -o "$RUNNER_TEMP/geometry.wasm" adapter/kuda/testdata/geometry
           node -e 'const m=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));if(new WebAssembly.Instance(m).exports.geometry_check()!==1)process.exit(1)' "$RUNNER_TEMP/geometry.wasm"
@@ -402,20 +404,33 @@ jobs:
             fi
             grep -Fx "Kuda rejected frame 5" error.log
           )
-          # Six aircraft share one fine-detail heap. The live file worker
-          # can take more than one tick to deliver a requested page.
+          # Eight aircraft share one heap, two page readers and a
+          # three-frame feedback window. Verify the observed schedule.
           project="$RUNNER_TEMP/project-convoy"
           convoy="$RUNNER_TEMP/ships-convoy"
           kuda run examples/kuda/meridian/fleet -- "$project" --convoy
           kuda build "$project/scene.sel" -o "$RUNNER_TEMP/gpu/convoy"
           kuda build --target=native -o "$RUNNER_TEMP/convoycheck" adapter/kuda/native/convoycheck
+          "$RUNNER_TEMP/convoycheck" --self-test
           kuda run adapter/kuda/native/replay -- convoy "$convoy" --sweep
           test ! -e "$convoy/requests.bin"
-          test "$(wc -c < "$convoy/feedback.bin")" -eq 2112
-          test "$(wc -c < "$convoy/arguments.bin")" -eq 52140
-          test "$(wc -c < "$convoy/page.reply")" -gt 16
-          test "$(wc -c < "$convoy/page.reply")" -le 92176
-          "$RUNNER_TEMP/convoycheck" "$convoy"
+          test "$(wc -c < "$convoy/feedback.bin")" -eq 4096
+          test "$(wc -c < "$convoy/arguments.bin")" -eq 134400
+          for file in page.reply page2.reply; do
+            test "$(wc -c < "$convoy/$file")" -gt 16
+            test "$(wc -c < "$convoy/$file")" -le 92176
+          done
+          "$RUNNER_TEMP/convoycheck" "$convoy" > "$RUNNER_TEMP/queue-check"
+          cat "$RUNNER_TEMP/queue-check"
+          grep -E '^Feedback delay \(frames\) = 3, peak queue = [2-8], peak pending = 2, frames with two pending = [1-9][0-9]*$' "$RUNNER_TEMP/queue-check"
+          # The validator must close its pipe before these short captures
+          # can fill the ring. Both still need a reply for every packet.
+          for count in 1 2; do
+            head -c "$((count * 12))" "$convoy/inputs.bin" > "$convoy-$count.bin"
+            kuda run adapter/kuda/native/replay -- convoy "$convoy-$count" "$convoy-$count.bin"
+            test "$(wc -c < "$convoy-$count/feedback.bin")" -eq "$((count * 64))"
+            cmp -n "$((count * 64))" "$convoy-$count/feedback.bin" "$convoy/feedback.bin"
+          done
           kuda run adapter/kuda/native/replay -- --trace "$convoy" "$convoy-copy"
           kuda run adapter/kuda/native/compare -- "$convoy" "$convoy-copy"
           # Reject an invalid base vertex even if every instance count agrees.
@@ -427,8 +442,10 @@ jobs:
           grep -Fx "missing or mismatched arguments.bin" "$convoy-copy/log"
           kuda run adapter/kuda/native/replay -- convoy "$convoy-lite" --sweep=80
           test "$(wc -c < "$convoy-lite/page.reply")" -eq 0
+          test "$(wc -c < "$convoy-lite/page2.reply")" -eq 0
           "$RUNNER_TEMP/convoycheck" "$convoy-lite" --fallback
-          node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/convoy" "$convoy-lite"
+          kuda run adapter/kuda/native/replay -- --sync-pages convoy "$convoy-lite-sync" --sweep=80
+          node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/convoy" "$convoy-lite-sync"
           kuda run adapter/kuda/native/replay -- convoy "$convoy-return" --revisit
           "$RUNNER_TEMP/convoycheck" "$convoy-return" --revisit
           # Reuse the same page arrivals. Change exactly one rejection test.
@@ -441,7 +458,10 @@ jobs:
           # Keep GPU feedback live but use the browser's delivery schedule.
           kuda run adapter/kuda/native/replay -- --sync-pages convoy "$convoy-sync" --sweep
           test ! -e "$convoy-sync/page.reply"
-          "$RUNNER_TEMP/convoycheck" "$convoy-sync"
+          test ! -e "$convoy-sync/page2.reply"
+          "$RUNNER_TEMP/convoycheck" "$convoy-sync" > "$RUNNER_TEMP/sync-check"
+          cat "$RUNNER_TEMP/sync-check"
+          grep -F 'Feedback delay (frames) = 1, peak queue =' "$RUNNER_TEMP/sync-check"
           node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/convoy" "$convoy-sync"
           mkdir "$convoy-direct"
           (
@@ -450,12 +470,21 @@ jobs:
             "$convoy-sync/producer" inputs.bin --feedback < "$convoy-sync/feedback.bin" > frames.bin
             cmp frames.bin "$convoy-sync/frames.bin"
             mv pipelines.bin pipelines-ok.bin
-            head -c 2111 "$convoy-sync/feedback.bin" > short.bin
+            head -c 4095 "$convoy-sync/feedback.bin" > short.bin
             if "$convoy-sync/producer" inputs.bin --feedback < short.bin > short-frames.bin 2>error.log; then
               echo "Producer accepted a partial final GPU reply."
               exit 1
             fi
-            grep -Fx "Missing or invalid GPU feedback for frame 33" error.log
+            grep -Fx "Missing or invalid GPU feedback for frame 64" error.log
+            # Duplicate the first ID in the GPU queue without changing demand.
+            mv pipelines.bin pipelines-short.bin
+            cp "$convoy-sync/feedback.bin" duplicate.bin
+            printf '\021' | dd of=duplicate.bin bs=1 seek=60 conv=notrunc status=none
+            if "$convoy-sync/producer" inputs.bin --feedback < duplicate.bin > duplicate-frames.bin 2>error.log; then
+              echo "Producer accepted a duplicate GPU request."
+              exit 1
+            fi
+            grep -Fx "Missing or invalid GPU feedback for frame 1" error.log
           )
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
