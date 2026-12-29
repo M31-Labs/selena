@@ -228,6 +228,7 @@ func bankRuntime(app: str, pkgName: str, b: &MeshBank, native: bool) -> bool use
     put(&mut c, " {\n    if wanted != prior")
     if native { put(&mut c, " && !pageChannel.enabled"); }
     put(&mut c, " { return 0; }\n    return PagePoll(wanted, dst)\n}\n")
+    BankQueue(&mut c, native)
     return c.n < buf.len && emit(app, "bank.kd", buf[0..c.n])
 }
 
@@ -236,8 +237,11 @@ func bankCapture(app: str) -> bool uses /fs:rw, /io/stderr:wo {
     let file = joined(pathBuf[..], app, "capture.kd")
     let hook = """
         if os.argc() == 2 && os.argv(1) == "--page-worker" { return PageWorker(); }
+            if os.argc() == 2 && os.argv(1) == "--page-worker2" { return pageServe("page2.reply"); }
             defer PageClose()
-            if (liveCapture && os.argv(2) == "--live") || (os.argc() == 3 && os.argv(2) == "--async") {
+            if liveCapture && os.argv(2) == "--live-queue" {
+                if !PageAsync() || !pageOpen(&mut secondPage, 5, "/proc/self/fd/5", "page2.reply") { return 1; }
+            } else if (liveCapture && os.argv(2) == "--live") || (os.argc() == 3 && os.argv(2) == "--async") {
                 if !PageAsync() { return 1; }
             } else if os.argc() != 2 && !captureReplies {
         """

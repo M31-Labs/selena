@@ -276,12 +276,19 @@ func frameBudget(app: str, pkgName: str, capacity: usize) -> bool uses /fs:rw, /
 
 // A live producer writes the frame to the append-only capture, then
 // signals the validator on fd 4. Only validated bytes reach Vulkan.
-// Consume every response, including the final one, before closing the pipe.
+// Queue up to three independent frames. Only wait when reusing a slot
+// or draining the last replies. A short capture still drains every reply.
 // --feedback takes the same records from stdin for deterministic playback.
 func feedbackCapture(file: str) -> bool uses /fs:rw, /io/stderr:wo {
     let modes = """
-        liveCapture = os.argc() == 3 && (os.argv(2) == "--live" || os.argv(2) == "--live-sync")
+        liveCapture = os.argc() == 3 && (os.argv(2) == "--live" || os.argv(2) == "--live-sync" || os.argv(2) == "--live-queue")
             captureReplies = liveCapture || (os.argc() == 3 && os.argv(2) == "--feedback")
+        """
+    let window = """
+        var received: usize
+            var depth: usize = 1
+            if liveCapture && os.argv(2) == "--live-queue" { depth = 3; }
+            var state: [32]u8
         """
     let receive = """
         if captureReplies {
@@ -289,16 +296,21 @@ func feedbackCapture(file: str) -> bool uses /fs:rw, /io/stderr:wo {
                         let sent = fs.write_file("/proc/self/fd/4", b".")
                         if sent.err != 0 || sent.val != 1 { return false; }
                     }
-                    arena reply(64B) {
-                        let event: []u8 = io.read_stdin(reply)
-                        if event.len != 64 || SceneFeedback(state[..], event) != 1 {
-                            eprintln("Missing or invalid GPU feedback for frame {}", i + 1)
-                            return false
+                    let last = i + 1 == packets.len / 12
+                    while received < i + 1 && (last || received + depth <= i + 1) {
+                        arena reply(64B) {
+                            let event: []u8 = io.read_stdin(reply)
+                            if event.len != 64 || SceneFeedback(state[..], event) != 1 {
+                                eprintln("Missing or invalid GPU feedback for frame {}", received + 1)
+                                return false
+                            }
                         }
+                        received += 1
                     }
                 }
         """
     return kgpu.Edit(file, "// Enable only the input modes supported by this producer.", modes) &&
+           kgpu.Edit(file, "var state: [32]u8", window) &&
            kgpu.Edit(file, "// Receive the submitted frame's feedback here.", receive) &&
            kgpu.Edit(file, "usage: producer inputs.bin > frames.bin", "usage: producer inputs.bin [--feedback < feedback.bin] > frames.bin")
 }
@@ -337,7 +349,7 @@ func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, c
         return false
     }
     if request.feedback && !emit(output, "feedback.size", b"64\n") { return false; }
-    if request.bank.count != 0 && !emit(output, "async.pages", b"1\n") { return false; }
+    if request.bank.count != 0 && !emit(output, "async.pages", b"2\n") { return false; }
     if request.paged || request.bank.count != 0 {
         let sidecar = ["cp", joined(pathBuf[..], app, "scene.pages"), output]
         return runBuild(sidecar[..])

@@ -2,6 +2,7 @@
 // kuda run --target=native "$SELENA/adapter/kuda/testdata/asyncpage"
 // kuda build --target=native -o producer .
 // bash -o pipefail -C -c './producer inputs.bin --async 3>&1 >frames.bin | ./producer --page-worker'
+// bash -o pipefail -C -c '{ ./producer inputs.bin --queue 3>&1 >queue.bin | ./producer --slow-worker 5>&-; } 5>&1 | ./producer --page-worker2'
 pkg asyncpage
 
 import (
@@ -54,14 +55,18 @@ func checks() -> str {
         }
 
         func main() -> i32 uses /env:ro, /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
-            if os.argc() == 2 && os.argv(1) == "--page-worker" {
+            if os.argc() == 2 && os.argv(1) == "--page-worker2" { return pageServe("page2.reply"); }
+            if os.argc() == 2 && (os.argv(1) == "--page-worker" || os.argv(1) == "--slow-worker") {
                 // Hold the worker until the producer has explicitly polled
                 // a sleeping queue. Wall-clock timing cannot hide a stall.
+                var marker = "release.worker"
+                if os.argv(1) == "--slow-worker" { marker = "release.queue"; }
                 for attempt in 0..1000000 {
-                    if fs.exists("release.worker") { return PageWorker(); }
+                    if fs.exists(marker) { return PageWorker(); }
                 }
                 return 3
             }
+            if os.argc() == 3 && os.argv(2) == "--queue" { return queueChecks(); }
             if os.argc() != 3 || os.argv(2) != "--async" { return 2; }
             var dst: [AssetBytes]u8
             assert(MeshBankBytes(0) == 0 && MeshBankBytes(5) == 0)
@@ -106,13 +111,116 @@ func checks() -> str {
         """
 }
 
+func queueFixture() -> str {
+    return """
+        // Observe the committed serial without consuming the ticket. Only
+        // this test waits so it can force both orders of completion.
+        func waitForReply(ch: &PageChannel) uses /fs:ro {
+            let offset = MeshBankBytes(ch.pending)
+            assert(offset != 0)
+            var tag: [16]u8
+            for attempt in 0..1000000 {
+                let read = fs.pread(ch.reply, offset as u64, tag[..])
+                assert(read.err == 0)
+                if read.val != 16 { continue; }
+                var r = wire.NewByteReader(tag[..].as_bytes())
+                if wire.ReadU32LE(&mut r) == 0x3147504b && wire.ReadU32LE(&mut r) == ch.serial &&
+                    wire.ReadU32LE(&mut r) == ch.pending { return; }
+            }
+            assert(false)
+        }
+
+        func staged(dst: []u8, id: u32) {
+            let n = MeshBankBytes(id)
+            assert(bankVerified(id, dst[0..n]))
+            for i in n..dst.len { assert(dst[i] == 0) }
+        }
+
+        func queueChecks() -> i32 uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
+            var dst: [AssetBytes]u8
+            let order = [1u8, 3, 4]
+            let reverse = [3u8, 1]
+            // Direct captures issue two tickets, deliver the highest prior
+            // ticket and immediately refill from the third ranked asset.
+            assert(MeshBankStream(order[..], 0, dst[..]) == 0x500)
+            assert(MeshBankStream(order[..], 5, dst[..]) == 0xc01)
+            staged(dst[..].as_bytes(), 1)
+            assert(MeshBankStream(reverse[..], 12, dst[..]) == 0x103)
+            staged(dst[..].as_bytes(), 3)
+
+            assert(PageAsync())
+            defer PageClose()
+            assert(pageOpen(&mut secondPage, 5, "/proc/self/fd/5", "page2.reply"))
+            let duplicate = [1u8, 3, 1]
+            let bad = [0u8, 1, 5]
+            assert(MeshBankStream(duplicate[..], 0, dst[..]) == 5)
+            assert(MeshBankStream(bad[0..2], 0, dst[..]) == 5)
+            assert(MeshBankStream(bad[1..], 0, dst[..]) == 5)
+            assert(MeshBankStream(order[..], 16, dst[..]) == 5)
+            assert(MeshBankStream(order[..], 0, dst[0..4]) == 5)
+            assert(pageChannel.serial == 0 && secondPage.serial == 0)
+
+            // Hold the highest-ranked read. The other worker can deliver
+            // page three and start page four without a release signal.
+            assert(MeshBankStream(order[..], 0, dst[..]) == 0x500)
+            assert(pageChannel.pending == 1 && secondPage.pending == 3)
+            waitForReply(&secondPage)
+            assert(MeshBankStream(order[..], 5, dst[..]) == 0x903)
+            staged(dst[..].as_bytes(), 3)
+            assert(pageChannel.pending == 1 && secondPage.pending == 4)
+            waitForReply(&secondPage)
+            assert(MeshBankStream(order[2..], 9, dst[..]) == 4)
+            staged(dst[..].as_bytes(), 4)
+
+            // Request canceled page one again while the old serial is
+            // still blocked. Retiring that reply cannot stage its bytes.
+            for i in 0..dst.len { dst[i] = 255 }
+            for frame in 0..32 {
+                assert(MeshBankStream(order[0..1], 0, dst[..]) == 0)
+                assert(pageChannel.obsolete && pageChannel.serial == 1)
+            }
+            let release = fs.write_file("release.queue", b"ready")
+            assert(release.err == 0 && release.val == 5)
+            waitForReply(&pageChannel)
+            assert(MeshBankStream(order[0..2], 0, dst[..]) == 0x500)
+            assert(pageChannel.serial == 2 && secondPage.serial == 3)
+            for i in 0..dst.len { assert(dst[i] == 255) }
+
+            // Both replies exist. A priority reversal selects only one
+            // payload, leaving the other for the following frame.
+            waitForReply(&pageChannel)
+            waitForReply(&secondPage)
+            assert(MeshBankStream(reverse[..], 5, dst[..]) == 0x103)
+            staged(dst[..].as_bytes(), 3)
+            assert(pageChannel.pending == 1 && secondPage.pending == 0)
+            assert(MeshBankStream(order[0..1], 1, dst[..]) == 1)
+            staged(dst[..].as_bytes(), 1)
+
+            // The bad digest on the second pipe fails closed. The first
+            // pipe's good page stays available and staging stays intact.
+            let mixed = [3u8, 2]
+            let corrupt = [2u8, 3]
+            assert(MeshBankStream(mixed[..], 0, dst[..]) == 0x600)
+            waitForReply(&pageChannel)
+            waitForReply(&secondPage)
+            assert(MeshBankStream(corrupt[..], 6, dst[..]) == 5)
+            staged(dst[..].as_bytes(), 1)
+            assert(MeshBankStream(mixed[0..1], 4, dst[..]) == 3)
+            staged(dst[..].as_bytes(), 3)
+            println("Two pending reads, out-of-order completion, stale cancellation, one staged page and bad digest checks passed")
+            return 0
+        }
+
+        """
+}
+
 func save(name: str, data: []u8) uses /fs:rw {
     let result = fs.write_file(name, data)
     assert(result.err == 0 && result.val == data.len)
 }
 
 func main() -> i32 uses /fs:rw, /io/stderr:wo {
-    let files = ["scene.pages", "pages.index", "pages.sha256", "kuda.toml", "main.kd", "page.reply", "release.worker"]
+    let files = ["scene.pages", "pages.index", "pages.sha256", "kuda.toml", "main.kd", "page.reply", "page2.reply", "release.worker", "release.queue"]
     for name in files {
         if fs.exists(name) {
             eprintln("asyncpage requires a fresh directory")
@@ -136,14 +244,19 @@ func main() -> i32 uses /fs:rw, /io/stderr:wo {
     save("scene.pages", raw[..].as_bytes())
     save("pages.sha256", digests[..].as_bytes())
     save("kuda.toml", b"[package]\nname = \"pagetest\"\nversion = \"0.1.0\"\n")
-    var code: [24576]u8
+    var code: [32768]u8
     var source = text.NewStringBuilder(code[..])
     assert(text.AppendStr(&mut source, checks()))
+    assert(text.AppendStr(&mut source, queueFixture()))
     assert(text.AppendStr(&mut source, compiler.BankDirectorySource()))
     assert(text.AppendStr(&mut source, "\n"))
     assert(text.AppendStr(&mut source, compiler.BankReaderSource()))
     assert(text.AppendStr(&mut source, "\n"))
     assert(text.AppendStr(&mut source, compiler.WorkerSource()))
-    save("main.kd", text.BuilderString(&source).bytes())
+    let emitted = text.BuilderString(&source).len
+    var queue = compiler.Code.{ data: code[..], n: emitted }
+    compiler.BankQueue(&mut queue, true)
+    assert(queue.n > emitted && queue.n < code.len)
+    save("main.kd", code[0..queue.n].as_bytes())
     return 0
 }
