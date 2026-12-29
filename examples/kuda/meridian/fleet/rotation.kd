@@ -47,9 +47,27 @@ func rotatedMaterials(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     if !stage(dir, "hull.sel", "hull.sel", hull[..], lit[..]) {
         return false
     }
-    // A silhouette must discard the same back faces as the hull. The
-    // orthographic shadow pass keeps the two-sided caster geometry.
-    let depth = ["var local = geo.position\n        if pose.w < 1.0 && geo.uv.x >= 1.0 { local = vec3(0.0) }", "pose.xyz + local * pose.w", "surface(geo) -> Fragment {"]
+    // A silhouette must discard the same back faces as the hull.
+    let local = "var local = geo.position\n        if pose.w < 1.0 && geo.uv.x >= 1.0 { local = vec3(0.0) }"
+    let world = "pose.xyz + local * pose.w"
+    let depth = [local, world, "surface(geo) -> Fragment {"]
     let posed = [rotatedVertex(), "world", "surface(geo) -> Fragment {\n        if !geo.frontFacing { discard }"]
-    return stage(dir, "shadow.sel", "shadow.sel", depth[0..2], posed[0..2]) && stage(dir, "occluder.sel", "occluder.sel", depth[..], posed[..])
+    if !stage(dir, "occluder.sel", "occluder.sel", depth[..], posed[..]) {
+        return false
+    }
+    // Sunlight has no temporal LOD fades. Match the hull's promotion
+    // coverage in light-space pixels while retaining two-sided casters.
+    let shade = """
+        let coverage = round(geo.fade)
+                if coverage > 0.0 {
+                    let low = 2.0 * fract(floor(geo.fragCoord.xy) * 0.5)
+                    let high = 2.0 * fract(floor(geo.fragCoord.xy * 0.5) * 0.5)
+                    let rank = 8.0 * abs(low.x-low.y) + 4.0 * low.y + 2.0 * abs(high.x-high.y) + high.y
+                    if rank + 0.5 >= 2.0 * coverage { discard }
+                }
+                return Fragment(geo.projected)
+        """
+    let shadow = ["varying projected : float", local, world, "projected = clip.z", "return Fragment(geo.projected)"]
+    let caster = ["varying projected : float\n    varying fade : float", rotatedVertex(), "world", "projected = clip.z\n        fade = stepTag", shade]
+    return stage(dir, "shadow.sel", "shadow.sel", shadow[..], caster[..])
 }

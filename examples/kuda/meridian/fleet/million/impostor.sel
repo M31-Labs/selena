@@ -8,6 +8,7 @@ material Flotilla {
     varying plane : vec2
     varying sky : vec2
     varying mist : float
+    varying meshFade : float
 
     vertex() -> vec4 {
         var x = -1.0
@@ -15,8 +16,11 @@ material Flotilla {
         if vertexIndex == 1u || vertexIndex == 2u || vertexIndex == 4u { x = 1.0 }
         if vertexIndex == 2u || vertexIndex == 4u || vertexIndex == 5u { y = 1.0 }
         plane = vec2(x, y)
-        let angle = floor(pose.w / 128.0)
-        let radius = sun.w * ((pose.w - angle * 128.0) / 512.0)
+        let phase = floor(pose.w / 65536.0)
+        meshFade = phase
+        let tag = pose.w - phase * 65536.0
+        let angle = floor(tag / 128.0)
+        let radius = sun.w * ((tag - angle * 128.0) / 512.0)
         let roll = (angle - 128.0) / 512.0
         let forward = normalize(vec2(1.0, roll))
         let up = vec2(-forward.y, forward.x)
@@ -44,6 +48,14 @@ material Flotilla {
         let cabin = max(abs(p.x - 0.16) * 3.3, abs(p.y + 0.52) * 5.9)
         let edge = min(outer, min(fin, cabin))
         if edge > 1.0 { discard }
+        // Hull keeps these exact Bayer ranks during the eight-step fade.
+        let blend = round(geo.meshFade)
+        if blend != 0.0 {
+            let low = 2.0 * fract(floor(geo.fragCoord.xy) * 0.5)
+            let high = 2.0 * fract(floor(geo.fragCoord.xy * 0.5) * 0.5)
+            let rank = 8.0 * abs(low.x-low.y) + 4.0 * low.y + 2.0 * abs(high.x-high.y) + high.y
+            if rank + 0.5 < 2.0 * blend { discard }
+        }
 
         // Match the solar disc and amber valley haze of the dusk pass.
         // Only the closest flagships resolve the keel and brass trim.

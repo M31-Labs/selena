@@ -1,4 +1,4 @@
-// The previous tick's request can complete now. Publish only entire
+// Kuda stages a window for last tick's demand. Publish only entire
 // levels with both their vertex data and their triangle range ready.
 // The coarse fallback is pinned, even when the cache contracts.
 compute {
@@ -10,7 +10,7 @@ compute {
         eye: vec4;
     }
     @group(0) @binding(0) uniform frame: Frame;
-    @group(0) @binding(1) storage read poses: [100352]vec4;
+    @group(0) @binding(1) storage read poses: [104448]vec4;
     @group(0) @binding(2) storage read bounds: [2]vec4;
     @group(0) @binding(3) storage read clock: [4]u32;
     @group(0) @binding(4) storage read directory: [4245]u32;
@@ -23,35 +23,31 @@ compute {
         let full = directory[2];
         let limit = directory[3];
 
-        // One shared hull asset. The lead ship is the largest instance.
-        // Prefetch when the asset approaches the next projected LOD.
+        let range = clock[1];
+        let begin = (range >> 2u) & 16383u;
+        let supplied = range >> 16u;
+        var old = 0u;
+        var ready = coarse;
+        if tick != 0u {
+            old = queue[3];
+            ready = min(supplied, queue[2] + limit);
+        }
+        // The GPU can independently lower the active working set. The
+        // pressure replay tests this even when host pages are available.
         let lens = length(transpose(frame.mvp)[1].xyz);
         let clip = frame.mvp * vec4f(poses[0].xyz + bounds[0].xyz, 1.0);
         let diameter = bounds[1].x * lens / max(clip.w, 0.0001);
-        var wanted = coarse;
-        if diameter >= 0.80 * bounds[1].z { wanted = middle; }
-        if diameter >= 0.80 * bounds[1].y { wanted = full; }
-        // A replay control forces four frames at minimum capacity.
-        let pressure = clock[2] == 5u && tick >= 8u && tick < 11u;
-        if pressure { wanted = coarse; }
+        if diameter < 0.80 * bounds[1].y { ready = min(ready, middle); }
+        if diameter < 0.80 * bounds[1].z { ready = coarse; }
+        if clock[2] == 5u && tick >= 8u && tick < 12u { ready = coarse; }
 
-        var begin = 0u;
-        var ready = coarse;
-        var old = 0u;
-        if tick != 0u {
-            old = queue[2];
-            begin = min(old, wanted);
-            ready = min(wanted, min(queue[3], begin + limit));
-        }
         var finest = 2u;
         if ready >= middle { finest = 1u; }
         if ready >= full { finest = 0u; }
-        queue[0] = max(finest, clock[1]);
+        queue[0] = max(finest, range & 3u);
         queue[1] = begin;
         queue[2] = ready;
-        // Allow one new page to be in flight. A released cache can
-        // immediately request its first missing page for the next tick.
-        queue[3] = min(wanted, ready + limit);
+        queue[3] = supplied;
         queue[4] = old;
     }
 }

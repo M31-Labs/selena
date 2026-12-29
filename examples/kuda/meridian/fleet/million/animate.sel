@@ -13,8 +13,9 @@ compute {
     @group(0) @binding(1) storage read seeds: [100352]vec4;
     @group(0) @binding(2) storage read bounds: [2]vec4;
     @group(0) @binding(3) storage read clock: [4]u32;
-    @group(0) @binding(4) storage read_write fleet: [100352]vec4;
-    @group(0) @binding(5) storage read_write leaves: [1568]vec4;
+    @group(0) @binding(4) storage read_write fleet: [104448]vec4;
+    @group(0) @binding(5) storage read_write leaves: [1632]vec4;
+    @group(0) @binding(6) storage read promoted: [4096]vec4;
 
     @workgroup(64) kernel animate(gid: global_invocation_id) {
         shared low: [64]vec3;
@@ -23,42 +24,62 @@ compute {
         let i = gid.x;
         let lane = i & 63u;
         let page = i >> 6u;
-        let seed = seeds[i];
-        var tick = clock[0] & 511u;
-        if clock[2] == 4u { tick = 0u; }
-
-        // Each flight shares a phase, with a separate offset per ship
-        // and axis. The cubic on a folded 512-tick cycle has zero slope
-        // at both ends. Its values fit exactly in 24 bits.
-        let phase = vec3u(page * 181u + 173u + ((i * 37u + (page >> 6u)) & 63u),
-                          page * 113u + 43u + ((i * 29u + (page >> 2u)) & 63u),
-                          page * 171u + 227u + ((i * 17u + (page >> 4u)) & 63u));
-        let start = phase & vec3u(511u);
-        let now = (phase + vec3u(2u, 1u, 2u) * tick) & vec3u(511u);
-        let a = min(start, vec3u(512u) - start);
-        let b = min(now, vec3u(512u) - now);
-        let rest = a * a * (vec3u(384u) - a);
-        let wave = b * b * (vec3u(384u) - b);
-        let change = (vec3f(wave) - vec3f(rest)) / 8388608.0;
-        var amplitude = vec3f(0.5625, 0.1875, 0.375);
-        if page == 0u { amplitude = vec3f(0.02734375, 0.015625, 0.01953125); }
-        let position = seed.xyz + (change * amplitude) * bounds[0].w;
-        // Fold independent yaw and scale phases. The dyadic quantization
-        // gives identical tags across devices, including at half steps.
-        let cycle = vec2u(157u * i + 89u * page + 91u + 3u * tick,
-                          73u * i + 139u * page + 57u + 5u * tick) & vec2u(511u);
-        let h = min(cycle, vec2u(512u) - cycle);
-        let pulse = h * h * (vec2u(384u) - h);
-        var yaw = 16u + ((pulse.x * 224u + 4194304u) >> 23u);
-        if page == 0u { yaw = 104u + ((pulse.x * 48u + 4194304u) >> 23u); }
-        let gain = 3584u + ((pulse.y + 4096u) >> 13u);
+        let pivot = bounds[0].xyz;
+        var center = vec3f(0.0);
         var units = 0u;
-        if seed.w >= 1.0 {
-            // Keep the exhibit's stand for its entire cycle.
-            units = 4096u + ((pulse.y * 128u + 4194304u) >> 23u);
-        } else if seed.w > 0.0 {
-            let restScale = u32(seed.w * 4096.0 + 0.5);
-            units = clamp((restScale * gain + 2048u) >> 12u, 1u, 4095u);
+        var yaw = 0u;
+        var fade = 0u;
+        if i < 100352u {
+            let seed = seeds[i];
+            var tick = clock[0] & 511u;
+            if clock[2] == 4u { tick = 0u; }
+
+            // Each flight shares a phase, with a separate offset per ship
+            // and axis. The cubic on a folded 512-tick cycle has zero slope
+            // at both ends. Its values fit exactly in 24 bits.
+            let phase = vec3u(page * 181u + 173u + ((i * 37u + (page >> 6u)) & 63u),
+                              page * 113u + 43u + ((i * 29u + (page >> 2u)) & 63u),
+                              page * 171u + 227u + ((i * 17u + (page >> 4u)) & 63u));
+            let start = phase & vec3u(511u);
+            let now = (phase + vec3u(2u, 1u, 2u) * tick) & vec3u(511u);
+            let a = min(start, vec3u(512u) - start);
+            let b = min(now, vec3u(512u) - now);
+            let rest = a * a * (vec3u(384u) - a);
+            let wave = b * b * (vec3u(384u) - b);
+            let change = (vec3f(wave) - vec3f(rest)) / 8388608.0;
+            var amplitude = vec3f(0.5625, 0.1875, 0.375);
+            if page == 0u { amplitude = vec3f(0.02734375, 0.015625, 0.01953125); }
+            let position = seed.xyz + (change * amplitude) * bounds[0].w;
+            center = position + pivot * seed.w;
+
+            // Fold independent yaw and scale phases. The dyadic quantization
+            // gives identical tags across devices, including at half steps.
+            let cycle = vec2u(157u * i + 89u * page + 91u + 3u * tick,
+                              73u * i + 139u * page + 57u + 5u * tick) & vec2u(511u);
+            let h = min(cycle, vec2u(512u) - cycle);
+            let pulse = h * h * (vec2u(384u) - h);
+            yaw = 16u + ((pulse.x * 224u + 4194304u) >> 23u);
+            if page == 0u { yaw = 104u + ((pulse.x * 48u + 4194304u) >> 23u); }
+            let gain = 3584u + ((pulse.y + 4096u) >> 13u);
+            if seed.w >= 1.0 {
+                // Keep the exhibit's stand for its entire cycle.
+                units = 4096u + ((pulse.y * 128u + 4194304u) >> 23u);
+            } else if seed.w > 0.0 {
+                let restScale = u32(seed.w * 4096.0 + 0.5);
+                units = clamp((restScale * gain + 2048u) >> 12u, 1u, 4095u);
+            }
+        } else {
+            // Promotions already carry the current world center. Convert
+            // 1/512 scale units and saturate the last roll code at 255.
+            let ship = promoted[i - 100352u];
+            let word = u32(ship.w);
+            let coverage = word >> 16u;
+            if coverage > 0u {
+                center = ship.xyz;
+                units = (word & 127u) << 3u;
+                yaw = min((word >> 7u) & 511u, 255u);
+                fade = coverage & 7u;
+            }
         }
 
         // Rotate around the original world-space bounding center. Bake the
@@ -68,17 +89,20 @@ compute {
         let divisor = 1.0 + tangent * tangent;
         let c = (1.0 - tangent * tangent) / divisor;
         let s = 2.0 * tangent / divisor;
-        let pivot = bounds[0].xyz;
-        let center = position + pivot * seed.w;
         let rotated = vec3f(c * pivot.x + s * pivot.z, pivot.y, c * pivot.z - s * pivot.x);
-        // Scale uses bits 0..12 and yaw uses 13..20. The draw pass may
-        // add a three-bit fade and a sign without losing any integer bits.
-        fleet[i] = vec4f(center - rotated * scale, float((yaw << 13u) | units));
+        // Bits 21..23 hold either promotion coverage or a later LOD
+        // transition. Eight steps of coverage map to a solid draw.
+        fleet[i] = vec4f(center - rotated * scale, float((fade << 21u) | (yaw << 13u) | units));
 
         // The midpoint of the box around all posed spheres is the new
         // leaf center. A second reduction gives a tighter radius than
         // the box diagonal, particularly for the sparse outer flights.
         let radius = bounds[0].w * scale;
+        if i >= 100352u && units == 0u {
+            // The promotion list is compact. A zero-radius point at the
+            // first live center cannot enlarge a partial flight's bounds.
+            center = promoted[i - 100352u - lane].xyz;
+        }
         low[lane] = center - vec3f(radius);
         high[lane] = center + vec3f(radius);
         barrier;
@@ -97,7 +121,9 @@ compute {
             barrier;
         }
         if lane == 0u {
-            leaves[page] = vec4f(origin, spans[0] * 1.00001 + 0.00001);
+            var extent = spans[0] * 1.00001 + 0.00001;
+            if spans[0] == 0.0 { extent = 0.0; }
+            leaves[page] = vec4f(origin, extent);
         }
     }
 }

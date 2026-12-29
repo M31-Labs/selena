@@ -1,5 +1,5 @@
-// One invocation visits a 64-ship flight. Store every leaf's count and
-// two membership masks, including zeros for pruned branches and leaves.
+// One invocation visits a 64-ship flight. Three bytes count the visible,
+// promoting and fully promoted ships. Two masks preserve original IDs.
 compute {
     struct Frame {
         mvp: mat4;
@@ -14,6 +14,7 @@ compute {
     @group(0) @binding(3) storage read branches: [1852]vec4;
     @group(0) @binding(4) storage read clock: [4]u32;
     @group(0) @binding(5) storage read_write masks: [44448]u32;
+    @group(0) @binding(6) storage read_write history: [237056]u32;
 
     @workgroup(64) kernel classify(gid: global_invocation_id) {
         let page = gid.x;
@@ -25,9 +26,14 @@ compute {
         let t = rows[3] - rows[1];
         let n = rows[2];
         let f = rows[3] - rows[2];
+        let lens = length(rows[1].xyz);
+        let warm = (u32(frame.eye.w) & 1u) != 0u;
+        let base = page << 6u;
         var count = 0u;
         var lower = 0u;
         var upper = 0u;
+        var previous = 0u;
+        var nextWord = 0u;
         var start = 0u;
         if clock[2] == 3u { start = 2u; }
         for (var j: u32 = start; j < 66u; j = j + 1u) {
@@ -37,7 +43,7 @@ compute {
             } else if j == 1u {
                 node = leaves[page];
             } else {
-                let ship = poses[(page << 6u) + (j - 2u)];
+                let ship = poses[base + (j - 2u)];
                 node = vec4f(ship.xyz, frame.sun.w * (float(u32(ship.w) & 127u) / 512.0));
             }
             let center = vec4f(node.xyz, 1.0);
@@ -49,15 +55,51 @@ compute {
                 dot(t, center) >= -radius * length(t.xyz) &&
                 dot(n, center) >= -radius * length(n.xyz) &&
                 dot(f, center) >= -radius * length(f.xyz);
-            if !inView {
-                if j < 2u { break; }
+            if j < 2u {
+                // Reset hidden IDs even when the hierarchy skips a whole
+                // flight. The flat path must have the same next frame.
+                if !inView {
+                    for (var k: u32 = 0u; k < 16u; k = k + 1u) {
+                        history[(page << 4u) + k] = 0u;
+                    }
+                    break;
+                }
                 continue;
             }
-            if j >= 2u {
+            // A single invocation owns all 16 words. Read each word once
+            // and replace all four bytes, leaving hidden IDs at zero.
+            let id = base + (j - 2u);
+            let shift = (id & 3u) << 3u;
+            if shift == 0u {
+                if warm { previous = history[id >> 2u]; }
+                nextWord = 0u;
+            }
+            if inView {
                 let bit = 1u << ((j - 2u) & 31u);
                 if j < 34u { lower = lower | bit; } else { upper = upper | bit; }
                 count = count + 1u;
+
+                // Low nibble is mesh coverage in eighths. Bit 4 remembers
+                // the destination through the projected-size dead band.
+                let prior = (previous >> shift) & 31u;
+                let diameter = radius * lens / max(dot(rows[3], center), 0.0001);
+                var gate = 0.009;
+                if (prior & 16u) != 0u { gate = 0.0089; }
+                // The saturation replay puts every visible ID in contention.
+                if clock[2] == 6u { gate = 0.0; }
+                var phase = prior & 15u;
+                var goal = 0u;
+                if diameter >= gate {
+                    goal = 16u;
+                    phase = min(phase + 1u, 8u);
+                } else if phase > 0u {
+                    phase = phase - 1u;
+                }
+                nextWord = nextWord | ((goal | phase) << shift);
+                if phase > 0u { count = count + 256u; }
+                if phase == 8u { count = count + 65536u; }
             }
+            if shift == 24u { history[id >> 2u] = nextWord; }
         }
         masks[page] = count;
         masks[14816u + page] = lower;

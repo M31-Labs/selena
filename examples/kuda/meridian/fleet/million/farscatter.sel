@@ -1,5 +1,5 @@
-// The output holds the full fleet. No atomic append, overflow budget
-// or CPU readback is needed to emit the visible ships in ID order.
+// Each visible ID produces an impostor, a mesh or both during handoff.
+// Overflow stays entirely on the impostor path, with no coverage holes.
 compute {
     struct Frame {
         mvp: mat4;
@@ -11,21 +11,45 @@ compute {
     @group(0) @binding(0) uniform frame: Frame;
     @group(0) @binding(1) storage read poses: [948224]vec4;
     @group(0) @binding(2) storage read masks: [44448]u32;
-    @group(0) @binding(3) storage read offsets: [14816]u32;
+    @group(0) @binding(3) storage read offsets: [29633]u32;
     @group(0) @binding(4) storage read_write instances: [948224]vec4;
+    @group(0) @binding(5) storage read_write promoted: [4096]vec4;
+    @group(0) @binding(6) storage read history: [237056]u32;
 
     @workgroup(64) kernel scatter(gid: global_invocation_id) {
         let page = gid.x;
         if page >= 14816u { return; }
-        if masks[page] == 0u { return; }
+        // One invocation per unused slot. The active prefix is disjoint.
+        if page < 4096u && page >= offsets[29632] {
+            promoted[page] = vec4f(0.0);
+        }
+        let counts = masks[page];
+        if counts == 0u { return; }
+        let hasMesh = (counts >> 8u) != 0u;
         var dst = offsets[page];
+        var slot = offsets[14816u + page];
         for (var part: u32 = 0u; part < 2u; part = part + 1u) {
             let bits = masks[14816u + page + part * 14816u];
             if bits == 0u { continue; }
             let first = (page << 6u) + (part << 5u);
+            var word = 0u;
             for (var j: u32 = 0u; j < 32u; j = j + 1u) {
+                if hasMesh && slot < 4096u && (j & 3u) == 0u {
+                    word = history[(first + j) >> 2u];
+                }
                 if (bits & (1u << j)) != 0u {
-                    instances[dst] = poses[first + j];
+                    let id = first + j;
+                    var ship = poses[id];
+                    if hasMesh && slot < 4096u {
+                        let phase = (word >> ((j & 3u) << 3u)) & 15u;
+                        if phase > 0u {
+                            ship.w = ship.w + float(phase) * 65536.0;
+                            promoted[slot] = ship;
+                            slot = slot + 1u;
+                            if phase == 8u { continue; }
+                        }
+                    }
+                    instances[dst] = ship;
                     dst = dst + 1u;
                 }
             }

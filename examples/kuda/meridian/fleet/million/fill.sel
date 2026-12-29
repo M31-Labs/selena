@@ -9,21 +9,21 @@ compute {
         eye: vec4;
     }
     @group(0) @binding(0) uniform frame: Frame;
-    @group(0) @binding(1) storage read archive: [8482]vec4;
+    @group(0) @binding(1) storage read window: [5120]vec4;
     @group(0) @binding(2) storage read directory: [4245]u32;
     @group(0) @binding(3) storage read queue: [8]u32;
     @group(0) @binding(4) storage read_write cache: [8482]vec4;
 
     @workgroup(256) kernel fill(gid: global_invocation_id) {
         let rank = queue[1] + gid.x;
-        if rank >= max(queue[2], queue[4]) || rank >= 4241u { return; }
+        if rank >= max(queue[3], queue[4]) || rank >= 4241u { return; }
         let first = directory[4u + rank] * 2u;
-        if rank >= queue[2] {
+        if rank >= queue[3] {
             cache[first] = vec4f(0.0);
             cache[first + 1u] = vec4f(0.0);
         } else {
-            cache[first] = archive[2u * rank];
-            cache[first + 1u] = archive[2u * rank + 1u];
+            cache[first] = window[2u * gid.x];
+            cache[first + 1u] = window[2u * gid.x + 1u];
         }
     }
 }

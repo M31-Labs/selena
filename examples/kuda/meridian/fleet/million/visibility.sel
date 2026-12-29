@@ -9,10 +9,10 @@ compute {
         eye: vec4;
     }
     @group(0) @binding(0) uniform frame: Frame;
-    @group(0) @binding(1) storage read fleet: [100352]vec4;
+    @group(0) @binding(1) storage read fleet: [104448]vec4;
     @group(0) @binding(2) storage read bounds: [2]vec4;
-    @group(0) @binding(3) storage read pages: [3140]u32;
-    @group(0) @binding(4) storage read_write history: [100352]u32;
+    @group(0) @binding(3) storage read pages: [3268]u32;
+    @group(0) @binding(4) storage read_write history: [104448]u32;
 
     @workgroup(64) kernel classify(gid: global_invocation_id) {
         let i = gid.x;
@@ -23,7 +23,7 @@ compute {
         let pose = fleet[i];
         let word = u32(pose.w);
         let scale = float(word & 8191u) / 4096.0;
-        let yaw = word >> 13u;
+        let yaw = (word >> 13u) & 255u;
         let tangent = (float(yaw) - 128.0) / 512.0;
         let divisor = 1.0 + tangent * tangent;
         let c = (1.0 - tangent * tangent) / divisor;
@@ -56,7 +56,9 @@ compute {
             // The low two bits hold the previous destination plus one.
             // Reset on culling so a returning ship starts at the right size.
             var prior = 0u;
-            if (u32(frame.eye.w) & 1u) != 0u { prior = history[i]; }
+            // A compact promotion slot can refer to a different ship on
+            // every tick. Its only fade is the handoff from the impostor.
+            if i < 100352u && (u32(frame.eye.w) & 1u) != 0u { prior = history[i]; }
             var gates = detail.yz;
             if prior != 0u {
                 let last = prior & 3u;
@@ -67,9 +69,11 @@ compute {
             var tier = 0u;
             if diameter < gates.x { tier = 1u; }
             if diameter < gates.y { tier = 2u; }
-            // Camera carriers keep their full mesh across policy changes.
+            // Reserve the finest resident camera mesh for carriers and
+            // the largest promoted flagships on surfaces >= 512 pixels.
             // The orthographic sun still chooses its own detail levels.
-            if i > 0u && i < 3u && dot(rows[3].xyz, rows[3].xyz) > 0.0 {
+            let flagship = i >= 100352u && detail.y <= 0.3125 && diameter >= 0.0115;
+            if (flagship || (i > 0u && i < 3u)) && dot(rows[3].xyz, rows[3].xyz) > 0.0 {
                 tier = 0u;
             }
 
