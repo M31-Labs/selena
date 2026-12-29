@@ -142,7 +142,7 @@ smile, 22% brow lift and 12% jaw opening. `--base` removes that layer. An explic
 | `measurements.json` | Inspect each pin in the rest pose. Pixel pins report the selected vertex and its projected position after GLB encoding. |
 | `expression.json` | Inspect each channel's value, winning layer and source path. |
 | `stage.kd` | Inspect the resolved input to the renderer. |
-| `scene.sel`, `*.sel` | Edit the render graph and its three pass sources. |
+| `scene.sel`, `*.sel` | Edit the render graph and inspect the four pass sources. The generator derives `caster.sel` from the portrait's vertex code. |
 | `shaders/<pass>/` | Inspect the generated WGSL, Metal, Kuda bindings, defaults and layout for each pass. |
 
 The portable GLB splits gaze into `gazeLeft` and `gazeRight` alongside
@@ -194,11 +194,37 @@ mesh before using it for simulation.
 ### Tune the surface
 
 The [portrait shader](../examples/kuda/visage/portrait.sel) evaluates
-procedural detail in rest coordinates. Two GGX lobes reflect the studio
-light. The [resolve pass](../examples/kuda/visage/resolve.sel) uses depth
-to limit screen-space scattering near the eyes, lips and hair. It reads
-a 2048 × 2048 linear RGBA16F target before mapping highlights to the display.
-Use linear RGB and values from 0 through 1 unless a range is given.
+procedural detail in rest coordinates. The depth pass applies the same
+vertex edits as the camera pass. A 2048 × 2048 shadow atlas controls
+direct light. The shader writes diffuse light and the two GGX reflection
+lobes to separate RGBA16F targets. The [resolve pass](../examples/kuda/visage/resolve.sel)
+scatters diffuse light within a depth threshold, adds the sharp reflection
+and maps highlights to the display. The four 2048 × 2048 targets, including
+camera depth, use 96 MiB before mesh and other allocations.
+
+Keep the `// @pass` comments in order when editing `portrait.sel`. The
+portrait generator copies the opening helpers and each shared section
+into `caster.sel`. Put new deformations in the shared vertex section
+before the light-space projection. Put pigment functions in the color
+helpers section. The generator checks the markers as it builds the
+shadow pass. They are specific to this example.
+
+Edit `view.transport` in [the Kuda producer](../examples/kuda/visage/main.kd)
+to control how light spreads. The first three values set diffusion distances
+for red, green and blue in millimeters. At the default 318 mm camera span,
+the red distance of 0.61 mm covers about 3.9 pixels on a 2048-wide target.
+Update the span in `resolve.sel` when changing the camera or units.
+
+The fourth value sets the projected width of the studio softbox. The
+shadow pass measures the gap between a blocker and the receiving surface
+along the light ray. A 10 mm gap spans 10/680 of the light's depth range.
+At width 0.167, the shader samples the penumbra over a disk of radius
+`0.167 × 10/680 × 2048`, about 5 texels. This estimate assumes a flat
+receiver and ignores depth bias. Set the width to zero for hard shadows.
+Change `--tissue` to adjust skin scattering independently of that width.
+
+Use linear RGB and values from 0 through 1 for these command options
+unless a range is given.
 
 | Option | Meaning |
 |---|---|
@@ -211,6 +237,18 @@ Use linear RGB and values from 0 through 1 unless a range is given.
 | `--curl=N`, `--turns=N`, `--clump=N` | Radius from 0 to 0.04 model units, 0 to 8 turns and attraction to the guide |
 | `--strand-width=N`, `--flyaway=N` | Width multiplier from 0.35 to 2 and flyaway amount from 0 to 2 |
 
+To reproduce the 16-second studio shot, run the supplied sculpt before
+the eight expression targets are built. Keep the seed fixed to compare
+lighting changes on the same strands.
+
+```sh
+kuda run examples/kuda/portrait -- dist/studio --sculpt --animate --ply --usd \
+  --smile=41 --gaze=38 --jaw=0 --brow=5 \
+  --dermis=0.46,0.217,0.128,0.48 --tissue=0.74,0.68,0.74,0.36 \
+  --iris=0.18,0.088,0.035,0.44 --fibers=0.043,0.017,0.015,0.62 \
+  --seed=61 --curl=0.009 --turns=2.7 --clump=0.53 --flyaway=0.95
+```
+
 ### Preview the live shaders
 
 Use the [integrated SDK](#build-the-compiler) for browser packaging.
@@ -218,9 +256,10 @@ Build a fresh driver so it includes the same intrinsics as the generator.
 The last command serves the bundle with the self-hosted CLI.
 
 ```sh
-PATH="$PWD/bin:$PATH" KUDA="$PWD/bin/kuda" bin/kuda run adapter/kuda/standalone/main.kd -- dist/selena
-KUDA="$PWD/bin/kuda" dist/selena --stream dist/spec dist/spec-web
-kuda run serve.kd -- --stream dist/spec-web
+kuda build --embed budget.kd=adapter/kuda/compiler/kgpu/budget.kd \
+  -o dist/selena adapter/kuda/compiler
+KUDA="$PWD/bin/kuda" dist/selena --stream dist/studio dist/studio-web
+kuda run serve.kd -- --stream dist/studio-web
 ```
 
 Drag left or right to turn the head. Drag up to smile and open the jaw,
@@ -427,7 +466,13 @@ each gradient until after combining the fields.
 | `fresnelSchlick(incident, transmitted, cosine)` | Reflectance from two indices of refraction and the view to half-vector cosine |
 | `ggxDielectric(nh, nl, nv, fresnel, slope)` | GGX reflection with correlated Smith visibility. Square perceptual roughness for slope and multiply the result by the positive light cosine. |
 | `transmittance(absorption, distance)` | Beer-Lambert transmission for three nonnegative absorption coefficients |
+| `diffusionTail(radius, distanceRGB)` | Fraction of a normalized two-exponential diffusion profile outside a radius, per channel. Use positive distances in the same units as the radius. |
 | `diffuseWrap(cosine, wrap)` | Diffuse response with a separate wrap amount for each RGB channel |
+
+For a ring between radii `a` and `b`, use
+`diffusionTail(a, d) - diffusionTail(b, d)` as the RGB weight.
+Return the unmeasured tail to the center sample to keep uniform lighting
+constant. The profile follows [Christensen and Burley's approximation](https://www.seanet.com/~myandper/abstract/memo1504.htm).
 
 The compiler emits only the helpers a shader uses. See the [numeric GPU
 probes](../adapter/kuda/testdata/fields/sample.sel) for boundary cases.
@@ -1043,6 +1088,33 @@ range [0, 1]. The caller supplies any depth bias. With a
 `textureDepth2dArray`, pass an `i32` layer as the fourth argument. The
 compiler clamps the layer to the available range. Neither form needs a
 sampler binding. Use `sampleDepth` for a single raw depth.
+
+For a finite light, use
+`sampleSoftShadow(atlas, uv, depth, width, slope)` on a 2D depth texture.
+The function uses [percentage-closer soft shadows](https://developer.download.nvidia.com/shaderlibrary/docs/shadow_PCSS.pdf).
+Twelve depth taps estimate blocker separation. Sixteen rotated taps
+filter visibility over a disk that grows with that separation. Width
+is the disk radius in normalized UV per unit of depth separation.
+A nonpositive width selects one comparison. UV or depth outside the
+unit interval returns full visibility. Pass receiver depth with any
+desired bias already subtracted.
+
+The optional `vec2` slope gives the change of depth per unit of U and V.
+Compute the receiver plane before conditional shading to keep derivatives
+in uniform control flow. Here `clip` is the orthographic position in
+light space after deformation.
+
+```selena
+let uv = clip.xy * vec2(0.5, -0.5) + vec2(0.5)
+let point = vec3(uv, clip.z)
+let plane = cross(dpdx(point), dpdy(point))
+let slope = -plane.xy * sign(plane.z) / max(abs(plane.z), 0.000000001)
+let visibility = sampleSoftShadow(atlas, uv, clip.z - 0.0002, 0.167, slope)
+```
+
+This approximation uses one depth per texel. Very thin geometry and
+steep receiver angles can still alias. The portrait bounds the gradient
+near silhouettes. See [the render graph](../examples/kuda/visage/scene.sel).
 
 [Solstice](../examples/kuda/solstice/main.kd) uploads a 1,180-vertex mesh
 and 4,542 indices once. A [light pass](../examples/kuda/solstice/shadow.sel)

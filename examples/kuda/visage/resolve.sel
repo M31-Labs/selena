@@ -18,13 +18,6 @@ fn crease(a: float, b: float, z: float, radius: float) -> float {
     return saturate(dot(slope,near)-0.08)
 }
 
-// Test against the projected softbox ray. The penumbra grows with
-// separation, and depth discontinuities beyond the head fade away.
-fn shadow(depth: float, z: float, expected: float) -> float {
-    let dz = abs(depth)-z
-    return smoothstep(0.001+expected*1.12,0.004+expected*2.41,dz)*(1.0-smoothstep(0.115,0.224,dz))
-}
-
 fn highlight(c: vec3) -> vec3 {
     return c*smoothstep(0.44,1.15,brightness(c))
 }
@@ -39,12 +32,14 @@ fn display(c: vec3) -> vec3 {
 }
 
 material Resolve kind post {
-    // Match the shared face uniform through tissue.
+    // Match the shared face uniform through transport.
     param expression : vec4
     param eye : vec4
     param performance : vec4
     param dermis : vec4
     param tissue : vec4
+    param transport : vec4
+    param gloss : texture2d format rgba16float
     surface(screen) -> color {
         let uv = screen.uv
         let px = vec2(1.0)/sceneSize()
@@ -76,37 +71,38 @@ material Resolve kind post {
             let d1 = sceneColorLevel(uv+vec2(0.0,0.009),0.0)
             let d2 = sceneColorLevel(uv-vec2(0.0,0.009),0.0)
             if center.w > 0.08 {
-                // Red diffuses wider than green. Keep lips, eyes and
-                // foreground flyaways out of the skin filter.
-                let small = (diffuseTap(a1,center,0.006)+diffuseTap(a2,center,0.006)+diffuseTap(b1,center,0.006)+diffuseTap(b2,center,0.006))*0.25
-                let broad = (diffuseTap(c1,center,0.011)+diffuseTap(c2,center,0.011)+diffuseTap(d1,center,0.011)+diffuseTap(d2,center,0.011))*0.25
-                // Keep the surface highlight sharp. A smooth dielectric
-                // contributes more reflection near the center of a lobe.
-                let peak = max(0.0,brightness(lit-small))
-                let scatter = tissue.x*(1.0-smoothstep(0.038,0.183,peak)*(1.0-dermis.w))
-                lit = mix(lit,small,scatter*vec3(0.361,0.221,0.127))
-                lit = mix(lit,broad,scatter*vec3(0.224,0.092,0.018))
+                // 318 mm across the orthographic view. Cover four rings
+                // in screen space with a depth gate at each tap. Move
+                // all out-of-surface weight back to the center sample.
+                var radius = 0.158
+                var tail = diffusionTail(radius,transport.xyz)
+                var scattered = lit*(vec3(1.0)-tail)
+                var direction = vec2(1.0,0.0)
+                for (var i = 0i; i < 4i; i += 1i) {
+                    let next = radius*2.25
+                    let outer = diffusionTail(next,transport.xyz)
+                    let d = direction*((radius+next)*(0.5/318.0))
+                    let e = vec2(-d.y,d.x)
+                    let gate = 0.001+radius*0.004
+                    let sum = diffuseTap(sceneColorLevel(uv+d,0.0),center,gate)
+                            +diffuseTap(sceneColorLevel(uv-d,0.0),center,gate)
+                            +diffuseTap(sceneColorLevel(uv+e,0.0),center,gate)
+                            +diffuseTap(sceneColorLevel(uv-e,0.0),center,gate)
+                    scattered += (tail-outer)*sum*0.25
+                    radius = next
+                    tail = outer
+                    direction = 0.73736888*direction+0.67549029*vec2(-direction.y,direction.x)
+                }
+                lit = mix(lit,scattered+tail*lit,tissue.x)
             }
             let ao = crease(a1.w,a2.w,z,0.0021)+crease(b1.w,b2.w,z,0.0021)
                 +crease(c1.w,c2.w,z,0.0046)+crease(d1.w,d2.w,z,0.0046)
-            // Stratify the softbox ray and spread the taps across its
-            // width. A fixed subpixel phase avoids rows of shadow bands.
-            let ray = vec2(-0.00308,-0.00322)
-            let crossRay = vec2(-ray.y,ray.x)
-            let phase = fract(52.982*fract(dot(floor(uv/px),vec2(0.06711056,0.00583715))))
-            var blocked = 0.0
-            for (var i = 0i; i < 14i; i += 1i) {
-                let k = float(i)
-                let along = k+0.25+0.78*phase
-                let across = 0.206*(fract(k*0.618034+phase)-0.5)
-                let d = sceneColorLevel(uv+along*(ray+across*crossRay),0.0).w
-                blocked += shadow(d,z,along*0.00147)
-            }
-            let penumbra = blocked*(1.0/14.0)
-            lit = lit*(1.0-0.059*ao)*(vec3(1.0)-penumbra*vec3(0.31,0.358,0.326))
+            lit = lit*(1.0-0.042*ao)
             let glow = highlight(c1.rgb)+highlight(c2.rgb)+highlight(d1.rgb)+highlight(d2.rgb)
             lit = lit+0.008*glow
         }
+        // The specular layer never enters the tissue diffusion pass.
+        lit = lit+sample(gloss,uv).rgb
         let corner = uv-vec2(0.5)
         let vignette = 1.0-0.42*dot(corner,corner)
         let noise = fract(52.982*fract(dot(screen.uv,vec2(66.271,5.976))))-0.5
