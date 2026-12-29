@@ -167,12 +167,14 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
             mode = flatTraversal
         } else if os.argv(2) == "--frozen" {
             mode = frozen
+        } else if os.argv(2) == "--pressure" {
+            mode = pressure
         }
     }
     let create = mode != 0
     let paired = os.argc() == 4 && os.argv(2) == "--compare"
     if os.argc() != 2 && !sweep && !prefix && !cap && !create && !paired {
-        eprintln("usage: kuda run --target=native adapter/kuda/native/meshletcheck -- DIR [--sweep | --prefix N | --cap N | --control EMPTY-DIR | --no-cones EMPTY-DIR | --flat EMPTY-DIR | --frozen EMPTY-DIR | --compare BASE]")
+        eprintln("usage: kuda run --target=native adapter/kuda/native/meshletcheck -- DIR [--sweep | --prefix N | --cap N | --control EMPTY-DIR | --no-cones EMPTY-DIR | --flat EMPTY-DIR | --frozen EMPTY-DIR | --pressure EMPTY-DIR | --compare BASE]")
         return 2
     }
     var limit: u32 = 3
@@ -187,16 +189,20 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     let dir = os.argv(1)
     var t: Trace
     var inputs: [396]u8
-    var descriptors: [1056]u8
+    var descriptors: [1824]u8
     let pipeSize = read(dir, "pipelines.bin", descriptors[..])
     let pipes = descriptors[0..pipeSize]
     let frames = recording[..]
     let n = read(dir, "frames.bin", frames[..])
-    if read(dir, "inputs.bin", inputs[..]) != inputs.len || (pipeSize != 672 && pipeSize != 864 && pipeSize != 1056) {
-        eprintln("Expected 33 packets and seven, nine or eleven pipeline descriptors")
+    if read(dir, "inputs.bin", inputs[..]) != inputs.len || (pipeSize != 672 && pipeSize != 864 && pipeSize != 1056 && pipeSize != 1824) {
+        eprintln("Expected 33 packets and a supported fleet pipeline table")
         return 1
     }
     profile(&mut t.model, pipeSize / 96)
+    if mode == pressure && !t.model.million {
+        eprintln("The pressure control requires GPU vertex residency")
+        return 2
+    }
     if mode == frozen && !t.model.motion {
         eprintln("Only the moving fleet can be frozen")
         return 2
@@ -210,7 +216,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
         eprintln("Expected a valid 33-frame KGPU stream")
         return 1
     }
-    var r = Resources.{ spatial: t.model.spatial, motion: t.model.motion }
+    var r = Resources.{ spatial: t.model.spatial, motion: t.model.motion, million: t.model.million }
     var start: usize
     for i in 0..33 {
         if word(inputs[..], i * 12) != t.side || !scan(&mut t, &mut r, frames[0..n], start, i) {
@@ -247,7 +253,11 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     if t.model.motion {
         shadows *= 33
     }
-    let expectedBytes = 4 * (shadows + 33 * t.model.starts[3])
+    var cameraDraws = 33 * t.model.starts[3]
+    if t.model.million {
+        cameraDraws += 33
+    }
+    let expectedBytes = 4 * (shadows + cameraDraws)
     var size: usize
     if paired {
         base = os.argv(3)
@@ -259,7 +269,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     }
     var actual: [8640]u8
     if read(base, "indirect.bin", actual[..]) != expectedBytes {
-        eprintln("Expected {} shadow and {} camera counts in indirect.bin", shadows, t.model.starts[3] * 33)
+        eprintln("Expected {} shadow and {} camera counts in indirect.bin", shadows, cameraDraws)
         return 1
     }
     if !image(dir, base, "first.rgba", t.side, false) || !image(dir, base, "last.rgba", t.side, t.model.mode == frozen) {

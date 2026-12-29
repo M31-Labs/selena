@@ -4,6 +4,49 @@ pkg meshletcheck
 // frame stream. A partial level may exist in memory but must stay unbound.
 var assembled: [162144]u8
 
+const pageVertices: usize = 768
+
+var restored: [135712]u8
+
+// The producer packs vertices in arrival order, while the mesh indexes
+// them by the original ID. Undo the permutation before testing geometry.
+func vertexPage(t: &mut Trace, u: &Uploads, b: []u8, start: usize, tick: usize) -> bool {
+    let dir = t.initial.directory
+    if dir == 0 {
+        return false
+    }
+    var begin: usize
+    let coarse = word(b, dir) as usize
+    if coarse == 0 || coarse > 4241 {
+        return false
+    }
+    if tick > 0 {
+        begin = coarse + (tick - 1) * pageVertices
+    }
+    var end = coarse + tick * pageVertices
+    if end > 4241 {
+        end = 4241
+    }
+    t.frames[tick].archived = end
+    if begin >= end {
+        return u.vertices == 0
+    }
+    if u.vertices == 0 || u.vertexOffset != 32 * begin || u.vertexBytes != 32 * (end - begin) {
+        return false
+    }
+    for i in begin..end {
+        let id = word(b, dir + 16 + 4 * i) as usize
+        if id >= 4241 {
+            return false
+        }
+        let source = start + u.vertices + 32 * (i - begin)
+        for j in 0..32 {
+            restored[32 * id + j] = b[source + j]
+        }
+    }
+    return true
+}
+
 func startStream(t: &mut Trace, u: &Uploads, b: []u8, capacity: usize) -> bool {
     if u.clusters == 0 || capacity == 0 || capacity > assembled.len || capacity % 12 != 0 {
         return false
@@ -40,13 +83,13 @@ func startStream(t: &mut Trace, u: &Uploads, b: []u8, capacity: usize) -> bool {
 }
 
 func streamPage(t: &mut Trace, u: &Uploads, frames: []u8, start: usize, tick: usize, capacity: usize) -> bool {
-    if u.clock == 0 {
+    if u.clock == 0 || (t.model.million && !vertexPage(t, u, frames, start, tick)) {
         return false
     }
     let at = start + u.clock
     let mode = word(frames, at + 8)
     if tick == 0 {
-        if !startStream(t, u, frames, capacity) || mode > frozen {
+        if !startStream(t, u, frames, capacity) || (mode > frozen && !(t.model.million && mode == pressure)) {
             return false
         }
         t.model.mode = mode
@@ -87,9 +130,89 @@ func streamPage(t: &mut Trace, u: &Uploads, frames: []u8, start: usize, tick: us
         if t.suffix != 0 || !readModel(&mut t.model, frames, &t.initial, assembled[0..capacity]) {
             return false
         }
+        if t.model.million && !verifyDirectory(&mut t.model, frames, t.initial.directory) {
+            return false
+        }
         // Both projections use the model radius in sun.w to pad spheres
         // against small differences in floating-point evaluation order.
         return number(frames, t.initial.light + 188) == t.model.body.radius && number(frames, t.initial.view + 188) == t.model.body.radius
     }
     return true
+}
+
+// Derive the vertex directory from the reconstructed triangles. Each
+// level adds exactly its new vertices, ordered by original vertex ID.
+func verifyDirectory(m: &mut Model, b: []u8, at: usize) -> bool {
+    if at == 0 || (word(b, at + 12) as usize) != pageVertices {
+        return false
+    }
+    var used: [4241]bool
+    var count: usize
+    for i in 0..3 {
+        let tier = 2 - i
+        var referenced: [4241]bool
+        for j in m.indexStarts[tier]..m.indexStarts[tier + 1] {
+            let v = word(assembled[..], 4 * j) as usize
+            if v >= used.len {
+                return false
+            }
+            referenced[v] = true
+        }
+        for j in 0..used.len {
+            if !used[j] && (referenced[j] || tier == 0) {
+                if word(b, at + 16 + 4 * count) != (j as u32) {
+                    return false
+                }
+                used[j] = true
+                count += 1
+            }
+        }
+        if count != (word(b, at + 4 * i) as usize) {
+            return false
+        }
+        m.vertexEnds[tier] = count
+    }
+    return count == used.len
+}
+
+// Vertices requested on frame n arrive no earlier than n+1. Reproduce
+// demand from the projected exhibit and bound its growth to one page.
+// The coarse fallback is always pinned, even under cache pressure.
+struct Pages {
+    ready: usize,
+    requested: usize,
+}
+
+func residentTier(p: &mut Pages, v: &View, m: &Model, tick: usize, indices: usize, evict: bool) -> usize {
+    let hero = moving[0]
+    let w = (hero.x + m.body.x) * v.matrix[3] + (hero.y + m.body.y) * v.matrix[7] + (hero.z + m.body.z) * v.matrix[11] + v.matrix[15]
+    let diameter = m.detail.x * v.height / maximum(0.0001f32, w)
+    var demand = m.vertexEnds[2]
+    if diameter >= 0.8f32 * m.detail.z {
+        demand = m.vertexEnds[1]
+    }
+    if diameter >= 0.8f32 * m.detail.y {
+        demand = m.vertexEnds[0]
+    }
+    if evict && tick >= 8 && tick < 11 {
+        demand = m.vertexEnds[2]
+    }
+    if tick == 0 {
+        p.ready = m.vertexEnds[2]
+    } else {
+        p.ready = p.requested
+        if p.ready > demand {
+            p.ready = demand
+        }
+    }
+    p.requested = p.ready + pageVertices
+    if p.requested > demand {
+        p.requested = demand
+    }
+    for i in indices..3 {
+        if p.ready >= m.vertexEnds[i] {
+            return i
+        }
+    }
+    return 2
 }

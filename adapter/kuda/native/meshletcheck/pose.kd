@@ -1,0 +1,102 @@
+pkg meshletcheck
+
+// Each mesh ship rotates around its original bounding center. The GPU
+// can represent the yaw, scale and three fade bits exactly in a float.
+struct Turn {
+    c: f32,
+    s: f32,
+}
+
+var turns: [100352]Turn
+
+func poseTag(i: usize, tick: usize, scale: f32) -> usize {
+    let page = i / 64
+    let spin = wave(157 * i + 89 * page + 91 + 3 * tick) as usize
+    let growth = wave(73 * i + 139 * page + 57 + 5 * tick) as usize
+    var yaw = 16 + (spin * 224 + 4194304) / 8388608
+    if page == 0 {
+        yaw = 104 + (spin * 48 + 4194304) / 8388608
+    }
+    var units: usize
+    if scale >= 1 {
+        units = 4096 + (growth * 128 + 4194304) / 8388608
+    } else if scale > 0 {
+        let gain = 3584 + (growth + 4096) / 8192
+        let rest = (scale * 4096.0f32 + 0.5f32) as usize
+        units = (rest * gain + 2048) / 4096
+        if units < 1 {
+            units = 1
+        } else if units > 4095 {
+            units = 4095
+        }
+    }
+    return yaw * 8192 + units
+}
+
+func rotate(yaw: Turn, s: Sphere) -> Sphere {
+    return Sphere.{ x: yaw.c * s.x + yaw.s * s.z, y: s.y, z: yaw.c * s.z - yaw.s * s.x, radius: s.radius }
+}
+
+// Signed casts truncate toward zero. Apply floor even for negative
+// components to agree with the shader at the half-step boundary.
+func snapped(x: f32) -> i32 {
+    let scaled = x * 1024.0f32 + 0.5f32
+    let n = scaled as i32
+    if (n as f32) > scaled {
+        return n - 1
+    }
+    return n
+}
+
+// The two unit vectors are quantized separately, so the shader's dot
+// product is an exact integer. Round the rejection threshold outward
+// and allow two extra units for rounding both directions.
+func snappedBackFacing(eye: Sphere, bounds: Sphere, axis: Sphere) -> bool {
+    let x = eye.x - bounds.x
+    let y = eye.y - bounds.y
+    let z = eye.z - bounds.z
+    let distance = length(x, y, z)
+    if distance < 0.00001f32 || distance <= bounds.radius {
+        return false
+    }
+    let dot = snapped(axis.x) * snapped(x / distance) + snapped(axis.y) * snapped(y / distance) + snapped(axis.z) * snapped(z / distance)
+    let raw = (axis.radius + (bounds.radius + 0.00001f32) / distance) * 1024.0f32
+    var threshold = raw as i32
+    if (threshold as f32) < raw {
+        threshold += 1
+    }
+    return dot < -(threshold + 2) * 1024
+}
+
+func turnPose(i: usize, m: &Model, tick: usize, center: Sphere) -> Sphere {
+    let tag = poseTag(i, tick, m.fleet[i].radius)
+    let scale = (tag % 8192) as f32 / 4096.0f32
+    let t = ((tag / 8192) as f32 - 128.0f32) / 512.0f32
+    let denominator = 1.0f32 + t * t
+    let yaw = Turn.{ c: (1.0f32 - t * t) / denominator, s: 2.0f32 * t / denominator }
+    turns[i] = yaw
+    let offset = rotate(yaw, m.body)
+    moving[i] = Sphere.{ x: center.x - offset.x * scale, y: center.y - offset.y * scale, z: center.z - offset.z * scale, radius: scale }
+    return Sphere.{ x: center.x, y: center.y, z: center.z, radius: m.body.radius * scale }
+}
+
+// Check both independent motions on each source row, including offscreen
+// ships. A quarter cycle separates extrema from the folded midpoint.
+func changesPose(i: usize, scale: f32) -> bool {
+    let tag = poseTag(i, 0, scale)
+    if tag != poseTag(i, 512, scale) || tag >= 2097152 || (tag % 8192 >= 4096) != (scale >= 1) {
+        return false
+    }
+    var spins = false
+    var grows = false
+    for sample in 1..4 {
+        let next = poseTag(i, 128 * sample, scale)
+        if next / 8192 != tag / 8192 {
+            spins = true
+        }
+        if next % 8192 != tag % 8192 {
+            grows = true
+        }
+    }
+    return spins && grows
+}

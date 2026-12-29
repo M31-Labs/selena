@@ -24,7 +24,7 @@ func trial(dir: str, preset: str, result: &mut Trial) -> bool uses /fs:ro {
     return scoreTrial(data.val, preset, result)
 }
 
-// The motion producer enables the prepass at tick 16, after streaming
+// The animated fleets enable the prepass at tick 16, after streaming
 // and the initial fade. Validate every warm sample, but score ticks 16–32
 // only for those presets. The complete timing.bin stays in the capture.
 func scoreTrial(data: []u8, preset: str, result: &mut Trial) -> bool {
@@ -40,7 +40,7 @@ func scoreTrial(data: []u8, preset: str, result: &mut Trial) -> bool {
         }
     }
     var start: usize
-    if fleetVariant(preset) == "--motion" {
+    if animatedFleet(preset) {
         start = 16 - 1
     }
     sort.SortU64(warm[start..])
@@ -79,9 +79,18 @@ func tuneChecker(preset: str) -> str {
     return ""
 }
 
+func millionShaders() -> [8]str {
+    return ["request.sel", "fill.sel", "distant.sel", "farrefit.sel", "farview.sel", "farscan.sel", "farscatter.sel", "impostor.sel"]
+}
+
 func tuneAsset(preset: str, file: str) -> bool {
+    for name in millionShaders() {
+        if file == name {
+            return fleetVariant(preset) == "--million"
+        }
+    }
     if file == "animate.sel" || file == "refit.sel" {
-        return fleetVariant(preset) == "--motion"
+        return animatedFleet(preset)
     }
     if file == "traverse.sel" || file == "visibility.sel" {
         return fleetVariant(preset) != ""
@@ -102,6 +111,18 @@ func tuningChecks() {
     assert(tuneChecker("motion") == tuneChecker("fleet"))
     assert(tuneChecker("motion-auto") == tuneChecker("fleet"))
     assert(tuneChecker("motion/scene") == "")
+    assert(tuneChecker("million/scene") == "")
+    for name in ["million", "million-auto"] {
+        assert(fleetVariant(name) == "--million" && tuneChecker(name) == tuneChecker("fleet"))
+        for file in ["meshlets.sel", "traverse.sel", "visibility.sel", "animate.sel", "refit.sel"] {
+            assert(tuneAsset(name, file))
+        }
+    }
+    assert(tuneAsset("million", "levels.bin") && !tuneAsset("million-auto", "levels.bin"))
+    for file in millionShaders() {
+        assert(tuneAsset("million", file) && tuneAsset("million-auto", file))
+        assert(!tuneAsset("motion", file) && !tuneAsset("motion-auto", file))
+    }
     assert(fleetVariant("motion") == "--motion" && fleetVariant("motion-auto") == "--motion")
     assert(fleetVariant("spatial-auto") == "--spatial" && fleetVariant("fleet-auto") == "")
     assert(!tuneAsset("meridian", "meshlets.sel"))
@@ -127,7 +148,7 @@ func tuningChecks() {
     }
     var score: Trial
     assert(scoreTrial(samples[..], "spatial", &mut score) && score.median == 16 && score.tail == 31)
-    for name in ["motion", "motion-auto"] {
+    for name in ["motion", "motion-auto", "million", "million-auto"] {
         assert(scoreTrial(samples[..], name, &mut score) && score.median == 9 && score.tail == 17)
     }
     samples[8] = 0
@@ -190,6 +211,18 @@ func tuneSource(project: str, scene: str, policy: usize, limit: usize) -> bool u
     }
 }
 
+func copyTuneAssets(project: str, scene: str, preset: str, files: []str) -> bool uses /fs:rw, /io/stderr:wo {
+    var src: [4096]u8
+    var dst: [4096]u8
+    for name in files {
+        if tuneAsset(preset, name) && !copyFile(join(src[..], project, name), join(dst[..], scene, name)) {
+            eprintln("Cannot copy {}/{} for calibration", project, name)
+            return false
+        }
+    }
+    return true
+}
+
 func tuneMeridian(work: str, kuda: str, preset: str, project: str, root: str, input: str, windows: bool, device: str) -> bool uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
     if input != "" && !str.starts_with(input, "--") {
         eprintln("tuning expects a 33-frame preset, such as --size=896 or --sweep")
@@ -208,14 +241,9 @@ func tuneMeridian(work: str, kuda: str, preset: str, project: str, root: str, in
         return false
     }
     let files = ["kuda.toml", "app.mjs", "index.html", "scene.sel", "hull.sel", "shadow.sel", "sky.sel", "environment.sel", "resolve.sel", "occluder.sel", "livery.png", "finish.png", "levels.bin", "scene.gltf", "scene.bin", "meshlets.sel", "traverse.sel", "visibility.sel", "animate.sel", "refit.sel"]
-    for i in 0..files.len {
-        if !tuneAsset(preset, files[i]) {
-            continue
-        }
-        if !copyFile(join(c[..], project, files[i]), join(d[..], scene, files[i])) {
-            eprintln("Cannot copy {}/{} for calibration", project, files[i])
-            return false
-        }
+    let extra = millionShaders()
+    if !copyTuneAssets(project, scene, preset, files[..]) || !copyTuneAssets(project, scene, preset, extra[..]) {
+        return false
     }
     let names = ["off", "one", "two", "three", "off-repeat", "one-repeat", "two-repeat", "three-repeat", "adaptive"]
     let prefix = ["0", "1", "2", "3"]
@@ -245,7 +273,7 @@ func tuneMeridian(work: str, kuda: str, preset: str, project: str, root: str, in
             eprintln("Cannot calibrate without 32 valid warm device timings for {}", names[n])
             return false
         }
-        if fleetVariant(preset) == "--motion" {
+        if animatedFleet(preset) {
             println("Occlusion calibration for ticks 16–32 (17 frames) p50 {} ns, p95 {} ns", runs[n].median, runs[n].tail)
         }
         var check = "--prefix"

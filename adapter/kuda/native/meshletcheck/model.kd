@@ -12,6 +12,8 @@ const flatTraversal: u32 = 3
 
 const frozen: u32 = 4
 
+const pressure: u32 = 5
+
 struct Sphere {
     x: f32,
     y: f32,
@@ -33,11 +35,13 @@ struct Model {
     detail: Sphere,
     spatial: bool,
     motion: bool,
+    million: bool,
     rows: usize,
     shadows: usize,
     starts: [4]usize,
     fleet: [100352]Sphere,
     indexStarts: [4]usize,
+    vertexEnds: [3]usize,
     clusters: [64]Cluster,
     marker: usize,
     mode: u32,
@@ -45,7 +49,8 @@ struct Model {
 
 func profile(m: &mut Model, programs: usize) {
     m.spatial = programs >= 9
-    m.motion = programs == 11
+    m.motion = programs >= 11
+    m.million = programs > 11
     if m.motion {
         m.rows = 100352
         m.shadows = 10
@@ -88,7 +93,7 @@ func finite(s: Sphere) -> bool {
 
 // Check the actual indexed triangles rather than trusting the uploaded flag.
 // U >= 1 tags stand geometry collapsed to the origin on small instances.
-func checkRange(b: []u8, vertices: usize, indices: []u8, count: usize, c: Cluster) -> bool {
+func checkRange(b: []u8, indices: []u8, count: usize, c: Cluster) -> bool {
     var tagged: usize
     var farthest: f32
     var low: [3]f32
@@ -99,13 +104,13 @@ func checkRange(b: []u8, vertices: usize, indices: []u8, count: usize, c: Cluste
         if id >= 4241 {
             return false
         }
-        let at = vertices + (id as usize) * 32
+        let at = (id as usize) * 32
         let x = number(b, at) - c.local.x
         let y = number(b, at + 4) - c.local.y
         let z = number(b, at + 8) - c.local.z
         let u = number(b, at + 24)
         let d = x * x + y * y + z * z
-        if !f32Finite(d) || !f32Finite(u) {
+        if !f32Finite(d) || !f32Finite(u) || !finite(vector(b, at + 12)) || !f32Finite(number(b, at + 28)) {
             return false
         }
         if c.cone.radius < 1 {
@@ -151,6 +156,10 @@ func checkRange(b: []u8, vertices: usize, indices: []u8, count: usize, c: Cluste
 func readModel(m: &mut Model, b: []u8, u: &Uploads, indices: []u8) -> bool {
     if u.fleet == 0 || u.bounds == 0 || (!m.motion && u.levels == 0) || u.clusters == 0 || u.vertices == 0 || u.indices == 0 {
         return false
+    }
+    var vertices = b[u.vertices..]
+    if m.million {
+        vertices = restored[..]
     }
     m.body = vector(b, u.bounds)
     m.detail = vector(b, u.bounds + 16)
@@ -220,7 +229,7 @@ func readModel(m: &mut Model, b: []u8, u: &Uploads, indices: []u8) -> bool {
                 smallRadius = maximum(s.radius, length(s.x, s.y, s.z) + 0.00001f32)
             }
             let cluster = Cluster.{ local: s, smallRadius: smallRadius, cone: cone, tier: tier, flags: row.radius as u32, triangles: (count / 3) as u32 }
-            if !checkRange(b, u.vertices, indices[(first * 4)..], count, cluster) {
+            if !checkRange(vertices, indices[(first * 4)..], count, cluster) {
                 return false
             }
             m.clusters[i] = cluster

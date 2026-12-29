@@ -8,6 +8,7 @@ struct View {
     eye: Sphere,
     finest: usize,
     cushion: f32,
+    quantized: bool,
 }
 
 struct Phase {
@@ -101,15 +102,18 @@ func phase(v: &View, body: Sphere, detail: Sphere, scale: f32, prev: Phase, pin:
         }
     }
     // A pinned carrier may still be waiting for a finer index range.
-    // The resident suffix only grows, so the previous phase also fits.
     if next.target < v.finest {
         next.target = v.finest
     }
+    var start = prev.step
+    if start < v.finest * 8 {
+        start = v.finest * 8
+    }
     next.step = next.target * 8
-    if prev.valid && prev.step < next.step {
-        next.step = prev.step + 1
-    } else if prev.valid && prev.step > next.step {
-        next.step = prev.step - 1
+    if prev.valid && start < next.step {
+        next.step = start + 1
+    } else if prev.valid && start > next.step {
+        next.step = start - 1
     }
     return next
 }
@@ -140,7 +144,7 @@ func include(interval: &mut Interval, guaranteed: bool) {
     }
 }
 
-func projectCluster(v: &View, pose: Sphere, c: Cluster, sun: bool, guaranteed: bool, out: &mut Projection, j: usize) {
+func projectCluster(v: &View, pose: Sphere, c: Cluster, sun: bool, guaranteed: bool, out: &mut Projection, j: usize, yaw: Turn) {
     var s = c.local
     if pose.radius < 1 {
         if c.flags == 1 {
@@ -148,14 +152,21 @@ func projectCluster(v: &View, pose: Sphere, c: Cluster, sun: bool, guaranteed: b
         }
         s.radius = c.smallRadius
     }
-    var bounds = world(pose, s)
+    var bounds = world(pose, rotate(yaw, s))
     bounds.radius += v.cushion
     if !inside(v, bounds) {
         return
     }
     include(&mut out.noCones[j], guaranteed)
-    if !sun && c.cone.radius < 1 && (pose.radius >= 1 || c.flags != 2) && backFacing(v.eye, bounds, c.cone) {
-        return
+    if !sun && c.cone.radius < 1 && (pose.radius >= 1 || c.flags != 2) {
+        let cone = rotate(yaw, c.cone)
+        if v.quantized {
+            if snappedBackFacing(v.eye, bounds, cone) {
+                return
+            }
+        } else if backFacing(v.eye, bounds, cone) {
+            return
+        }
     }
     include(&mut out.clusters[j], guaranteed)
 }
@@ -164,7 +175,7 @@ func projectCluster(v: &View, pose: Sphere, c: Cluster, sun: bool, guaranteed: b
 // Otherwise the opaque prefix cannot self-occlude. All other survivors
 // must fit both the CPU frustum bound and the GPU's uncropped parent tier.
 func project(m: &Model, v: &View, casters: usize, sun: bool, mut history: []mut Phase, out: &mut Projection) {
-    var depth = casters != 0
+    var depth = casters != 0 && v.finest == 0
     for i in 0..m.rows {
         var pose = m.fleet[i]
         if m.motion {
@@ -174,7 +185,11 @@ func project(m: &Model, v: &View, casters: usize, sun: bool, mut history: []mut 
         if !sun {
             previous = history[i]
         }
-        let p = phase(v, world(pose, m.body), m.detail, pose.radius, previous, !sun && (i == 1 || i == 2))
+        var yaw = Turn.{ c: 1 }
+        if m.million {
+            yaw = turns[i]
+        }
+        let p = phase(v, world(pose, rotate(yaw, m.body)), m.detail, pose.radius, previous, !sun && (i == 1 || i == 2))
         if !sun {
             history[i] = p
         }
@@ -202,7 +217,7 @@ func project(m: &Model, v: &View, casters: usize, sun: bool, mut history: []mut 
             // its first page. The tree profile tests meshlets directly.
             include(&mut out.ships[tier], m.spatial || i >= 64 || guaranteed)
             for j in m.starts[tier]..m.starts[tier + 1] {
-                projectCluster(v, pose, m.clusters[j], sun, guaranteed, out, j)
+                projectCluster(v, pose, m.clusters[j], sun, guaranteed, out, j, yaw)
             }
         }
     }

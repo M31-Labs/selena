@@ -95,6 +95,27 @@ func motionPhaseCheck(middle: usize, fine: usize) {
     }
 }
 
+// Exercise the exact float fields used in the near fleet's 16-byte pose,
+// including the stand threshold and both signs of the final fade step.
+func rotationCheck() {
+    for yaw in 0..256 {
+        for scale in [1u32, 4095, 4096, 4224, 8191] {
+            let packed = ((yaw as u32) << 13) | scale
+            for phase in 0..8 {
+                let full = (packed as f32) + (((phase as u32) << 21) as f32)
+                for value in [full, -full] {
+                    let tag = math.abs(value)
+                    let upper = ((tag / 8192.0f32) as u32) as f32
+                    let step = ((upper / 256.0f32) as u32) as f32
+                    assert(tag - upper * 8192.0f32 == (scale as f32))
+                    assert(upper - step * 256.0f32 == (yaw as f32))
+                    assert(step == (phase as f32))
+                }
+            }
+        }
+    }
+}
+
 // Synthetic preflighted command excerpts. Only the timing decoder runs on
 // these records, so omit draw parameters and the unrelated bulk section.
 func timingWord(mut data: []mut u8, at: usize, value: u32) {
@@ -149,6 +170,33 @@ func timingRecord(w: &mut wire.ByteWriter, id: u32, times: []u64) {
     for i in 0..times.len {
         assert(wire.WriteU64LE(w, times[i]))
     }
+}
+
+// A million-ship frame uses 19 descriptors in 23 passes. A descriptor
+// may appear in both the camera and shadow views with separate timings.
+func millionTimingCheck() {
+    var frame: [2048]u8
+    var pos: usize = 96
+    for i in 0..19 {
+        timingWord(frame[..], pos + 20, (i + 1) as u32)
+        pos = timingOp(frame[..], pos, 18, 24, (65537 + i) as u32)
+    }
+    for i in 0..23 {
+        pos = timingOp(frame[..], pos, 38, 16, (i + 1) as u32)
+        pos = timingOp(frame[..], pos, 33, 16, (65537 + i % 19) as u32)
+        pos = timingOp(frame[..], pos, 39, 24, 1)
+        pos = timingOp(frame[..], pos, 37, 8, 0)
+    }
+    timingWord(frame[..], 36, (pos - 96) as u32)
+    var raw: [384]u8
+    var w = wire.NewByteWriter(raw[..])
+    for i in 0..48 {
+        assert(wire.WriteU64LE(&mut w, (i * 3) as u64))
+    }
+    var stats = Timing.{ mask: 0xffffffffffffffffu64, period: 1.0 }
+    assert(timeFrame(&mut stats, frame[0..pos], raw[..], 1))
+    assert(stats.used == 24 && stats.frames[1] == 141)
+    assert(samples[19] == ((85u64 << 56) | 3) && samples[20] == samples[1])
 }
 
 func timingChecks() {

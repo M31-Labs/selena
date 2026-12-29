@@ -333,11 +333,12 @@ jobs:
           kuda build "$spatial-auto/scene.sel" -o "$RUNNER_TEMP/gpu/spatial-auto"
           # Exercise uploads across multiple ticks, then isolate hierarchy
           # rejection and animation without changing the camera packets.
-          for preset in motion motion-auto; do
+          for preset in motion motion-auto million million-auto; do
             project="$RUNNER_TEMP/project-$preset"
             capture="$RUNNER_TEMP/ships-$preset"
             options=(--motion)
-            if [ "$preset" = motion-auto ]; then options+=(--auto); fi
+            if [[ "$preset" == million* ]]; then options=(--million); fi
+            if [[ "$preset" == *-auto ]]; then options+=(--auto); fi
             kuda run examples/kuda/meridian/fleet -- "$project" "${options[@]}"
             kuda build "$project/scene.sel" -o "$RUNNER_TEMP/gpu/$preset"
             kuda run adapter/kuda/native/replay -- "$preset" "$capture" --sweep
@@ -352,6 +353,13 @@ jobs:
             kuda run adapter/kuda/native/replay -- --trace "$capture-$mode-trace" "$capture-$mode"
             "$RUNNER_TEMP/meshletcheck" "$capture-$mode" --compare "$capture"
           done
+          # Drop the fine pages on the GPU, fall back to the pinned hull
+          # and recover the same final image without resending the asset.
+          capture="$RUNNER_TEMP/ships-million"
+          mkdir "$capture-pressure-trace"
+          "$RUNNER_TEMP/meshletcheck" "$capture" --pressure "$capture-pressure-trace"
+          kuda run adapter/kuda/native/replay -- --trace "$capture-pressure-trace" "$capture-pressure"
+          "$RUNNER_TEMP/meshletcheck" "$capture-pressure" --compare "$capture"
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

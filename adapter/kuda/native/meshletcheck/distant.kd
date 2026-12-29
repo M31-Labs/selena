@@ -1,0 +1,168 @@
+pkg meshletcheck
+
+import std.sort
+
+// Each of four rings contains 463 wings of 512 ships. The graphics
+// shader rounds the folded cubic to a whole unit on its 1/256 grid.
+func crest(q: usize) -> usize {
+    var x = q % 512
+    if x > 256 {
+        x = 512 - x
+    }
+    return (x * x * (384 - x) + 16384) / 32768
+}
+
+func angle(wing: usize) -> usize {
+    return ((wing % 463) * 1024 / 463 + 43 * (wing / 463)) % 1024
+}
+
+func ringTurn(q: usize) -> Turn {
+    let a = q % 256
+    let x = ((65536 - a * a + 128) / 256) as f32
+    let z = ((a * (512 - a) + 128) / 256) as f32
+    if q < 256 {
+        return Turn.{ c: x, s: z }
+    }
+    if q < 512 {
+        return Turn.{ c: -z, s: x }
+    }
+    if q < 768 {
+        return Turn.{ c: -x, s: -z }
+    }
+    return Turn.{ c: z, s: -x }
+}
+
+func distantPhases(i: usize, wing: usize) -> [3]usize {
+    let page = i / 64
+    let f = page % 8
+    let x = wing * 37 + f * 11 + (i * 19 + page / 64) % 64
+    let y = wing * 71 + f * 17 + (i * 29 + page / 4) % 64
+    let z = wing * 113 + f * 31 + (i * 27 + page / 256) % 64
+    return [x % 512, y % 512, z % 512]
+}
+
+func onRing(body: Sphere, r: Turn, x: f32, y: f32, z: f32, size: f32) -> Sphere {
+    return Sphere.{ x: body.x + ((r.c * x + r.s * z) / 65536.0f32) * body.radius, y: body.y + (y / 256.0f32) * body.radius, z: body.z + ((r.c * z - r.s * x) / 65536.0f32) * body.radius, radius: size * body.radius }
+}
+
+func distantPose(body: Sphere, turn: Turn, baseY: usize, baseZ: usize, wing: usize, i: usize, tick: usize) -> Sphere {
+    let f = (i / 64) % 8
+    let row = (i / 8) % 8
+    let q = distantPhases(i, wing)
+    let x = ((i % 8) * 24 + (f % 2) * 224 + row * 4 + crest(q[0] + 2 * tick)) as f32 - 338.0f32
+    let y = (baseY + row * 22 + f * 78 + crest(q[1] + tick) / 2) as f32 - 5350.0f32 + x * 0.25f32
+    let z = (baseZ + (f / 2) * 256 + row * 21 + crest(q[2] + 2 * tick)) as f32
+    var size = 8 + i % 4 + crest(q[1] + 3 * tick) / 64
+    if i % 64 == 0 {
+        size += 24
+    }
+    if i % 512 == 0 {
+        size += 68
+    }
+    return onRing(body, turn, x, y, z, (size as f32) / 512.0f32)
+}
+
+// Skip exact tests only where an entire wing is provably on one side.
+// In local grid units the largest offsets from the midpoint are 338,
+// 499 and 586. Even with a sqrt(2) horizontal stretch and a 54-unit
+// leader radius they fit in 5 * 256 units. This bound is independent
+// of the GPU's per-frame tree, masks and scatter order.
+func wholeWing(v: &View, center: Sphere) -> i32 {
+    var result: i32 = 1
+    for i in 0..6 {
+        let p = 4 * i
+        let d = v.planes[p] * center.x + v.planes[p + 1] * center.y + v.planes[p + 2] * center.z + v.planes[p + 3]
+        let extent = center.radius * v.lengths[i]
+        if d < -extent {
+            return -1
+        }
+        if d <= extent {
+            result = 0
+        }
+    }
+    return result
+}
+
+func distantCount(v: &View, body: Sphere, tick: usize) -> u32 {
+    var count: u32
+    for wing in 0..1852 {
+        let theta = angle(wing)
+        let turn = ringTurn(theta)
+        let band = wing / 463
+        let y = 24 * crest(3 * theta + 111 * band) + 12 * crest(7 * theta + 91 * band)
+        let z = 9728 + band * 3584
+        let bound = onRing(body, turn, 0, (y as f32) - 4936.0f32, (z + 586) as f32, 5)
+        let status = wholeWing(v, bound)
+        if status > 0 {
+            count += 512
+        } else if status == 0 {
+            let start = (1851 - wing) * 512
+            for i in start..(start + 512) {
+                if inside(v, distantPose(body, turn, y, z, wing, i, tick)) {
+                    count += 1
+                }
+            }
+        }
+    }
+    return count
+}
+
+// Sort all phase triples together to catch repetitions across rings.
+// The scratch array is global so checkers with small stacks can run it.
+var paths: [948224]u32
+
+func distinctDistant() -> bool {
+    for i in 0..paths.len {
+        let p = distantPhases(i, 1851 - i / 512)
+        paths[i] = (p[0] + 512 * (p[1] + 512 * p[2])) as u32
+    }
+    sort.SortU32(paths[..])
+    for i in 1..paths.len {
+        if paths[i] == paths[i - 1] {
+            return false
+        }
+    }
+    return true
+}
+
+struct DistantBuffers {
+    poses: u32,
+    leaves: u32,
+    branches: u32,
+    masks: u32,
+    offsets: u32,
+    args: u32,
+    instances: u32,
+}
+
+func storageOutput(r: &Resources, b: []u8, p: usize, ids: []u32, i: usize, size: u32) -> bool {
+    return word(b, p + 24 * i + 4) == 3 && r.sizes[slot(ids[i])] == size
+}
+
+// Trace the output of each stage through the next stage and into the
+// draw. Validate buffer sizes independently of the native resource check.
+func farDispatch(r: &Resources, f: &mut DistantBuffers, ids: []u32, b: []u8, p: usize, stage: usize, x: u32) -> bool {
+    if stage == 0 && ids.len == 5 && x == 14816 {
+        f.poses = ids[3]
+        f.leaves = ids[4]
+        return ids[1] == r.bounds && ids[2] == r.clock && storageOutput(r, b, p, ids, 3, 948224 * 16) && storageOutput(r, b, p, ids, 4, 14816 * 16)
+    }
+    if stage == 1 && ids.len == 3 && x == 29 {
+        f.branches = ids[2]
+        return ids[1] == f.leaves && storageOutput(r, b, p, ids, 2, 1852 * 16)
+    }
+    if stage == 2 && ids.len == 6 && x == 232 {
+        f.masks = ids[5]
+        return ids[1] == f.poses && ids[2] == f.leaves && ids[3] == f.branches && ids[4] == r.clock && storageOutput(r, b, p, ids, 5, 44448 * 4)
+    }
+    if stage == 3 && ids.len == 4 && x == 1 {
+        f.offsets = ids[2]
+        f.args = ids[3]
+        return ids[1] == f.masks && storageOutput(r, b, p, ids, 2, 14816 * 4) && storageOutput(r, b, p, ids, 3, 16)
+    }
+    if stage == 4 && ids.len == 5 && x == 232 {
+        f.instances = ids[4]
+        return f.instances != f.poses && ids[1] == f.poses && ids[2] == f.masks && ids[3] == f.offsets && storageOutput(r, b, p, ids, 4, 948224 * 16)
+    }
+    return false
+}
