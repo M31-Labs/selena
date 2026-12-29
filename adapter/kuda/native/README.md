@@ -2,7 +2,7 @@
 
 From the Selena checkout on little-endian Linux, use the
 [integrated CLI](../../../docs/kuda.md#build-the-compiler) or run
-the convoy tools with Kuda 0.16 and keep `bin/kuda` in the checkout.
+the convoy tools with Kuda 0.16 or 0.17 and keep `bin/kuda` in the checkout.
 The runner detects `bin/kuda` and uses it to build the scene. You can
 also use Kuda 0.14 or the 0.15 self-hosted CLI with its stage 0 companion.
 Install a C compiler for the Vulkan binding, the Vulkan development headers and loader, a Vulkan 1.1 driver,
@@ -504,8 +504,14 @@ as a Windows executable, linking against `/mnt/c/Windows/System32/vulkan-1.dll`.
 The Windows driver renders the frames. The runner prints the adapter and
 driver it used. This path needs no Windows Vulkan SDK.
 
+Use `--windows` if WSL selects Mesa Dozen and stalls while closing the
+Vulkan device. Dozen translates Vulkan to Direct3D 12 on the same GPU.
+For a CPU check, select [Lavapipe](#vulkan) in Linux.
+
 If WSL reports a socket timeout before the player starts, Kuda retries
-the launch up to twice. A Vulkan error stops the replay.
+the launch up to twice. A live retry starts with fresh pipes and the
+original inputs. Kuda discards any frames the producer wrote before the
+connection failed. Once Vulkan starts, an error stops the replay.
 
 ```sh
 kuda run adapter/kuda/native/replay -- --windows solstice dist/windows

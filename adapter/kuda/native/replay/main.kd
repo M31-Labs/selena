@@ -320,7 +320,7 @@ func replay(work: str, trace: str, windows: bool, device: str, timing: bool, syn
         }
     }
     if live {
-        if !runLive(trace, player, size, device, timing, syncPages, count) { return false; }
+        if !runLive(trace, player, size, device, windows, timing, syncPages, count) { return false; }
     } else if !runTrace(trace, player, size, device, windows, timing) {
         return false
     }
@@ -388,6 +388,8 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
     if os.argc() == 2 && os.argv(1) == "--self-test" {
         timingChecks()
         assert(bridgeTimeout("<3>WSL (42 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110\n"))
+        assert(bridgeTimeout("<3>WSL (42 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110\nMissing or invalid GPU feedback for frame 1\n"))
+        assert(!bridgeTimeout("<3>WSL (42 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110\nVulkan device 0\n"))
         assert(!bridgeTimeout("<3>WSL (42 - ) ERROR: UtilAcceptVsock:281: accept4 failed 5\n"))
         assert(!bridgeTimeout("Vulkan device lost"))
         tuningChecks()
