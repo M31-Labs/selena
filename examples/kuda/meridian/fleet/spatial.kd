@@ -1,0 +1,138 @@
+pkg fleet
+
+// This producer runs once at scene creation. Group neighbouring formations
+// before computing conservative spheres from the actual uploaded poses.
+func hierarchy() -> str {
+    return """
+        // Each leaf encloses 64 ships. Each branch encloses eight leaves.
+        // Use the box midpoint, then bound the distance to the farthest
+        // child including its radius. Newton starts above the exact root.
+        func enclose(children: []u8, local: [4]f32) -> [4]f32 {
+            var center: [4]f32
+            var low: [3]f32
+            var high: [3]f32
+            // Reuse scratch. A fresh array per child and pass exhausts
+            // WebAssembly's frame arena across the 512 leaves.
+            var point: [3]f32
+            for pass in 0..2 {
+                var reader = wire.NewByteReader(children)
+                for i in 0..(children.len / 16) {
+                    for j in 0..3 { point[j] = wire.ReadF32LE(&mut reader); }
+                    let scale = wire.ReadF32LE(&mut reader)
+                    let radius = local[3] * scale
+                    var d2: f32
+                    var d = 0.000001f32
+                    for j in 0..3 {
+                        let x = point[j] + local[j] * scale
+                        if pass == 0 {
+                            if i == 0 || x - radius < low[j] { low[j] = x - radius; }
+                            if i == 0 || x + radius > high[j] { high[j] = x + radius; }
+                        } else {
+                            let delta = x - center[j]
+                            d2 += delta * delta
+                            d += math.abs(delta)
+                        }
+                    }
+                    if pass == 1 {
+                        for j in 0..5 { d = 0.5f32 * (d + d2 / d); }
+                        center[3] = math.max(center[3], d + radius)
+                    }
+                }
+                for j in 0..3 { center[j] = 0.5f32 * (low[j] + high[j]); }
+            }
+            center[3] = center[3] * 1.00001f32 + 0.00001f32
+            return center
+        }
+
+        func tree(nodes: &mut MeridianNodes, mesh: gpu.Mesh, poses: &mut MeridianFleet) -> bool {
+            if !SetMeridianNodes(nodes, 0, [64.0f32, 512.0f32, 32768.0f32, 0.0f32]) { return false; }
+            let local = [mesh.centerX, mesh.centerY, mesh.centerZ, mesh.radius]
+            // Keep the exhibit and its escorts in page zero. Arrange the
+            // remaining pages in two offset rings of eight-flight wings.
+            for branch in 0..64 {
+                let ring = (branch / 32) as f32
+                let angle = ((branch % 32) as f32 + 0.5f32 * ring) * (tau / 32.0f32)
+                let turn = trig.SinCosF32(angle)
+                let distance = 6.1f32 + 5.6f32 * ring + 0.52f32 * trig.SinF32(angle * 5.0f32)
+                let height = (2.0f32 * ring - 1.0f32) * 1.36f32 + 2.1f32 * trig.SinF32(3.0f32 * angle)
+                for flight in 0..8 {
+                    let page = branch * 8 + flight
+                    if page != 0 {
+                        let echelon = (flight / 2) as f32 - 1.5f32
+                        let wing = (flight % 2) as f32 - 0.5f32
+                        for k in 0..64 {
+                            let column = (k % 8) as f32 - 3.5f32
+                            let row = (k / 8) as f32 - 3.5f32
+                            let x = (0.55f32 * wing + 0.065f32 * column) * (1.0f32 + 0.55f32 * ring)
+                            let y = height + 0.046f32 * row + 0.12f32 * echelon + 0.24f32 * x
+                            let z = distance + 0.54f32 * echelon + 0.08f32 * math.abs(column) - 0.025f32 * row
+                            let scale = 0.026f32 + 0.008f32 * ring + 0.003f32 * wing
+                            if !place(poses, mesh, page * 64 + k, x * turn.cos + z * turn.sin, y, z * turn.cos - x * turn.sin, scale) { return false; }
+                        }
+                    }
+                    let start = page * 1024
+                    let leaf = enclose(poses.bytes[start..(start + 1024)].as_bytes(), local)
+                    if !SetMeridianNodes(nodes, 65 + page, leaf) { return false; }
+                }
+                let start = (65 + branch * 8) * 16
+                let children = nodes.bytes[start..(start + 128)].as_bytes()
+                let parent = enclose(children, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+                if !SetMeridianNodes(nodes, 1 + branch, parent) { return false; }
+            }
+            return true
+        }
+
+        func formation(
+        """
+}
+
+func spatial(dir: str, automatic: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    let empty: [1]str = [""]
+    let plain = "@embed_bytes(\"levels.bin\")"
+    var lod = plain
+    var triangles = "494–4,504 triangles"
+    if automatic {
+        lod = "@mesh_lod(3)"
+        triangles = "Automatic mesh detail"
+    } else if !stage(dir, "levels.bin", "levels.bin", empty[0..0], empty[0..0]) {
+        return false
+    }
+    let names: [10]str = ["kuda.toml", "app.mjs", "shadow.sel", "environment.sel", "sky.sel", "resolve.sel", "livery.png", "finish.png", "scene.gltf", "scene.bin"]
+    for name in names {
+        if !stage(dir, name, name, empty[0..0], empty[0..0]) {
+            return false
+        }
+    }
+    let shaders: [4]str = ["fleet/traverse.sel", "fleet/visibility.sel", "fleet/meshlets.sel", "fleet/spatial.sel"]
+    let targets: [4]str = ["traverse.sel", "visibility.sel", "meshlets.sel", "scene.sel"]
+    for i in 0..4 {
+        if !stage(dir, shaders[i], targets[i], empty[0..0], empty[0..0]) {
+            return false
+        }
+    }
+    // Only single-sided surfaces can safely reject a whole normal cone.
+    // Depth contributors must use exactly the same winding as the hull.
+    let surface: [2]str = ["surface(geo) -> color {", "surface(geo) -> Fragment {"]
+    let sided: [2]str = ["surface(geo) -> color {\n        if !geo.frontFacing { discard }", "surface(geo) -> Fragment {\n        if !geo.frontFacing { discard }"]
+    if !stage(dir, "hull.sel", "hull.sel", surface[0..1], sided[0..1]) || !stage(dir, "occluder.sel", "occluder.sel", surface[1..2], sided[1..2]) {
+        return false
+    }
+    let imports = """
+        import shader "hull.sel" as hull
+        import shader "traverse.sel" as traverse
+        import shader "visibility.sel" as visibility
+        import shader "meshlets.sel" as meshlets
+        """
+    let upload = """
+        let pieces = @spatial_meshlets(16, 10, 6)
+            if pieces.len <= 1536 { return false; }
+            gpu.GpuOpWriteBuffer(out, s.clusters, 0, pieces[0..1536])
+            return gpu.GpuUploadSpatialMesh(out, s.vertices, s.indices, data, extra, 3, pieces[1536..])
+        """
+    let scratch = "// Stage up to three complete ranges of 13,512 u32 indices on frame\n// zero. Keep this scratch outside the WebAssembly call stack.\nvar indexScratch: [162144]u8"
+    let keys: [9]str = ["import shader \"hull.sel\" as hull", scratch, "func formation(", "    var fleet: MeridianFleet\n", "UploadMeridianFleet(out, s, &fleet)", "return gpu.GpuUploadMeshLOD(out, s.vertices, s.indices, data, extra, 3, indexScratch[..])", "7.5f32 * r", plain, "textures: 2, writes: 7"]
+    let values: [9]str = [imports, "", hierarchy(), "    var fleet = MapMeridianFleet(out, s)\n    if fleet.bytes.len == 0 { return false; }\n", "var nodes: MeridianNodes\n    if !tree(&mut nodes, mesh, &mut fleet) { return false; }\n    UploadMeridianNodes(out, s, &nodes)", upload, "24.0f32 * r", lod, "textures: 2, writes: 9"]
+    let labels: [3]str = ["Study 05 &nbsp; / &nbsp; The fleet", "494–4,504 triangles", "64 ships &nbsp; / &nbsp; 3 levels"]
+    let info: [3]str = ["Study 07 &nbsp; / &nbsp; The procession", triangles, "32,768 ships &nbsp; / &nbsp; 32 meshlets"]
+    return stage(dir, "main.kd", "main.kd", keys[..], values[..]) && stage(dir, "index.html", "index.html", labels[..], info[..])
+}

@@ -276,17 +276,31 @@ func replay(work: str, trace: str, windows: bool, device: str, timing: bool) -> 
     return true
 }
 
+func spatialPreset(name: str) -> bool {
+    return name == "spatial" || name == "spatial-auto"
+}
+
+func automaticFleet(name: str) -> bool {
+    return name == "fleet-auto" || name == "spatial-auto"
+}
+
 func fleetPreset(name: str) -> bool {
-    return name == "fleet" || name == "fleet-auto"
+    return name == "fleet" || name == "fleet-auto" || spatialPreset(name)
 }
 
 // All calibration trials share the same generated model and shaders.
 func generateFleet(kuda: str, name: str, project: str) -> bool uses /proc:exec, /io/stderr:wo {
-    let args = [kuda, "run", "examples/kuda/meridian/fleet", "--", project, "--auto"]
-    if name == "fleet-auto" {
-        return run(args[..])
+    var args = [kuda, "run", "examples/kuda/meridian/fleet", "--", project, "", ""]
+    var n: usize = 5
+    if spatialPreset(name) {
+        args[n] = "--spatial"
+        n += 1
     }
-    return run(args[0..(args.len - 1)])
+    if automaticFleet(name) {
+        args[n] = "--auto"
+        n += 1
+    }
+    return run(args[0..n])
 }
 
 func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
@@ -338,7 +352,7 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
     }
     let argc = os.argc() - start
     if argc < 2 || argc > 3 || (recorded && argc != 2) || (tune && (recorded || tuneChecker(os.argv(start)) == "")) {
-        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] [--timing] [--tune (meridian, fleet or fleet-auto)] (tide|lantern|solstice|meridian|fleet|fleet-auto|PROJECT NEW-DIR [--orbit|--sweep[=N]|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR)")
+        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] [--timing] [--tune (meridian, fleet, fleet-auto, spatial or spatial-auto)] (tide|lantern|solstice|meridian|fleet|fleet-auto|spatial|spatial-auto|PROJECT NEW-DIR [--orbit|--sweep[=N]|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR)")
         return 2
     }
     let source = os.argv(start)

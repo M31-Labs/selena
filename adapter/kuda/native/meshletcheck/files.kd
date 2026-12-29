@@ -48,9 +48,14 @@ func writeTrace(dir: str, frames: []u8, inputs: []u8, pipes: []u8) -> bool uses 
     return save(dir, "inputs.bin", inputs) && save(dir, "pipelines.bin", pipes) && save(dir, "frames.bin", frames)
 }
 
-// The paired trace differs by a single sign bit and the cold frame CRC.
-func toggle(mut frames: []mut u8, marker: usize) {
-    frames[marker] = frames[marker] ^ 128
+// Only the control field and cold frame CRC may differ between replays.
+func setMode(mut frames: []mut u8, model: &Model, mode: u32) {
+    if model.spatial {
+        var flag = wire.NewByteWriter(frames[model.marker..(model.marker + 4)])
+        wire.WriteF32LE(&mut flag, mode as f32)
+    } else {
+        frames[model.marker + 3] = frames[model.marker + 3] ^ 128
+    }
     let end = word(frames.as_bytes(), 8) as usize
     var blank = wire.NewByteWriter(frames[56..60])
     wire.WriteU32LE(&mut blank, 0)

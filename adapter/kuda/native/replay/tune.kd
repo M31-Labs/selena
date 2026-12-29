@@ -68,10 +68,31 @@ func tuneChecker(preset: str) -> str {
     return ""
 }
 
+func tuneAsset(preset: str, file: str) -> bool {
+    if file == "traverse.sel" || file == "visibility.sel" {
+        return spatialPreset(preset)
+    }
+    if file == "meshlets.sel" {
+        return fleetPreset(preset)
+    }
+    return file != "levels.bin" || !automaticFleet(preset)
+}
+
 func tuningChecks() {
     assert(tuneChecker("meridian") == "adapter/kuda/native/meridiancheck")
     assert(tuneChecker("fleet") == "adapter/kuda/native/meshletcheck")
     assert(tuneChecker("fleet-auto") == tuneChecker("fleet"))
+    assert(tuneChecker("spatial") == tuneChecker("fleet"))
+    assert(tuneChecker("spatial-auto") == tuneChecker("fleet"))
+    assert(tuneChecker("spatial/scene") == "")
+    assert(!tuneAsset("meridian", "meshlets.sel"))
+    assert(tuneAsset("spatial", "meshlets.sel") && tuneAsset("spatial-auto", "meshlets.sel"))
+    assert(tuneAsset("spatial", "levels.bin") && !tuneAsset("spatial-auto", "levels.bin"))
+    assert(tuneAsset("fleet", "levels.bin") && !tuneAsset("fleet-auto", "levels.bin"))
+    for file in ["traverse.sel", "visibility.sel"] {
+        assert(tuneAsset("spatial", file) && tuneAsset("spatial-auto", file))
+        assert(!tuneAsset("fleet", file) && !tuneAsset("fleet-auto", file))
+    }
     assert(tuneChecker("fleet/scene") == "")
     assert(tuneChecker("lantern") == "")
     var runs: [8]Trial
@@ -149,12 +170,13 @@ func tuneMeridian(work: str, kuda: str, preset: str, project: str, root: str, in
     if fs.mkdir_all(scene).err != 0 || !run(compile[..]) {
         return false
     }
-    let files = ["kuda.toml", "app.mjs", "index.html", "scene.sel", "hull.sel", "shadow.sel", "sky.sel", "environment.sel", "resolve.sel", "occluder.sel", "livery.png", "finish.png", "levels.bin", "scene.gltf", "scene.bin", "meshlets.sel"]
+    let files = ["kuda.toml", "app.mjs", "index.html", "scene.sel", "hull.sel", "shadow.sel", "sky.sel", "environment.sel", "resolve.sel", "occluder.sel", "livery.png", "finish.png", "levels.bin", "scene.gltf", "scene.bin", "meshlets.sel", "traverse.sel", "visibility.sel"]
     for i in 0..files.len {
-        if (files[i] == "meshlets.sel" && !fleetPreset(preset)) || (files[i] == "levels.bin" && preset == "fleet-auto") {
+        if !tuneAsset(preset, files[i]) {
             continue
         }
         if !copyFile(join(c[..], project, files[i]), join(d[..], scene, files[i])) {
+            eprintln("Cannot copy {}/{} for calibration", project, files[i])
             return false
         }
     }

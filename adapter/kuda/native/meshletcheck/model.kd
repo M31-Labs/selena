@@ -2,6 +2,14 @@ pkg meshletcheck
 
 import std.wire
 
+// nodes[0].w in the spatial profile. The original profile only supports
+// the all-clusters control, signaled by negating the first radius.
+const allClusters: u32 = 1
+
+const noCones: u32 = 2
+
+const flatTraversal: u32 = 3
+
 struct Sphere {
     x: f32,
     y: f32,
@@ -11,6 +19,8 @@ struct Sphere {
 
 struct Cluster {
     local: Sphere,
+    smallRadius: f32,
+    cone: Sphere,
     tier: usize,
     flags: u32,
     triangles: u32,
@@ -19,10 +29,27 @@ struct Cluster {
 struct Model {
     body: Sphere,
     detail: Sphere,
-    fleet: [1024]Sphere,
+    spatial: bool,
+    rows: usize,
+    shadows: usize,
+    starts: [4]usize,
+    fleet: [32768]Sphere,
     clusters: [64]Cluster,
     marker: usize,
-    control: bool,
+    mode: u32,
+}
+
+func profile(m: &mut Model, spatial: bool) {
+    m.spatial = spatial
+    if spatial {
+        m.rows = 32768
+        m.shadows = 32
+        m.starts = [0, 16, 26, 32]
+    } else {
+        m.rows = 1024
+        m.shadows = 48
+        m.starts = [0, 36, 54, 64]
+    }
 }
 
 func word(b: []u8, at: usize) -> u32 {
@@ -55,6 +82,7 @@ func checkRange(b: []u8, vertices: usize, indices: usize, count: usize, c: Clust
     var farthest: f32
     var low: [3]f32
     var high: [3]f32
+    var tri: [3]Sphere
     for i in 0..count {
         let id = word(b, indices + i * 4)
         if id >= 4241 {
@@ -68,6 +96,12 @@ func checkRange(b: []u8, vertices: usize, indices: usize, count: usize, c: Clust
         let d = x * x + y * y + z * z
         if !f32Finite(d) || !f32Finite(u) {
             return false
+        }
+        if c.cone.radius < 1 {
+            tri[i % 3] = vector(b, at)
+            if i % 3 == 2 && !coneContains(c.cone, tri[0], tri[1], tri[2]) {
+                return false
+            }
         }
         let delta: [3]f32 = [x, y, z]
         for axis in 0..3 {
@@ -101,7 +135,7 @@ func checkRange(b: []u8, vertices: usize, indices: usize, count: usize, c: Clust
     return flag == c.flags && radius <= c.local.radius && c.local.radius <= radius * 1.000016f32 + 0.00000002f32
 }
 
-// The second vec4 of each pair must partition its LOD exactly. Compare
+// The draw records must partition each LOD exactly. Compare
 // integer-valued fields as floats before converting them to native indices.
 func readModel(m: &mut Model, b: []u8, u: &Uploads) -> bool {
     if u.fleet == 0 || u.bounds == 0 || u.levels == 0 || u.clusters == 0 || u.vertices == 0 || u.indices == 0 {
@@ -112,16 +146,25 @@ func readModel(m: &mut Model, b: []u8, u: &Uploads) -> bool {
     if !finite(m.body) || m.body.radius <= 0 || !finite(m.detail) || m.detail.x <= 0 || m.detail.y <= m.detail.z || m.detail.z <= 0 || m.detail.radius != 0 {
         return false
     }
-    for i in 0..m.fleet.len {
+    for i in 0..m.rows {
         let pose = vector(b, u.fleet + i * 16)
         if !finite(pose) || pose.radius <= 0 || pose.radius > 1 {
             return false
         }
         m.fleet[i] = pose
     }
-    m.marker = u.clusters + 15
-    m.control = number(b, u.clusters + 12) < 0
-    let boundaries: [4]usize = [0usize, 36usize, 54usize, 64usize]
+    var stride: usize = 32
+    if m.spatial {
+        if !readTree(m, b, u.nodes) {
+            return false
+        }
+        stride = 48
+    } else {
+        m.marker = u.clusters + 12
+        if number(b, m.marker) < 0 {
+            m.mode = allClusters
+        }
+    }
     var limit: u32 = 13513
     var first: usize
     for tier in 0..3 {
@@ -134,10 +177,10 @@ func readModel(m: &mut Model, b: []u8, u: &Uploads) -> bool {
         if end * 4 > u.indexBytes {
             return false
         }
-        for i in boundaries[tier]..boundaries[tier + 1] {
-            let at = u.clusters + 32 * i
+        for i in m.starts[tier]..m.starts[tier + 1] {
+            let at = u.clusters + stride * i
             var s = vector(b, at)
-            if i == 0 && m.control {
+            if i == 0 && !m.spatial && m.mode == allClusters {
                 s.radius = -s.radius
             }
             let row = vector(b, at + 16)
@@ -148,7 +191,19 @@ func readModel(m: &mut Model, b: []u8, u: &Uploads) -> bool {
             if row.y != (count as f32) || count % 3 != 0 {
                 return false
             }
-            let cluster = Cluster.{ local: s, tier: tier, flags: row.radius as u32, triangles: (count / 3) as u32 }
+            var cone = Sphere.{ radius: 1 }
+            if m.spatial {
+                cone = vector(b, at + 32)
+                if !validCone(cone) {
+                    return false
+                }
+            }
+            var smallRadius = s.radius
+            if row.radius == 2 {
+                // Mixed batches must also cover the stand collapsed to zero.
+                smallRadius = maximum(s.radius, length(s.x, s.y, s.z) + 0.00001f32)
+            }
+            let cluster = Cluster.{ local: s, smallRadius: smallRadius, cone: cone, tier: tier, flags: row.radius as u32, triangles: (count / 3) as u32 }
             if !checkRange(b, u.vertices, u.indices + first * 4, count, cluster) {
                 return false
             }

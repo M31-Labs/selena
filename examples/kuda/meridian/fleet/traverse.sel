@@ -1,0 +1,77 @@
+// One lane per branch. Prune eight leaves at once, then pack surviving
+// leaf IDs in source order so every meshlet sees the same short list.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read nodes: [577]vec4;
+    @group(0) @binding(2) storage read_write pages: [1028]u32;
+    @group(0) @binding(3) storage read levels: [3]u32;
+
+    @workgroup(64) kernel traverse(gid: global_invocation_id) {
+        shared ranks: [64]u32;
+        let lane = gid.x;
+        let mode = u32(nodes[0].w);
+        let rows = transpose(frame.mvp);
+        let l = rows[3] + rows[0];
+        let r = rows[3] - rows[0];
+        let b = rows[3] + rows[1];
+        let t = rows[3] - rows[1];
+        let n = rows[2];
+        let f = rows[3] - rows[2];
+        var mask = 0u;
+        var count = 0u;
+        // Test the parent first. Rejected subtrees need no leaf reads.
+        for (var j: u32 = 0u; j < 9u; j = j + 1u) {
+            var node = 64u + lane * 8u + j;
+            if j == 0u { node = 1u + lane; }
+            let center = vec4f(nodes[node].xyz, 1.0);
+            let radius = nodes[node].w;
+            let inView =
+                dot(l, center) >= -radius * length(l.xyz) &&
+                dot(r, center) >= -radius * length(r.xyz) &&
+                dot(b, center) >= -radius * length(b.xyz) &&
+                dot(t, center) >= -radius * length(t.xyz) &&
+                dot(n, center) >= -radius * length(n.xyz) &&
+                dot(f, center) >= -radius * length(f.xyz);
+            if mode != 3u && !inView {
+                if j == 0u { break; }
+                continue;
+            }
+            if j != 0u {
+                mask = mask | (1u << (j - 1u));
+                count = count + 1u;
+            }
+        }
+        ranks[lane] = count;
+        barrier;
+        for (var k: u32 = 1u; k < 64u; k = k * 2u) {
+            var add = 0u;
+            if lane >= k { add = ranks[lane - k]; }
+            barrier;
+            ranks[lane] = ranks[lane] + add;
+            barrier;
+        }
+        if lane == 63u {
+            pages[0] = ranks[lane];
+            pages[1] = mode;
+            pages[2] = levels[0];
+            pages[3] = levels[0] + levels[1];
+        }
+        var rank = ranks[lane] - count;
+        for (var j: u32 = 0u; j < 8u; j = j + 1u) {
+            let page = lane * 8u + j;
+            let live = (mask >> j) & 1u;
+            pages[4u + page] = live;
+            if live != 0u {
+                pages[516u + rank] = page;
+                rank = rank + 1u;
+            }
+        }
+    }
+}

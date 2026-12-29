@@ -5,6 +5,7 @@ struct View {
     planes: [24]f32,
     lengths: [6]f32,
     height: f32,
+    eye: Sphere,
 }
 
 struct Phase {
@@ -21,6 +22,7 @@ struct Interval {
 struct Projection {
     ships: [3]Interval,
     clusters: [64]Interval,
+    noCones: [64]Interval,
     fades: usize,
 }
 
@@ -107,7 +109,7 @@ func phase(v: &View, body: Sphere, detail: Sphere, scale: f32, prev: Phase, pin:
 
 func shadowCounts(m: &Model, view: &View, counts: []u8) -> bool uses /io/stderr:wo {
     var expected: [48]u32
-    for i in 0..m.fleet.len {
+    for i in 0..m.rows {
         let pose = m.fleet[i]
         let tier = phase(view, world(pose, m.body), m.detail, pose.radius, Phase.{  }, false)
         if tier.valid {
@@ -131,36 +133,43 @@ func include(interval: &mut Interval, guaranteed: bool) {
     }
 }
 
-func clusterVisible(v: &View, pose: Sphere, c: Cluster) -> bool {
+func projectCluster(v: &View, pose: Sphere, c: Cluster, sun: bool, guaranteed: bool, out: &mut Projection, j: usize) {
     var s = c.local
     if pose.radius < 1 {
         if c.flags == 1 {
-            return false
+            return
         }
-        if c.flags == 2 {
-            // Collapsed stand vertices move to the local origin.
-            s.radius = maximum(s.radius, length(s.x, s.y, s.z) + 0.00001f32)
-        }
+        s.radius = c.smallRadius
     }
-    return inside(v, world(pose, s))
+    let bounds = world(pose, s)
+    if !inside(v, bounds) {
+        return
+    }
+    include(&mut out.noCones[j], guaranteed)
+    if !sun && c.cone.radius < 1 && (pose.radius >= 1 || c.flags != 2) && backFacing(v.eye, bounds, c.cone) {
+        return
+    }
+    include(&mut out.clusters[j], guaranteed)
 }
 
 // With the depth pyramid disabled these intervals collapse to exact counts.
 // Otherwise the opaque prefix cannot self-occlude. All other survivors
 // must fit both the CPU frustum bound and the GPU's uncropped parent tier.
-func project(m: &Model, v: &View, casters: usize, mut history: []mut Phase, out: &mut Projection) {
+func project(m: &Model, v: &View, casters: usize, sun: bool, mut history: []mut Phase, out: &mut Projection) {
     var depth = casters != 0
-    for i in 0..m.fleet.len {
+    for i in 0..m.rows {
         let pose = m.fleet[i]
-        let p = phase(v, world(pose, m.body), m.detail, pose.radius, history[i], i == 1 || i == 2)
+        let p = phase(v, world(pose, m.body), m.detail, pose.radius, history[i], !sun && (i == 1 || i == 2))
         history[i] = p
         if i < casters && (!p.valid || p.step != 0) {
             depth = false
         }
     }
-    let starts: [4]usize = [0usize, 36usize, 54usize, 64usize]
-    for i in 0..history.len {
+    for i in 0..m.rows {
         let p = history[i]
+        if sun {
+            history[i] = Phase.{  }
+        }
         if !p.valid {
             continue
         }
@@ -169,19 +178,21 @@ func project(m: &Model, v: &View, casters: usize, mut history: []mut Phase, out:
         let substep = p.step % 8
         if substep != 0 {
             out.fades += 1
-            // The classifier stores this tag as f32. Reproduce the rounding
-            // in the decoded scale before testing individual cluster bounds.
-            let tag = (substep as f32) + pose.radius * 0.5f32
-            pose.radius = (tag - (substep as f32)) * 2.0f32
+            if !m.spatial {
+                // The original classifier packs the fade into the scale
+                // before visibility. The tree variant reads raw poses.
+                let tag = (substep as f32) + pose.radius * 0.5f32
+                pose.radius = (tag - (substep as f32)) * 2.0f32
+            }
         }
         let first = p.step / 8
         let last = (p.step + 7) / 8
         for tier in first..(last + 1) {
-            include(&mut out.ships[tier], i >= 64 || guaranteed)
-            for j in starts[tier]..starts[tier + 1] {
-                if clusterVisible(v, pose, m.clusters[j]) {
-                    include(&mut out.clusters[j], guaranteed)
-                }
+            // Only the original 1024-ship profile runs parent Hi-Z on
+            // its first page. The tree profile tests meshlets directly.
+            include(&mut out.ships[tier], m.spatial || i >= 64 || guaranteed)
+            for j in m.starts[tier]..m.starts[tier + 1] {
+                projectCluster(v, pose, m.clusters[j], sun, guaranteed, out, j)
             }
         }
     }
