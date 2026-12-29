@@ -34,6 +34,9 @@
 /adapter/kuda/testdata/ripple/.kuda/
 /adapter/kuda/testdata/targets/.kuda/
 /examples/kuda/lantern/.kuda/
+/examples/kuda/turntable/.kuda/
+/examples/kuda/inspection/.kuda/
+/examples/kuda/procession/.kuda/
 /adapter/kuda/native/replay/.kuda/
 /adapter/kuda/native/validate/.kuda/
 /adapter/kuda/native/validate/testdata/.kuda/
@@ -47,6 +50,7 @@
 /adapter/kuda/native/meridiancheck/.kuda/
 /adapter/kuda/native/meshletcheck/.kuda/
 /adapter/kuda/native/convoycheck/.kuda/
+/adapter/kuda/native/crowdcheck/.kuda/
 /adapter/kuda/testdata/geometry/.kuda/
 /adapter/kuda/testdata/pagecheck/.kuda/
 /adapter/kuda/testdata/asyncpage/.kuda/

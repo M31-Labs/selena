@@ -1,0 +1,7 @@
+material KeyLight {
+    depth z : float
+    surface(geo) -> Fragment {
+        let clip = mvp * vec4f(geo.worldPos, 1.0)
+        return Fragment(clip.z)
+    }
+}

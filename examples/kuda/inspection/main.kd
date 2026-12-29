@@ -1,0 +1,114 @@
+pkg inspection
+
+import shader "shadow.sel" as shadow
+import shader "steel.sel" as steel
+import shader "ground.sel" as ground
+import shader "resolve.sel" as resolve
+
+import (
+    std.math as trig
+    std.scene3d as gpu
+    std.selena as sim
+    std.wire
+)
+
+// The KSM header holds the centre of the axis-aligned bounds. Its
+// radius alone cannot locate the base of a thin part on the workplane.
+func floorHeight(data: []u8, mesh: gpu.Mesh) -> f32 {
+    let base = 32 + 64 * (mesh.partCount as usize)
+    var bottom = mesh.centerY
+    for i in 0..(mesh.vertexCount as usize) {
+        var v = wire.NewByteReader(data[(base + i * 32 + 4)..])
+        bottom = math.min(bottom, wire.ReadF32LE(&mut v))
+    }
+    return (bottom - mesh.centerY) / mesh.radius
+}
+
+// Both views preserve the imported dimensions. Only the orthographic
+// projection and the workplane spacing adapt to the size of the part.
+func camera(mut out: []mut u8, s: &Inspection, mesh: gpu.Mesh, first: bool, phase: u32, x: f32, y: f32, bottom: f32) -> bool {
+    var yaw = 0.74f32 + 6.28318530718f32 * ((phase as f32) / 2880.0f32)
+    var pitch = 0.61f32
+    if x >= 0 {
+        yaw = 0.74f32 + 6.28318530718f32 * (x - 0.5f32)
+        pitch = 1.54f32 - 3.08f32 * y
+    }
+    let a = trig.SinCosF32(yaw)
+    let b = trig.SinCosF32(pitch)
+    let r = mesh.radius
+    let target = [mesh.centerX, mesh.centerY, mesh.centerZ]
+    var view = steel.Defaults()
+    view.eye = [a.sin * b.cos, b.sin, a.cos * b.cos, bottom]
+    let eye = [target[0] + 2.0f32 * r * view.eye[0], target[1] + 2.0f32 * r * view.eye[1], target[2] + 2.0f32 * r * view.eye[2]]
+    if !gpu.OrthographicMatrix(view.mvp[..], eye[..], target[..], 2.50f32*r, 2.50f32*r, 0.5f32*r, 3.5f32*r) { return false; }
+    var block: steel.UniformBlock
+    if first {
+        view.normalMatrix = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        view.datum = [target[0], target[1], target[2], r]
+        view.sun = [-0.36f32, 0.80f32, 0.48f32, 0.0f32]
+        let light = [target[0] + 2.0f32 * r * view.sun[0], target[1] + 2.0f32 * r * view.sun[1], target[2] + 2.0f32 * r * view.sun[2]]
+        if !gpu.OrthographicMatrix(view.lightSpace[..], light[..], target[..], 2.1f32*r, 2.1f32*r, 0.5f32*r, 3.8f32*r) { return false; }
+        let caster = shadow.Uniforms.{ mvp: view.lightSpace, normalMatrix: view.normalMatrix }
+        var atlas: shadow.UniformBlock
+        if !shadow.Pack(atlas.bytes[..], &caster) || !steel.Pack(block.bytes[..], &view) { return false; }
+        gpu.GpuOpWriteBuffer(out, s.light, 0, atlas.bytes[..].as_bytes())
+        gpu.GpuOpWriteBuffer(out, s.camera, 0, block.bytes[..].as_bytes())
+    } else {
+        if !steel.PackMvp(block.bytes[..], &view) { return false; }
+        gpu.GpuOpWriteBuffer(out, s.camera, steel.MvpOffset as u32, block.bytes[0..steel.MvpBytes].as_bytes())
+        if !steel.PackEye(block.bytes[..], &view) { return false; }
+        gpu.GpuOpWriteBuffer(out, s.camera, steel.EyeOffset as u32, block.bytes[0..steel.EyeBytes].as_bytes())
+    }
+    return true
+}
+
+@export("scene_frame")
+func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len < 32 || (packet.len != 12 && packet.len != 16) { return 0; }
+    var input = wire.NewByteReader(packet)
+    let side = wire.ReadU32LE(&mut input)
+    let x = wire.ReadF32LE(&mut input)
+    let y = wire.ReadF32LE(&mut input)
+    if side == 0 || side > InspectionMaxSide || !trig.IsFiniteF32(x) || !trig.IsFiniteF32(y) ||
+        (x < 0 && x != -1) || x > 1 || (y < 0 && !(x == -1 && y == -1)) || y > 1 { return 0; }
+
+    var current = wire.NewByteReader(state.as_bytes())
+    let tick = wire.ReadU32LE(&mut current)
+    let priorSide = wire.ReadU32LE(&mut current)
+    var phase = wire.ReadU32LE(&mut current)
+    var fraction = wire.ReadU32LE(&mut current)
+    var bottom = wire.ReadF32LE(&mut current)
+    if tick >= 32768 * 65535 || (tick != 0 && priorSide != side) { return 0; }
+    if packet.len == 16 {
+        let delta = sim.AdvanceSimulation(fraction, wire.ReadU32LE(&mut input), 60, 4)
+        if !delta.valid { return 0; }
+        fraction = delta.remainder
+        phase = (phase + delta.steps) % 2880
+    } else {
+        phase = tick % 2880
+    }
+
+    let data = @embed_bytes("scene.ksm")
+    let mesh = gpu.ReadMesh(data)
+    if mesh.partCount == 0 { return 0; }
+    var uploads = gpu.RenderBudget.{ writes: 2 }
+    if tick == 0 { uploads.meshes = 1; }
+    if !BeginInspection(out, tick, side, uploads) { return 0; }
+    var slots: gpu.ResourceSlots
+    let s = AllocateInspection(&mut slots)
+    if tick == 0 {
+        if !CreateInspection(out, &s, side) || !gpu.GpuUploadMesh(out, s.vertices, s.indices, data) { return 0; }
+        bottom = floorHeight(data, mesh)
+    }
+    if !camera(out, &s, mesh, tick == 0, phase, x, y, bottom) { return 0; }
+    let n = DrawInspection(out, &s, tick, mesh)
+    if n != 0 {
+        var next = wire.NewByteWriter(state)
+        wire.WriteU32LE(&mut next, tick + 1)
+        wire.WriteU32LE(&mut next, side)
+        wire.WriteU32LE(&mut next, phase)
+        wire.WriteU32LE(&mut next, fraction)
+        wire.WriteF32LE(&mut next, bottom)
+    }
+    return n
+}

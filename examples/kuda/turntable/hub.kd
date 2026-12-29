@@ -1,0 +1,165 @@
+pkg turntable
+
+import std.selena
+
+// Nominal dimensions in micrometres. Both diameter fields must be even
+// because the turning profile stores its radii in whole micrometres.
+// The two independent fits (profile and revolution) each use toleranceUm.
+struct HubSpec {
+    diameterUm: i32,
+    boreUm: i32,
+    heightUm: i32,
+    grooves: u32,
+    toleranceUm: u32,
+}
+
+func DefaultHub() -> HubSpec {
+    return HubSpec.{ diameterUm: 80000, boreUm: 24000, heightUm: 36000, grooves: 3, toleranceUm: 4 }
+}
+
+struct HubSection {
+    points: [256]selena.TurnPoint,
+    count: usize,
+    status: u32,
+}
+
+func hubPoint(section: &mut HubSection, r: i32, z: i32) {
+    if section.status != 0 { return; }
+    if section.count >= section.points.len {
+        section.status = selena.TurnCurveLimit
+        return
+    }
+    section.points[section.count] = selena.TurnPoint.{ radiusUm: r, zUm: z }
+    section.count += 1
+}
+
+// Join orthogonal lands with a tangent cubic. The controls sit at
+// 4/3 tan(pi/8) of each leg, rounded to micrometres. This is a designed
+// cubic blend. Its tessellation error is measured from that curve.
+func hubBlend(section: &mut HubSection, r: i32, z: i32, axial: bool, fitUm: u32) {
+    if section.status != 0 { return; }
+    let first = section.points[section.count - 1]
+    let last = selena.TurnPoint.{ radiusUm: r, zUm: z }
+    let dr = r - first.radiusUm
+    let dz = z - first.zUm
+    let handleR = (dr * 552285 + 500000) / 1000000
+    var handleZ = (dz * 552285 + 500000) / 1000000
+    if dz < 0 { handleZ = (dz * 552285 - 500000) / 1000000; }
+    var a = first
+    var b = last
+    if axial {
+        a.zUm += handleZ
+        b.radiusUm -= handleR
+    } else {
+        a.radiusUm += handleR
+        b.zUm -= handleZ
+    }
+    let controls = [first, a, b, last]
+    var samples: [48]selena.TurnPoint
+    let curve = selena.TurnBezier(controls[..], fitUm, samples[..])
+    if curve.status != 0 {
+        section.status = curve.status
+        return
+    }
+    for i in 1..curve.points {
+        hubPoint(section, samples[i].radiusUm, samples[i].zUm)
+    }
+}
+
+func hubSection(spec: HubSpec, section: &mut HubSection) -> u32 {
+    // Leave at least 16 mm radially for the boss, web and rim. Each
+    // groove occupies a 4 mm pitch. The ends need 10 mm apiece.
+    if spec.diameterUm < 48000 || spec.diameterUm > 240000 || spec.diameterUm % 2 != 0 ||
+       spec.boreUm < 6000 || spec.boreUm > spec.diameterUm - 32000 || spec.boreUm % 2 != 0 ||
+       spec.heightUm < 24000 || spec.heightUm > 120000 || spec.grooves > 6 ||
+       spec.heightUm < 20000 + 4000 * (spec.grooves as i32) {
+        return selena.TurnBadCoordinate
+    }
+    if spec.toleranceUm == 0 || spec.toleranceUm > 100 { return selena.TurnBadTolerance; }
+    let hole = spec.boreUm / 2
+    let outer = spec.diameterUm / 2
+    let wall = outer - hole
+    let boss = hole + (wall * 3) / 10
+    let rim = outer - wall / 5 - 2000
+    let low = -(spec.heightUm / 2)
+    let high = low + spec.heightUm
+    let web = low + spec.heightUm / 3
+    let land = outer - 700
+
+    // Bore chamfer, recessed annulus and shoulder relief.
+    hubPoint(section, hole, low + 600)
+    hubPoint(section, hole + 600, low)
+    hubPoint(section, hole + 1500, low)
+    hubPoint(section, hole + 1700, low + 200)
+    hubPoint(section, hole + 2600, low + 200)
+    hubPoint(section, hole + 2800, low)
+    hubPoint(section, boss - 500, low)
+    hubPoint(section, boss, low + 500)
+    hubPoint(section, boss, low + 2200)
+    hubPoint(section, boss - 300, low + 2500)
+    hubPoint(section, boss - 300, low + 3200)
+    hubPoint(section, boss, low + 3500)
+
+    // A recessed web joins the boss and rim with tangent transitions.
+    hubPoint(section, boss, web - 500)
+    hubBlend(section, boss + 500, web, true, spec.toleranceUm)
+    hubPoint(section, boss + 1300, web)
+    hubPoint(section, boss + 1700, web + 400)
+    hubPoint(section, rim - 1700, web + 400)
+    hubPoint(section, rim - 1300, web)
+    hubPoint(section, rim - 500, web)
+    hubBlend(section, rim, web - 500, false, spec.toleranceUm)
+
+    // Flange face, engraved ring and outer lip at the nominal diameter.
+    hubPoint(section, rim, low + 3500)
+    hubPoint(section, rim + 500, low + 3000)
+    hubPoint(section, rim + 1400, low + 3000)
+    hubPoint(section, rim + 1600, low + 3200)
+    hubPoint(section, rim + 2400, low + 3200)
+    hubPoint(section, rim + 2600, low + 3000)
+    hubPoint(section, outer - 300, low + 3000)
+    hubBlend(section, outer, low + 3300, false, spec.toleranceUm)
+    hubPoint(section, outer, low + 5100)
+    hubPoint(section, outer - 200, low + 5300)
+    hubPoint(section, outer - 200, low + 5900)
+    hubPoint(section, outer, low + 6100)
+    hubPoint(section, outer, low + 6900)
+    hubPoint(section, land, low + 7600)
+    let end = section.count
+
+    // Independent of the OD, the trapezoidal grooves retain a 0.7 mm
+    // root flat and 2.3 mm depth. Chamfers break the crest and root.
+    let start = low + (spec.heightUm - 4000 * (spec.grooves as i32)) / 2
+    for i in 0..(spec.grooves as usize) {
+        let z = start + 2000 + 4000 * (i as i32)
+        hubPoint(section, land, z - 1600)
+        hubPoint(section, land - 150, z - 1450)
+        hubPoint(section, land - 2100, z - 550)
+        hubPoint(section, land - 2300, z - 350)
+        hubPoint(section, land - 2300, z + 350)
+        hubPoint(section, land - 2100, z + 550)
+        hubPoint(section, land - 150, z + 1450)
+        hubPoint(section, land, z + 1600)
+    }
+    // Reflect the finished end about the actual mid-plane, including
+    // a half-micrometre offset for odd heights. Closure forms the bore.
+    for i in 0..end {
+        let p = section.points[end - 1 - i]
+        hubPoint(section, p.radiusUm, low + high - p.zUm)
+    }
+    return section.status
+}
+
+func HubPlan(spec: HubSpec) -> selena.TurnLayout {
+    var section: HubSection
+    let status = hubSection(spec, &mut section)
+    if status != 0 { return selena.TurnLayout.{ status: status }; }
+    return selena.TurnPlan(section.points[0..section.count], spec.toleranceUm)
+}
+
+func Hub(spec: HubSpec, mut xyz: []mut f64, mut indices: []mut u32, mut normals: []mut f64) -> selena.TurnLayout {
+    var section: HubSection
+    let status = hubSection(spec, &mut section)
+    if status != 0 { return selena.TurnLayout.{ status: status }; }
+    return selena.TurnMesh(section.points[0..section.count], spec.toleranceUm, xyz, indices, normals)
+}

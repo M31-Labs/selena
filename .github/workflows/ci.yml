@@ -141,6 +141,18 @@ jobs:
           kuda run --target=native adapter/kuda/stdlib/testdata/clock
           kuda run --target=native adapter/kuda/stdlib/testdata/shape
           kuda run --target=native adapter/kuda/stdlib/testdata/loft
+          kuda run examples/kuda/turntable -- --self-test "$RUNNER_TEMP/turntable"
+          if kuda run examples/kuda/turntable -- hub "$RUNNER_TEMP/rejected" --bore-um=40001; then
+            echo "Accepted a bore with a fractional micrometre radius."
+            exit 1
+          fi
+          test ! -e "$RUNNER_TEMP/rejected"
+          for part in hub grip; do
+            kuda run examples/kuda/turntable -- "$part" "$RUNNER_TEMP/$part" --stl
+            kuda run "$RUNNER_TEMP/$part/scene.sel" -- check
+            kuda build "$RUNNER_TEMP/$part/scene.sel" -o "$RUNNER_TEMP/gpu/$part"
+            cmp "$RUNNER_TEMP/$part/scene.glb" "$RUNNER_TEMP/gpu/$part/scene.glb"
+          done
           mkdir "$RUNNER_TEMP/pagecheck"
           (
             fixture="$PWD/adapter/kuda/testdata/pagecheck"

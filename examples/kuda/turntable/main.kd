@@ -1,0 +1,340 @@
+pkg turntable
+
+import (
+    std.math as fit
+    std.path
+    std.text
+)
+
+// One welded mesh at a time. Size for the 1536 × 640 loft and its
+// two cap centers. Keep the mesh off the CLI stack.
+var positions: [2949126]f64
+var faces: [5898240]u32
+var faceNormals: [5898240]f64
+
+struct Options {
+    hub: HubSpec,
+    grip: bool,
+    fine: bool,
+    stl: bool,
+}
+
+struct Part {
+    diameterUm: i32,
+    heightUm: i32,
+    segments: usize,
+    vertices: usize,
+    triangles: usize,
+    chordBoundUm: f64,
+}
+
+func usage() -> i32 uses /io/stderr:wo {
+    eprintln("Run from the Selena root")
+    eprintln("  kuda run examples/kuda/turntable -- hub NEWDIR [--diameter-um=N] [--bore-um=N] [--height-um=N] [--grooves=N] [--tolerance-um=N] [--stl]")
+    eprintln("  kuda run examples/kuda/turntable -- grip NEWDIR [--fine] [--stl]")
+    eprintln("  kuda run examples/kuda/turntable -- --self-test NEWDIR")
+    return 2
+}
+
+func parseFlags(options: &mut Options) -> bool uses /env:ro {
+    let keys = ["--diameter-um=", "--bore-um=", "--height-um=", "--grooves=", "--tolerance-um="]
+    var seen: [5]bool
+    for i in 3..os.argc() {
+        let flag = os.argv(i)
+        if flag == "--stl" && !options.stl {
+            options.stl = true
+        } else if flag == "--fine" && options.grip && !options.fine {
+            options.fine = true
+        } else {
+            if options.grip { return false; }
+            var key: usize
+            while key < keys.len && !str.starts_with(flag, keys[key]) { key += 1; }
+            if key == keys.len || seen[key] { return false; }
+            seen[key] = true
+            // No dimension exceeds 240000 µm. Check before the next
+            // digit so arbitrarily long inputs cannot overflow.
+            if keys[key].len == flag.len { return false; }
+            var n: u32
+            for j in keys[key].len..flag.len {
+                if flag[j] < 48 || flag[j] > 57 { return false; }
+                n = n * 10 + ((flag[j] - 48) as u32)
+                if n > 240000 { return false; }
+            }
+            if key == 0 { options.hub.diameterUm = n as i32; }
+            if key == 1 { options.hub.boreUm = n as i32; }
+            if key == 2 { options.hub.heightUm = n as i32; }
+            if key == 3 { options.hub.grooves = n; }
+            if key == 4 { options.hub.toleranceUm = n; }
+        }
+    }
+    return true
+}
+
+func generate(options: Options) -> Part uses /io/stderr:wo {
+    if options.grip {
+        let shape = Grip(options.fine, positions[..], faces[..], faceNormals[..])
+        if shape.status != 0 {
+            eprintln("Loft failed with status {}", shape.status)
+            return Part.{}
+        }
+        return Part.{ diameterUm: 36000, heightUm: 120000, segments: shape.sides,
+                      vertices: shape.vertices, triangles: shape.triangles }
+    }
+    let spec = options.hub
+    let shape = Hub(spec, positions[..], faces[..], faceNormals[..])
+    if shape.status != 0 {
+        eprintln("Invalid hub (turn status {}). Use whole micrometres and even diameters.", shape.status)
+        eprintln("Diameter 48000..240000, bore 6000..diameter-32000, height 24000..120000, grooves 0..6, tolerance 1..100")
+        eprintln("Height must be at least 20000 + 4000 per groove.")
+        return Part.{}
+    }
+    return Part.{ diameterUm: spec.diameterUm, heightUm: spec.heightUm, segments: shape.segments,
+                  vertices: shape.vertices, triangles: shape.triangles, chordBoundUm: shape.chordBoundUm }
+}
+
+func joined(mut buf: []mut u8, dir: str, name: str) -> str {
+    let n = path.Join(dir.bytes(), name.bytes(), buf)
+    return str.from_bytes(buf[0..n])
+}
+
+func millimetres(b: &mut text.StringBuilder, um: i32) -> bool {
+    if !b.AppendU64((um / 1000) as u64) { return false; }
+    var rest = um % 1000
+    if rest == 0 { return true; }
+    if !b.Append(".") { return false; }
+    var place: i32 = 100
+    while rest != 0 {
+        if !b.AppendU64((rest / place) as u64) { return false; }
+        rest = rest % place
+        place = place / 10
+    }
+    return true
+}
+
+// Substitute only these four fields. No user-provided string reaches HTML.
+func inspectionPage(source: str, options: Options, part: Part, mut page: []mut u8) -> usize {
+    let tokens = ["{{part}}", "{{dimensions}}", "{{tolerance}}", "{{triangles}}"]
+    var seen: [4]bool
+    var b = text.NewStringBuilder(page)
+    var offset: usize
+    while offset < source.len {
+        let next = text.IndexOfSub(source.bytes()[offset..], b"{{")
+        if next < 0 { break; }
+        let start = offset + (next as usize)
+        if !b.Append(str.slice(source, offset, start)) { return 0; }
+        let tail = str.slice(source, start, source.len)
+        var field: usize
+        while field < tokens.len && !str.starts_with(tail, tokens[field]) { field += 1; }
+        if field == tokens.len || seen[field] { return 0; }
+        seen[field] = true
+        if field == 0 {
+            var title = "Grooved hub"
+            if options.hub.grooves == 0 { title = "Flanged hub"; }
+            if options.grip { title = "Fluted grip"; }
+            if !b.Append(title) { return 0; }
+        } else if field == 1 {
+            if !b.Append("Ø") || !millimetres(&mut b, part.diameterUm) ||
+               !b.Append(" × ") || !millimetres(&mut b, part.heightUm) || !b.Append(" mm") { return 0; }
+        } else if field == 2 {
+            if options.grip {
+                if !b.Append("Sampled loft") { return 0; }
+            } else if !b.AppendU64(options.hub.toleranceUm as u64) || !b.Append(" µm per fit") { return 0; }
+        } else if !b.AppendU64(part.triangles as u64) { return 0; }
+        offset = start + tokens[field].len
+    }
+    for i in 0..seen.len { if !seen[i] { return 0; } }
+    if !b.Append(str.slice(source, offset, source.len)) { return 0; }
+    return b.count
+}
+
+func writeNew(dest: str, data: []u8) -> bool uses /fs:rw {
+    if dest.len == 0 || fs.exists(dest) { return false; }
+    let result = fs.write_file(dest, data)
+    return result.err == 0 && result.val == data.len
+}
+
+// Check the preview inputs before creating an output directory. Missing
+// templates and malformed substitutions must leave the requested path free.
+func preparePreview(files: []str, options: Options, part: Part, mut page: []mut u8) -> usize uses /fs:ro {
+    var src: [128]u8
+    for i in 0..files.len {
+        if !fs.exists(joined(src[..], "examples/kuda/inspection", files[i])) { return 0; }
+    }
+    let file = fs.mmap_ro("examples/kuda/inspection/index.html")
+    if file.err != 0 { return 0; }
+    defer fs.munmap(file.val)
+    return inspectionPage(str.from_bytes(file.val), options, part, page)
+}
+
+func preview(dir: str, files: []str, page: []u8) -> bool uses /fs:rw {
+    var src: [128]u8
+    var dst: [4096]u8
+    for i in 0..files.len {
+        let file = fs.mmap_ro(joined(src[..], "examples/kuda/inspection", files[i]))
+        if file.err != 0 { return false; }
+        defer fs.munmap(file.val)
+        if !writeNew(joined(dst[..], dir, files[i]), file.val) { return false; }
+    }
+    return writeNew(joined(dst[..], dir, "index.html"), page)
+}
+
+// Check the mesh against the requested envelope before writing either
+// format. Matching bytes alone cannot catch a misplaced station.
+func dimensionsMatch(part: Part, xyz: []f64, boreUm: i32) -> bool {
+    if xyz.len == 0 || xyz.len != 3 * part.vertices { return false; }
+    var minZ = xyz[2]
+    var maxZ = minZ
+    var inner = xyz[0]*xyz[0] + xyz[1]*xyz[1]
+    var outer = inner
+    for i in 0..part.vertices {
+        let j = 3*i
+        let rr = xyz[j]*xyz[j] + xyz[j+1]*xyz[j+1]
+        inner = math.min(inner,rr)
+        outer = math.max(outer,rr)
+        minZ = math.min(minZ,xyz[j+2])
+        maxZ = math.max(maxZ,xyz[j+2])
+    }
+    // Rounding an XY station to whole micrometres can displace its
+    // radius by up to sqrt(0.5) µm. Turned points use f64 throughout.
+    var radial = 0.000001
+    if boreUm == 0 { radial = 0.707107; }
+    return math.abs(1000.0*(maxZ-minZ)-(part.heightUm as f64)) < 0.000001 &&
+        math.abs(1000.0*math.sqrt(inner) - 0.5*(boreUm as f64)) <= radial &&
+        math.abs(1000.0*math.sqrt(outer) - 0.5*(part.diameterUm as f64)) <= radial
+}
+
+// VerifyGLB and VerifySTL have compared every encoded position with
+// the rounded value. Measure its Euclidean displacement in source units
+// separately from the curve and revolution approximation budgets.
+func roundingUm(xyz: []f64, glb: bool) -> f64 {
+    var worst: f64
+    for i in 0..(xyz.len / 3) {
+        let at = 3 * i
+        let p = exportPosition(xyz, at, glb)
+        var x = p[0] as f64
+        var y = p[1] as f64
+        var z = p[2] as f64
+        if glb {
+            x *= 1000.0
+            y = -(p[2] as f64) * 1000.0
+            z = (p[1] as f64) * 1000.0
+        }
+        let dx = x - xyz[at]
+        let dy = y - xyz[at+1]
+        let dz = z - xyz[at+2]
+        worst = math.max(worst, dx*dx + dy*dy + dz*dz)
+    }
+    return fit.CeilF64(math.sqrt(worst) * 1000000000.0) / 1000000.0
+}
+
+func report(options: Options, part: Part, show: bool, xyz: []f64) uses /io/stdout:wo {
+    if options.grip {
+        print("{\"part\":\"grip\",\"fine\":{},\"sections\":{},", options.fine, (part.vertices-2)/part.segments)
+    } else {
+        let spec = options.hub
+        print("{\"part\":\"hub\",\"bore_um\":{},\"grooves\":{},", spec.boreUm, spec.grooves)
+        // Round outward at the six decimal places printed by the CLI.
+        let upper = fit.CeilF64(part.chordBoundUm * 1000000.0) / 1000000.0
+        print("\"profile_bound_um\":{},\"chord_bound_um\":{},", spec.toleranceUm, upper)
+    }
+    print("\"diameter_um\":{},\"height_um\":{},\"segments\":{},", part.diameterUm, part.heightUm, part.segments)
+    print("\"glb_vertices\":{},\"glb_rounding_um\":{},", part.triangles * 3, roundingUm(xyz, true))
+    if options.stl { print("\"stl_rounding_um\":{},", roundingUm(xyz, false)); }
+    println("\"vertices\":{},\"triangles\":{},\"preview\":{},\"stl\":{}}", part.vertices, part.triangles, show, options.stl)
+}
+
+func checkPartInputs() -> bool {
+    if !gripStationCheck(240) || !gripStationCheck(640) { return false; }
+    let unit = Part.{ vertices: 2, heightUm: 120000, diameterUm: 36000 }
+    let right = [18.0f64, 0.0, -60.0, 0.0, 0.0, 60.0]
+    let wrong = [18.0f64, 0.0, -60.0, 0.0, 0.0, 60.001]
+    if !dimensionsMatch(unit, right[..], 0) || dimensionsMatch(unit, wrong[..], 0) { return false; }
+    let exact = [125.0f64, -250.0, 62.5]
+    let offset = [125.000001f64, -250.0, 62.5]
+    if roundingUm(exact[..], true) != 0 || roundingUm(exact[..], false) != 0 ||
+       roundingUm(offset[..], true) < 0.000999 || roundingUm(offset[..], true) > 0.001001 ||
+       roundingUm(offset[..], false) < 0.000999 || roundingUm(offset[..], false) > 0.001001 { return false; }
+    var spec = DefaultHub()
+    let plan = HubPlan(spec)
+    if plan.status != 0 || plan.triangles == 0 || plan.triangles > 174762 ||
+       plan.chordBoundUm > (spec.toleranceUm as f64) { return false; }
+    spec.diameterUm += 1
+    if HubPlan(spec).status == 0 { return false; }
+    spec.diameterUm += 1
+    spec.heightUm += 15
+    let part = Part.{ diameterUm: spec.diameterUm, heightUm: spec.heightUm, triangles: 42 }
+    let options = Options.{ hub: spec }
+    var buf: [256]u8
+    let source = "{{dimensions}} {{triangles}} {{part}} {{tolerance}}"
+    let n = inspectionPage(source, options, part, buf[..])
+    if str.from_bytes(buf[0..n]) != "Ø80.002 × 36.015 mm 42 Grooved hub 4 µm per fit" { return false; }
+    let repeated = "{{dimensions}} {{part}} {{part}} {{tolerance}} {{triangles}}"
+    return inspectionPage(repeated, options, part, buf[..]) == 0
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 3 { return usage(); }
+    let command = os.argv(1)
+    let dir = os.argv(2)
+    let testing = command == "--self-test"
+    if (testing && os.argc() != 3) || (!testing && command != "hub" && command != "grip") ||
+       dir.len == 0 || dir.len > 4080 || str.starts_with(dir, "-") { return usage(); }
+    var options = Options.{ hub: DefaultHub(), grip: command == "grip" }
+    if !parseFlags(&mut options) { return usage(); }
+    if fs.exists(dir) {
+        eprintln("Choose a new output directory. {} already exists.", dir)
+        return 1
+    }
+    var part: Part
+    if testing {
+        if !checkPartInputs() {
+            eprintln("Part or inspection check failed")
+            return 1
+        }
+    } else {
+        part = generate(options)
+        if part.triangles == 0 { return 2; }
+        var bore = options.hub.boreUm
+        if options.grip { bore = 0; }
+        if !dimensionsMatch(part, positions[0..(part.vertices*3)], bore) {
+            eprintln("Mesh does not match the specified height, bore or outer diameter")
+            return 1
+        }
+    }
+    // Selena imports at most 524288 vertices. The GLB stores three per face.
+    let show = !testing && part.triangles <= 174762
+    let files = ["scene.sel", "main.kd", "kuda.toml", "app.mjs", "steel.sel", "shadow.sel", "ground.sel", "resolve.sel"]
+    var page: [16384]u8
+    var n: usize
+    if show {
+        n = preparePreview(files[..], options, part, page[..])
+        if n == 0 {
+            eprintln("Could not prepare the inspection viewer. Run from the Selena root.")
+            return 1
+        }
+    }
+    if fs.mkdir_all(dir).err != 0 {
+        eprintln("Unable to create {}", dir)
+        return 1
+    }
+    var a: [4096]u8
+    var b: [4096]u8
+    let glb = joined(a[..], dir, "scene.glb")
+    let stl = joined(b[..], dir, "scene.stl")
+    if testing {
+        if !ExportTests(glb, stl) { return 1; }
+        println("{}", "{\"self_test\":true}")
+        return 0
+    }
+    let xyz = positions[0..(part.vertices*3)]
+    let indices = faces[0..(part.triangles*3)]
+    let normals = faceNormals[0..(part.triangles*3)]
+    if !WriteGLB(glb, xyz, indices, normals) || !VerifyGLB(glb, xyz, indices, normals) { return 1; }
+    if options.stl && (!WriteSTL(stl, xyz, indices, normals) || !VerifySTL(stl, xyz, indices, normals)) { return 1; }
+    if show && !preview(dir, files[..], page[0..n].as_bytes()) {
+        eprintln("Could not write the inspection viewer in {}", dir)
+        return 1
+    }
+    report(options, part, show, xyz)
+    return 0
+}

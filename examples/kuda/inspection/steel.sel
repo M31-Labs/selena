@@ -1,0 +1,49 @@
+// Moving studio reflections make subtle changes of curvature visible.
+fn panelGlow(a: float, b: float, softness: float) -> float {
+    return 1.0 - smoothstep(1.0 - softness, 1.0 + softness, max(abs(a),abs(b)))
+}
+
+material SatinSteel {
+    param lightSpace : mat4
+    param sun : vec4
+    param datum : vec4
+    param eye : vec4
+    param atlas : textureDepth2d
+
+    surface(geo) -> color {
+        let p = geo.worldPos
+        let n = normalize(geo.worldNormal)
+        let v = normalize(eye.xyz)
+        let u = (p - datum.xyz) / datum.w
+        let lit = saturate(dot(n, sun.xyz))
+        let clip = lightSpace * vec4f(p + n * datum.w * (0.0016 + 0.003 * (1.0 - lit)), 1.0)
+        let uv = clip.xy * vec2(0.5, -0.5) + vec2(0.5)
+        let shadow = sampleShadow(atlas, uv, clip.z - 0.00022)
+
+        // Circumferential tool paths on end faces and axial spacing on
+        // the barrel. Each frequency fades before it aliases on screen.
+        let ring = length(u.xz)
+        let face = smoothstep(0.55,0.91,abs(n.y))
+        let path = mix(u.y,ring,face)
+        let slope = fwidth(path)
+        let coarse = sin(path * 384.0 + 0.24 * sin(path * 42.0))
+        let fine = sin(path * 1109.0) + 0.48 * sin(path * 1537.0)
+        let grain = 0.044 * coarse * (1.0-smoothstep(1.2,2.8,slope*384.0)) + 0.027 * fine * (1.0-smoothstep(1.0,2.3,slope*1109.0))
+        let r = reflect(-v,n)
+        let key = panelGlow((r.x+0.46)*1.65,(r.y-0.72)*4.4,0.40)
+        let fill = panelGlow((r.x-0.79)*10.0,(r.y-0.26)*1.54,0.66)
+        let flag = panelGlow((r.y+0.22)*12.0,(r.z+0.38)*1.36,0.46)
+        let strip = panelGlow((r.x+0.74)*12.8,(r.y+0.1)*1.30,0.80)
+        let rim = pow(1.0-saturate(dot(n,v)), 3.0)
+        let horizon = smoothstep(-0.065,0.27,r.y)
+        let sky = mix(vec3(0.032,0.052,0.077),vec3(0.38,0.49,0.60),horizon)
+        let room = sky + vec3(0.23,0.30,0.37) * (0.5-0.5*r.y) * (1.0-horizon)
+        let lights = vec3(1.63,1.59,1.45)*key + vec3(0.64,0.94,1.28)*fill + vec3(1.02,0.43,0.12)*strip
+        let metal = (room * (1.0-0.65*flag) + lights) * (0.45 + 0.55*shadow)
+        let base = vec3(0.17,0.21,0.26) * (0.24 + 0.76*lit*shadow)
+        let h = sun.xyz + v
+        let sparkle = pow(saturate(dot(h / max(0.00001,length(h)),n)),112.0)
+        let energy = (metal + base + vec3(1.14 * sparkle * shadow) + vec3(0.52,0.62,0.80)*rim) * (1.0+grain)
+        return sqrt(energy / (energy + vec3(0.65)))
+    }
+}

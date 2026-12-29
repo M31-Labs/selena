@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Part inspection · Selena</title>
+<style>
+:root {
+  --sheet:#eff1ed; --ink:#14232c; --faint:#495e68; --rule:#bac4c5;
+  --signal:#a43911; --steel:#132430; --accent:#fa8659;
+  --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--sheet); color:var(--ink); font:16px/1.5 system-ui,sans-serif }
+main { max-width:82rem; width:92%; margin:auto }
+header,footer,.actions,dt,dd,figure,.mode,.brand,a { display:flex; align-items:center }
+header,footer { justify-content:space-between; gap:1rem; padding:1.28rem 0 }
+header,footer,.tag,dt,.mode { font:12px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.09em }
+header { border-bottom:1px solid var(--rule) }
+.brand { gap:12px; font-weight:700; font-size:16px; letter-spacing:.16em }
+.brand svg { width:32px; color:var(--signal) }
+section { display:grid; grid-template-columns:minmax(0,1fr) minmax(20rem,32%); gap:clamp(2.25rem,5vw,5rem); padding:clamp(1.6rem,4vh,3rem) 0; align-items:center }
+figure { position:relative; justify-self:center; width:min(100%,77vh); aspect-ratio:1; margin:0; color:#b0c4cd; background:var(--steel) }
+canvas { width:100%; height:auto; display:block; cursor:grab; touch-action:none }
+canvas:active { cursor:grabbing }
+.mode { position:absolute; inset:0; pointer-events:none; padding:3.4%; align-items:flex-start; justify-content:space-between; font-size:11px }
+.mode span::before { content:""; display:inline-block; width:.6em; height:.6em; background:var(--accent); margin-right:.7em }
+.mode svg { width:4.8rem; position:absolute; bottom:2.5%; right:2.5% }
+.tag { color:var(--signal); font-weight:700 }
+h1 { font-weight:550; line-height:1.01; font-size:clamp(2.3rem,4.6vw,4.2rem); letter-spacing:-.052em; margin:.3em 0 .52em; overflow-wrap:anywhere }
+dl { display:grid; grid-template-columns:auto minmax(0,1fr); margin:0 0 1.55rem; border-top:1px solid var(--rule) }
+dt,dd { min-height:3.13rem; border-bottom:1px solid var(--rule); padding:.62rem 0; margin:0 }
+dt { color:var(--faint); padding-right:1.15rem; font-size:11px }
+dd { justify-content:flex-end; text-align:right; font:14px/1.45 var(--mono); font-weight:bold; overflow-wrap:anywhere }
+p { font-size:1rem; color:var(--faint); max-width:38ch; margin:0 0 1.38rem }
+.actions { gap:.64rem }
+button,a { cursor:pointer; border:1px solid var(--ink); background:transparent; color:var(--ink); border-radius:3px; min-height:3rem; font:600 .97rem system-ui,sans-serif; padding:.65rem .9rem; flex:1 }
+a { background:var(--ink); color:white; justify-content:space-between; padding-inline:1.25rem; margin-top:.66rem; text-decoration:none }
+a svg { width:1.4rem; color:var(--accent) }
+button:disabled { cursor:default; opacity:.52 }
+button:enabled:hover { background:#d1dfdf }
+a:hover { background:#294654 }
+:focus-visible { outline:3px solid #ed733a; outline-offset:4px }
+[role=alert]:not(:empty) { margin-top:1rem; color:#963727; font-weight:500 }
+footer { border-top:1px solid var(--rule); color:var(--faint); font-size:11px }
+@media(max-width:820px) {
+  main { width:90% }
+  header,footer { padding:1rem 0; font-size:10px }
+  .brand { font-size:13px; gap:.45rem }
+  .brand svg { width:25px }
+  section { grid-template-columns:minmax(0,1fr); gap:1.4rem; padding:1.2rem 0 1.5rem }
+  figure { width:min(100%,58vh) }
+  .mode { font-size:9px }
+  .mode svg { width:3.4rem }
+  h1 { font-size:clamp(2rem,8vw,3rem); margin:.24em 0 .46em }
+  .tag { font-size:10px }
+  dl { margin-bottom:1rem }
+  dt,dd { min-height:2.44rem; font-size:10px; padding-block:.4rem }
+  dd { font-size:12px }
+  p { font-size:.93rem; max-width:none; margin-bottom:1rem }
+  button,a { min-height:2.83rem }
+  footer span:last-child { text-align:right }
+}
+</style>
+<main>
+  <header>
+    <div class="brand"><svg aria-hidden="true" viewBox="0 0 32 36" fill="none" stroke="currentColor" stroke-width="2">
+      <path d="M16 2 30 10v16l-14 8L2 26V10z M2 10l14 8 14-8M16 18v16"/>
+      <path d="m8 10 8-4.5 8 4.5-8 4.5z" fill="currentColor" stroke="none"/>
+    </svg>Selena</div>
+    <span>Kuda &nbsp; / &nbsp; Part inspection</span>
+  </header>
+  <section>
+    <figure>
+      <canvas width="1024" height="1024" tabindex="0" aria-label="Orthographic view of the imported part" aria-describedby="control"></canvas>
+      <div class="mode" aria-hidden="true">
+        <span>Ortho</span>Y up
+        <svg viewBox="0 0 78 58" fill="none" stroke="currentColor">
+          <circle cx="39" cy="29" r="18"/><circle cx="39" cy="29" r="3"/>
+          <path d="M39 1v20m0 16v20M10 29h20m18 0h20"/>
+          <path d="M39 6v9m-4-5 4-4 4 4" stroke="var(--accent)" stroke-width="2"/>
+        </svg>
+      </div>
+    </figure>
+    <article>
+      <div class="tag">Surface inspection</div>
+      <h1>{{part}}</h1>
+      <dl>
+        <dt>Bounds</dt><dd>{{dimensions}}</dd>
+        <dt>Tolerance</dt><dd>{{tolerance}}</dd>
+        <dt>Triangles</dt><dd>{{triangles}}</dd>
+        <dt>Preview finish</dt><dd>Satin steel</dd>
+      </dl>
+      <p id="control">Drag or use the arrow keys to inspect both sides. Press Escape to reset the view.</p>
+      <div class="actions">
+        <button id="pause" disabled>Pause</button>
+        <button id="orbit" disabled>Reset view</button>
+      </div>
+      <a href="./scene.glb" download>Download GLB
+        <svg aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M12 2v14m-6-6 6 6 6-6M4 16v5h16v-5"/></svg>
+      </a>
+      <div role="alert"></div>
+    </article>
+  </section>
+  <footer><span>Orthographic projection</span><span>glTF 2.0 &nbsp; / &nbsp; WebGPU</span></footer>
+</main>
+<script type="module">
+  import {preview} from "./app.mjs";
+  const report = err => document.querySelector("[role=alert]").textContent = err.message;
+  preview(document.querySelector("canvas"),document.querySelector("#pause"),document.querySelector("#orbit"),report).catch(report);
+</script>
+</html>

@@ -1,0 +1,110 @@
+pkg turntable
+
+import (
+    std.math as angle
+    std.selena
+)
+
+// The grip is 120 mm between cap faces and 36 mm across the guards.
+// Keep the loft control points off the native stack. The CLI exports
+// one specimen at a time and reuses the station buffer for both sizes.
+var gripRings: [983040]selena.LoftPoint
+
+func gripBlend(lo: f64, hi: f64, value: f64) -> f64 {
+    if value <= lo { return 0.0; }
+    if value >= hi { return 1.0; }
+    let t = (value - lo) / (hi - lo)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+func gripBand(z: f64, center: f64, flat: f64, edge: f64) -> f64 {
+    return 1.0 - gripBlend(flat, flat + edge, math.abs(z - center))
+}
+
+// Redistribute stations toward the collars. Keep both ends and the
+// boundaries of the knurled zones exact at either resolution.
+func gripStation(i: usize, n: usize) -> i32 {
+    let half = n / 2
+    var k: usize
+    if i < half { k = half - 1 - i; } else { k = i - half; }
+    let step = half / 10
+    var height: usize
+    if k < step * 4 {
+        height = ((2 * k + 1) * 15000 + 2 * step) / (step * 4)
+    } else if k < step * 5 {
+        height = 30000 + ((k - 4 * step) * 5000 + step / 2) / step
+    } else if k < step * 8 {
+        height = 35000 + ((k - 5 * step) * 5000 + step / 2) / step
+    } else {
+        height = 50000 + ((k - 8 * step) * 10000 + step - 1) / (step * 2 - 1)
+    }
+    if i < half { return -(height as i32); }
+    return height as i32
+}
+
+func gripStationCheck(n: usize) -> bool {
+    if gripStation(0, n) != -60000 || gripStation(n-1, n) != 60000 { return false; }
+    let half = n / 2
+    let step = half / 10
+    if gripStation(half + step * 4, n) != 30000 || gripStation(half + step * 5, n) != 35000 ||
+       gripStation(half + step * 8, n) != 50000 { return false; }
+    for i in 1..n {
+        let z = gripStation(i, n)
+        if z != -gripStation(n-1-i, n) || z <= gripStation(i-1, n) { return false; }
+    }
+    return true
+}
+
+// Radius and axial position use millimetres. Modulate the radius at
+// fixed angles so every station connects to the same angular samples.
+func gripRadius(z: f64, theta: f64) -> f64 {
+    let h = math.abs(z)
+    if h < 30.0 {
+        // Twelve radiused flutes spiral through a 54 degree turn.
+        let wave = 0.5 + 0.5 * angle.CosF64(12.0 * (theta - 0.015707963267948966 * z))
+        let inset = 1.0 - gripBlend(25.0, 30.0, h)
+        let crown = wave * wave * (3.0 - 2.0 * wave)
+        return 15.3 + 0.9 * gripBlend(0.0, 30.0, h) + (1.84 * crown - 1.08) * inset
+    }
+    if h < 35.0 {
+        // Rolled shoulders bracket the grip. A turned groove divides
+        // each shoulder into a bead and a narrow polished lip.
+        return 16.2 + 1.35 * gripBand(h, 32.5, 1.2, 1.3) - 0.9 * gripBand(h, 33.2, 0.18, 0.48)
+    }
+    if h < 50.0 {
+        // Forty teeth around the shaft and six axial repeats. The
+        // crossing valleys form diamonds with a 0.6 mm crest height.
+        let lathe = angle.CosF64(2.5132741228718345 * (h - 35.0))
+        let diamond = 0.5 * math.abs(angle.CosF64(40.0 * theta) + lathe)
+        return 16.2 + 0.6 * diamond * gripBand(h, 42.5, 6.5, 1.0)
+    }
+    let guard = 1.8 * gripBand(h, 53.0, 1.75, 1.25)
+    let cut = 0.85 * gripBand(h, 53.0, 0.25, 0.6)
+    let rim = 0.65 * gripBand(h, 57.55, 0.48, 0.82)
+    return 16.2 + guard - cut + rim - 1.5 * gripBlend(58.85, 60.0, h)
+}
+
+// The regular grip fits Selena's static mesh importer even with three
+// separate corners per face. Fine sampling targets fabrication export.
+func Grip(fine: bool, mut xyz: []mut f64, mut indices: []mut u32, mut normals: []mut f64) -> selena.LoftLayout {
+    var sides: usize = 320
+    var count: usize = 240
+    if fine {
+        sides = 1536
+        count = 640
+    }
+    var z: [640]i32
+    for i in 0..count { z[i] = gripStation(i, count); }
+    for j in 0..sides {
+        let theta = 6.283185307179586 * (j as f64) / (sides as f64)
+        let direction = angle.SinCosF64(theta)
+        for i in 0..count {
+            let radius = gripRadius((z[i] as f64) * 0.001, theta) * 1000.0
+            gripRings[i * sides + j] = selena.LoftPoint.{
+                xUm: angle.RoundF64(radius * direction.cos) as i32,
+                yUm: angle.RoundF64(radius * direction.sin) as i32,
+            }
+        }
+    }
+    return selena.LoftMesh(z[0..count], gripRings[0..(sides * count)], xyz, indices, normals)
+}

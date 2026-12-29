@@ -1,0 +1,42 @@
+// Intersect each orthographic view ray with the imported part's base.
+// Fade the workplane at grazing angles to keep the underside inspectable.
+material Workplane kind screen {
+    render { blend opaque depth off }
+    param lightSpace : mat4
+    param sun : vec4
+    param datum : vec4
+    param eye : vec4
+    param atlas : textureDepth2d
+
+    surface(screen) -> color {
+        let q = screen.uv - vec2(0.5)
+        let right = normalize(cross(vec3(0.0,1.0,0.0),eye.xyz))
+        let up = cross(eye.xyz,right)
+        let origin = (q.x * right - q.y * up) * 2.50
+        let t = (eye.w - origin.y) / max(0.04,eye.y)
+        let local = origin + t * eye.xyz
+        let planePoint = datum.xyz + datum.w * local
+        let clip = lightSpace * vec4f(planePoint,1.0)
+        let uv = clip.xy * vec2(0.5,-0.5) + vec2(0.5)
+        let edge = max(abs(clip.x),abs(clip.y))
+        let shadow = 1.0 - sampleShadow(atlas,uv,clip.z-0.00028)
+        let mask = shadow * (1.0 - smoothstep(0.985,1.0,edge))
+        let pos = local.xz
+        let d = length(pos)
+        let g = pos * 5.0
+        let width = max(fwidth(g),vec2(0.0001))
+        let grid = abs(fract(g+vec2(0.5))-vec2(0.5)) / width
+        let wire = (1.0-smoothstep(0.0,1.1,min(grid.x,grid.y))) * (1.0-smoothstep(0.12,0.25,max(width.x,width.y)))
+        let rad = abs(d-1.065) / max(0.0001,fwidth(d))
+        let dial = 1.0 - smoothstep(0.0,1.3,rad)
+        let a = atan2(pos.y,pos.x + 0.00001) * 11.4591559
+        let tick = abs(fract(a + 0.5) - 0.5) / max(0.0001,fwidth(a))
+        let marks = (1.0-smoothstep(0.15,1.0,tick)) * (1.0-smoothstep(0.025,0.036,abs(d-1.094)))
+        let field = smoothstep(0.04,0.30,eye.y) * (1.0-smoothstep(1.18,2.75,d))
+        let halo = exp(-4.2*dot(q,q))
+        let bench = vec3(0.055,0.082,0.104) + vec3(0.047,0.083,0.118)*halo
+        let ink = vec3(0.050,0.078,0.089)*wire + vec3(0.071,0.147,0.162)*dial + vec3(0.41,0.27,0.11)*marks
+        let contact = (1.0 - smoothstep(0.25,1.18,d)) * exp(-1.55 * d * d)
+        return (bench + ink*field) * (1.0 - field*(0.43*mask+0.41*contact))
+    }
+}

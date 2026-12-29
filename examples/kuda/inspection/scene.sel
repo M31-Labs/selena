@@ -1,0 +1,13 @@
+@budget(vram = 64MiB, commands = 2048, maxSide = 2048)
+graph Inspection(size: uvec2) {
+    uniform light: shadow
+    uniform camera: steel
+    resource atlas: textureDepth2d(1536, 1536)
+    resource depth: textureDepth2d(size)
+    resource color: texture2d(rgba16float, size)
+
+    pass key = once render shadow(light) -> depth(atlas)
+    pass bed = render ground(camera, atlas: atlas) -> color(color)
+    pass part = render steel(camera, atlas: atlas) -> load(color), depth(depth)
+    pass finish = post resolve(light, selScene: color) -> color(swapchain)
+}
