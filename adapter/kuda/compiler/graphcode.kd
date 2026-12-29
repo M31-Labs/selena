@@ -382,6 +382,10 @@ func graphDrawPass(out: &mut Code, g: &Graph, i: usize) {
     put(out, ", 1)\n")
     graphUseProgram(out, g, index)
     if p.indexed {
+        if p.indirectCount == 0 {
+            // Direct draws address the original mesh starting at index zero.
+            put(out, "    if mesh.firstIndex != 0 { return 0; }\n")
+        }
         put(out, "    if !gpu.GpuBindMesh(out, s.vertices, s.indices, mesh) { return 0; }\n")
     }
     if p.indirectCount != 0 {

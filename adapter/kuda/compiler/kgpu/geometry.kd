@@ -132,6 +132,8 @@ func Geometry() -> str {
             index16: bool,
             vertexCount: u32,
             indexCount: u32,
+            // First complete resident triangle range, in u32 index units.
+            firstIndex: u32,
             partCount: u32,
             centerX: f32,
             centerY: f32,
@@ -450,6 +452,81 @@ func Geometry() -> str {
             return uploadMeshBuffers(b, vertices, indices, data[start..end], order)
         }
 
+        // The packed order is fine to coarse. Start at the end and grow a
+        // resident suffix. Offset and count describe this tick's transfer,
+        // while firstIndex excludes any partially received level.
+        struct MeshPage {
+            tier: u32,
+            firstIndex: u32,
+            offset: u32,
+            count: u32,
+        }
+
+        // Stateless so a failed frame can retry exactly the same write.
+        // Tick zero installs the complete coarsest tier. Each later tick
+        // sends at most triangles triangles, stopping at tier boundaries.
+        func MeshStreamPage(data: []u8, extra: []u8, levels: u32, triangles: u32, tick: u32) -> MeshPage {
+            var page: MeshPage
+            let m = ReadMeshLOD(data, extra, levels)
+            if m.partCount == 0 || triangles == 0 || triangles > 1398101 {
+                page.tier = levels
+                return page
+            }
+            let limit = triangles * 3
+            page.tier = levels - 1
+            page.count = word(extra, ((levels - 2) * 4) as usize)
+            page.firstIndex = m.indexCount - page.count
+            page.offset = page.firstIndex
+            if tick == 0 { return page; }
+            var remaining = tick - 1
+            while page.tier > 0 {
+                let tier = page.tier - 1
+                var size = word(data, 8)
+                if tier > 0 { size = word(extra, ((tier - 1) * 4) as usize); }
+                let pages = (size + limit - 1) / limit
+                if remaining < pages {
+                    let sent = remaining * limit
+                    page.count = size - sent
+                    if page.count > limit { page.count = limit; }
+                    page.offset = page.firstIndex - sent - page.count
+                    if sent + page.count == size {
+                        page.firstIndex = page.offset
+                        page.tier = tier
+                    }
+                    return page
+                }
+                remaining -= pages
+                page.tier = tier
+                page.firstIndex -= size
+            }
+            page.offset = 0
+            page.count = 0
+            return page
+        }
+
+        // Allocate the shared vertices and full index capacity once.
+        // Validate only the incoming triangles before recording a write.
+        func GpuStreamSpatialMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, triangles: u32, tick: u32) -> bool {
+            let m = ReadMeshLOD(data, extra, levels)
+            if m.partCount == 0 || !meshHandles(vertices, indices) || order.len != (m.indexCount as usize) * 4 { return false; }
+            let page = MeshStreamPage(data, extra, levels, triangles, tick)
+            if page.tier >= levels { return false; }
+            if page.count == 0 { return true; }
+            let slice = order[((page.offset * 4) as usize)..(((page.offset + page.count) * 4) as usize)]
+            if !validMeshLODIndices(data, m, slice) { return false; }
+            let bytes = ((page.count * 4 + 15) / 16) * 16
+            if tick == 0 {
+                let v = m.vertexCount * 32
+                if !ValidateMesh(data) || !meshSpace(b.as_bytes(), 96, 4, v + bytes) { return false; }
+                let start = (32 + m.partCount * 64) as usize
+                GpuResBuffer(b, vertices, v, 40)
+                GpuResBuffer(b, indices, m.indexCount * 4, 24)
+                GpuOpWriteBuffer(b, vertices, 0, data[start..(start + (v as usize))])
+            } else if !meshSpace(b.as_bytes(), 24, 1, bytes) { return false; }
+            GpuOpWriteBuffer(b, indices, page.offset * 4, slice)
+            return true
+        }
+
         // Procedural position/normal/UV vertices and little-endian u16
         // triangles. Supply pairs of triangles for four-byte buffer writes.
         func GpuUploadIndexed16(mut b: []mut u8, vertices: u32, indices: u32, points: []u8, order: []u8) -> bool {
@@ -539,11 +616,12 @@ func Geometry() -> str {
         // Bind the two buffers once per render pass (48 command bytes).
         func GpuBindMesh(mut b: []mut u8, vertices: u32, indices: u32, m: Mesh) -> bool {
             if !meshCounts(m) || !meshHandles(vertices, indices) || !meshSpace(b.as_bytes(), 48, 2, 0) { return false; }
+            if m.firstIndex >= m.indexCount || m.firstIndex % 3 != 0 || (m.index16 && m.firstIndex != 0) { return false; }
             GpuOpSetVertexBuffer(b, 0, vertices, 0, m.vertexCount * 32)
             if m.index16 {
                 GpuOpSetIndexBuffer(b, indices, 0, 0, m.indexCount * 2)
             } else {
-                GpuOpSetIndexBuffer(b, indices, 1, 0, m.indexCount * 4)
+                GpuOpSetIndexBuffer(b, indices, 1, m.firstIndex * 4, (m.indexCount - m.firstIndex) * 4)
             }
             return true
         }

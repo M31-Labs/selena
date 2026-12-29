@@ -105,12 +105,12 @@ func ExtendWriter(scene: str) -> bool uses /fs:rw, /io/stderr:wo {
     if insert == "" || !Edit(scene, "func GpuOpEndPass(", insert) {
         return false
     }
-    var geometry: [32768]u8
+    var geometry: [40960]u8
     let mesh = Cat(geometry[..], Geometry(), "\n\nfunc GpuOpEndPass(")
     if mesh == "" {
         return false
     }
-    var buf: [32768]u8
+    var buf: [45056]u8
     let ops = Cat(buf[..], extensionOps(), mesh)
     if ops == "" {
         return false

@@ -264,6 +264,63 @@ func lod() {
     for j in 0..72 {
         assert(out[384 + j] == order[j])
     }
+    streamed(input, lower, order)
+}
+
+// A one-triangle budget takes five warm frames to finish the two
+// finer levels. A partial transfer must never grow the draw range.
+func streamed(data: []u8, extra: []u8, order: []u8) {
+    let first = [15u32, 15u32, 9u32, 9u32, 9u32, 0u32, 0u32]
+    let tier = [2u32, 2u32, 1u32, 1u32, 1u32, 0u32, 0u32]
+    let v: u32 = 65537
+    let i: u32 = 65538
+    var frame: [400]u8
+    var digest: [32]u8
+    var m = gpu.ReadMeshLOD(data, extra, 3)
+    for j in 0..7 {
+        let tick = j as u32
+        let page = gpu.MeshStreamPage(data, extra, 3, 1, tick)
+        assert(page.firstIndex == first[j] && page.tier == tier[j])
+        var commands: usize = 80
+        var bindingAt: usize = 120
+        if j == 0 {
+            commands = 152
+            bindingAt = 192
+        } else if j == 6 {
+            commands = 56
+            bindingAt = 96
+        }
+        assert(gpu.GpuBeginFrameV2(frame[..], commands, 1, 1, 1, digest[..].as_bytes()))
+        assert(gpu.GpuStreamSpatialMesh(frame[..], v, i, data, extra, 3, order, 1, tick))
+        let bytes = frame[..].as_bytes()
+        if j < 6 {
+            assert(page.offset == 15 - tick * 3 && page.count == 3)
+            assert(get(bytes, bindingAt - 12) == page.offset * 4 && get(bytes, bindingAt - 4) == 12)
+            let bulk = get(bytes, bindingAt - 8) as usize
+            for k in 0..12 {
+                assert(bytes[bulk + k] == order[(page.offset as usize) * 4 + k])
+            }
+        } else {
+            assert(page.count == 0 && get(bytes, 36) == 0)
+        }
+        m.firstIndex = first[j]
+        assert(gpu.GpuBindMesh(frame[..], v, i, m))
+        assert(get(bytes, bindingAt + 40) == first[j] * 4)
+        assert(get(bytes, bindingAt + 44) == (18 - first[j]) * 4)
+        assert(gpu.GpuOpSubmit(frame[..]) != 0)
+    }
+    // Reject invalid requests before touching the frame. The maximum
+    // tick must stay fully resident without multiplying it by a stride.
+    assert(gpu.MeshStreamPage(data, extra, 3, 1365, 0xffffffff).count == 0)
+    assert(gpu.GpuBeginFrameV2(frame[..], 152, 1, 1, 1, digest[..].as_bytes()))
+    assert(!gpu.GpuStreamSpatialMesh(frame[..], v, i, data, extra, 3, order, 0, 0))
+    assert(!gpu.GpuStreamSpatialMesh(frame[..], v, i, data, extra, 3, order[0..60], 1, 1))
+    assert(!gpu.GpuStreamSpatialMesh(frame[0..399], v, i, data, extra, 3, order, 1, 0))
+    m.firstIndex = 1
+    assert(!gpu.GpuBindMesh(frame[..], v, i, m))
+    m.firstIndex = m.indexCount
+    assert(!gpu.GpuBindMesh(frame[..], v, i, m))
+    assert(get(frame[..].as_bytes(), 36) == 0)
 }
 
 func mapUpload() {

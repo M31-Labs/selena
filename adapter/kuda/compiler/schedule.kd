@@ -267,11 +267,15 @@ func graphEdges(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
                 return graphPassError(g, "expected a direct indexed instance range", i)
             }
             let b = g.buffers[p.instances]
-            if !b.upload || b.ty != "vec4" || p.instanceLimit > b.count {
-                return graphPassError(g, "indexed instances require a large enough vec4 upload", i)
+            if b.ty != "vec4" || p.instanceLimit > b.count {
+                return graphPassError(g, "indexed instances require a large enough vec4 buffer", i)
+            }
+            // A depth prepass can consume the same compute-generated poses
+            // as the classifier. Schedule it after the pose writer.
+            if !bufferEdge(g, deps, i, p.instances, 0) {
+                return false
             }
             g.buffers[p.instances].instance = true
-            deps.bufferReads = deps.bufferReads | (1u64 << (p.instances as u64))
         }
         for j in 0..p.inputCount {
             let id = p.inputs[j].resource
