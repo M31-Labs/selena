@@ -5,6 +5,109 @@ or overlapping stacks through Kuda's `std.scene3d` GPU runtime. Switch modes
 in the browser to see how Kuda groups objects and how many bytes it sends
 each frame.
 
+## Sculpt with Kuda code
+
+Write a Kuda function over [`geometry.Sculptor`](../adapter/kuda/geometry/sculptor.kd).
+The [example](../examples/kuda/sculpt/edits/shape.kd) measures the visible
+surface, protects a region and tapers a crease with a loop. Then it fits
+two constraints together. A smaller depth moves a point toward the eye.
+
+```kd
+func Shape(s: &mut geometry.Sculptor) -> bool {
+    let left = s.Probe(450.0, 512.0)
+    let right = s.Probe(574.0, 512.0)
+    if !left.valid || !right.valid { return false; }
+    let targets = [
+        geometry.DepthTarget.{ x: 450, y: 512, radius: 150, depth: left.depth },
+        geometry.DepthTarget.{ x: 574, y: 512, radius: 150, depth: right.depth-0.006 }
+    ]
+    return s.Fit(targets[..], 1.0e-8)
+}
+```
+
+Run the supplied example with the self-hosted Kuda CLI. Give each export
+a fresh directory. The dry run performs the same edits in memory and
+prints JSON. It leaves the input intact.
+
+```sh
+kuda run examples/kuda/portrait -- dist/base-mesh --base --front --ply
+kuda run examples/kuda/sculpt -- dist/base-mesh/portrait.ply --dry-run
+kuda run examples/kuda/sculpt -- dist/base-mesh/portrait.ply dist/sculpt --exr=2048
+kuda run examples/kuda/portrait -- dist/edited --sculpt --ply --animate --usd
+```
+
+The standalone example writes `sculpt.ply`, `report.json` and optionally
+`sculpt.exr`. The last command calls the same `Shape` before applying static
+pins or generating expression targets and Selena passes. With the same
+source geometry and no extra pins, `dist/edited/portrait.ply` and
+`dist/sculpt/sculpt.ply` contain the same edited rest mesh.
+
+### Choose coordinates and measure the result
+
+Use `s.view` to set an orthographic camera. Its origin is the center of
+the near plane. Supply perpendicular unit vectors for right and up.
+The ray points along up × right. The view covers a square of width
+`span` in model units. The top left is (0, 0) and the center is (512, 512)
+regardless of the resolution of the exported map. The example places
+the camera at (0, −0.118, 4.25) and uses a span of 3.18 decimeters.
+
+- `s.Probe(x, y)` returns the frontmost hit, triangle number, barycentric
+  weights, position, normal and depth. Check `hit.valid` before using it.
+- `s.Fit(targets, tolerance)` solves up to 32 depths together. Radii are
+  in view pixels. Depths and the absolute tolerance are in model units.
+  The solver moves vertices along the view ray, rechecks the triangle
+  and depth at every target, and rejects unstable or occluded fits.
+  Specify both sides explicitly for a symmetric fit.
+- `report.json` records sampled positions, the number of vertices moved
+  per brush, maximum motion and the largest depth residual at fit time.
+  Probe again after later strokes to test a final dimension.
+
+### Control individual vertices
+
+Use `geometry.BeginSculpt` with mutable positions and normals, triangle
+indices, one mask scalar and three scratch vectors per vertex. Supply a
+byte buffer for JSON or an empty slice to disable logging. Work on a
+copy if you need to keep the original. Check every edit and call
+`s.Finish()` before publishing. A failed edit invalidates the session.
+
+| Call | Effect |
+|---|---|
+| `s.Inflate(x, y, radius, amount)` | Move along vertex normals by a signed amount in view pixels |
+| `s.Flatten`, `s.Pinch`, `s.Crease`, `s.Smooth` | Use the same arguments with strength from −1 to 1. Flatten follows the tangent plane. Pinch pulls toward the normal axis. Crease also cuts inward. Smooth averages adjacent triangle corners. |
+| `s.Mask(x, y, radius, strength)` | Positive values protect the center. Negative values restore influence. Use `s.ClearMask()` to reset. |
+| `s.Stamp(brush)` | Use an explicit center, three support radii, axis and strength in model space. Modes 0 through 5 select inflate, flatten, pinch, crease, smooth and mask. |
+| `s.Displace(offsets)` | Supply one signed 3D vector per vertex in model units. Use a separate array. The mask scales each vector. |
+
+Set `s.mirror = true` to reflect brushes across X = 0. Compute your own
+symmetry for explicit displacement vectors. To control falloff directly,
+write `s.mask[i]` from 0 (fixed) to 1 (editable). The normal update follows
+the rotation of the incident triangle fan. Collapsed or reversed faces
+fail the stroke. These local checks do not establish global freedom from
+self-intersections or certify a manufacturing tolerance.
+
+### Exchange sculpt data
+
+The [PLY reader and writer](../adapter/kuda/geometry/ply.kd) share one
+binary little-endian layout. Positions and normals are six doubles per
+vertex, followed by triangle lists with one byte for the count and three
+signed 32-bit indices. The reader requires that exact header and layout.
+PLY carries no animation, materials or unit metadata here. The example
+driver reserves room for 500,000 vertices and 1,000,000 triangles.
+
+`--exr=N` accepts a square side from 16 to 2048. The
+[OpenEXR](https://openexr.com/en/latest/OpenEXRFileLayout.html) file uses
+uncompressed 32-bit float channels. Each covered sample represents the
+frontmost input triangle in the final view. The bake interpolates edited
+values at that triangle's original barycentric coordinates. This is a
+view-dependent data map. Change the camera to capture hidden surfaces.
+
+| Channels | Values |
+|---|---|
+| `A` | Coverage, 0 or 1 |
+| `R`, `G`, `B` | Edited object-space normal X, Y, Z, signed and normalized |
+| `Z` | Input depth from the camera plane in model units |
+| `displacement.X`, `displacement.Y`, `displacement.Z` | Signed edited position minus input position in model units |
+
 ## Sculpt and pose a face
 
 Use the self-hosted Kuda CLI with
@@ -559,9 +662,21 @@ The [native entry point](../adapter/kuda/compiler/native/main.kd) reads
 up to 1 MiB of shader source per invocation. It also accepts `--gltf`.
 Stream builds use that entry point for shader translation and model import,
 then target WebAssembly or native machine code for the frame producer.
-The outer build driver still needs Kuda's process and filesystem support.
-The integrated CLI uses the pinned Go bootstrap. The browser uses a
-JavaScript WebGPU bridge and Vulkan replay uses a C binding.
+
+The self-hosted Kuda 0.18 compiler can also build the full driver.
+Embed the KGPU budget source so the driver can include it when assembling
+a project. These commands work from the Selena checkout.
+
+```sh
+kuda build --embed budget.kd=adapter/kuda/compiler/kgpu/budget.kd \
+  -o bin/selena-native adapter/kuda/compiler
+bin/selena-native --self-test
+bin/selena-native --check examples/kuda/visage/portrait.sel
+bin/selena-native examples/kuda/visage/portrait.sel dist/portrait-pass
+```
+
+The integrated CLI for packaging WebAssembly uses the pinned Go bootstrap.
+The browser uses a JavaScript WebGPU bridge and Vulkan replay uses a C binding.
 
 ## Compile with stock Kuda
 

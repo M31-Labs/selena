@@ -4,6 +4,22 @@ Selena is Kuda’s shader language. Write materials and compute
 kernels in the same `.sel` file. Selena checks their interfaces and emits GPU
 shaders, typed host bindings and a plan for dispatching kernels and drawing.
 
+## Sculpt with Kuda code
+
+Edit [`Shape`](examples/kuda/sculpt/edits/shape.kd) to pick a triangle, paint
+a mask, apply a brush or fit visible points to measured depths. Both the
+standalone mesh tool and the Selena example call this Kuda function.
+
+```sh
+kuda run examples/kuda/portrait -- dist/base-mesh --base --ply
+kuda run examples/kuda/sculpt -- dist/base-mesh/portrait.ply --dry-run
+kuda run examples/kuda/sculpt -- dist/base-mesh/portrait.ply dist/sculpt --exr=2048
+kuda run examples/kuda/portrait -- dist/edited --sculpt --ply --animate --usd
+```
+
+The [sculpting guide](docs/kuda.md#sculpt-with-kuda-code) covers per-vertex
+displacements, brush controls, numerical checks and the OpenEXR channels.
+
 ## Sculpt and pose a face
 
 Use [local fields and material functions](docs/kuda.md#shape-a-surface-in-selena)

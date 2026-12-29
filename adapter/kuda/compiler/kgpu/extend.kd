@@ -35,13 +35,15 @@ func Edit(file: str, old: str, replacement: str) -> bool uses /fs:rw, /io/stderr
             eprintln("ambiguous insertion point in {} near {}", file, old)
             return false
         }
+        // Keep the combined input and output within the original 256 KiB
+        // budget without requiring a runtime query on the native backend.
+        var output: [262144]u8
         let size = at + replacement.len + suffix.len
-        if size > arena.remaining(scratch) {
+        if data.len > output.len || size > output.len-data.len {
             eprintln("replacement too large for {}", file)
             return false
         }
-        let out = arena.alloc_bytes(scratch, size)
-        var builder = text.NewStringBuilder(out)
+        var builder = text.NewStringBuilder(output[..size])
         if !text.AppendStr(&mut builder, str.from_bytes(data[0..at])) || !text.AppendStr(&mut builder, replacement) || !text.AppendStr(&mut builder, str.from_bytes(suffix)) {
             return false
         }
