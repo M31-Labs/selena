@@ -33,15 +33,15 @@ func invoke(args: []str, showDevice: bool, windows: bool) -> bool uses /proc:exe
         n = 0
         status = proc.run("/usr/bin/env", args, b"", log[..], &mut n, 120000)
     }
-    if status.err != 0 || status.val != 0 {
+    let failed = status.err != 0 || status.val != 0
+    if failed {
         eprintln("{} {} failed (status {}, errno {})", args[0], args[1], status.val, status.err)
-        eprint(str.from_bytes(log[0..n]))
-        return false
     }
-    if showDevice {
-        eprint(str.from_bytes(log[0..n]))
+    if (failed || showDevice) && n != 0 {
+        if log[n - 1] == 10 { n -= 1; }
+        eprintln("{}", str.from_bytes(log[0..n]))
     }
-    return true
+    return !failed
 }
 
 func temporary(mut tmp: []mut u8) -> str uses /proc:exec, /env:ro {

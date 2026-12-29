@@ -113,9 +113,11 @@ func tuningChecks() {
     assert(tuneChecker("motion-auto") == tuneChecker("fleet"))
     assert(tuneChecker("motion/scene") == "")
     assert(tuneChecker("million/scene") == "")
-    for name in ["million", "million-auto"] {
+    let variants = ["million", "million-auto"]
+    let shaders = ["meshlets.sel", "traverse.sel", "visibility.sel", "animate.sel", "refit.sel"]
+    for name in variants {
         assert(fleetVariant(name) == "--million" && tuneChecker(name) == tuneChecker("fleet"))
-        for file in ["meshlets.sel", "traverse.sel", "visibility.sel", "animate.sel", "refit.sel"] {
+        for file in shaders {
             assert(tuneAsset(name, file))
         }
     }
@@ -131,11 +133,13 @@ func tuningChecks() {
     assert(tuneAsset("spatial", "levels.bin") && !tuneAsset("spatial-auto", "levels.bin"))
     assert(tuneAsset("fleet", "levels.bin") && !tuneAsset("fleet-auto", "levels.bin"))
     assert(tuneAsset("motion", "levels.bin") && !tuneAsset("motion-auto", "levels.bin"))
-    for file in ["animate.sel", "refit.sel"] {
+    let animation = ["animate.sel", "refit.sel"]
+    for file in animation {
         assert(tuneAsset("motion", file) && tuneAsset("motion-auto", file))
         assert(!tuneAsset("spatial", file) && !tuneAsset("fleet-auto", file))
     }
-    for file in ["traverse.sel", "visibility.sel"] {
+    let traversal = ["traverse.sel", "visibility.sel"]
+    for file in traversal {
         assert(tuneAsset("motion", file) && tuneAsset("motion-auto", file))
         assert(tuneAsset("spatial", file) && tuneAsset("spatial-auto", file))
         assert(!tuneAsset("fleet", file) && !tuneAsset("fleet-auto", file))
@@ -149,7 +153,8 @@ func tuningChecks() {
     }
     var score: Trial
     assert(scoreTrial(samples[..], "spatial", &mut score) && score.median == 16 && score.tail == 31)
-    for name in ["motion", "motion-auto", "million", "million-auto"] {
+    let animated = ["motion", "motion-auto", "million", "million-auto"]
+    for name in animated {
         assert(scoreTrial(samples[..], name, &mut score) && score.median == 9 && score.tail == 17)
     }
     samples[8] = 0
@@ -288,7 +293,8 @@ func tuneMeridian(work: str, kuda: str, preset: str, project: str, root: str, in
             return false
         }
         if n != 0 {
-            for file in ["inputs.bin", "pipelines.bin", "first.rgba", "last.rgba"] {
+            let outputs = ["inputs.bin", "pipelines.bin", "first.rgba", "last.rgba"]
+            for file in outputs {
                 if !matchingFile(reference, dir, file) {
                     eprintln("{} differs from the off control for {}", file, names[n])
                     return false

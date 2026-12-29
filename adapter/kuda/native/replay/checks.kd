@@ -98,12 +98,14 @@ func motionPhaseCheck(middle: usize, fine: usize) {
 // Exercise the exact float fields used in the near fleet's 16-byte pose,
 // including the stand threshold and both signs of the final fade step.
 func rotationCheck() {
+    let scales: [5]u32 = [1, 4095, 4096, 4224, 8191]
     for yaw in 0..256 {
-        for scale in [1u32, 4095, 4096, 4224, 8191] {
+        for scale in scales {
             let packed = ((yaw as u32) << 13) | scale
             for phase in 0..8 {
                 let full = (packed as f32) + (((phase as u32) << 21) as f32)
-                for value in [full, -full] {
+                let signed = [full, -full]
+                for value in signed {
                     let tag = math.abs(value)
                     let upper = ((tag / 8192.0f32) as u32) as f32
                     let step = ((upper / 256.0f32) as u32) as f32
