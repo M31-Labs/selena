@@ -176,8 +176,8 @@ struct MotionTotals {
     viewPages: usize,
     fades: usize,
     coneCandidates: u32,
-    prefixes: [4]usize,
     distant: u32,
+    prefixes: [4]usize,
     ready: [3]usize,
     promoted: usize,
     promotedFine: usize,
@@ -185,6 +185,8 @@ struct MotionTotals {
     outgoing: usize,
     solidToFade: usize,
     overflow: usize,
+    protected: usize,
+    delayed: usize,
 }
 
 func motionPass(t: &Trace, b: []u8, actual: []u8, control: []u8, mode: u32, totals: &mut MotionTotals) -> bool uses /io/stderr:wo {
@@ -230,6 +232,10 @@ func motionPass(t: &Trace, b: []u8, actual: []u8, control: []u8, mode: u32, tota
             if (count as usize) + far.promoted != (far.visible as usize) + far.blended {
                 return false
             }
+            if far.jumped {
+                eprintln("New mesh skipped its first fade step on frame {}", tick)
+                return false
+            }
             if mode == saturate && (far.promoted != promotions.len || far.overflow == 0 || (count as usize) != far.overflow + far.blended) {
                 eprintln("Expected all {} mesh slots filled and overflow retained on frame {}", promotions.len, tick)
                 return false
@@ -240,6 +246,8 @@ func motionPass(t: &Trace, b: []u8, actual: []u8, control: []u8, mode: u32, tota
             totals.outgoing += far.outgoing
             totals.solidToFade += far.solidToFade
             totals.overflow += far.overflow
+            totals.protected += far.protected
+            totals.delayed += far.delayed
             view.promoted = far.promoted
             light.promoted = far.promoted
             nearAt += 4
@@ -373,7 +381,12 @@ func movingCheck(t: &Trace, b: []u8, actual: []u8, control: []u8, sweep: bool) -
                 eprintln("Saturation failed to change both billboard and mesh counts")
                 return false
             }
+            if rest.protected == 0 || rest.delayed == 0 {
+                eprintln("Expected incumbents to keep priority and waiting ships to begin fading as slots reopen")
+                return false
+            }
             println("All 4,096 mesh slots filled on every frame. Preserved {} overflow billboard instances", rest.overflow)
+            println("Retained {} meshes beyond the first 4,096 candidates. {} admissions began at step one after at least seven denials", rest.protected, rest.delayed)
         } else if mode == pressure {
             if fallback == 0 || far != 0 || rest.ready[2] < 4 {
                 eprintln("Expected a four-frame coarse fallback without changes to the distant fleet")

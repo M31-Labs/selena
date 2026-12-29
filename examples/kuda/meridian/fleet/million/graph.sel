@@ -30,9 +30,9 @@ graph Meridian(size: uvec2) {
     buffer farPoses: storage(vec4, 948224)
     buffer farLeaves: storage(vec4, 14816)
     buffer farBranches: storage(vec4, 1852)
-    buffer farMasks: storage(u32, 44448)
+    buffer farMasks: storage(u32, 103712)
     buffer farOffsets: storage(u32, 29633)
-    buffer coverage: history(u32, 237056)
+    buffer coverage: history(u32, 251872)
     buffer promoted: storage(vec4, 4096)
     buffer farInstances: storage(vec4, 948224)
     buffer farDraw: storage(u32, 4)
@@ -51,7 +51,7 @@ graph Meridian(size: uvec2) {
     pass refitFar = compute farrefit.refit(frame: camera, leaves: farLeaves,
         branches: farBranches) dispatch(29, 1, 1)
     pass cullFar = compute farview.classify(frame: camera, poses: farPoses,
-        leaves: farLeaves, branches: farBranches, clock: clock, masks: farMasks, history: coverage) dispatch(232, 1, 1)
+        leaves: farLeaves, branches: farBranches, clock: clock, masks: farMasks) dispatch(232, 1, 1)
     pass rankFar = compute farscan.scan(frame: camera, masks: farMasks, offsets: farOffsets,
         args: farDraw, history: coverage) dispatch(1, 1, 1)
     pass packFar = compute farscatter.scatter(frame: camera, poses: farPoses, masks: farMasks,

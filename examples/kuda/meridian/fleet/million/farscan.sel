@@ -1,5 +1,5 @@
-// Scan visible, mesh candidate and fully promoted counts together.
-// Stable mesh slots go to the first 4,096 candidates by original ID.
+// A returning ship keeps its slot until it leaves or finishes fading.
+// Rank newcomers separately so waiting never advances their coverage.
 compute {
     struct Frame {
         mvp: mat4;
@@ -9,73 +9,112 @@ compute {
         eye: vec4;
     }
     @group(0) @binding(0) uniform frame: Frame;
-    @group(0) @binding(1) storage read masks: [44448]u32;
+    @group(0) @binding(1) storage read masks: [103712]u32;
     @group(0) @binding(2) storage read_write offsets: [29633]u32;
     @group(0) @binding(3) storage read_write args: [4]u32;
-    @group(0) @binding(4) storage read history: [237056]u32;
+    @group(0) @binding(4) storage read_write history: [251872]u32;
 
     @workgroup(256) kernel scan(gid: global_invocation_id) {
-        shared ranks: [256]vec3u;
-        shared fullLimit: [1]u32;
+        shared ranks: [256]vec4u;
         let lane = gid.x;
         let first = lane * 58u;
         let last = min(first + 58u, 14816u);
-        var count = vec3u(0u);
+        let warm = (u32(frame.eye.w) & 1u) != 0u;
+        // Visible, continuing, full and newly eligible counts.
+        var count = vec4u(0u);
         for (var i: u32 = first; i < last; i = i + 1u) {
             let word = masks[i];
-            count = count + vec3u(word & 255u, (word >> 8u) & 255u, word >> 16u);
+            let visible = word & 255u;
+            var hadSlots = false;
+            if warm { hadSlots = history[237056u + i] > 0u; }
+            var keep = 0u;
+            var full = 0u;
+            var fresh = word >> 8u;
+            if hadSlots && visible > 0u {
+                // Only flights with a slot in the last frame need this
+                // per-ID walk. A hidden flight drops its entire history.
+                for (var part: u32 = 0u; part < 2u; part = part + 1u) {
+                    let page = i + part * 14816u;
+                    let view = masks[14816u + page];
+                    let enter = masks[44448u + page];
+                    let hold = masks[74080u + page];
+                    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+                        let index = (i << 4u) + (part << 3u) + k;
+                        let prior = history[index];
+                        if prior == 0u { continue; }
+                        var nextWord = 0u;
+                        for (var j: u32 = 0u; j < 4u; j = j + 1u) {
+                            let shift = j << 3u;
+                            let old = (prior >> shift) & 31u;
+                            let bit = 1u << ((k << 2u) + j);
+                            if old == 0u || (view & bit) == 0u { continue; }
+                            var value = (old & 15u) - 1u;
+                            if (enter & bit) != 0u { fresh = fresh - 1u; }
+                            if (enter & bit) != 0u || ((hold & bit) != 0u && old >= 16u) {
+                                value = 16u + min((old & 15u) + 1u, 8u);
+                            }
+                            nextWord = nextWord | (value << shift);
+                            if value != 0u { keep = keep + 1u; }
+                            if value == 24u { full = full + 1u; }
+                        }
+                        history[index] = nextWord;
+                    }
+                }
+            }
+            // The same lane consumes these scratch counts after the scan.
+            offsets[i] = keep | (full << 8u) | (fresh << 16u);
+            count = count + vec4u(visible, keep, full, fresh);
         }
         ranks[lane] = count;
         barrier;
         for (var hop: u32 = 1u; hop < 256u; hop = hop << 1u) {
-            var add = vec3u(0u);
+            var add = vec4u(0u);
             if lane >= hop { add = ranks[lane - hop]; }
             barrier;
             ranks[lane] = ranks[lane] + add;
             barrier;
         }
         let total = ranks[255];
+        let capacity = 4096u - total.y;
         var base = ranks[lane] - count;
-        // Only fully covered, admitted ships leave the impostor stream.
-        // In overflow, one lane counts them up to the exact slot boundary.
-        // Only a split flight needs individual history entries.
-        if total.y <= 4096u {
-            if lane == 255u { fullLimit[0] = total.z; }
-        } else if base.y < 4096u && ranks[lane].y >= 4096u {
-            var slots = 4096u - base.y;
-            var full = base.z;
-            for (var page: u32 = first; page < last; page = page + 1u) {
-                let word = masks[page];
-                let candidates = (word >> 8u) & 255u;
-                if candidates <= slots {
-                    slots = slots - candidates;
-                    full = full + (word >> 16u);
-                } else {
-                    for (var k: u32 = 0u; k < 64u; k = k + 1u) {
-                        let id = (page << 6u) + k;
-                        let phase = (history[id >> 2u] >> ((id & 3u) << 3u)) & 15u;
-                        if phase == 8u { full = full + 1u; }
-                        if phase > 0u { slots = slots - 1u; }
-                        if slots == 0u { break; }
-                    }
-                }
-                if slots == 0u { break; }
-            }
-            fullLimit[0] = full;
-        }
-        barrier;
         if lane == 255u {
             args[0] = 6u;
-            args[1] = total.x - fullLimit[0];
+            args[1] = total.x - total.z;
             args[2] = 0u;
             args[3] = 0u;
-            offsets[29632] = min(total.y, 4096u);
+            offsets[29632] = total.y + min(total.w, capacity);
         }
-        for (var j: u32 = first; j < last; j = j + 1u) {
-            offsets[j] = base.x - min(base.z, fullLimit[0]);
-            offsets[14816u + j] = min(base.y, 4096u);
-            let word = masks[j];
-            base = base + vec3u(word & 255u, (word >> 8u) & 255u, word >> 16u);
+        for (var i: u32 = first; i < last; i = i + 1u) {
+            let word = offsets[i];
+            let keep = word & 255u;
+            let full = (word >> 8u) & 255u;
+            let fresh = word >> 16u;
+            let assigned = min(fresh, capacity - min(base.w, capacity));
+            offsets[i] = base.x - base.z;
+            offsets[14816u + i] = base.y + min(base.w, capacity);
+            history[237056u + i] = keep + assigned;
+            if assigned > 0u {
+                var remaining = assigned;
+                for (var k: u32 = 0u; k < 16u; k = k + 1u) {
+                    let index = (i << 4u) + k;
+                    var packed = 0u;
+                    if keep != 0u { packed = history[index]; }
+                    let mask = masks[44448u + i + (k >> 3u) * 14816u];
+                    let bits = (mask >> ((k & 7u) << 2u)) & 15u;
+                    if bits != 0u && remaining > 0u {
+                        for (var j: u32 = 0u; j < 4u; j = j + 1u) {
+                            let shift = j << 3u;
+                            if (bits & (1u << j)) != 0u && ((packed >> shift) & 31u) == 0u {
+                                packed = packed | (17u << shift);
+                                remaining = remaining - 1u;
+                                if remaining == 0u { break; }
+                            }
+                        }
+                    }
+                    history[index] = packed;
+                }
+            }
+            base = base + vec4u(masks[i] & 255u, keep, full, fresh);
         }
     }
 }

@@ -88,6 +88,21 @@ var coverage: [948224]u8
 
 var promotions: [4096]Sphere
 
+// Denial is separate from fade history. Count consecutive attempts up to
+// eight so the check can distinguish a fresh fade from a jump to solid.
+var attempts: [948224]u8
+
+struct Candidate {
+    id: usize,
+    pose: Sphere,
+    tag: usize,
+    next: u8,
+}
+
+// At most 4,096 incumbents survive, and only the first 4,096 newcomers
+// can possibly fit. Preserve source order across both sets.
+var shortlist: [8192]Candidate
+
 struct Transition {
     visible: u32,
     billboards: u32,
@@ -96,6 +111,9 @@ struct Transition {
     outgoing: usize,
     solidToFade: usize,
     overflow: usize,
+    protected: usize,
+    delayed: usize,
+    jumped: bool,
 }
 
 func advanceCoverage(prev: u8, diameter: f32) -> u8 {
@@ -112,11 +130,11 @@ func advanceCoverage(prev: u8, diameter: f32) -> u8 {
     return step
 }
 
-// Process in source order rather than using the GPU's masks and offsets.
-// Full meshes replace their billboard. A partial mesh shares it. Ships
-// past the slot limit keep all their billboard coverage.
+// Compute eligibility independently of the GPU's masks and prefix scan.
 func distantCount(v: &View, m: &Model, time: usize, cold: bool, force: bool) -> Transition {
     var result: Transition
+    var kept: usize
+    var candidates: usize
     let body = m.body
     for block in 0..1852 {
         let wing = 1851 - block
@@ -130,7 +148,9 @@ func distantCount(v: &View, m: &Model, time: usize, cold: bool, force: bool) -> 
         let start = block * 512
         for i in start..(start + 512) {
             var prev = coverage[i]
+            let tries = attempts[i]
             coverage[i] = 0
+            attempts[i] = 0
             if status < 0 {
                 continue
             }
@@ -149,25 +169,30 @@ func distantCount(v: &View, m: &Model, time: usize, cold: bool, force: bool) -> 
             if force {
                 diameter = 1.0f32
             }
-            coverage[i] = advanceCoverage(prev, diameter)
-            if prev >= 16 && coverage[i] < 16 {
+            let next = advanceCoverage(prev, diameter)
+            if prev >= 16 && next < 16 {
                 result.outgoing += 1
                 if (prev & 15) == 8 {
                     result.solidToFade += 1
                 }
             }
-            let step = coverage[i] & 15
-            if step == 0 {
+            if next == 0 {
                 continue
             }
-            if result.promoted == promotions.len {
+            if prev == 0 {
+                attempts[i] = 1
+                if !cold {
+                    attempts[i] = tries + 1
+                    if tries == 8 {
+                        attempts[i] = 8
+                    }
+                }
                 result.overflow += 1
-                continue
-            }
-            if step == 8 {
-                result.billboards -= 1
+                if result.overflow > promotions.len {
+                    continue
+                }
             } else {
-                result.blended += 1
+                kept += 1
             }
             var yaw = crest(q[2] + 3 * time + (i % 64) * 7)
             if yaw > 255 {
@@ -175,10 +200,40 @@ func distantCount(v: &View, m: &Model, time: usize, cold: bool, force: bool) -> 
             }
             let scale = (pose.radius / body.radius * 512.0f32 + 0.5f32) as usize
             let tag = yaw * 8192 + scale * 8
-            let row = m.rows + result.promoted
-            promotions[result.promoted] = turnPose(row, m, tag, pose)
-            result.promoted += 1
+            shortlist[candidates] = Candidate.{ id: i, pose: pose, tag: tag, next: next }
+            candidates += 1
         }
+    }
+    // Reserve every continuing fade first. Fill gaps by ascending ship
+    // ID and commit history only for ships that actually received a slot.
+    var free = promotions.len - kept
+    for rank in 0..candidates {
+        let c = shortlist[rank]
+        if attempts[c.id] > 0 {
+            if free == 0 {
+                continue
+            }
+            free -= 1
+            result.overflow -= 1
+            if attempts[c.id] == 8 {
+                result.delayed += 1
+            }
+            if c.next != 17 {
+                result.jumped = true
+            }
+            attempts[c.id] = 0
+        } else if rank >= promotions.len {
+            result.protected += 1
+        }
+        coverage[c.id] = c.next
+        if (c.next & 15) == 8 {
+            result.billboards -= 1
+        } else {
+            result.blended += 1
+        }
+        let row = m.rows + result.promoted
+        promotions[result.promoted] = turnPose(row, m, c.tag, c.pose)
+        result.promoted += 1
     }
     return result
 }
@@ -229,15 +284,15 @@ func farDispatch(r: &Resources, f: &mut DistantBuffers, ids: []u32, b: []u8, p: 
         f.branches = ids[2]
         return ids[1] == f.leaves && storageOutput(r, b, p, ids, 2, 1852 * 16)
     }
-    if stage == 2 && ids.len == 7 && x == 232 {
+    if stage == 2 && ids.len == 6 && x == 232 {
         f.masks = ids[5]
-        f.history = ids[6]
-        return ids[1] == f.poses && ids[2] == f.leaves && ids[3] == f.branches && ids[4] == r.clock && storageOutput(r, b, p, ids, 5, 44448 * 4) && storageOutput(r, b, p, ids, 6, 237056 * 4)
+        return ids[1] == f.poses && ids[2] == f.leaves && ids[3] == f.branches && ids[4] == r.clock && storageOutput(r, b, p, ids, 5, 103712 * 4)
     }
     if stage == 3 && ids.len == 5 && x == 1 {
         f.offsets = ids[2]
         f.args = ids[3]
-        return ids[1] == f.masks && ids[4] == f.history && storageOutput(r, b, p, ids, 2, 29633 * 4) && storageOutput(r, b, p, ids, 3, 16)
+        f.history = ids[4]
+        return ids[1] == f.masks && storageOutput(r, b, p, ids, 2, 29633 * 4) && storageOutput(r, b, p, ids, 3, 16) && storageOutput(r, b, p, ids, 4, 251872 * 4)
     }
     if stage == 4 && ids.len == 7 && x == 232 {
         f.instances = ids[4]
