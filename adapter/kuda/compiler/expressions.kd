@@ -37,7 +37,7 @@ struct Program {
     lit: bool,
     manualLighting: bool,
     helper: bool,
-    functions: [16]Signature,
+    functions: [32]Signature,
     fnCount: usize,
     loops: usize,
     nesting: usize,

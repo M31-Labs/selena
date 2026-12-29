@@ -573,6 +573,7 @@ func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code, compute: &mut Cod
     if str.contains(p.src, "sampleEnvironment") || str.contains(p.src, "sampleIrradiance") {
         environmentHead(w, m)
     }
+    if !shapeFunctions(p, w, m) { return false; }
     while take(p, "fn") {
         if !functionDecl(p, w, m) {
             return false
@@ -708,8 +709,8 @@ func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code, compute: &mut Cod
 // out of the lookup table until the body is complete rules out recursion.
 func functionDecl(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
     let k = p.ir.fnCount
-    if k == 16 {
-        return diagnose(p, "at most 16 functions")
+    if k == p.ir.functions.len {
+        return diagnose(p, "at most 32 functions")
     }
     for j in 0..k {
         if p.ir.functions[j].id == p.tok {

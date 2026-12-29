@@ -291,7 +291,39 @@ func valueChecks() -> bool {
     return true
 }
 
+func shapeChecks() -> bool {
+    let model = """
+        material Gauge {
+            surface(geo) -> color {
+                let q = geo.worldPos
+                let p = sdRevolve(q,0.6)
+                let outer = sdUnion(sdBox(q,vec3(1.0),0.1),sdSphere(q,1.1),0.2)
+                let groove = sdShell(sdTorus(q,0.7,0.2),0.03)
+                let core = sdCylinder(q,0.2,1.0)
+                let mark = sdRect(p,vec2(0.2),0.01)
+                let arc = sdCircle(p,0.19)
+                let stamp = sdExtrude(min(mark,arc),q.z,0.02)
+                let d = sdSegment(p,vec2(0.0),vec2(0.2),0.02)
+                let a = bezier3(q,q,q,q,0.5)
+                let b = sdCapsule(q,a,a,0.1)
+                let cut = sdIntersection(min(stamp,d),b,0.0)
+                return vec3(sdSubtract(outer,min(min(core,groove),cut),0.1))
+            }
+        }
+        """
+    let shadow = "fn sdBox(n: float) -> float { return n } material A { surface(geo) -> color { return vec3(sdBox(0.1)) } }"
+    let invalid = "material A { surface(geo) -> color { return vec3(sdSphere(geo.uv,0.4)) } }"
+    return sample(model, false, 12288, "fn sdCapsule(", "sdUnused") &&
+        sample(model, true, 12288, "float sdCapsule(", "sdUnused") &&
+        sample(shadow, false, 4096, "fn sdBox(v_n", "sdSphere") &&
+        sample(invalid, false, 4096, "", "")
+}
+
 func selfTest() -> bool uses /io/stderr:wo {
+    if !shapeChecks() {
+        eprintln("shape function checks failed")
+        return false
+    }
     let probe = "fn irradiance(t: texture2d, n: vec3) -> vec3 { return sampleIrradiance(t,n) } material Probe { param env : texture2d surface(geo) -> color { return sampleEnvironment(env,geo.worldPos,0.3) + irradiance(env,geo.worldNormal) } }"
     let badRay = "material A { param env : texture2d surface(geo) -> color { return sampleEnvironment(env,geo.uv,0.3) } }"
     let badProbe = "material A { param env : textureDepth2d surface(geo) -> color { return sampleIrradiance(env,geo.worldNormal) } }"
