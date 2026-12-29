@@ -1,0 +1,180 @@
+pkg geometry
+
+import std.math as trig
+
+// Local coordinates for a point on a path. The side axis follows
+// tangent cross normal. A zero tangent leaves the frame invalid.
+struct CurveFrame {
+    valid: bool,
+    position: Vec3,
+    tangent: Vec3,
+    side: Vec3,
+    normal: Vec3,
+}
+
+func vecAdd(a: Vec3, b: Vec3, k: f64) -> Vec3 {
+    return Vec3.{ x: a.x+k*b.x, y: a.y+k*b.y, z: a.z+k*b.z }
+}
+
+func vecCross(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: a.y*b.z-a.z*b.y, y: a.z*b.x-a.x*b.z, z: a.x*b.y-a.y*b.x }
+}
+
+func vecFinite(a: Vec3) -> bool {
+    return trig.IsFiniteF64(a.x) && trig.IsFiniteF64(a.y) && trig.IsFiniteF64(a.z)
+}
+
+func vecLength2(a: Vec3) -> f64 {
+    return a.x*a.x+a.y*a.y+a.z*a.z
+}
+
+func vecUnit(a: Vec3) -> Vec3 {
+    let m = math.max(math.abs(a.x),math.max(math.abs(a.y),math.abs(a.z)))
+    if m == 0.0 || !trig.IsFiniteF64(m) { return Vec3.{}; }
+    let d = Vec3.{ x: a.x/m, y: a.y/m, z: a.z/m }
+    return vecAdd(Vec3.{},d,1.0/math.sqrt(vecLength2(d)))
+}
+
+// Evaluate a uniform Catmull-Rom segment. t = i/(n-1) visits control
+// point i. End tangents follow their adjacent chords. Pass the previous
+// frame's normal to carry the orientation along an arbitrary 3D path.
+func CurveAt(points: []Vec3, t: f64, normal: Vec3) -> CurveFrame {
+    if !(t >= 0.0 && t <= 1.0) || points.len < 2 || !vecFinite(normal) { return CurveFrame.{}; }
+    let v = t*((points.len-1) as f64)
+    var i = v as usize
+    if i == points.len-1 { i -= 1; }
+    let u = v-(i as f64)
+    let a = points[i]
+    let b = points[i+1]
+    let chord = vecAdd(b,a,-1.0)
+    var left = chord
+    var right = chord
+    if i > 0 { left = vecAdd(Vec3.{},vecAdd(b,points[i-1],-1.0),0.5); }
+    if i+2 < points.len { right = vecAdd(Vec3.{},vecAdd(points[i+2],a,-1.0),0.5); }
+    let s = 1.0-u
+    let p = vecAdd(vecAdd(vecAdd(a,chord,u*u*(3.0-2.0*u)),left,u*s*s),right,-u*u*s)
+    let d = vecAdd(vecAdd(vecAdd(Vec3.{},chord,6.0*u*s),left,s*(1.0-3.0*u)),right,u*(3.0*u-2.0))
+    let tangent = vecUnit(d)
+    if vecLength2(tangent) == 0.0 || !vecFinite(p) || !vecFinite(d) { return CurveFrame.{}; }
+    var cross = vecCross(tangent,vecUnit(normal))
+    // At a pole choose an axis that cannot be parallel to the tangent.
+    if vecLength2(cross) < 1.0e-20 {
+        var axis = Vec3.{ z: 1.0 }
+        if math.abs(tangent.z) > 0.8 { axis = Vec3.{ y: 1.0 }; }
+        cross = vecCross(tangent,axis)
+    }
+    let side = vecUnit(cross)
+    return CurveFrame.{ valid: true, position: p, tangent: tangent, side: side, normal: vecCross(side,tangent) }
+}
+
+// All lengths use model units. Twist is a total rotation in radians.
+// Clumping draws an offset toward the guide, reaching full strength at
+// the tip. Turns counts complete cycles of a separate helical offset.
+struct Strand {
+    x: f64,
+    y: f64,
+    twist: f64,
+    clump: f64,
+    curl: f64,
+    turns: f64,
+    phase: f64,
+    jitter: f64,
+    seed: usize,
+}
+
+struct CurveOffset {
+    valid: bool,
+    x: f64,
+    y: f64,
+}
+
+// Continuous seeded variation uses the path parameter, so it stays
+// fixed at each sample as the path is retessellated.
+func StrandOffset(t: f64, shape: Strand) -> CurveOffset {
+    if !(t >= 0.0 && t <= 1.0) || !(shape.clump >= 0.0 && shape.clump <= 1.0) ||
+       !(shape.curl >= 0.0 && shape.jitter >= 0.0) { return CurveOffset.{}; }
+    let tau = 6.283185307179586
+    let rotation = trig.SinCosF64(shape.twist*t)
+    let curl = trig.SinCosF64(shape.phase+tau*shape.turns*t)
+    let k = (shape.seed%65537)*40503%65537
+    let noise = trig.SinCosF64(tau*((k as f64)/65537.0+t*(2.0+((k%13) as f64)*0.25)))
+    let scale = 1.0-shape.clump*t*t*(3.0-2.0*t)
+    let envelope = 4.0*t*(1.0-t)
+    let x = shape.x*rotation.cos-shape.y*rotation.sin
+    let y = shape.y*rotation.cos+shape.x*rotation.sin
+    let dx = scale*(x+envelope*(shape.curl*curl.cos+shape.jitter*noise.cos))
+    let dy = scale*(y+envelope*(shape.curl*curl.sin+shape.jitter*noise.sin))
+    return CurveOffset.{ valid: trig.IsFiniteF64(dx) && trig.IsFiniteF64(dy), x: dx, y: dy }
+}
+
+// Smoothly interpolate a full or half width. Outside the interval the
+// nearest endpoint is held, allowing a taper to start partway along.
+func TaperWidth(root: f64, tip: f64, t: f64) -> f64 {
+    if t <= 0.0 { return root; }
+    if t >= 1.0 { return tip; }
+    return root+(tip-root)*t*t*(3.0-2.0*t)
+}
+
+struct Ribbon {
+    valid: bool,
+    left: Vec3,
+    right: Vec3,
+}
+
+// Roll rotates the edge direction in radians about the sampled center.
+// A zero half width gives one common endpoint for a pointed tip.
+func RibbonAt(frame: CurveFrame, offset: CurveOffset, roll: f64, halfWidth: f64) -> Ribbon {
+    if !frame.valid || !offset.valid || !(halfWidth >= 0.0) { return Ribbon.{}; }
+    let r = trig.SinCosF64(roll)
+    let p = vecAdd(vecAdd(frame.position,frame.side,offset.x),frame.normal,offset.y)
+    let axis = vecAdd(vecAdd(Vec3.{},frame.side,r.cos),frame.normal,r.sin)
+    let a = vecAdd(p,axis,-halfWidth)
+    let b = vecAdd(p,axis,halfWidth)
+    return Ribbon.{ valid: vecFinite(a) && vecFinite(b), left: a, right: b }
+}
+
+test "CurveAt interpolates points and builds an orthonormal frame through a pole" {
+    let points = [Vec3.{},Vec3.{ z: 1.0 },Vec3.{ x: 2.0, z: 2.0 }]
+    let a = CurveAt(points[..],0.0,Vec3.{ z: 1.0 })
+    let b = CurveAt(points[..],0.5,a.normal)
+    let c = CurveAt(points[..],1.0,b.normal)
+    assert(a.valid && b.valid && c.valid)
+    assert(a.tangent.z == 1.0 && b.position.z == 1.0 && c.position.x == 2.0)
+    assert(math.abs(b.tangent.x-b.tangent.z) < 1.0e-12)
+    assert(math.abs(vecLength2(b.normal)-1.0) < 1.0e-12)
+    assert(math.abs(vecLength2(vecCross(b.side,b.normal))-1.0) < 1.0e-12)
+    let same = [Vec3.{},Vec3.{}]
+    assert(!CurveAt(same[..],0.5,a.normal).valid)
+    assert(!CurveAt(points[..1],0.5,a.normal).valid)
+    assert(!CurveAt(points[..],1.01,a.normal).valid)
+}
+
+test "Strand offsets preserve anchors, clump tips and rotate in a local frame" {
+    var shape = Strand.{ x: 2.0, twist: 3.141592653589793, curl: 0.25, turns: 1.0, clump: 1.0 }
+    let start = StrandOffset(0.0,shape)
+    let mid = StrandOffset(0.5,shape)
+    let tip = StrandOffset(1.0,shape)
+    assert(start.x == 2.0 && start.y == 0.0 && mid.valid)
+    assert(math.abs(mid.x+0.125) < 1.0e-12 && math.abs(mid.y-1.0) < 1.0e-12)
+    assert(tip.x == 0.0 && tip.y == 0.0)
+    shape.jitter = 0.05
+    let first = StrandOffset(0.5,shape)
+    let repeat = StrandOffset(0.5,shape)
+    shape.seed = 1
+    assert(first.x == repeat.x && first.y == repeat.y && first.x != StrandOffset(0.5,shape).x)
+    assert(StrandOffset(0.0,shape).x == start.x)
+    shape.clump = 1.2
+    assert(!StrandOffset(0.1,shape).valid)
+}
+
+test "RibbonAt respects width and roll on a straight guide" {
+    let path = [Vec3.{},Vec3.{ y: 2.0 }]
+    let frame = CurveAt(path[..],0.5,Vec3.{ z: 1.0 })
+    let offset = StrandOffset(0.5,Strand.{ x: 1.0 })
+    let width = TaperWidth(0.5,0.0,0.5)
+    let edges = RibbonAt(frame,offset,1.5707963267948966,width)
+    assert(edges.valid && edges.left.y == 1.0 && edges.right.x == 1.0)
+    assert(math.abs(edges.left.z+0.25) < 1.0e-12 && math.abs(edges.right.z-0.25) < 1.0e-12)
+    assert(!RibbonAt(frame,offset,0.0,-1.0).valid)
+    assert(TaperWidth(0.5,0.0,1.2) == 0.0 && TaperWidth(0.5,0.0,-0.2) == 0.5)
+}

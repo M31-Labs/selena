@@ -1,0 +1,154 @@
+pkg geometry
+
+// The corresponding Selena functions pack the spatial gradient in xyz
+// and the scalar field in w. Preserve gradient magnitudes when blending.
+struct Field {
+    gradient: Vec3,
+    value: f64,
+}
+
+func fieldDot(a: Vec3, b: Vec3) -> f64 { return a.x*b.x+a.y*b.y+a.z*b.z; }
+
+// Compact C2 influence centered at q = 0. Its value and first two
+// derivatives vanish at the boundary of the axial ellipsoid.
+func FieldWeight(q: Vec3, radii: Vec3) -> Field {
+    if radii.x <= 0.0 || radii.y <= 0.0 || radii.z <= 0.0 { return Field.{}; }
+    let v = Vec3.{ x: q.x/radii.x, y: q.y/radii.y, z: q.z/radii.z }
+    let r = math.sqrt(vecLength2(v))
+    if r >= 1.0 { return Field.{}; }
+    let s = 1.0-r
+    let k = s*s*s
+    let scale = -20.0*k
+    return Field.{
+        gradient: Vec3.{ x: scale*v.x/radii.x, y: scale*v.y/radii.y, z: scale*v.z/radii.z },
+        value: k*s*(1.0+4.0*r),
+    }
+}
+
+// Signed distance and outward gradient. The center has zero gradient.
+func FieldSphere(q: Vec3, r: f64) -> Field {
+    let d = math.sqrt(vecLength2(q))
+    let scale = math.max(d,1.0e-12)
+    return Field.{ gradient: Vec3.{ x: q.x/scale, y: q.y/scale, z: q.z/scale }, value: d-r }
+}
+
+// Signed distance from the segment a to b swept by a ball of radius r.
+func FieldCapsule(q: Vec3, a: Vec3, b: Vec3, r: f64) -> Field {
+    let ab = vecAdd(b,a,-1.0)
+    let aq = vecAdd(q,a,-1.0)
+    let t = math.max(0.0,math.min(1.0,fieldDot(aq,ab)/math.max(vecLength2(ab),1.0e-24)))
+    return FieldSphere(vecAdd(aq,ab,-t),r)
+}
+
+// Smooth minimum over a distance k. At k <= 0 the nearer input wins,
+// with ties resolved in favor of a.
+func FieldUnion(a: Field, b: Field, k: f64) -> Field {
+    if k <= 0.0 {
+        if a.value <= b.value { return a; }
+        return b
+    }
+    let h = math.max(0.0,math.min(1.0,0.5+0.5*(b.value-a.value)/k))
+    let g = vecAdd(Vec3.{},b.gradient,1.0-h)
+    return Field.{ gradient: vecAdd(g,a.gradient,h), value: (1.0-h)*b.value+h*a.value-k*h*(1.0-h) }
+}
+
+// dx, dy and dz are the three partial derivatives of displacement.
+// The cofactor of the resulting position Jacobian transports a normal
+// with the orientation of the deformed tangent plane.
+func DeformNormal(n: Vec3, dx: Vec3, dy: Vec3, dz: Vec3) -> Vec3 {
+    let x = Vec3.{ x: dx.x+1.0, y: dx.y, z: dx.z }
+    let y = Vec3.{ x: dy.x, y: dy.y+1.0, z: dy.z }
+    let z = Vec3.{ x: dz.x, y: dz.y, z: dz.z+1.0 }
+    let u = vecAdd(Vec3.{},vecCross(y,z),n.x)
+    let v = vecAdd(vecAdd(u,vecCross(z,x),n.y),vecCross(x,y),n.z)
+    let length2 = vecLength2(v)
+    if length2 < 1.0e-12 { return n; }
+    return vecAdd(Vec3.{},v,1.0/math.sqrt(length2))
+}
+
+test "field gradients agree with central differences in all three axes" {
+    let q = Vec3.{ x: 0.16, y: -0.14, z: 0.21 }
+    let radii = Vec3.{ x: 0.62, y: 0.45, z: 0.89 }
+    let a = Vec3.{ x: -0.3, y: -0.24, z: -0.2 }
+    let b = Vec3.{ x: 0.47, y: 0.22, z: 0.4 }
+    let axes = [Vec3.{ x: 1.0 },Vec3.{ y: 1.0 },Vec3.{ z: 1.0 }]
+    let step = 0.000001
+    for i in 0..3 {
+        var samples: [3][4]Field
+        for j in 0..3 {
+            let p = vecAdd(q,axes[i],((j as f64)-1.0)*step)
+            let sphere = FieldSphere(p,0.28)
+            let capsule = FieldCapsule(p,a,b,0.15)
+            samples[j] = [sphere,capsule,FieldUnion(sphere,capsule,0.4),FieldWeight(p,radii)]
+        }
+        for j in 0..4 {
+            let slope = (samples[2][j].value-samples[0][j].value)/(2.0*step)
+            assert(math.abs(slope-fieldDot(samples[1][j].gradient,axes[i])) < 1.0e-8)
+        }
+    }
+}
+
+test "compact field vanishes smoothly at its support and guards collapsed axes" {
+    let radii = Vec3.{ x: 2.0, y: 1.0, z: 3.0 }
+    let center = FieldWeight(Vec3.{},radii)
+    let half = FieldWeight(Vec3.{ x: 1.0 },radii)
+    let near = FieldWeight(Vec3.{ x: 1.9998 },radii)
+    let edge = FieldWeight(Vec3.{ x: 2.0 },radii)
+    assert(center.value == 1.0 && vecLength2(center.gradient) == 0.0)
+    assert(half.value == 0.1875 && half.gradient.x == -0.625)
+    assert(near.value > 0.0 && near.value < 1.0e-14 && math.abs(near.gradient.x) < 1.0e-10)
+    assert(edge.value == 0.0 && vecLength2(edge.gradient) == 0.0)
+    assert(FieldWeight(Vec3.{ y: 1.1 },radii).value == 0.0)
+    assert(FieldWeight(Vec3.{},Vec3.{ x: 1.0, z: 1.0 }).value == 0.0)
+}
+
+test "sphere and capsule centers and both caps have stable values" {
+    let a = Vec3.{ y: 1.0 }
+    let b = Vec3.{ y: 3.0 }
+    let pole = FieldSphere(Vec3.{},0.5)
+    let point = FieldCapsule(Vec3.{ x: 1.0, y: 1.0 },a,a,0.5)
+    let axis = FieldCapsule(Vec3.{ y: 2.0 },a,b,0.5)
+    assert(pole.value == -0.5 && vecLength2(pole.gradient) == 0.0)
+    assert(point.value == 0.5 && point.gradient.x == 1.0)
+    assert(axis.value == -0.5 && vecLength2(axis.gradient) == 0.0)
+    assert(FieldCapsule(Vec3.{},a,b,0.5).gradient.y == -1.0)
+    assert(FieldCapsule(Vec3.{ y: 4.0 },a,b,0.5).gradient.y == 1.0)
+}
+
+test "smooth union joins gradients continuously and hard union keeps the first tie" {
+    let a = Field.{ gradient: Vec3.{ x: 1.0 }, value: 0.25 }
+    var b = Field.{ gradient: Vec3.{ x: -1.0 }, value: 0.25 }
+    let center = FieldUnion(a,b,0.5)
+    assert(center.value == 0.125 && vecLength2(center.gradient) == 0.0)
+    assert(FieldUnion(a,b,0.0).gradient.x == 1.0)
+    b.value = 0.0
+    assert(FieldUnion(a,b,-0.1).gradient.x == -1.0)
+    b.value = 0.749999
+    let near = FieldUnion(a,b,0.5)
+    assert(math.abs(near.value-a.value) < 1.0e-12 && math.abs(near.gradient.x-1.0) < 0.000003)
+    b.value = 0.75
+    let edge = FieldUnion(a,b,0.5)
+    assert(edge.value == a.value && edge.gradient.x == 1.0)
+}
+
+test "normal cofactor tracks the tangent plane after an ellipsoidal push" {
+    let q = Vec3.{ x: 0.17, y: 0.11, z: -0.08 }
+    let radii = Vec3.{ x: 0.51, y: 0.37, z: 0.68 }
+    let move = Vec3.{ x: -0.11, y: 0.22, z: 0.13 }
+    let uv = [Vec3.{ x: 0.6, y: 0.2, z: -0.4 },Vec3.{ x: -0.12, y: 0.88, z: 0.57 }]
+    let n = vecUnit(vecCross(uv[0],uv[1]))
+    let g = FieldWeight(q,radii).gradient
+    let normal = DeformNormal(n,vecAdd(Vec3.{},move,g.x),vecAdd(Vec3.{},move,g.y),vecAdd(Vec3.{},move,g.z))
+    var tangent: [2]Vec3
+    for i in 0..2 {
+        let a = vecAdd(q,uv[i],-0.000001)
+        let b = vecAdd(q,uv[i],0.000001)
+        let lo = vecAdd(a,move,FieldWeight(a,radii).value)
+        let hi = vecAdd(b,move,FieldWeight(b,radii).value)
+        tangent[i] = vecUnit(vecAdd(hi,lo,-1.0))
+        assert(math.abs(fieldDot(normal,tangent[i])) < 1.0e-8)
+    }
+    assert(fieldDot(normal,vecUnit(vecCross(tangent[0],tangent[1]))) > 0.99999999)
+    let singular = DeformNormal(n,Vec3.{ x: -1.0 },Vec3.{ y: -1.0 },Vec3.{})
+    assert(vecLength2(vecAdd(singular,n,-1.0)) == 0.0)
+}

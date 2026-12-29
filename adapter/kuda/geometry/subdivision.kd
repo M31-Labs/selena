@@ -1,0 +1,98 @@
+pkg geometry
+
+import std.math as numeric
+
+struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+func cageMidpoint(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3.{ x: 0.5*a.x + 0.5*b.x, y: 0.5*a.y + 0.5*b.y, z: 0.5*a.z + 0.5*b.z }
+}
+
+func cageSmooth(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    return Vec3.{
+        x: 0.125*a.x + 0.75*b.x + 0.125*c.x,
+        y: 0.125*a.y + 0.75*b.y + 0.125*c.y,
+        z: 0.125*a.z + 0.75*b.z + 0.125*c.z,
+    }
+}
+
+func cageAcross(src: []Vec3, width: usize, row: usize, x: usize, wrap: bool) -> Vec3 {
+    let base = row*width
+    let i = x/2
+    let p = src[base+i]
+    if x%2 == 1 { return cageMidpoint(p,src[base+(i+1)%width]); }
+    if !wrap && (i == 0 || i+1 == width) { return p; }
+    return cageSmooth(src[base+(i+width-1)%width],p,src[base+(i+1)%width])
+}
+
+// Refine a row-major rectangular quad grid by one Catmull-Clark level.
+// Supply distinct input and output buffers. The result has 2*rows-1
+// rows and 2*width-1 columns. With wrap, each row forms a closed ring
+// without a duplicate seam point and the result has 2*width columns.
+// Open edges follow the cubic boundary rule and corners stay pinned.
+func CatmullClark(src: []Vec3, width: usize, rows: usize, wrap: bool, mut dst: []mut Vec3) -> bool {
+    if width < 2 || (wrap && width < 3) || rows < 2 || rows > src.len/width { return false; }
+    let columns = if wrap { width*2 } else { width*2-1 }
+    let height = rows*2-1
+    if height > dst.len/columns { return false; }
+    for i in 0..(width*rows) {
+        let p = src[i]
+        if !numeric.IsFiniteF64(p.x) || !numeric.IsFiniteF64(p.y) || !numeric.IsFiniteF64(p.z) { return false; }
+    }
+    // At regular valence four the face, edge and vertex stencils factor
+    // into the same midpoint [1,1]/2 and smoothing [1,6,1]/8 masks on each axis.
+    for y in 0..height {
+        let j = y/2
+        for x in 0..columns {
+            let p = cageAcross(src,width,j,x,wrap)
+            var q = p
+            if y%2 == 1 {
+                q = cageMidpoint(p,cageAcross(src,width,j+1,x,wrap))
+            } else if j > 0 && j+1 < rows {
+                q = cageSmooth(cageAcross(src,width,j-1,x,wrap),p,cageAcross(src,width,j+1,x,wrap))
+            }
+            dst[y*columns+x] = q
+        }
+    }
+    return true
+}
+
+test "Catmull-Clark preserves a regular grid and distributes one raised vertex" {
+    var src: [9]Vec3
+    for i in 0..9 { src[i] = Vec3.{ x: (i%3) as f64, y: (i/3) as f64 }; }
+    src[4].z = 64.0
+    var dst: [25]Vec3
+    assert(CatmullClark(src[..],3,3,false,dst[..]))
+    for i in 0..25 {
+        assert(dst[i].x == (i%5) as f64 * 0.5)
+        assert(dst[i].y == (i/5) as f64 * 0.5)
+    }
+    assert(dst[12].z == 36.0 && dst[13].z == 24.0 && dst[18].z == 16.0)
+    assert(dst[0].z == 0.0 && dst[10].z == 0.0)
+}
+
+test "Catmull-Clark wraps a seam and smooths open boundary rings" {
+    var src: [12]Vec3
+    src[7].z = 64.0
+    src[3].y = 64.0
+    var dst: [40]Vec3
+    assert(CatmullClark(src[..],4,3,true,dst[..]))
+    assert(dst[0].y == 8.0 && dst[7].y == 32.0)
+    assert(dst[16].z == 6.0 && dst[23].z == 24.0 && dst[31].z == 16.0)
+}
+
+test "Catmull-Clark rejects invalid dimensions before writing" {
+    var src: [12]Vec3
+    var dst: [40]Vec3
+    dst[0].x = 123.0
+    assert(!CatmullClark(src[..],0,3,false,dst[..]))
+    assert(!CatmullClark(src[..],2,3,true,dst[..]))
+    assert(!CatmullClark(src[..],4,1,true,dst[..]))
+    assert(!CatmullClark(src[..11],4,3,true,dst[..]))
+    assert(!CatmullClark(src[..],4,3,true,dst[..39]))
+    assert(dst[0].x == 123.0)
+}

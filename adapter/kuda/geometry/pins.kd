@@ -1,0 +1,181 @@
+pkg geometry
+
+import std.math as numeric
+
+// The three semi-axes of the support ellipsoid are in model units.
+struct Pin {
+    source: Vec3,
+    target: Vec3,
+    radii: Vec3,
+}
+
+func pinSize(p: Vec3) -> f64 {
+    return math.max(math.abs(p.x),math.max(math.abs(p.y),math.abs(p.z)))
+}
+
+// Pivot the three displacement components together. Every diagonal entry
+// starts at one, so the pivot threshold is independent of the model units.
+func pinSolve(n: usize, mut rhs: []mut Vec3, mut a: []mut f64) -> bool {
+    for k in 0..n {
+        var pivot = k
+        for i in (k+1)..n {
+            if math.abs(a[i*n+k]) > math.abs(a[pivot*n+k]) { pivot = i; }
+        }
+        if !(math.abs(a[pivot*n+k]) > 1.0e-12) { return false; }
+        if pivot != k {
+            let row = rhs[k]
+            rhs[k] = rhs[pivot]
+            rhs[pivot] = row
+            for j in k..n {
+                let tmp = a[k*n+j]
+                a[k*n+j] = a[pivot*n+j]
+                a[pivot*n+j] = tmp
+            }
+        }
+        for i in (k+1)..n {
+            let factor = a[i*n+k]/a[k*n+k]
+            if factor == 0.0 { continue; }
+            for j in (k+1)..n {
+                a[i*n+j] -= factor*a[k*n+j]
+                if !numeric.IsFiniteF64(a[i*n+j]) { return false; }
+            }
+            rhs[i] = vecAdd(rhs[i],rhs[k],-factor)
+        }
+    }
+    var i = n
+    while i > 0 {
+        i -= 1
+        var b = rhs[i]
+        for j in (i+1)..n { b = vecAdd(b,rhs[j],-a[i*n+j]); }
+        rhs[i] = vecAdd(Vec3.{},b,1.0/a[i*n+i])
+        if !vecFinite(rhs[i]) { return false; }
+    }
+    return true
+}
+
+// Fit all pins simultaneously, including overlapping and stationary
+// constraints. Provide n coefficients and n*n scratch scalars. Discard
+// the outputs on failure. Duplicate sources and unstable fits fail closed.
+func FitPins(pins: []Pin, mut coefficients: []mut Vec3, mut matrix: []mut f64) -> bool {
+    let n = pins.len
+    if n == 0 { return true; }
+    if coefficients.len < n || matrix.len/n < n { return false; }
+    var scale = 0.0
+    for i in 0..n {
+        let r = pins[i].radii
+        if !vecFinite(pins[i].source) || !vecFinite(pins[i].target) || !vecFinite(r) ||
+           r.x <= 0.0 || r.y <= 0.0 || r.z <= 0.0 { return false; }
+        coefficients[i] = vecAdd(pins[i].target,pins[i].source,-1.0)
+        if !vecFinite(coefficients[i]) { return false; }
+        scale = math.max(scale,pinSize(coefficients[i]))
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let q = vecAdd(pins[i].source,pins[j].source,-1.0)
+            if !vecFinite(q) || (i != j && pinSize(q) == 0.0) { return false; }
+            let w = FieldWeight(q,pins[j].radii).value
+            if !numeric.IsFiniteF64(w) { return false; }
+            matrix[i*n+j] = w
+        }
+    }
+    if !pinSolve(n,coefficients,matrix) { return false; }
+    // Bound error against the requested movement, even for a tiny edit on
+    // a large mesh. Comparing only world positions can mask cancellation.
+    for i in 0..n {
+        var d = Vec3.{}
+        for j in 0..n {
+            let q = vecAdd(pins[i].source,pins[j].source,-1.0)
+            d = vecAdd(d,coefficients[j],FieldWeight(q,pins[j].radii).value)
+        }
+        let requested = vecAdd(pins[i].target,pins[i].source,-1.0)
+        if !vecFinite(d) || pinSize(vecAdd(d,requested,-1.0)) > 1.0e-10*scale { return false; }
+    }
+    return true
+}
+
+// Evaluate each basis function at the original point. Pin order must
+// match the order supplied to FitPins.
+func Pinned(p: Vec3, pins: []Pin, coefficients: []Vec3) -> Vec3 {
+    if coefficients.len < pins.len { return p; }
+    var d = Vec3.{}
+    for i in 0..pins.len {
+        let q = vecAdd(p,pins[i].source,-1.0)
+        d = vecAdd(d,coefficients[i],FieldWeight(q,pins[i].radii).value)
+    }
+    return vecAdd(p,d,1.0)
+}
+
+// Transport a unit normal using the same coefficients and rest point.
+func PinnedNormal(p: Vec3, n: Vec3, pins: []Pin, coefficients: []Vec3) -> Vec3 {
+    if coefficients.len < pins.len || pins.len == 0 { return n; }
+    var dx = Vec3.{}
+    var dy = Vec3.{}
+    var dz = Vec3.{}
+    for i in 0..pins.len {
+        let q = vecAdd(p,pins[i].source,-1.0)
+        let g = FieldWeight(q,pins[i].radii).gradient
+        dx = vecAdd(dx,coefficients[i],g.x)
+        dy = vecAdd(dy,coefficients[i],g.y)
+        dz = vecAdd(dz,coefficients[i],g.z)
+    }
+    return DeformNormal(n,dx,dy,dz)
+}
+
+test "FitPins matches overlapping displacements and a stationary anchor across scales" {
+    let scales = [1.0e-30,1.0,1.0e30]
+    for s in scales {
+        let r = Vec3.{ x: s, y: 0.5*s, z: 2.0*s }
+        let fixed = Vec3.{ x: 0.32*s }
+        // The third row has the larger second pivot. Its narrow support
+        // contributes to neither of the two moving source points.
+        let pins = [
+            Pin.{ source: Vec3.{}, target: Vec3.{ x: 0.1*s, y: 0.03*s }, radii: r },
+            Pin.{ source: Vec3.{ x: 0.1*s }, target: Vec3.{ x: 0.1*s, z: -0.2*s }, radii: r },
+            Pin.{ source: fixed, target: fixed, radii: Vec3.{ x: 0.1*s, y: s, z: s } }
+        ]
+        var c: [3]Vec3
+        var m: [9]f64
+        assert(FitPins(pins[..],c[..],m[..]))
+        for pin in pins {
+            let p = Pinned(pin.source,pins[..],c[..])
+            assert(pinSize(vecAdd(p,pin.target,-1.0)) < 1.0e-12*s)
+        }
+        let far = Vec3.{ y: 2.0*s }
+        assert(pinSize(vecAdd(Pinned(far,pins[..],c[..]),far,-1.0)) == 0.0)
+    }
+}
+
+test "FitPins preserves an empty field and rejects inconsistent or invalid inputs" {
+    let p = Vec3.{ x: 1.0 }
+    let a = Pin.{ source: p, target: Vec3.{ y: 0.2 }, radii: Vec3.{ x: 1.0, y: 1.0, z: 1.0 } }
+    var pins = [a,a]
+    var c: [2]Vec3
+    var m: [4]f64
+    assert(FitPins(pins[..0],c[..0],m[..0]))
+    assert(Pinned(p,pins[..0],c[..0]).x == 1.0)
+    assert(!FitPins(pins[..],c[..],m[..]))
+    pins[1].target.x = 3.0
+    assert(!FitPins(pins[..],c[..],m[..]))
+    pins[1].source.x = 1.000000001
+    assert(!FitPins(pins[..],c[..],m[..]))
+    pins[1].source.x = 0.5
+    assert(!FitPins(pins[..],c[..1],m[..]))
+    assert(!FitPins(pins[..],c[..],m[..3]))
+    assert(Pinned(p,pins[..],c[..1]).x == 1.0)
+    pins[1].radii.x = 0.0
+    assert(!FitPins(pins[..],c[..],m[..]))
+    pins[1].radii.x = numeric.LdexpF64(1.0,1024)
+    assert(!FitPins(pins[..],c[..],m[..]))
+}
+
+test "PinnedNormal is perpendicular to the deformed tangent" {
+    let pins = [Pin.{ target: Vec3.{ z: 0.2 }, radii: Vec3.{ x: 1.0, y: 1.0, z: 1.0 } }]
+    var c: [1]Vec3
+    var m: [1]f64
+    assert(FitPins(pins[..],c[..],m[..]))
+    let n = PinnedNormal(Vec3.{ x: 0.5 },Vec3.{ z: 1.0 },pins[..],c[..])
+    let a = Pinned(Vec3.{ x: 0.49999 },pins[..],c[..])
+    let b = Pinned(Vec3.{ x: 0.50001 },pins[..],c[..])
+    let t = vecUnit(vecAdd(b,a,-1.0))
+    assert(n.x > 0.0 && n.z > 0.0 && math.abs(fieldDot(t,n)) < 1.0e-8)
+}
