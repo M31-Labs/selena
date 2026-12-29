@@ -124,6 +124,25 @@ Append `--auto` after `--million` to generate the detail levels. The
 [native replays](adapter/kuda/native/README.md#force-geometry-eviction)
 test what happens when the cache shrinks or every mesh slot fills.
 
+### Fly four aircraft with a shared geometry budget
+
+```sh
+bin/kuda run examples/kuda/meridian/fleet -- dist/convoy --convoy
+bin/kuda run dist/convoy/scene.sel
+```
+
+Orbit the airship, biplane, twin-hull packet and racer. The million-ship
+convoy keeps two levels of each model ready. Only **two aircraft types**
+can use full detail at once. As you turn, a [Selena compute shader](examples/kuda/meridian/fleet/convoy/request.sel)
+chooses which page to keep, replace or decline. The camera and the sun
+use the same slot assignments.
+
+Kuda checks a [400 KiB geometry budget](docs/kuda.md#share-fine-detail-slots-across-aircraft)
+at build time. The browser bundles the pages. The
+[native replay and checker](adapter/kuda/native/README.md#check-the-shared-geometry-cache)
+let you test asynchronous delivery and verify that aircraft stay visible
+while their pages load.
+
 ## Try Solstice
 
 ```sh

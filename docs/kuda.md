@@ -1037,6 +1037,67 @@ frame before submission. Frames that need no geometry make no page reads.
 The browser bundles the geometry. Both paths produce identical KGPU
 command bytes for the same project and input packets.
 
+### Share fine-detail slots across aircraft
+
+Generate 1,048,576 aircraft from four [Kuda models](../examples/kuda/meridian/fleet/ships.kd).
+Choose a new directory and omit `--auto`.
+
+```sh
+bin/kuda run examples/kuda/meridian/fleet -- dist/convoy --convoy
+```
+
+The [producer](../examples/kuda/meridian/fleet/convoy.kd) pins every
+coarse and middle mesh. The [GPU](../examples/kuda/meridian/fleet/convoy/request.sel)
+uses projected size and recent use to assign two fine-detail slots
+shared by the camera and shadow passes. Kuda predicts candidates from
+the viewport and camera direction. Selena can decline an incoming page
+or replace the lowest-scoring owner. If the owner is still in demand,
+the incoming score must beat it by more than 5%. A displaced ship can
+immediately use its pinned mesh. The convoy uses frustum culling and
+skips the depth pyramid and normal-cone tests used by `--million`.
+
+The fourth clock word carries the viewport width in pixels. Before
+compacting the distant fleet, the GPU drops silhouettes narrower than
+0.6 pixels. The cutoff never exceeds 0.0088 of the viewport width, so
+ships in the mesh handoff range keep their silhouettes through the fade.
+Below 128 pixels, the producer requests no fine pages.
+
+```kuda
+let pinned = @mesh_bank(4, 96, 384, 2560, 2, 409600)
+```
+
+`@mesh_bank(assets, coarse, middle, page, slots, budget)` takes positive
+decimal literals. Use one bank per producer in place of meshlet
+expressions, `@mesh_lod` or embedded `levels.bin`.
+
+- Use `slots < assets <= 16` and `coarse < middle < page <= 8192`.
+- Count vertices per asset. Coarse and middle counts must be multiples
+  of three, with `assets * (coarse + middle) <= page`.
+- Budget in bytes. Here `BankBytes` charges 335,416 of 409,600 for
+  7,040 resident vertices, one staging page, 7,038 indices and 64 bytes
+  of replacement state. The archive and host memory are separate.
+
+Place `mesh0.bin` through `mesh3.bin` beside `main.kd`. Each file holds
+coarse, middle and fine triangle lists in order (97,280 bytes). Write
+eight finite little-endian `f32` values per vertex for position XYZ,
+nonzero normal XYZ and UV. Supply at least one complete triangle per
+level and zero-fill unused trailing records. Kuda packs all coarse
+meshes then all middle meshes into `pinned.bin` (61,440 bytes).
+Each fine mesh occupies one 81,920-byte page in `scene.pages`.
+
+Call `MeshBankPoll(wanted, prior, dst)` each tick with the current and
+previous pending request IDs and exactly `AssetBytes` of space. Clear
+the prior ID on delivery, even if that same page is wanted again. ID 1 selects
+`mesh0.bin`. Request 0 drops demand. The result is 0 while pending,
+the asset ID on delivery, or `AssetCount + 1` on failure.
+
+The browser embeds the pages. A direct native capture reads `scene.pages`
+synchronously from its working directory. Both deliver on the next
+tick if demand holds.
+[Linux replay](../adapter/kuda/native/README.md#check-the-shared-geometry-cache)
+uses a Kuda worker to read and verify one page at a time. Draw the
+resident levels while the request is pending.
+
 ### Generate mesh levels at build time
 
 Put a [static model](#import-a-static-gltf-model) beside the stream

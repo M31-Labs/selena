@@ -256,6 +256,38 @@ instances. Across those frames, 24,547 admissions start at one-eighth
 coverage after waiting seven or more frames. The images can differ
 because the control changes the geometry.
 
+## Check the shared geometry cache
+
+In `convoy`, four aircraft share two fine-detail slots. Each keeps its
+coarse and medium meshes resident. Run the 33-frame sweep, then repeat
+at 80 × 80 to test rendering without fine uploads.
+
+```sh
+bin/kuda run adapter/kuda/native/replay -- --timing convoy dist/convoy-sweep --sweep
+bin/kuda run --target=native adapter/kuda/native/convoycheck -- dist/convoy-sweep
+bin/kuda run adapter/kuda/native/replay -- --timing convoy dist/convoy-lite --sweep=80
+bin/kuda run --target=native adapter/kuda/native/convoycheck -- dist/convoy-lite --fallback
+```
+
+Keep `async.pages` and `scene.pages` beside the native producer. The
+[Linux recorder](replay/main.kd) starts a separate Kuda process to read
+and verify one 80 KiB page at a time. A simulated 16 ms clock advances
+capture while reads are pending. Arrival times can vary. From WSL, add
+`--windows` before `--timing` to run Vulkan playback on Windows. Recording
+and page reads still run on Linux.
+
+The [checker](convoycheck/cache.kd) validates upload order, compares fine
+uploads with `scene.pages` when present, and checks all 825 indirect counts
+against batch capacities, visible leaders and slot ownership. The GPU
+reports only the instance count for each indirect draw, so the checker
+infers evictions from projected aircraft sizes and recent use.
+`--fallback` requires zero fine uploads and zero fine draws.
+
+The [geometry budget](../../../examples/kuda/meridian/fleet/convoy.kd)
+covers 335,416 of 409,600 bytes for resident vertices, one staging page,
+indices and the GPU request queue. It excludes the disk archive, host
+memory, simulation and instance buffers, textures and render targets.
+
 ## Measure GPU time and calibrate occlusion
 
 Use the integrated Kuda compiler from the repository root. These commands
