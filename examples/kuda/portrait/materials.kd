@@ -1,0 +1,310 @@
+pkg portrait
+
+import (
+    std.json
+    std.text
+    std.wire
+)
+
+struct SurfacePBR {
+    name: str,
+    metallic: f64,
+    roughness: f64,
+    ior: f64,
+    specular: f64,
+    coat: f64,
+    coatRoughness: f64,
+    sheen: [3]f64,
+    sheenRoughness: f64,
+}
+
+const surfaceCount: usize = 9
+
+func surfaceGroup(channel: usize) -> usize {
+    let groups = [0usize,3,3,3,3,2,4,5,1,1,7,8,0,0,5,6,2,1]
+    if channel >= groups.len { return surfaceCount; }
+    return groups[channel]
+}
+
+// Linear color comes from portraitColor. Keep each finish separate so
+// editing highlights never changes the pigment carried by the vertices.
+func surfacePBR(channel: usize) -> SurfacePBR {
+    return surfaceFinish(surfaceGroup(channel))
+}
+
+func surfaceFinish(group: usize) -> SurfacePBR {
+    if group == 0 {
+        return SurfacePBR.{ name: "Skin", roughness: actor.dermis[3], ior: 1.40, specular: 0.94 }
+    }
+    if group == 1 {
+        let s = actor.fibers[3]
+        return SurfacePBR.{ name: "Hair", roughness: 0.55-0.24*s, ior: 1.55, specular: 0.55+0.45*s,
+                           sheen: [0.31*s,0.21*s,0.15*s], sheenRoughness: 0.42 }
+    }
+    if group == 2 {
+        return SurfacePBR.{ name: "Brows and lashes", roughness: 0.54, ior: 1.55, specular: 0.47 }
+    }
+    if group == 3 {
+        return SurfacePBR.{ name: "Eye", roughness: 0.21, ior: 1.376, specular: 0.83,
+                           coat: 0.72, coatRoughness: 0.085 }
+    }
+    if group == 4 {
+        return SurfacePBR.{ name: "Lips", roughness: 0.37, ior: 1.41, specular: 0.78,
+                           coat: 0.36, coatRoughness: 0.18 }
+    }
+    if group == 5 {
+        return SurfacePBR.{ name: "Mouth", roughness: 0.64, ior: 1.38, specular: 0.25 }
+    }
+    if group == 6 {
+        return SurfacePBR.{ name: "Enamel", roughness: 0.26, ior: 1.63, specular: 0.74,
+                           coat: 0.21, coatRoughness: 0.13 }
+    }
+    if group == 7 {
+        return SurfacePBR.{ name: "Velvet", roughness: 0.76, ior: 1.46, specular: 0.32,
+                           sheen: [0.09,0.31,0.36], sheenRoughness: 0.53 }
+    }
+    return SurfacePBR.{ name: "Gold", metallic: 1.0, roughness: 0.22, ior: 1.5, specular: 1.0 }
+}
+
+// All primitives share the vertex and morph data. Only their ranges
+// within the index buffer differ. Keep triangle order within each range.
+struct SurfaceRanges {
+    groups: [9]usize,
+    first: [9]usize,
+    size: [9]usize,
+    used: usize,
+    extensions: u32,
+}
+
+func finishFlags(m: SurfacePBR) -> u32 {
+    if m.metallic == 1.0 { return 0; }
+    var flags = 3u32
+    if m.coat > 0.0 { flags |= 4; }
+    if m.sheenRoughness > 0.0 { flags |= 8; }
+    return flags
+}
+
+func groupIndices(mut dst: []mut u8) -> SurfaceRanges {
+    var ranges: SurfaceRanges
+    for i in 0..length {
+        let index = indices[i] as usize
+        if index >= count { return SurfaceRanges.{}; }
+        let channel = points[index].u as usize
+        let group = surfaceGroup(channel)
+        if group >= surfaceCount || (i%3 != 0 && (points[indices[i-1] as usize].u as usize) != channel) {
+            return SurfaceRanges.{}
+        }
+        ranges.size[group] += 1
+    }
+    var next: [9]usize
+    var offset: usize
+    for g in 0..surfaceCount {
+        if ranges.size[g] == 0 { continue; }
+        ranges.groups[ranges.used] = g
+        ranges.used += 1
+        ranges.extensions |= finishFlags(surfaceFinish(g))
+        ranges.first[g] = offset
+        next[g] = offset
+        offset += ranges.size[g]
+    }
+    var w = wire.NewByteWriter(dst)
+    for t in 0..(length/3) {
+        let group = surfaceGroup(points[indices[3*t] as usize].u as usize)
+        w.pos = 4*next[group]
+        for i in 0..3 {
+            if !wire.WriteU32LE(&mut w,indices[3*t+i]) { return SurfaceRanges.{}; }
+        }
+        next[group] += 3
+    }
+    return ranges
+}
+
+func extensionNames(flags: u32, b: &mut text.StringBuilder) -> bool {
+    if flags == 0 { return true; }
+    return b.Append("\"extensionsUsed\":[\"KHR_materials_ior\",\"KHR_materials_specular\"") &&
+           ((flags & 4) == 0 || b.Append(",\"KHR_materials_clearcoat\"")) &&
+           ((flags & 8) == 0 || b.Append(",\"KHR_materials_sheen\"")) && b.Append("],")
+}
+
+func writeFinish(m: SurfacePBR, b: &mut text.StringBuilder) -> bool {
+    if !b.Append("{\"name\":\"") || !b.Append(m.name) ||
+       !b.Append("\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"metallicFactor\":") ||
+       !b.AppendF64(m.metallic,1) || !b.Append(",\"roughnessFactor\":") ||
+       !b.AppendF64(m.roughness,9) || !b.Append("}") { return false; }
+    if m.metallic == 1.0 { return b.Append("}"); }
+    if !b.Append(",\"extensions\":{\"KHR_materials_ior\":{\"ior\":") || !b.AppendF64(m.ior,4) ||
+       !b.Append("},\"KHR_materials_specular\":{\"specularFactor\":") || !b.AppendF64(m.specular,9) ||
+       !b.Append("}") { return false; }
+    if m.coat > 0.0 {
+        if !b.Append(",\"KHR_materials_clearcoat\":{\"clearcoatFactor\":") || !b.AppendF64(m.coat,4) ||
+           !b.Append(",\"clearcoatRoughnessFactor\":") || !b.AppendF64(m.coatRoughness,4) ||
+           !b.Append("}") { return false; }
+    }
+    if m.sheenRoughness > 0.0 {
+        if !b.Append(",\"KHR_materials_sheen\":{\"sheenColorFactor\":[") { return false; }
+        for i in 0..3 {
+            if (i > 0 && !b.Append(",")) || !b.AppendF64(m.sheen[i],9) { return false; }
+        }
+        if !b.Append("],\"sheenRoughnessFactor\":") || !b.AppendF64(m.sheenRoughness,4) ||
+           !b.Append("}") { return false; }
+    }
+    return b.Append("}}")
+}
+
+// The first index accessor keeps slot 2. Extra ranges follow the
+// eight pairs of position and normal accessors occupying slots 4..19.
+func indexAccessor(primitive: usize) -> usize {
+    if primitive == 0 { return 2; }
+    return 19+primitive
+}
+
+func writeIndexAccessor(b: &mut text.StringBuilder, start: usize, size: usize) -> bool {
+    return b.Append(",{\"bufferView\":1,\"componentType\":5125,\"type\":\"SCALAR\",\"count\":") &&
+           b.AppendU64(size as u64) && b.Append(",\"byteOffset\":") && b.AppendU64((4*start) as u64) &&
+           b.Append("}")
+}
+
+func writePrimitives(b: &mut text.StringBuilder, n: usize) -> bool {
+    for i in 0..n {
+        if (i > 0 && !b.Append(",")) || !b.Append("{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"COLOR_0\":3},\"indices\":") ||
+           !b.AppendU64(indexAccessor(i) as u64) || !b.Append(",\"material\":") || !b.AppendU64(i as u64) ||
+           !b.Append(",\"targets\":[") { return false; }
+        for j in 0..8 {
+            if (j > 0 && !b.Append(",")) || !b.Append("{\"POSITION\":") || !b.AppendU64((j+4) as u64) ||
+               !b.Append(",\"NORMAL\":") || !b.AppendU64((j+12) as u64) || !b.Append("}") { return false; }
+        }
+        if !b.Append("]}") { return false; }
+    }
+    return true
+}
+
+func finishValue(doc: []u8, name: str, expected: f64) -> bool {
+    return match json.ReadF64(rigField(doc,name)) {
+        Result.Ok(x) => math.abs(x-expected) < 1.0e-8,
+        _ => false,
+    }
+}
+
+func checkFinish(doc: []u8, m: SurfacePBR) -> bool {
+    let name = rigField(doc,"name")
+    let pbr = rigField(doc,"pbrMetallicRoughness")
+    if name.len != m.name.len+2 || str.from_bytes(name[1..(name.len-1)]) != m.name ||
+       str.from_bytes(rigField(doc,"doubleSided")) != "true" ||
+       !finishValue(pbr,"metallicFactor",m.metallic) || !finishValue(pbr,"roughnessFactor",m.roughness) { return false; }
+    let ext = rigField(doc,"extensions")
+    if m.metallic == 1.0 { return ext.len == 0; }
+    let coat = rigField(ext,"KHR_materials_clearcoat")
+    let sheen = rigField(ext,"KHR_materials_sheen")
+    if !finishValue(rigField(ext,"KHR_materials_ior"),"ior",m.ior) ||
+       !finishValue(rigField(ext,"KHR_materials_specular"),"specularFactor",m.specular) ||
+       (coat.len > 0) != (m.coat > 0.0) || (sheen.len > 0) != (m.sheenRoughness > 0.0) { return false; }
+    if coat.len > 0 && (!finishValue(coat,"clearcoatFactor",m.coat) ||
+       !finishValue(coat,"clearcoatRoughnessFactor",m.coatRoughness)) { return false; }
+    if sheen.len > 0 {
+        if !finishValue(sheen,"sheenRoughnessFactor",m.sheenRoughness) { return false; }
+        let color = rigField(sheen,"sheenColorFactor")
+        for i in 0..3 {
+            if math.abs((rigFloat(color,i) as f64)-m.sheen[i]) > 1.0e-6 { return false; }
+        }
+    }
+    return true
+}
+
+// Decode the declared ranges, then replay the source triangles against
+// their material cursors. Every index and winding must match exactly.
+func checkPrimitives(doc: []u8, mesh: []u8, data: []u8) -> usize {
+    let primitives = rigField(mesh,"primitives")
+    let materials = rigField(doc,"materials")
+    let accessors = rigField(doc,"accessors")
+    var next: [9]usize
+    var ends: [9]usize
+    var flags: u32
+    var used: usize
+    var first: usize
+    var reader = wire.NewByteReader(data)
+    while first < length {
+        if used >= surfaceCount { return 0; }
+        let primitive = rigItem(primitives,used)
+        let attrs = rigField(primitive,"attributes")
+        let targets = rigField(primitive,"targets")
+        let accessor = rigItem(accessors,indexAccessor(used))
+        let n = rigNumber(accessor,"count")
+        if rigNumber(primitive,"material") != used || rigNumber(primitive,"indices") != indexAccessor(used) ||
+           rigNumber(attrs,"POSITION") != 0 || rigNumber(attrs,"NORMAL") != 1 || rigNumber(attrs,"COLOR_0") != 3 ||
+           rigItem(targets,8).len != 0 || rigNumber(accessor,"bufferView") != 1 ||
+           rigNumber(accessor,"componentType") != 5125 || str.from_bytes(rigField(accessor,"type")) != "\"SCALAR\"" ||
+           rigNumber(accessor,"byteOffset") != 4*first || n == 0 || n%3 != 0 || n > length-first { return 0; }
+        for j in 0..8 {
+            let target = rigItem(targets,j)
+            if rigNumber(target,"POSITION") != 4+j || rigNumber(target,"NORMAL") != 12+j { return 0; }
+        }
+        reader.pos = first*4
+        let vertex = wire.ReadU32LE(&mut reader) as usize
+        if vertex >= count { return 0; }
+        let group = surfaceGroup(points[vertex].u as usize)
+        if group >= surfaceCount || ends[group] != 0 { return 0; }
+        let finish = surfaceFinish(group)
+        if !checkFinish(rigItem(materials,used),finish) { return 0; }
+        flags |= finishFlags(finish)
+        next[group] = first
+        first += n
+        ends[group] = first
+        used += 1
+    }
+    if rigItem(primitives,used).len != 0 || rigItem(materials,used).len != 0 ||
+       rigField(doc,"extensionsRequired").len != 0 || data.len != 4*length { return 0; }
+    let extensions = rigField(doc,"extensionsUsed")
+    let names = ["\"KHR_materials_ior\"","\"KHR_materials_specular\"","\"KHR_materials_clearcoat\"","\"KHR_materials_sheen\""]
+    var slot: usize
+    for i in 0..4 {
+        if (flags & (1u32 << (i as u32))) == 0 { continue; }
+        if str.from_bytes(rigItem(extensions,slot)) != names[i] { return 0; }
+        slot += 1
+    }
+    if rigItem(extensions,slot).len != 0 { return 0; }
+    for t in 0..(length/3) {
+        let group = surfaceGroup(points[indices[3*t] as usize].u as usize)
+        if group >= surfaceCount || next[group]+3 > ends[group] { return 0; }
+        reader.pos = 4*next[group]
+        for j in 0..3 {
+            let index = wire.ReadU32LE(&mut reader)
+            if index != indices[3*t+j] || surfaceGroup(points[index as usize].u as usize) != group { return 0; }
+        }
+        next[group] += 3
+    }
+    for i in 0..surfaceCount { if next[i] != ends[i] { return 0; } }
+    return used
+}
+
+test "shared morph streams preserve winding across interleaved finishes" {
+    let original = actor
+    actor = defaults()
+    let channels = [10usize,11,1,10]
+    for i in 0..channels.len {
+        let base = count
+        add(vec(0.0,0.0,0.0),channels[i],0.0,0.0)
+        add(vec(1.0,0.0,0.0),channels[i],1.0,0.0)
+        add(vec(0.0,1.0,0.0),channels[i],0.0,1.0)
+        triangle(base,base+1,base+2)
+    }
+    assert(!overflow && encode() != 0)
+    assert(encodeRig(Expression.{ valid: true, gaze: 0.5 },false) != 0)
+    let doc = rig[20..(rigStart-8)].as_bytes()
+    let mesh = rigItem(rigField(doc,"meshes"),0)
+    let accessors = rigField(doc,"accessors")
+    assert(rigField(doc,"animations").len == 0 && rigItem(accessors,22).len == 0)
+    let start = rigStart+32*count
+    let data = rig[start..(start+length*4)].as_bytes()
+    assert(checkPrimitives(doc,mesh,data) == 3)
+    // Eye, two velvet faces in their original order, then gold.
+    assert(data[0] == 6 && data[12] == 0 && data[24] == 9 && data[36] == 3)
+    rig[start+44] ^= 1
+    assert(checkPrimitives(doc,mesh,data) == 0)
+    // A single triangle cannot span surface channels.
+    indices[1] = 4
+    var scratch: [48]u8
+    assert(groupIndices(scratch[..]).used == 0)
+    count = 0
+    length = 0
+    actor = original
+}

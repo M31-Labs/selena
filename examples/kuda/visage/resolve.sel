@@ -39,6 +39,12 @@ fn display(c: vec3) -> vec3 {
 }
 
 material Resolve kind post {
+    // Match the shared face uniform through tissue.
+    param expression : vec4
+    param eye : vec4
+    param performance : vec4
+    param dermis : vec4
+    param tissue : vec4
     surface(screen) -> color {
         let uv = screen.uv
         let px = vec2(1.0)/sceneSize()
@@ -74,8 +80,12 @@ material Resolve kind post {
                 // foreground flyaways out of the skin filter.
                 let small = (diffuseTap(a1,center,0.006)+diffuseTap(a2,center,0.006)+diffuseTap(b1,center,0.006)+diffuseTap(b2,center,0.006))*0.25
                 let broad = (diffuseTap(c1,center,0.011)+diffuseTap(c2,center,0.011)+diffuseTap(d1,center,0.011)+diffuseTap(d2,center,0.011))*0.25
-                lit = mix(lit,small,vec3(0.233,0.144,0.083))
-                lit = mix(lit,broad,vec3(0.146,0.060,0.012))
+                // Keep the surface highlight sharp. A smooth dielectric
+                // contributes more reflection near the center of a lobe.
+                let peak = max(0.0,brightness(lit-small))
+                let scatter = tissue.x*(1.0-smoothstep(0.038,0.183,peak)*(1.0-dermis.w))
+                lit = mix(lit,small,scatter*vec3(0.361,0.221,0.127))
+                lit = mix(lit,broad,scatter*vec3(0.224,0.092,0.018))
             }
             let ao = crease(a1.w,a2.w,z,0.0021)+crease(b1.w,b2.w,z,0.0021)
                 +crease(c1.w,c2.w,z,0.0046)+crease(d1.w,d2.w,z,0.0046)

@@ -6,19 +6,21 @@ shaders, typed host bindings and a plan for dispatching kernels and drawing.
 
 ## Sculpt and pose a face
 
-[The portrait example](docs/kuda.md#sculpt-and-pose-a-face) builds a head
-from parametric surfaces and swept hair strands. Use `std.scene` to
-layer a smile, open jaw, brow lift, gaze, blink and independent winks.
+Use [local fields and material functions](docs/kuda.md#shape-a-surface-in-selena)
+to edit a surface, move its normals and control how it reflects light.
+In [the portrait example](docs/kuda.md#sculpt-and-pose-a-face), this command
+moves a chin vertex down 32 pixels in the neutral front view and sets the
+skin roughness to 0.49.
 
 ```sh
-kuda run examples/kuda/portrait -- dist/liora --animate --smile=85 --jaw=32 --gaze=64
+kuda run examples/kuda/portrait -- dist/liora --animate --usd \
+  --pin-px=512,766,512,798,310,210,205 --dermis=0.45,0.192,0.098,0.49
 ```
 
-Use a standalone Kuda compiler with `scene.ResolveWeights`. The command
-writes an editable `portrait.glb` with eight blend shapes and a 16-second
-facial animation. Open the accompanying Selena viewer with
-`bin/kuda run dist/liora/scene.sel` using
-the [integrated shader SDK](docs/kuda.md#build-the-compiler).
+The self-hosted Kuda compiler writes an animated GLB, USDA layer, USDZ
+package and vertex measurements. It also compiles the Selena passes to
+WGSL and Metal. [Run the GPU preview](docs/kuda.md#preview-the-live-shaders)
+to see how the skin, eyes and hair respond to light as the mesh moves.
 
 ## Compose a scene with Kuda
 

@@ -1,0 +1,105 @@
+pkg portrait
+
+import std.wire
+
+// Cache the packed rest mesh once. Reuse the second set of arrays for
+// each endpoint so working storage is independent of the target count.
+var restPosition: [260000]V
+var restNormal: [260000]V
+var restArea: [260000]V
+var offsetPosition: [260000]V
+var offsetNormal: [260000]V
+var posedArea: [260000]V
+
+func fanPoint(i: usize, posed: bool) -> V {
+    if posed { return shift(restPosition[i],offsetPosition[i],1.0); }
+    return restPosition[i]
+}
+
+// Use the same area weighting and winding as triangle() during sculpting.
+func sumFans(mut sums: []mut V, posed: bool) -> bool {
+    for i in 0..count { sums[i] = V.{}; }
+    for i in 0..(length/3) {
+        let a = indices[3*i] as usize
+        let b = indices[3*i+1] as usize
+        let c = indices[3*i+2] as usize
+        if a >= count || b >= count || c >= count { return false; }
+        let p = fanPoint(a,posed)
+        let n = cross(sub(fanPoint(b,posed),p),sub(fanPoint(c,posed),p))
+        sums[a] = shift(sums[a],n,1.0)
+        sums[b] = shift(sums[b],n,1.0)
+        sums[c] = shift(sums[c],n,1.0)
+    }
+    return true
+}
+
+// Rotate the authored normal through the change of its triangle fan.
+// This preserves the blended lid and lip seams. A collapsed or reversed
+// fan at full closure keeps its authored normal to avoid a shading flip.
+func normalDelta(n: V, before: V, after: V) -> V {
+    if dot(before,after) <= 0.0 || dot(after,after) < 1.0e-12*dot(before,before) { return V.{}; }
+    let a = unit(before)
+    let b = unit(after)
+    let axis = cross(a,b)
+    if dot(axis,axis) < 1.0e-24 { return V.{}; }
+    let turn = cross(axis,n)
+    let rotated = shift(shift(n,turn,1.0),cross(axis,turn),1.0/(1.0+dot(a,b)))
+    return sub(unit(rotated),n)
+}
+
+func isUnit(n: V) -> bool {
+    return math.abs(dot(n,n)-1.0) < 0.00001
+}
+
+func prepareMorph(target: usize, bounds: &mut RigBounds) -> bool {
+    for i in 0..count {
+        let d = packedPoint(morphDelta(i,target))
+        if !rigBounds(bounds,i,d) { return false; }
+        offsetPosition[i] = d
+    }
+    if !sumFans(posedArea[..],true) { return false; }
+    for i in 0..count {
+        let d = packedPoint(normalDelta(restNormal[i],restArea[i],posedArea[i]))
+        if !isUnit(shift(restNormal[i],d,1.0)) { return false; }
+        offsetNormal[i] = d
+    }
+    return true
+}
+
+func nonzero(d: V) -> bool {
+    return d.x != 0.0 || d.y != 0.0 || d.z != 0.0
+}
+
+func writeV(w: &mut wire.ByteWriter, p: V) -> bool {
+    return wire.WriteF32LE(w,p.x as f32) && wire.WriteF32LE(w,p.y as f32) && wire.WriteF32LE(w,p.z as f32)
+}
+
+// Each sparse accessor gets tightly packed u32 indices followed by f32
+// triples. Iterating in vertex order guarantees strictly increasing indices.
+func sparseValues(w: &mut wire.ByteWriter, data: []V) -> usize {
+    var entries: usize
+    for i in 0..data.len {
+        if !nonzero(data[i]) { continue; }
+        if !wire.WriteU32LE(w,i as u32) { return 0; }
+        entries += 1
+    }
+    // An all-zero target still needs a positive sparse.count.
+    if entries == 0 {
+        if !wire.WriteU32LE(w,0) || !writeV(w,V.{}) { return 0; }
+        return 1
+    }
+    for i in 0..data.len {
+        if nonzero(data[i]) && !writeV(w,data[i]) { return 0; }
+    }
+    return entries
+}
+
+test "normal rotation preserves a painted tilt and stays stable at eyelid closure" {
+    let n = vec(0.6,0.0,0.8)
+    let before = vec(0.0,0.0,2.0)
+    let delta = normalDelta(n,before,vec(0.0,3.0,4.0))
+    let result = shift(n,delta,1.0)
+    assert(isUnit(result) && dot(result,vec(0.6,0.48,0.64)) > 0.999999999)
+    assert(!nonzero(normalDelta(n,before,V.{})))
+    assert(!nonzero(normalDelta(n,before,vec(0.0,0.0,-2.0))))
+}

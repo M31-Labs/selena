@@ -1,0 +1,232 @@
+pkg portrait
+
+import (
+    geometry
+    std.text
+    std.wire
+)
+
+var pins: [16]geometry.Pin
+var coefficients: [16]geometry.Vec3
+var pinCount: usize
+
+func objectPoint(v: geometry.Vec3) -> V {
+    return vec(v.x,v.y,v.z)
+}
+
+// Selena needs the unmodified rest coordinates for its procedural masks.
+// The portable GLB bakes static edits once and retains all eight targets.
+func portablePoint(index: usize) -> Vertex {
+    var base = points[index]
+    if pinCount == 0 { return base; }
+    let q = guideVector(base.p)
+    let p = geometry.Pinned(q,pins[..pinCount],coefficients[..pinCount])
+    let n = geometry.PinnedNormal(q,guideVector(base.n),pins[..pinCount],coefficients[..pinCount])
+    base.p = objectPoint(p)
+    base.n = objectPoint(n)
+    return base
+}
+
+struct Actuator {
+    target: usize,
+    center: geometry.Vec3,
+    pull: geometry.Vec3,
+    radii: geometry.Vec3,
+    contraction: f64,
+}
+
+var pulls: [16]Actuator
+var pullCount: usize
+var requests: [16][9]f64
+var pixels: [16]bool
+var selected: [16]usize
+
+func triple(v: []f64) -> geometry.Vec3 {
+    return geometry.Vec3.{ x: v[0], y: v[1], z: v[2] }
+}
+
+func support(r: geometry.Vec3) -> bool {
+    return r.x >= 0.00001 && r.y >= 0.00001 && r.z >= 0.00001
+}
+
+func handle(arg: str) -> bool {
+    if pinCount+pullCount >= 16 { return false; }
+    if str.starts_with(arg,"--contract=") {
+        var v: [9]f64
+        if !numbers(str.slice(arg,11,arg.len),v[..]) || v[0] < 0 || v[0] > 7 ||
+           v[0] != ((v[0] as usize) as f64) || v[7] < 0.00001 || v[8] <= 0.0 || v[8] > 1.0 { return false; }
+        let base = triple(v[1..])
+        let tip = triple(v[4..])
+        let axis = sub(objectPoint(base),objectPoint(tip))
+        if dot(axis,axis) < 1.0e-10 { return false; }
+        pulls[pullCount] = Actuator.{ target: v[0] as usize, center: base, pull: tip,
+            radii: geometry.Vec3.{ x: v[7] }, contraction: v[8] }
+        pullCount += 1
+        return true
+    }
+    if str.starts_with(arg,"--drive=") {
+        var v: [10]f64
+        if !numbers(str.slice(arg,8,arg.len),v[..]) || v[0] < 0 || v[0] > 7 || v[0] != ((v[0] as usize) as f64) { return false; }
+        let r = triple(v[7..])
+        if !support(r) { return false; }
+        pulls[pullCount] = Actuator.{ target: v[0] as usize, center: triple(v[1..]), pull: triple(v[4..]), radii: r }
+        pullCount += 1
+        return true
+    }
+    let px = str.starts_with(arg,"--pin-px=")
+    if !px && !str.starts_with(arg,"--pin=") { return false; }
+    let start = if px { 9usize } else { 6usize }
+    let fields = if px { 7usize } else { 9usize }
+    var request: [9]f64
+    if !numbers(str.slice(arg,start,arg.len),request[..fields]) { return false; }
+    if px {
+        for i in 0..4 { if request[i] < 0 || request[i] >= 1024.0 { return false; } }
+    }
+    requests[pinCount] = request
+    pixels[pinCount] = px
+    pinCount += 1
+    return true
+}
+
+func fit() -> bool {
+    for i in 0..pinCount {
+        let v = requests[i]
+        selected[i] = count
+        var pin = geometry.Pin.{ source: triple(v[..]), target: triple(v[3..]), radii: triple(v[6..]) }
+        if pixels[i] {
+            actor.front = true
+            let j = pickVertex(v[0],v[1])
+            if j == count { return false; }
+            selected[i] = j
+            let p = points[j].p
+            let scale = 3.18/1024.0
+            let target = vec(scale*(v[2]-512.0),-0.118+scale*(512.0-v[3]),p.z)
+            pin = geometry.Pin.{ source: guideVector(p), target: guideVector(target),
+                                  radii: guideVector(vec(scale*v[4],scale*v[5],scale*v[6])) }
+        }
+        if !support(pin.radii) { return false; }
+        pins[i] = pin
+    }
+    var scratch: [256]f64
+    if !geometry.FitPins(pins[..pinCount],coefficients[..],scratch[..]) { return false; }
+    // Check sensitivity to f32 packing before publishing the field.
+    for i in 0..pinCount {
+        let p = pins[i]
+        var out = packedPoint(objectPoint(p.source))
+        let source = out
+        for j in 0..pinCount {
+            let q = sub(source,packedPoint(objectPoint(pins[j].source)))
+            let weight = geometry.FieldWeight(guideVector(q),guideVector(packedPoint(objectPoint(pins[j].radii))))
+            out = shift(out,packedPoint(objectPoint(coefficients[j])),weight.value)
+        }
+        let error = sub(out,objectPoint(p.target))
+        if !(dot(error,error) < 1.0e-10) { return false; }
+    }
+    return true
+}
+
+func drive(p: V, target: usize) -> V {
+    var d: V
+    for i in 0..pullCount {
+        let f = pulls[i]
+        if f.target != target { continue; }
+        if f.contraction > 0.0 {
+            let field = geometry.FieldFiber(guideVector(p),f.center,f.pull,f.radii.x)
+            let axis = sub(objectPoint(f.center),objectPoint(f.pull))
+            d = shift(d,axis,f.contraction*field.value)
+            continue
+        }
+        let q = sub(p,objectPoint(f.center))
+        d = shift(d,objectPoint(f.pull),geometry.FieldWeight(guideVector(q),f.radii).value)
+    }
+    return d
+}
+
+func handleSource(code: &mut text.StringBuilder) -> bool {
+    let n = pinCount+pullCount
+    if !code.Append("\nfunc FieldCount() -> f32 { return ") || !code.AppendU64(n as u64) ||
+       !code.Append(".0f32; }\n\nfunc FieldData() -> [192]f32 {\n    var data: [192]f32\n") { return false; }
+    for i in 0..n {
+        var center: geometry.Vec3
+        var pull: geometry.Vec3
+        var r: geometry.Vec3
+        var channel = -1.0
+        var contraction = 0.0
+        if i < pinCount {
+            center = pins[i].source
+            pull = coefficients[i]
+            r = pins[i].radii
+        } else {
+            let a = pulls[i-pinCount]
+            center = a.center
+            pull = a.pull
+            r = a.radii
+            channel = a.target as f64
+            contraction = a.contraction
+        }
+        let v = [center.x,center.y,center.z,channel, pull.x,pull.y,pull.z,0.0, r.x,r.y,r.z,contraction]
+        for j in 0..v.len {
+            if v[j] == 0.0 { continue; }
+            if !code.Append("    data[") || !code.AppendU64((i*12+j) as u64) || !code.Append("] = ") ||
+               !code.AppendF64(v[j],12) || !code.Append("f32\n") { return false; }
+        }
+    }
+    return code.Append("    return data\n}\n")
+}
+
+// Measure projected positions from the actual GLB buffer. The values refer
+// to the rest mesh. A subsequent morph may intentionally move the same point.
+func writeMeasurements(dir: str) -> bool uses /fs:rw {
+    if pinCount == 0 { return true; }
+    var storage: [16384]u8
+    var b = text.NewStringBuilder(storage[..])
+    if !b.Append("{\"mesh\":\"portrait.glb\",\"pose\":\"rest\",\"side\":1024,\"pins\":[") { return false; }
+    for i in 0..pinCount {
+        let pin = pins[i]
+        if i > 0 && !b.Append(",") { return false; }
+        if pixels[i] {
+            let j = selected[i]
+            let start = rigStart+j*32
+            var reader = wire.NewByteReader(rig[start..(start+12)].as_bytes())
+            let x = screenX(wire.ReadF32LE(&mut reader) as f64)
+            let y = screenY(wire.ReadF32LE(&mut reader) as f64)
+            let v = requests[i]
+            let error = math.sqrt(sq(x-v[2])+sq(y-v[3]))
+            if !b.Append("{\"vertex\":") || !b.AppendU64(j as u64) ||
+               !b.Append(",\"requestedPx\":[") || !b.AppendF64(v[0],8) || !b.Append(",") || !b.AppendF64(v[1],8) ||
+               !b.Append("],\"pickedPx\":[") || !b.AppendF64(screenX(pin.source.x),8) || !b.Append(",") || !b.AppendF64(screenY(pin.source.y),8) ||
+               !b.Append("],\"targetPx\":[") || !b.AppendF64(v[2],8) || !b.Append(",") || !b.AppendF64(v[3],8) ||
+               !b.Append("],\"actualPx\":[") || !b.AppendF64(x,8) || !b.Append(",") || !b.AppendF64(y,8) ||
+               !b.Append("],\"errorPx\":") || !b.AppendF64(error,10) || !b.Append("}") { return false; }
+        } else {
+            let position = geometry.Pinned(pin.source,pins[..pinCount],coefficients[..pinCount])
+            let err = sub(objectPoint(position),objectPoint(pin.target))
+            if !b.Append("{\"fieldError\":") || !b.AppendF64(math.sqrt(dot(err,err)),12) || !b.Append("}") { return false; }
+        }
+    }
+    return b.Append("]}") && saveStageFile(dir,"measurements.json",b.Bytes())
+}
+
+test "pull weights, contraction and stationary anchors compose independently" {
+    let original = actor
+    actor = defaults()
+    assert(!handle("--pin=1,2,3,4,5,6,7,8,"))
+    assert(!handle("--drive=8,0,0,0,1,0,0,1,1,1"))
+    assert(!handle("--contract=1,0,0,0,0,0,0,1,0.3"))
+    assert(handle("--pin=0,0,0,0,0.05,0,1,1,1"))
+    assert(handle("--pin=0.2,0,0,0.2,0,0,1,1,1") && fit())
+    assert(handle("--drive=2,0,0,0,0,0,0.4,1,1,1"))
+    assert(handle("--contract=0,0,0,0,0,1,0,0.25,0.35"))
+    assert(drive(vec(0,0,0),2).z == 0.4)
+    assert(drive(vec(0,0,0),0).y == 0 && drive(vec(0,1,0),0).y == -0.35)
+    assert(drive(vec(0,1,0),3).y == 0)
+    assert(handle("--pin=0,0,0,0,0,0,1,1,1") && !fit())
+    var seen: [11]bool
+    assert(setting("--subdivisions=0",seen[..]) && !setting("--subdivisions=2",seen[..]))
+    assert(!setting("--iris=0.2,0.3,0.4,0.91",seen[..]))
+    assert(!setting("--tissue=0.2,0.3,nan,0.1",seen[..]))
+    assert(!setting("--strand-width=-0.4",seen[..]))
+    actor = original
+    pinCount = 0
+    pullCount = 0
+}

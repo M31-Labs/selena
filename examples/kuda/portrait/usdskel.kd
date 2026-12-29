@@ -1,0 +1,94 @@
+pkg portrait
+
+import std.text
+
+// Target order is shared by the mesh binding, animation and sparse
+// offsets. Each pointIndices entry selects both a position and a normal.
+func usdTarget(i: usize) -> str {
+    let names = ["smile","blink","brow","gazeLeft","gazeRight","jawOpen","winkLeft","winkRight"]
+    return names[i]
+}
+
+func usdNames(b: &mut text.StringBuilder, path: bool) -> bool {
+    if !b.Append("[") { return false; }
+    for i in 0..8 {
+        let start = if path { "</Liora/Mesh/" } else { "\"" }
+        let end = if path { ">" } else { "\"" }
+        if !usdComma(b,i) || !b.Append(start) || !b.Append(usdTarget(i)) || !b.Append(end) { return false; }
+    }
+    return b.Append("]\n")
+}
+
+func usdWeights(b: &mut text.StringBuilder, weights: [8]f64) -> bool {
+    if !b.Append("[") { return false; }
+    for i in 0..weights.len {
+        let w = weights[i]
+        if !(w >= 0.0 && w <= 1.0) || !usdComma(b,i) || !usdFloat(b,w) { return false; }
+    }
+    return b.Append("]")
+}
+
+// A single fixed joint supplies the skeleton binding. The face is driven
+// entirely by the vectorized weights on the SkelAnimation.
+func usdRig(b: &mut text.StringBuilder, e: Expression) -> bool {
+    if !b.Append("""
+        def Skeleton "Rig" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        ) {
+            uniform token[] joints = ["Root"]
+            uniform matrix4d[] bindTransforms = [((1,0,0,0),(0,1,0,0),(0,0,1,0),(0,0,0,1))]
+            uniform matrix4d[] restTransforms = [((1,0,0,0),(0,1,0,0),(0,0,1,0),(0,0,0,1))]
+            rel skel:animationSource = </Liora/Performance>
+        }
+        def SkelAnimation "Performance" {
+            uniform token[] blendShapes =
+        """) || !usdNames(b,false) || !b.Append("    float[] blendShapeWeights = ") ||
+       !usdWeights(b,rigWeights(e)) || !b.Append("\n    float[] blendShapeWeights.timeSamples = {\n") { return false; }
+    for i in 0..clipKeys {
+        if (i > 0 && !b.Append(",\n")) || !b.Append("        ") || !b.AppendU64(i as u64) ||
+           !b.Append(": ") || !usdWeights(b,clipFrame(e,i)) { return false; }
+    }
+    return b.Append("\n    }\n}\n")
+}
+
+func usdShape(b: &mut text.StringBuilder, target: usize) -> bool {
+    var bounds: RigBounds
+    if !prepareMorph(target,&mut bounds) || !b.Append("def BlendShape \"") || !b.Append(usdTarget(target)) ||
+       !b.Append("\" {\n") { return false; }
+    let attributes = ["int[] pointIndices","vector3f[] offsets","vector3f[] normalOffsets"]
+    for field in 0..attributes.len {
+        if !b.Append("    uniform ") || !b.Append(attributes[field]) || !b.Append(" = [") { return false; }
+        var n: usize
+        for i in 0..count {
+            if !nonzero(offsetPosition[i]) && !nonzero(offsetNormal[i]) { continue; }
+            if !usdComma(b,n) { return false; }
+            if field == 0 {
+                if !b.AppendU64(i as u64) { return false; }
+            } else {
+                let value = if field == 1 { offsetPosition[i] } else { offsetNormal[i] }
+                if !usdTriple(b,value) { return false; }
+            }
+            n += 1
+        }
+        if !b.Append("]\n") { return false; }
+    }
+    return b.Append("}\n")
+}
+
+func usdTargets(b: &mut text.StringBuilder) -> bool {
+    if !b.Append("""
+        rel skel:skeleton = </Liora/Rig>
+        matrix4d primvars:skel:geomBindTransform = ((1,0,0,0),(0,1,0,0),(0,0,1,0),(0,0,0,1))
+        int[] primvars:skel:jointIndices = [0] (
+            elementSize = 1
+            interpolation = "constant"
+        )
+        float[] primvars:skel:jointWeights = [1] (
+            elementSize = 1
+            interpolation = "constant"
+        )
+        uniform token[] skel:blendShapes =
+        """) || !usdNames(b,false) || !b.Append("rel skel:blendShapeTargets = ") || !usdNames(b,true) { return false; }
+    for i in 0..8 { if !usdShape(b,i) { return false; } }
+    return true
+}

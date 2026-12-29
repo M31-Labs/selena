@@ -5,6 +5,7 @@ import std.text
 struct PortraitOptions {
     base: bool,
     animate: bool,
+    usd: bool,
     smile: i32,
     blink: i32,
     brow: i32,
@@ -15,14 +16,19 @@ struct PortraitOptions {
 }
 
 func usage() -> i32 uses /io/stderr:wo {
-    eprintln("kuda run examples/kuda/portrait -- NEWDIR [--base] [--animate] [--smile=N] [--blink=N] [--brow=N] [--gaze=N] [--jaw=N] [--wink-left=N] [--wink-right=N]")
-    eprintln("Use whole percentages from 0 through 100, or run with --self-test.")
+    eprintln("kuda run examples/kuda/portrait -- NEWDIR [--base] [--animate] [--usd] [--smile=N] [--blink=N] [--brow=N] [--gaze=N] [--jaw=N] [--wink-left=N] [--wink-right=N]")
+    eprintln("Shape: --front --pin=x,y,z,X,Y,Z,rx,ry,rz --pin-px=x,y,X,Y,rx,ry,rz --drive=target,x,y,z,dx,dy,dz,rx,ry,rz")
+    eprintln("Use --contract=target,baseX,baseY,baseZ,tipX,tipY,tipZ,radius,strength for a shortening fiber.")
+    eprintln("Surface: --dermis=R,G,B,roughness --tissue=scatter,freckles,pores,blush --fibers=R,G,B,sheen --iris=R,G,B,pupil")
+    eprintln("Geometry: --subdivisions=N --seed=N --curl=N --turns=N --clump=N --strand-width=N --flyaway=N")
+    eprintln("Expression controls use whole percentages from 0 through 100, or run with --self-test.")
     return 2
 }
 
 func options(o: &mut PortraitOptions) -> bool uses /env:ro {
     let keys = ["--smile=", "--blink=", "--brow=", "--gaze=", "--jaw=", "--wink-left=", "--wink-right="]
     var values = [-1i32,-1i32,-1i32,-1i32,-1i32,-1i32,-1i32]
+    var seen: [11]bool
     for i in 2..os.argc() {
         let arg = os.argv(i)
         if arg == "--base" && !o.base {
@@ -33,6 +39,9 @@ func options(o: &mut PortraitOptions) -> bool uses /env:ro {
             o.animate = true
             continue
         }
+        if arg == "--usd" && !o.usd { o.usd = true; continue; }
+        if arg == "--front" && !actor.front { actor.front = true; continue; }
+        if setting(arg,seen[..]) || handle(arg) { continue; }
         var key: usize
         while key < keys.len && !str.starts_with(arg,keys[key]) { key += 1; }
         if key == keys.len || values[key] >= 0 { return false; }
@@ -55,6 +64,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let dir = os.argv(1)
     let test = dir == "--self-test"
     if test && os.argc() != 2 { return usage(); }
+    actor = defaults()
     var o: PortraitOptions
     if !test {
         if dir.len == 0 || dir.len > 4080 || str.starts_with(dir,"-") || !options(&mut o) { return usage(); }
@@ -65,6 +75,10 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     }
     if !sculpt() {
         eprintln("Invalid portrait mesh ({} vertices, {} indices)",count,length)
+        return 1
+    }
+    if !fit() {
+        eprintln("Cannot resolve pins. Check ray hits, distinct sources, radii and precision.")
         return 1
     }
     let size = encode()
@@ -79,8 +93,12 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return 0
     }
     let e = portraitStage(dir,o)
-    if !e.valid || !writeMesh(dir,size) || !writeRig(dir,e,o.animate) {
+    if !e.valid || !writeMesh(dir,size) || !writeRig(dir,e,o.animate) || !writeMeasurements(dir) {
         eprintln("Could not publish portrait in {}",dir)
+        return 1
+    }
+    if o.usd && (!writeUsd(dir,e,o.animate) || !writeUsdz(dir)) {
+        eprintln("Could not publish USD layer or package in {}",dir)
         return 1
     }
     print("{\"vertices\":{},\"triangles\":{},\"bytes\":{},",count,length/3,size)

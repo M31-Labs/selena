@@ -1,0 +1,143 @@
+pkg portrait
+
+import std.wire
+
+// A single root layer in a stored ZIP. The 13-byte name and a 21-byte
+// extra field place the USDA payload at byte 64, as USDZ requires.
+// https://openusd.org/release/spec_usdz.html
+const usdzLayer: str = "portrait.usda"
+const usdzPrefix: usize = 64
+const usdzSuffix: usize = 81
+
+// A lookup table keeps the IEEE checksum linear in the number of bytes
+// with one table access per byte, including for large animation layers.
+func usdzCrc(data: []u8) -> u32 {
+    var table: [256]u32
+    for i in 0..256 {
+        var c = i as u32
+        for j in 0..8 {
+            if (c & 1) == 0 { c >>= 1; } else { c = (c >> 1) ^ 0xedb88320; }
+        }
+        table[i] = c
+    }
+    var value: u32 = 0xffffffff
+    for i in 0..data.len {
+        value = (value >> 8) ^ table[((value ^ (data[i] as u32)) & 255) as usize]
+    }
+    return value ^ 0xffffffff
+}
+
+// Common fields for both ZIP headers. Use 1980-01-01 for reproducible
+// archives. The data size is the same before and after storage.
+func usdzEntry(w: &mut wire.ByteWriter, size: u32, crc: u32, extra: u16) {
+    wire.WriteU16LE(w,20)
+    wire.WriteU16LE(w,0)
+    wire.WriteU16LE(w,0)
+    wire.WriteU16LE(w,0)
+    wire.WriteU16LE(w,33)
+    wire.WriteU32LE(w,crc)
+    wire.WriteU32LE(w,size)
+    wire.WriteU32LE(w,size)
+    wire.WriteU16LE(w,usdzLayer.len as u16)
+    wire.WriteU16LE(w,extra)
+}
+
+func usdzHeaders(size: usize, crc: u32, mut prefix: []mut u8, mut suffix: []mut u8) -> bool {
+    // Leave space for all records and reject ZIP64 before narrowing.
+    if size == 0 || size > 0xffffffff-usdzPrefix-usdzSuffix ||
+       prefix.len != usdzPrefix || suffix.len != usdzSuffix { return false; }
+    let extra = usdzPrefix-30-usdzLayer.len
+    var local = wire.NewByteWriter(prefix)
+    wire.WriteU32LE(&mut local,0x04034b50)
+    usdzEntry(&mut local,size as u32,crc,extra as u16)
+    for i in 0..usdzLayer.len { wire.WriteU8(&mut local,usdzLayer[i]); }
+    wire.WriteU16LE(&mut local,0x1986)
+    wire.WriteU16LE(&mut local,(extra-4) as u16)
+    for i in 0..(extra-4) { wire.WriteU8(&mut local,0); }
+
+    var end = wire.NewByteWriter(suffix)
+    wire.WriteU32LE(&mut end,0x02014b50)
+    wire.WriteU16LE(&mut end,20)
+    usdzEntry(&mut end,size as u32,crc,0)
+    // No comment, disk number, attributes or local header offset.
+    for i in 0..14 { wire.WriteU8(&mut end,0); }
+    for i in 0..usdzLayer.len { wire.WriteU8(&mut end,usdzLayer[i]); }
+    let centralSize = end.pos
+    wire.WriteU32LE(&mut end,0x06054b50)
+    wire.WriteU32LE(&mut end,0)
+    wire.WriteU16LE(&mut end,1)
+    wire.WriteU16LE(&mut end,1)
+    wire.WriteU32LE(&mut end,centralSize as u32)
+    wire.WriteU32LE(&mut end,(usdzPrefix+size) as u32)
+    wire.WriteU16LE(&mut end,0)
+    return local.pos == usdzPrefix && end.pos == usdzSuffix &&
+           local.err == wire.CursorError.Ok && end.err == wire.CursorError.Ok
+}
+
+func usdzAppend(fd: i32, data: []u8) -> bool uses /fs:rw {
+    let out = fs.append(fd,data)
+    return out.err == 0 && out.val == data.len
+}
+
+func writeUsdz(dir: str) -> bool uses /fs:rw {
+    var path: [4096]u8
+    let source = fs.mmap_ro(stageFilePath(path[..],dir,usdzLayer))
+    if source.err != 0 { return false; }
+    defer fs.munmap(source.val)
+    let data = source.val
+    if data.len < 10 || data.len > 0xffffffff-usdzPrefix-usdzSuffix ||
+       str.from_bytes(data[..9]) != "#usda 1.0" { return false; }
+    var prefix: [64]u8
+    var suffix: [81]u8
+    if !usdzHeaders(data.len,usdzCrc(data),prefix[..],suffix[..]) { return false; }
+    let file = stageFilePath(path[..],dir,"portrait.usdz")
+    let out = fs.open_excl(file,384)
+    if out.err != 0 { return false; }
+    let ok = usdzAppend(out.val,prefix[..]) && usdzAppend(out.val,data) && usdzAppend(out.val,suffix[..])
+    fs.close(out.val)
+    if !ok { fs.unlink(file); }
+    return ok
+}
+
+test "USDZ stores a 64-byte-aligned root layer and a matching central directory" {
+    let data = b"#usda 1.0\n\ndef Xform \"Root\" {}\n"
+    let crc = wire.Crc32Ieee(data)
+    assert(usdzCrc(b"123456789") == 0xcbf43926 && usdzCrc(data) == crc)
+    var head: [64]u8
+    var tail: [81]u8
+    assert(usdzHeaders(data.len,crc,head[..],tail[..]))
+    let local = head[..].as_bytes()
+    let central = tail[..].as_bytes()
+    var h = wire.NewByteReader(local)
+    assert(wire.ReadU32LE(&mut h) == 0x04034b50 && wire.ReadU16LE(&mut h) == 20)
+    assert(wire.ReadU16LE(&mut h) == 0 && wire.ReadU16LE(&mut h) == 0)
+    h.pos = 14
+    assert(wire.ReadU32LE(&mut h) == crc)
+    assert(wire.ReadU32LE(&mut h) == (data.len as u32) && wire.ReadU32LE(&mut h) == (data.len as u32))
+    let name = wire.ReadU16LE(&mut h) as usize
+    let extra = wire.ReadU16LE(&mut h) as usize
+    assert(name == 13 && h.pos+name+extra == 64 && str.from_bytes(local[30..43]) == "portrait.usda")
+    h.pos = 43
+    assert(wire.ReadU16LE(&mut h) == 0x1986 && wire.ReadU16LE(&mut h) == 17)
+    var end = wire.NewByteReader(central)
+    assert(wire.ReadU32LE(&mut end) == 0x02014b50)
+    for i in 0..24 { assert(local[4+i] == central[6+i]); }
+    for i in 30..46 { assert(central[i] == 0); }
+    assert(str.from_bytes(central[46..59]) == "portrait.usda")
+    end.pos = 59
+    assert(wire.ReadU32LE(&mut end) == 0x06054b50 && wire.ReadU32LE(&mut end) == 0)
+    assert(wire.ReadU16LE(&mut end) == 1 && wire.ReadU16LE(&mut end) == 1)
+    assert(wire.ReadU32LE(&mut end) == 59 && wire.ReadU32LE(&mut end) == (64+data.len) as u32)
+    assert(wire.ReadU16LE(&mut end) == 0 && end.pos == central.len)
+}
+
+test "USDZ checks ZIP32 limits before narrowing offsets or writing" {
+    var prefix: [64]u8
+    var suffix: [81]u8
+    assert(!usdzHeaders(0,0,prefix[..],suffix[..]))
+    assert(!usdzHeaders(0xffffffff-144,0,prefix[..],suffix[..]))
+    assert(!usdzHeaders(200,0,prefix[..63],suffix[..]))
+    assert(!usdzHeaders(200,0,prefix[..],suffix[..80]))
+    assert(prefix[0] == 0 && suffix[0] == 0)
+    assert(usdzHeaders(0xffffffff-145,0,prefix[..],suffix[..]))
+}

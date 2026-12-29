@@ -1,0 +1,72 @@
+pkg portrait
+
+import geometry
+
+// Coordinates on the neutral 1024 px front view. The origin is the top
+// left of the image. Pixel centers are at half-integer coordinates.
+func screenX(x: f64) -> f64 { return 1024.0*(0.5+x/3.18); }
+func screenY(y: f64) -> f64 { return 1024.0*(0.5-(y+0.118)/3.18); }
+
+// Only corners belonging to the visible triangle can be selected. At
+// a shared edge, consider both faces and break exact ties by index.
+// Return count on a miss so a background click cannot modify the mesh.
+func pickVertex(x: f64, y: f64) -> usize {
+    if !(x >= 0.0 && x <= 1024.0 && y >= 0.0 && y <= 1024.0) { return count; }
+    let u = 3.18*(x/1024.0-0.5)
+    let v = -0.118+3.18*(0.5-y/1024.0)
+    let origin = geometry.Vec3.{ x: u, y: v, z: 4.25 }
+    let direction = geometry.Vec3.{ z: -1.0 }
+    var selected = count
+    var depth: f64
+    var best: f64
+    for triangle in 0..(length/3) {
+        let offset = triangle*3
+        let a = points[indices[offset] as usize].p
+        let b = points[indices[offset+1] as usize].p
+        let c = points[indices[offset+2] as usize].p
+        // Cull by the projected bounds before doing a ray test.
+        if u < math.min(a.x,math.min(b.x,c.x)) || u > math.max(a.x,math.max(b.x,c.x)) ||
+           v < math.min(a.y,math.min(b.y,c.y)) || v > math.max(a.y,math.max(b.y,c.y)) { continue; }
+        let hit = geometry.RayTriangle(origin,direction,guideVector(a),guideVector(b),guideVector(c))
+        if !hit.valid || (selected != count && hit.t > depth+1.0e-12) { continue; }
+        if selected == count || hit.t < depth-1.0e-12 {
+            depth = hit.t
+            selected = count
+        }
+        for corner in 0..3 {
+            let index = indices[offset+corner] as usize
+            let p = points[index].p
+            let distance = sq(screenX(p.x)-x)+sq(screenY(p.y)-y)
+            if selected == count || distance < best || (distance == best && index < selected) {
+                selected = index
+                best = distance
+            }
+        }
+    }
+    return selected
+}
+
+test "front projection uses the nearest corner of the visible face" {
+    let y = -0.118
+    assert(screenX(0.0) == 512.0 && screenY(y) == 512.0)
+    assert(screenX(0.795) == 768.0 && screenY(y+0.795) == 256.0)
+    // A hidden vertex projects exactly onto the requested pixel.
+    add(vec(0.0,y,-0.7),0,0.0,0.0)
+    add(vec(0.5,y,-0.7),0,0.0,0.0)
+    add(vec(0.0,y+0.5,-0.7),0,0.0,0.0)
+    triangle(0,1,2)
+    assert(pickVertex(512.0,512.0) == 0)
+    // The eye ray passes through the shared edge. The second face has
+    // a closer projected corner even though that corner slopes away.
+    add(vec(-0.25,y,0.1),0,0.0,0.0)
+    add(vec(0.5,y,0.1),0,0.0,0.0)
+    add(vec(0.0,y+0.5,0.1),0,0.0,0.0)
+    triangle(3,4,5)
+    assert(pickVertex(512.0,512.0) == 3)
+    add(vec(0.0,y-0.03125,-0.6),0,0.0,0.0)
+    triangle(4,3,6)
+    assert(pickVertex(512.0,512.0) == 6)
+    assert(pickVertex(128.0,128.0) == count && pickVertex(-1.0,512.0) == count)
+    count = 0
+    length = 0
+}

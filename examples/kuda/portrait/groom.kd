@@ -1,6 +1,9 @@
 pkg portrait
 
-import std.math as trig
+import (
+    geometry
+    std.math as trig
+)
 
 // A guide carries its own outward direction so the strand retains its
 // shape when viewed in profile. Width is the half-width at the root.
@@ -11,23 +14,36 @@ struct StrandPoint {
 
 // Repeatable offsets keep every export of the same rest mesh identical.
 func fleck(seed: usize) -> f64 {
-    let x = (331*seed + 713)%2053
+    let x = (331*seed + 713 + 79*actor.seed)%2053
     return fraction((131*x*x + 19*x)%2053,2053)
 }
 
-func strand(guide: []StrandPoint, width: f64, shade: f64) {
+func guideVector(p: V) -> geometry.Vec3 {
+    return geometry.Vec3.{ x: p.x, y: p.y, z: p.z }
+}
+
+func strand(guide: []StrandPoint, width: f64, shade: f64, seed: usize) {
+    var path: [52]geometry.Vec3
+    if guide.len < 2 || guide.len > path.len { overflow = true; return; }
+    for i in 0..guide.len { path[i] = guideVector(guide[i].p); }
+    let phase = tau*fleck(seed+107)
+    let shape = geometry.Strand.{
+        x: 0.004*(fleck(seed+3)-0.5), y: 0.002*(fleck(seed+32)-0.5),
+        twist: 1.24*(fleck(seed+12)-0.5), clump: actor.clump,
+        curl: actor.curl*(0.48+0.52*fleck(seed+68)), turns: actor.turns,
+        phase: phase, jitter: 0.0008, seed: seed+271*actor.seed
+    }
     let start = count
     for i in 0..guide.len {
         let t = fraction(i,guide.len-1)
-        var first = i
-        var last = i
-        if i > 0 { first -= 1; }
-        if i+1 < guide.len { last += 1; }
-        let tangent = unit(sub(guide[last].p,guide[first].p))
-        let side = unit(cross(tangent,guide[i].normal))
-        let half = width*(0.29+0.71*ramp(t,0.0,0.15))*(1.0-0.972*ramp(t,0.39,1.0))
-        add(shift(guide[i].p,side,-half),17,shade,t)
-        add(shift(guide[i].p,side,half),17,shade,t)
+        let frame = geometry.CurveAt(path[..guide.len],t,guideVector(guide[i].normal))
+        let offset = geometry.StrandOffset(t,shape)
+        let taper = geometry.TaperWidth(0.29,1.0,t/0.15)*geometry.TaperWidth(1.0,0.028,(t-0.39)/0.61)
+        let roll = 0.135*trig.SinF64(tau*t+phase)
+        let edges = geometry.RibbonAt(frame,offset,roll,width*actor.strandWidth*taper)
+        if !edges.valid { overflow = true; return; }
+        add(vec(edges.left.x,edges.left.y,edges.left.z),17,shade,t)
+        add(vec(edges.right.x,edges.right.y,edges.right.z),17,shade,t)
     }
     grid(start,2,guide.len,false,false)
     if overflow { return; }
@@ -47,11 +63,14 @@ func comb(lock: Lock, bundle: usize, strands: usize) {
         let seed = 47*bundle+i
         let pos = (i as f64)+fleck(seed)
         let angle = pi*(0.025+0.95*pos/(strands as f64))
+        let first = (i/3*3) as f64
+        let group = first+0.5*math.min(3.0,(strands as f64)-first)
+        let axis = pi*(0.025+0.95*group/(strands as f64))
         let phase = tau*fleck(seed+61)
         var width = 0.00145+0.0046*sq(fleck(seed+85))
         var lift = 0.004+0.008*fleck(seed+39)
         if i%5 == 0 {
-            lift = 0.021+0.051*fleck(seed+27)
+            lift = actor.flyaway*(0.021+0.051*fleck(seed+27))
             width *= 0.62
         }
         if lock.part == 2 { width *= 0.70; }
@@ -68,7 +87,9 @@ func comb(lock: Lock, bundle: usize, strands: usize) {
             var taper = fall
             if lock.part == 1 { taper = (0.80+0.20*fall)*(1.0-ramp(t,0.8,1.0)); }
             if lock.part == 2 { taper = 1.0-sq(t); }
-            let twist = angle+0.132*trig.SinF64(6.5*v+phase)+0.072*trig.SinF64(9.3*v+0.9*angle)
+            let sweep = angle+0.132*trig.SinF64(6.5*v+phase)+0.072*trig.SinF64(9.3*v+0.9*angle)
+            // Three neighboring paths converge as they approach their tips.
+            let twist = mix(sweep,axis,actor.clump*ramp(v,0.16,0.92))
             let a = trig.SinCosF64(twist)
             let radius = lock.width*(0.018+0.982*math.sqrt(taper))*(1.0+0.028*trig.CosF64(6.0*twist+2.7*t))
             let p = shift(shift(center,side,radius*a.cos),normal,0.77*radius*a.sin)
@@ -77,7 +98,7 @@ func comb(lock: Lock, bundle: usize, strands: usize) {
             let h = -0.004+free*(0.007+lift*sq(trig.SinF64(pi*v)))
             guide[j] = StrandPoint.{ p: shift(p,n,h), normal: n }
         }
-        strand(guide[..],width,fleck(seed+24))
+        strand(guide[..],width,fleck(seed+24),seed)
     }
 }
 
@@ -98,10 +119,10 @@ func crown(side: f64, offset: usize) {
             let sway = trig.SinCosF64(part-0.23*t+0.049*trig.SinF64(8.0*t+tau*fleck(seed+27)))
             let n = vec(side*arc.sin,arc.cos*sway.cos,arc.cos*sway.sin)
             let p = vec(0.932*n.x,0.12+1.275*n.y,-0.079+0.988*n.z)
-            let h = -0.014+(0.014+lift)*trig.SinF64(pi*t)
+            let h = -0.014+(0.014+actor.flyaway*lift)*trig.SinF64(pi*t)
             guide[j] = StrandPoint.{ p: shift(p,n,h), normal: n }
         }
-        strand(guide[..],0.0021+0.0027*fleck(seed+63),fleck(seed+37))
+        strand(guide[..],0.0021+0.0027*fleck(seed+63),fleck(seed+37),seed)
     }
 }
 
@@ -137,7 +158,7 @@ func tendrils(side: f64, offset: usize) {
             let z = p.z+0.029*drift.cos+0.038-0.078*group
             guide[j] = StrandPoint.{ p: vec(p.x+side*x,p.y,z), normal: vec(side*0.36,0.0,1.0) }
         }
-        strand(guide[..],width,fleck(seed+60))
+        strand(guide[..],width,fleck(seed+60),seed)
     }
 }
 
@@ -160,11 +181,11 @@ func flyaways(side: f64, offset: usize) {
             let p = centerline(lock,t)
             let s = trig.SinF64(pi*v)
             let curve = bump(t-center,0.0,spans[group],1.0)
-            let x = (0.086+lift*curve)*(0.72+0.28*s)
+            let x = (0.086+actor.flyaway*lift*curve)*(0.72+0.28*s)
             let z = (0.076+0.119*fleck(seed+31))*s+0.025*curve
             guide[j] = StrandPoint.{ p: vec(p.x+side*x,p.y,p.z+z), normal: vec(side*0.64,0.0,1.0) }
         }
-        strand(guide[..],width,fleck(seed+32))
+        strand(guide[..],width,fleck(seed+32),seed)
     }
 }
 
@@ -187,4 +208,34 @@ func groom() {
         tendrils(side,1820+j*31)
         flyaways(side,1900+j*41)
     }
+}
+
+func packedPoint(p: V) -> V {
+    return vec((p.x as f32) as f64,(p.y as f32) as f64,(p.z as f32) as f64)
+}
+
+test "guide strips survive float packing at both control limits" {
+    let original = actor
+    actor = defaults()
+    for i in 0..2 {
+        let t = i as f64
+        actor.curl = 0.04*t
+        actor.turns = 8.0*t
+        actor.clump = t
+        actor.strandWidth = mix(0.35,2.0,t)
+        actor.flyaway = 2.0*t
+        actor.seed = 65535*i
+        groom()
+        assert(!overflow && count == 33052 && length == 32064*3)
+        for tri in 0..(length/3) {
+            let a = packedPoint(points[indices[tri*3] as usize].p)
+            let b = packedPoint(points[indices[tri*3+1] as usize].p)
+            let c = packedPoint(points[indices[tri*3+2] as usize].p)
+            let n = cross(sub(b,a),sub(c,a))
+            assert(dot(n,n) > 0.0 && dot(a,a) < 9.0)
+        }
+        count = 0
+        length = 0
+    }
+    actor = original
 }

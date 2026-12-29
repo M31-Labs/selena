@@ -1,4 +1,4 @@
-@budget(vram = 80MiB, commands = 2048, maxSide = 2048)
+@budget(vram = 80MiB, commands = 4096, maxSide = 2048)
 graph Visage(size: uvec2) {
     uniform face: paint
     // Four coverage samples per output pixel at the 1024 px preview size.

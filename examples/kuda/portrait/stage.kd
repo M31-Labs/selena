@@ -1,6 +1,7 @@
 pkg portrait
 
 import (
+    selena_compiler as compiler
     std.path
     std.scene
     std.text
@@ -151,6 +152,24 @@ func sourceFolder(file: str) -> str {
     return "examples/kuda/visage"
 }
 
+func compileMaterials(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let names = ["portrait","resolve","backdrop"]
+    let files = ["portrait.sel","resolve.sel","backdrop.sel"]
+    var root: [4096]u8
+    let shaders = stageFilePath(root[..],dir,"shaders")
+    for i in 0..files.len {
+        var buf: [4096]u8
+        let src = fs.mmap_ro(stageFilePath(buf[..],dir,files[i]))
+        if src.err != 0 { return false; }
+        defer fs.munmap(src.val)
+        var dst: [4096]u8
+        let folder = stageFilePath(dst[..],shaders,names[i])
+        if folder.len == 0 || fs.mkdir_all(folder).err != 0 ||
+           !compiler.CompileStage(str.from_bytes(src.val),folder) { return false; }
+    }
+    return true
+}
+
 func portraitStage(dir: str, options: PortraitOptions) -> Expression uses /fs:rw, /io/stderr:wo {
     var channels: [7]scene.WeightResult
     let pose = resolvePose(options, channels[..])
@@ -169,11 +188,11 @@ func portraitStage(dir: str, options: PortraitOptions) -> Expression uses /fs:rw
     defer fs.munmap(template.val)
     var html: [16384]u8
     let count = posePage(str.from_bytes(template.val), channels[..], html[..])
-    var kd: [512]u8
+    var kd: [16384]u8
     var json: [1024]u8
     var code = text.NewStringBuilder(kd[..])
     var report = text.NewStringBuilder(json[..])
-    if count == 0 || !poseSources(channels[..], &mut code, &mut report) || fs.mkdir_all(dir).err != 0 ||
+    if count == 0 || !poseSources(channels[..], &mut code, &mut report) || !controlSource(&mut code) || !handleSource(&mut code) || fs.mkdir_all(dir).err != 0 ||
        !saveStageFile(dir, "stage.kd", code.Bytes()) || !saveStageFile(dir, "expression.json", report.Bytes()) ||
        !saveStageFile(dir, "index.html", html[0..count].as_bytes()) { return Expression.{}; }
     for i in 0..files.len {
@@ -183,5 +202,6 @@ func portraitStage(dir: str, options: PortraitOptions) -> Expression uses /fs:rw
         defer fs.munmap(input.val)
         if !saveStageFile(dir, files[i], input.val) { return Expression.{}; }
     }
+    if !compileMaterials(dir) { return Expression.{}; }
     return pose
 }

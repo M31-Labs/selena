@@ -16,13 +16,14 @@ func clipViews(b: &mut text.StringBuilder, start: usize) -> bool {
            b.AppendU64((start+clipKeys*4) as u64) && b.Append(",\"byteLength\":30752}")
 }
 
-func clipChannel(b: &mut text.StringBuilder) -> bool {
+func clipChannel(b: &mut text.StringBuilder, time: usize) -> bool {
     return b.Append("""
-        ,{"bufferView":11,"type":"SCALAR","componentType":5126,"count":961,"min":[0],"max":[16]},
-        {"bufferView":12,"type":"SCALAR","componentType":5126,"count":7688}],
+        ,{"bufferView":35,"type":"SCALAR","componentType":5126,"count":961,"min":[0],"max":[16]},
+        {"bufferView":36,"type":"SCALAR","componentType":5126,"count":7688}],
         "animations":[{"name":"Liora","channels":[{"sampler":0,"target":{"node":0,"path":"weights"}}],
-        "samplers":[{"input":12,"output":13,"interpolation":"LINEAR"}]}
-        """)
+        "samplers":[{"input":
+        """) && b.AppendU64(time as u64) && b.Append(",\"output\":") && b.AppendU64((time+1) as u64) &&
+        b.Append(",\"interpolation\":\"LINEAR\"}]}")
 }
 
 func clipFrame(e: Expression, tick: usize) -> [8]f64 {
@@ -55,12 +56,22 @@ func checkClip(doc: []u8, start: usize, data: []u8, e: Expression) -> bool {
     let sampler = rigItem(rigField(anim,"samplers"),0)
     let accessors = rigField(doc,"accessors")
     let views = rigField(doc,"bufferViews")
+    let timeIndex = rigNumber(sampler,"input")
+    let weightsIndex = rigNumber(sampler,"output")
+    if timeIndex < 20 || timeIndex > 19+surfaceCount || weightsIndex != timeIndex+1 ||
+       rigItem(accessors,weightsIndex+1).len != 0 { return false; }
+    let time = rigItem(accessors,timeIndex)
+    let weights = rigItem(accessors,weightsIndex)
     if data.len != clipBytes || rigNumber(target,"node") != 0 ||
        str.from_bytes(rigField(target,"path")) != "\"weights\"" ||
-       rigNumber(sampler,"input") != 12 || rigNumber(sampler,"output") != 13 ||
-       rigNumber(rigItem(accessors,12),"count") != clipKeys || rigNumber(rigItem(accessors,13),"count") != clipKeys*8 ||
-       rigNumber(rigItem(views,11),"byteOffset") != start || rigNumber(rigItem(views,11),"byteLength") != clipKeys*4 ||
-       rigNumber(rigItem(views,12),"byteOffset") != start+clipKeys*4 || rigNumber(rigItem(views,12),"byteLength") != clipKeys*32 {
+       str.from_bytes(rigField(sampler,"interpolation")) != "\"LINEAR\"" ||
+       rigNumber(time,"componentType") != 5126 || rigNumber(weights,"componentType") != 5126 ||
+       str.from_bytes(rigField(time,"type")) != "\"SCALAR\"" || str.from_bytes(rigField(weights,"type")) != "\"SCALAR\"" ||
+       rigFloat(rigField(time,"min"),0) != 0.0 || rigFloat(rigField(time,"max"),0) != 16.0 ||
+       rigNumber(time,"bufferView") != 35 || rigNumber(weights,"bufferView") != 36 ||
+       rigNumber(time,"count") != clipKeys || rigNumber(weights,"count") != clipKeys*8 ||
+       rigNumber(rigItem(views,35),"byteOffset") != start || rigNumber(rigItem(views,35),"byteLength") != clipKeys*4 ||
+       rigNumber(rigItem(views,36),"byteOffset") != start+clipKeys*4 || rigNumber(rigItem(views,36),"byteLength") != clipKeys*32 {
         return false
     }
     let base = rigWeights(e)

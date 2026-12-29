@@ -1,9 +1,17 @@
 pkg portrait
 
+import geometry
+
 // Portable glTF consumers interpolate target deltas linearly. Capture the
 // endpoints of the Selena vertex deformation in object space. Split the
 // curved path of the pupil into two movements from the neutral gaze.
 func morphDelta(index: usize, target: usize) -> V {
+    let delta = actionDelta(index,target)
+    if pullCount == 0 { return delta; }
+    return shift(delta,drive(points[index].p,target),1.0)
+}
+
+func actionDelta(index: usize, target: usize) -> V {
     let v = points[index]
     let p = v.p
     let id = v.u as usize
@@ -17,7 +25,8 @@ func morphDelta(index: usize, target: usize) -> V {
         if target == 0 {
             let region = (1.0-ramp(math.abs(p.y+0.476), 0.105, 0.24))*(1.0-ramp(x, 0.302, 0.53))
             let corner = front*region*ramp(x, 0.008, 0.315)
-            let swell = front*bump(x-0.398, p.y+0.16, 0.185, 0.201)
+            let cheek = guideVector(vec(x-0.398,p.y+0.16,p.z-0.643))
+            let swell = geometry.FieldWeight(cheek,geometry.Vec3.{ x: 0.416, y: 0.465, z: 0.475 }).value
             return vec(sign*0.022*corner, 0.079*corner+0.024*swell, 0.019*swell+0.007*corner)
         }
         if target == 2 {
@@ -57,27 +66,32 @@ func morphDelta(index: usize, target: usize) -> V {
 
 // Linear base colors keep the editable asset legible without the custom
 // shader. Lighting, specular highlights and fine skin detail stay in Selena.
+func linearTint(rgb: [4]f64, factor: f64) -> [3]f32 {
+    return [math.min(1.0,rgb[0]*factor) as f32,math.min(1.0,rgb[1]*factor) as f32,math.min(1.0,rgb[2]*factor) as f32]
+}
+
 func portraitColor(index: usize) -> [3]f32 {
     let v = points[index]
     let id = v.u as usize
     if id == 1 { return [0.89f32, 0.84f32, 0.78f32]; }
-    if id == 2 { return [0.026f32, 0.27f32, 0.23f32]; }
+    if id == 2 { return linearTint(actor.iris,0.62); }
     if id == 3 { return [0.004f32, 0.003f32, 0.009f32]; }
     if id == 4 { return [1.0f32, 0.99f32, 0.93f32]; }
     if id == 5 { return [0.032f32, 0.009f32, 0.01f32]; }
     if id == 6 { return [0.52f32, 0.049f32, 0.087f32]; }
     if id == 7 { return [0.097f32, 0.012f32, 0.023f32]; }
-    if id == 8 { return [0.083f32, 0.021f32, 0.016f32]; }
-    if id == 9 { return [0.16f32, 0.043f32, 0.021f32]; }
+    if id == 8 { return linearTint(actor.fibers,0.5); }
+    if id == 9 { return linearTint(actor.fibers,1.0); }
     if id == 10 { return [0.009f32, 0.19f32, 0.17f32]; }
     if id == 11 { return [0.94f32, 0.47f32, 0.13f32]; }
     if id == 14 { return [0.058f32, 0.004f32, 0.015f32]; }
     if id == 15 { return [0.82f32, 0.76f32, 0.64f32]; }
     if id == 16 { return [0.012f32, 0.005f32, 0.008f32]; }
     if id == 17 {
-        let shade = ((v.u-17.1)/0.8) as f32
-        return [0.044f32+0.18f32*shade, 0.011f32+0.063f32*shade, 0.012f32+0.021f32*shade]
+        let shade = (v.u-17.1)/0.8
+        return linearTint(actor.fibers,0.27+1.06*shade)
     }
     let blush = bump(math.abs(v.p.x)-0.436, v.p.y+0.127, 0.238, 0.159)*ramp(v.p.z,0.25,0.65)
-    return [0.80f32, (0.396-0.10*blush) as f32, (0.262-0.032*blush) as f32]
+    let blood = blush*actor.tissue[3]
+    return [actor.dermis[0] as f32, (actor.dermis[1]*(1.0-0.54*blood)) as f32, (actor.dermis[2]*(1.0-0.25*blood)) as f32]
 }

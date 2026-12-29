@@ -7,11 +7,11 @@ import (
     std.wire
 )
 
-// One aligned header block, 260,000 vertices at 32 rest bytes plus nine
-// float triples (color and eight deltas), and up to 1,560,000 u32 indices.
-// Allow one time and eight weights per sample for an optional 16 s clip.
-const rigStart: usize = 8192
-var rig: [42682788]u8
+// Worst case per vertex is 32 rest bytes, 12 color bytes and sixteen
+// (u32 index, f32 triple) records. Include 1,560,000 u32 mesh indices,
+// the aligned header and the optional 16 s clip.
+const rigStart: usize = 32768
+var rig: [84307364]u8
 
 struct RigBounds {
     low: [3]f32,
@@ -34,26 +34,35 @@ func rigWeights(e: Expression) -> [8]f64 {
             e.jaw, math.max(0.0, e.winkLeft-e.blink), math.max(0.0, e.winkRight-e.blink)]
 }
 
-func rigHeader(e: Expression, bounds: []RigBounds, size: usize, animate: bool) -> bool {
+func sparseView(b: &mut text.StringBuilder, offset: usize, size: usize) -> bool {
+    return b.Append(",{\"buffer\":0,\"byteOffset\":") && b.AppendU64(offset as u64) &&
+           b.Append(",\"byteLength\":") && b.AppendU64(size as u64) && b.Append("}")
+}
+
+func rigHeader(e: Expression, bounds: []RigBounds, entries: []usize, size: usize, animate: bool, ranges: SurfaceRanges) -> bool {
+    // The control mesh uses decimeters, matching metersPerUnit in the USD layer.
+    // Convert to glTF meters on the node so the scale also applies to morphs.
     var b = text.NewStringBuilder(rig[20..(rigStart-8)])
-    if !b.Append("""
-        {"asset":{"version":"2.0","generator":"Kuda Portrait"},
-         "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"Liora","mesh":0}],
-         "meshes":[{"name":"Liora","primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"COLOR_0":3},
-         "indices":2,"material":0,"targets":[{"POSITION":4},{"POSITION":5},{"POSITION":6},{"POSITION":7},{"POSITION":8},{"POSITION":9},{"POSITION":10},{"POSITION":11}]}],
-         "extras":{"targetNames":["smile","blink","brow","gazeLeft","gazeRight","jawOpen","winkLeft","winkRight"]},"weights":[
+    if !b.Append("{") || !extensionNames(ranges.extensions,&mut b) || !b.Append("""
+        "asset":{"version":"2.0","generator":"Kuda Portrait"},
+         "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"Liora","mesh":0,"scale":[0.1,0.1,0.1]}],
+         "meshes":[{"name":"Liora","primitives":[
+        """) || !writePrimitives(&mut b,ranges.used) || !b.Append("""
+         ],"extras":{"targetNames":["smile","blink","brow","gazeLeft","gazeRight","jawOpen","winkLeft","winkRight"]},"weights":[
         """) { return false; }
     let weights = rigWeights(e)
     for i in 0..weights.len {
         let w = weights[i]
         if !(w >= 0.0 && w <= 1.0) || (i != 0 && !b.Append(",")) || !b.AppendF64(w, 9) { return false; }
     }
-    if !b.Append("""
-        ]}],"materials":[{"name":"Portrait","doubleSided":true,"pbrMetallicRoughness":{"metallicFactor":0,"roughnessFactor":0.58}}],
-        "buffers":[{"byteLength":
-        """) || !b.AppendU64(size as u64) || !b.Append("}],\"bufferViews\":[") { return false; }
+    if !b.Append("]}],\"materials\":[") { return false; }
+    for i in 0..ranges.used {
+        if (i > 0 && !b.Append(",")) || !writeFinish(surfaceFinish(ranges.groups[i]),&mut b) { return false; }
+    }
+    if !b.Append("],\"buffers\":[{\"byteLength\":") || !b.AppendU64(size as u64) ||
+       !b.Append("}],\"bufferViews\":[") { return false; }
     var offset: usize
-    for i in 0..11 {
+    for i in 0..3 {
         var bytes = count*12
         if i == 0 { bytes = count*32; }
         if i == 1 { bytes = length*4; }
@@ -65,23 +74,39 @@ func rigHeader(e: Expression, bounds: []RigBounds, size: usize, animate: bool) -
         } else if !b.Append(",\"target\":34962}") { return false; }
         offset += bytes
     }
+    // Two separate views for each sparse stream. The glTF sparse layout
+    // omits both target and byteStride on these buffer views.
+    for i in 0..16 {
+        let n = entries[i]
+        if n == 0 || n > count || !sparseView(&mut b,offset,4*n) ||
+           !sparseView(&mut b,offset+4*n,12*n) { return false; }
+        offset += 16*n
+    }
     if animate {
         if !clipViews(&mut b,offset) { return false; }
         offset += clipBytes
     }
     if offset != size || !b.Append("],\"accessors\":[") { return false; }
-    for i in 0..12 {
+    for i in 0..20 {
         if i == 2 {
-            if !b.Append(",{\"bufferView\":1,\"componentType\":5125,\"type\":\"SCALAR\",\"count\":") ||
-               !b.AppendU64(length as u64) || !b.Append("}") { return false; }
+            if !writeIndexAccessor(&mut b,0,ranges.size[ranges.groups[0]]) { return false; }
             continue
         }
-        var view: usize
-        if i > 0 { view = i-1; }
-        if (i != 0 && !b.Append(",")) || !b.Append("{\"bufferView\":") || !b.AppendU64(view as u64) ||
-           (i == 1 && !b.Append(",\"byteOffset\":12")) ||
-           !b.Append(",\"componentType\":5126,\"type\":\"VEC3\",\"count\":") || !b.AppendU64(count as u64) { return false; }
-        if i == 0 || i >= 4 {
+        if (i != 0 && !b.Append(",")) || !b.Append("{\"componentType\":5126,\"type\":\"VEC3\",\"count\":") ||
+           !b.AppendU64(count as u64) { return false; }
+        if i < 4 {
+            let view = if i == 3 { 2usize } else { 0usize }
+            if !b.Append(",\"bufferView\":") || !b.AppendU64(view as u64) ||
+               (i == 1 && !b.Append(",\"byteOffset\":12")) { return false; }
+        } else {
+            let stream = if i < 12 { (i-4)*2 } else { (i-12)*2+1 }
+            let view = 3+2*stream
+            if !b.Append(",\"sparse\":{\"count\":") || !b.AppendU64(entries[stream] as u64) ||
+               !b.Append(",\"indices\":{\"bufferView\":") || !b.AppendU64(view as u64) ||
+               !b.Append(",\"componentType\":5125},\"values\":{\"bufferView\":") ||
+               !b.AppendU64((view+1) as u64) || !b.Append("}}") { return false; }
+        }
+        if i == 0 || (i >= 4 && i < 12) {
             var at: usize
             if i >= 4 { at = i-3; }
             let box = bounds[at]
@@ -90,7 +115,11 @@ func rigHeader(e: Expression, bounds: []RigBounds, size: usize, animate: bool) -
         }
         if !b.Append("}") { return false; }
     }
-    if animate && !clipChannel(&mut b) { return false; }
+    for i in 1..ranges.used {
+        let g = ranges.groups[i]
+        if !writeIndexAccessor(&mut b,ranges.first[g],ranges.size[g]) { return false; }
+    }
+    if animate && !clipChannel(&mut b,19+ranges.used) { return false; }
     if !b.Append("]}") { return false; }
     let end = match json.ReadValue(b.Bytes(),0) {
         Result.Ok(span) => span.end,
@@ -106,8 +135,8 @@ func rigHeader(e: Expression, bounds: []RigBounds, size: usize, animate: bool) -
            wire.WriteU32LE(&mut bin,0x004e4942)
 }
 
-// Keep the rest positions, normals and draw indices byte-identical. The
-// renderer's surface codes in the last eight bytes have no glTF semantic.
+// Bake the static pin field once, preserve the two padding lanes and
+// partition the original triangles into contiguous material ranges.
 func encodeRig(e: Expression, animate: bool) -> usize {
     if !e.valid || !(e.gaze >= 0.0 && e.gaze <= 1.0) || count == 0 || count > points.len ||
        length == 0 || length > indices.len || length%3 != 0 { return 0; }
@@ -116,11 +145,22 @@ func encodeRig(e: Expression, animate: bool) -> usize {
     let total = wire.ReadU32LE(&mut h) as usize
     let start = 28+(wire.ReadU32LE(&mut h) as usize)
     if total > glb.len || total != start+rest { return 0; }
-    for i in 0..rest { rig[rigStart+i] = glb[start+i]; }
+    let ranges = groupIndices(rig[(rigStart+count*32)..(rigStart+rest)])
+    if ranges.used == 0 { return 0; }
     var boxes: [9]RigBounds
+    var entries: [16]usize
+    var vertex = wire.NewByteWriter(rig[rigStart..(rigStart+count*32)])
+    for i in 0..count {
+        let v = portablePoint(i)
+        restPosition[i] = packedPoint(v.p)
+        restNormal[i] = packedPoint(v.n)
+        if !isUnit(restNormal[i]) || !rigBounds(&mut boxes[0],i,restPosition[i]) ||
+           !writeV(&mut vertex,v.p) || !writeV(&mut vertex,v.n) ||
+           !wire.WriteF32LE(&mut vertex,v.u as f32) || !wire.WriteF32LE(&mut vertex,v.v as f32) { return 0; }
+    }
+    if !sumFans(restArea[..],false) { return 0; }
     var w = wire.NewByteWriter(rig[(rigStart+rest)..])
     for i in 0..count {
-        if !rigBounds(&mut boxes[0],i,points[i].p) { return 0; }
         let color = portraitColor(i)
         for j in 0..3 {
             let c = color[j]
@@ -128,14 +168,12 @@ func encodeRig(e: Expression, animate: bool) -> usize {
         }
     }
     for target in 0..8 {
-        for i in 0..count {
-            let d = morphDelta(i,target)
-            if !rigBounds(&mut boxes[target+1],i,d) || !wire.WriteF32LE(&mut w,d.x as f32) ||
-               !wire.WriteF32LE(&mut w,d.y as f32) || !wire.WriteF32LE(&mut w,d.z as f32) { return 0; }
-        }
+        if !prepareMorph(target,&mut boxes[target+1]) { return 0; }
+        entries[2*target] = sparseValues(&mut w,offsetPosition[..count])
+        entries[2*target+1] = sparseValues(&mut w,offsetNormal[..count])
     }
     if animate && !clipSamples(&mut w,e) { return 0; }
-    if !rigHeader(e,boxes[..],rest+w.pos,animate) { return 0; }
+    if !rigHeader(e,boxes[..],entries[..],rest+w.pos,animate,ranges) { return 0; }
     return rigStart+rest+w.pos
 }
 
@@ -181,13 +219,60 @@ func rigFloat(data: []u8, index: usize) -> f32 {
     }
 }
 
+func checkBounds(accessor: []u8, bounds: RigBounds) -> bool {
+    for j in 0..3 {
+        if rigFloat(rigField(accessor,"min"),j) != bounds.low[j] ||
+           rigFloat(rigField(accessor,"max"),j) != bounds.high[j] { return false; }
+    }
+    return true
+}
+
+func checkSparse(accessor: []u8, views: []u8, view: usize, start: usize, data: []u8, expected: []V) -> usize {
+    let sparse = rigField(accessor,"sparse")
+    let n = rigNumber(sparse,"count")
+    let ids = rigField(sparse,"indices")
+    let values = rigField(sparse,"values")
+    if n == 0 || n > count || rigField(accessor,"bufferView").len != 0 ||
+       rigNumber(ids,"componentType") != 5125 || rigNumber(ids,"bufferView") != view ||
+       rigNumber(values,"bufferView") != view+1 || start+16*n > data.len { return 0; }
+    for i in 0..2 {
+        let part = rigItem(views,view+i)
+        if rigNumber(part,"buffer") != 0 || rigNumber(part,"byteOffset") != start+i*4*n ||
+           rigNumber(part,"byteLength") != (4+i*8)*n || rigField(part,"target").len != 0 ||
+           rigField(part,"byteStride").len != 0 { return 0; }
+    }
+    var index = wire.NewByteReader(data[start..(start+4*n)])
+    var triples = wire.NewByteReader(data[(start+4*n)..(start+16*n)])
+    // Match the next stored index to each changed vertex in ascending
+    // order. This checks the implicit zeros as well as monotonicity.
+    var matched: usize
+    for i in 0..count {
+        let d = expected[i]
+        if !nonzero(d) { continue; }
+        if matched == n || wire.ReadU32LE(&mut index) != (i as u32) ||
+           wire.ReadF32LE(&mut triples) != (d.x as f32) || wire.ReadF32LE(&mut triples) != (d.y as f32) ||
+           wire.ReadF32LE(&mut triples) != (d.z as f32) { return 0; }
+        matched += 1
+    }
+    if matched == 0 && n == 1 {
+        for i in start..(start+16) { if data[i] != 0 { return 0; } }
+        return 16
+    }
+    if matched != n { return 0; }
+    return n*16
+}
+
 func testRig() -> bool {
+    return checkRigSample(true)
+}
+
+func checkRigSample(allTargets: bool) -> bool {
     let e = Expression.{ valid: true, smile: 0.375, blink: 0.25, brow: 0.125, gaze: 0.75, jaw: 0.5, winkLeft: 1.0, winkRight: 0.125 }
     let left = rigWeights(Expression.{ gaze: 0.125 })
     let center = rigWeights(Expression.{ gaze: 0.5 })
     if left[3] != 0.75 || left[4] != 0.0 || center[3] != 0.0 || center[4] != 0.0 { return false; }
     let size = encodeRig(e,true)
-    if size != rigStart+140*count+length*4+clipBytes { return false; }
+    if size < rigStart+44*count+length*4+clipBytes { return false; }
     var header = wire.NewByteReader(rig[..20].as_bytes())
     var bin = wire.NewByteReader(rig[(rigStart-8)..rigStart].as_bytes())
     if wire.ReadU32LE(&mut header) != 0x46546c67 || wire.ReadU32LE(&mut header) != 2 ||
@@ -195,36 +280,49 @@ func testRig() -> bool {
        wire.ReadU32LE(&mut header) != 0x4e4f534a || (wire.ReadU32LE(&mut bin) as usize) != size-rigStart ||
        wire.ReadU32LE(&mut bin) != 0x004e4942 { return false; }
     let doc = rig[20..(rigStart-8)].as_bytes()
+    let scale = rigField(rigItem(rigField(doc,"nodes"),0),"scale")
+    for i in 0..3 { if rigFloat(scale,i) != 0.1f32 { return false; } }
     let mesh = rigItem(rigField(doc,"meshes"),0)
-    let primitive = rigItem(rigField(mesh,"primitives"),0)
-    let attrs = rigField(primitive,"attributes")
     let names = rigField(rigField(mesh,"extras"),"targetNames")
     let weights = rigField(mesh,"weights")
-    let targets = rigField(primitive,"targets")
     let accessors = rigField(doc,"accessors")
     let views = rigField(doc,"bufferViews")
     if rigNumber(rigItem(rigField(doc,"buffers"),0),"byteLength") != size-rigStart ||
-       rigNumber(attrs,"POSITION") != 0 || rigNumber(attrs,"NORMAL") != 1 || rigNumber(attrs,"COLOR_0") != 3 ||
-       rigNumber(primitive,"indices") != 2 || rigNumber(rigItem(views,0),"byteStride") != 32 ||
-       rigNumber(rigItem(accessors,1),"byteOffset") != 12 || rigItem(targets,8).len != 0 ||
+       rigNumber(rigItem(views,0),"byteStride") != 32 || rigNumber(rigItem(accessors,1),"byteOffset") != 12 ||
        rigItem(names,8).len != 0 || rigItem(weights,8).len != 0 { return false; }
     let expected = ["\"smile\"","\"blink\"","\"brow\"","\"gazeLeft\"","\"gazeRight\"","\"jawOpen\"","\"winkLeft\"","\"winkRight\""]
     let pose = [0.375f32,0.25f32,0.125f32,0.0f32,0.5f32,0.5f32,0.75f32,0.0f32]
     for i in 0..8 {
-        if str.from_bytes(rigItem(names,i)) != expected[i] || rigFloat(weights,i) != pose[i] ||
-           rigNumber(rigItem(targets,i),"POSITION") != i+4 { return false; }
+        if str.from_bytes(rigItem(names,i)) != expected[i] || rigFloat(weights,i) != pose[i] { return false; }
     }
     let rest = count*32+length*4
     var source = wire.NewByteReader(glb[12..16].as_bytes())
     let start = 28+(wire.ReadU32LE(&mut source) as usize)
-    for i in 0..rest { if rig[rigStart+i] != glb[start+i] { return false; } }
+    let payload = rig[rigStart..size].as_bytes()
+    var packed = wire.NewByteReader(payload[..rest])
+    var restBounds: RigBounds
+    for i in 0..count {
+        let v = portablePoint(i)
+        let lanes = [v.p.x,v.p.y,v.p.z,v.n.x,v.n.y,v.n.z,v.u,v.v]
+        if !rigBounds(&mut restBounds,i,v.p) || !isUnit(packedPoint(v.n)) { return false; }
+        for j in 0..8 {
+            if wire.ReadU32LE(&mut packed) != math.f32_bits(lanes[j] as f32) { return false; }
+        }
+    }
+    if !checkBounds(rigItem(accessors,0),restBounds) { return false; }
+    if pinCount == 0 {
+        for i in 0..(count*32) { if payload[i] != glb[start+i] { return false; } }
+    }
+    let groups = checkPrimitives(doc,mesh,payload[(count*32)..rest])
+    if groups == 0 || (allTargets && groups != surfaceCount) || rigItem(accessors,21+groups).len != 0 ||
+       rigItem(accessors,20+groups).len == 0 { return false; }
     var reader = wire.NewByteReader(rig[(rigStart+rest)..size].as_bytes())
     for i in 0..count {
         let color = portraitColor(i)
         for j in 0..3 { if wire.ReadF32LE(&mut reader) != color[j] { return false; } }
     }
     var offset: usize
-    for i in 0..11 {
+    for i in 0..3 {
         let view = rigItem(views,i)
         var bytes = count*12
         if i == 0 { bytes = count*32; }
@@ -232,33 +330,61 @@ func testRig() -> bool {
         if rigNumber(view,"byteOffset") != offset || rigNumber(view,"byteLength") != bytes { return false; }
         offset += bytes
     }
-    if offset+clipBytes != size-rigStart { return false; }
-    for i in 0..12 {
+    if offset != rest+reader.pos { return false; }
+    for i in 0..20 {
         let accessor = rigItem(accessors,i)
         var view: usize
         if i > 0 { view = i-1; }
-        if rigNumber(accessor,"bufferView") != view { return false; }
-        if i == 2 {
-            if rigNumber(accessor,"count") != length || rigNumber(accessor,"componentType") != 5125 { return false; }
-            continue
-        }
-        if rigNumber(accessor,"count") != count || rigNumber(accessor,"componentType") != 5126 { return false; }
-        if i < 4 { continue; }
-        var bounds: RigBounds
-        var moved = false
-        for j in 0..count {
-            let d = morphDelta(j,i-4)
-            let x = wire.ReadF32LE(&mut reader)
-            let y = wire.ReadF32LE(&mut reader)
-            let z = wire.ReadF32LE(&mut reader)
-            if x != (d.x as f32) || y != (d.y as f32) || z != (d.z as f32) || !rigBounds(&mut bounds,j,d) { return false; }
-            if x != 0.0 || y != 0.0 || z != 0.0 { moved = true; }
-        }
-        if !moved { return false; }
-        for j in 0..3 {
-            if rigFloat(rigField(accessor,"min"),j) != bounds.low[j] ||
-               rigFloat(rigField(accessor,"max"),j) != bounds.high[j] { return false; }
-        }
+        if i < 4 && rigNumber(accessor,"bufferView") != view { return false; }
+        if i == 2 { continue; }
+        if rigNumber(accessor,"count") != count || rigNumber(accessor,"componentType") != 5126 ||
+           str.from_bytes(rigField(accessor,"type")) != "\"VEC3\"" { return false; }
     }
-    return reader.pos == count*108 && checkClip(doc,offset,rig[(rigStart+offset)..size].as_bytes(),e)
+    for i in 0..8 {
+        var bounds: RigBounds
+        let position = rigItem(accessors,i+4)
+        if !prepareMorph(i,&mut bounds) || !checkBounds(position,bounds) { return false; }
+        let pos = checkSparse(position,views,3+4*i,offset,payload,offsetPosition[..count])
+        let norm = checkSparse(rigItem(accessors,i+12),views,5+4*i,offset+pos,payload,offsetNormal[..count])
+        // Each full portrait endpoint moves several positions and normals.
+        // The tiny triangle fixture also exercises the zero-stream marker.
+        if pos == 0 || norm == 0 || (allTargets && (pos == 16 || norm == 16)) { return false; }
+        offset += pos+norm
+    }
+    return offset+clipBytes == payload.len && checkClip(doc,offset,payload[offset..],e)
+}
+
+test "pinned rest bytes, sparse normal edits and index order round trip" {
+    // A single triangle with one static displacement, one moving channel
+    // and seven zero targets exercises both forms of sparse storage.
+    let original = actor
+    actor = defaults()
+    add(vec(0.0,0.0,0.0),10,0.0,0.0)
+    add(vec(0.25,0.0,0.0),10,1.0,0.0)
+    add(vec(0.0,0.5,0.0),10,0.0,1.0)
+    triangle(0,1,2)
+    for i in 0..3 { points[i].n = unit(points[i].n); }
+    assert(handle("--pin=0,0,0,0,0,0.1,1,1,1"))
+    assert(handle("--drive=0,0,0,0,0,0,0.2,1,1,1"))
+    assert(fit() && encode() != 0 && checkRigSample(false))
+    assert(restPosition[0].z == (0.1f32 as f64) && restNormal[1].x > 0)
+    let payload = rig[rigStart..].as_bytes()
+    let doc = rig[20..(rigStart-8)].as_bytes()
+    let views = rigField(doc,"bufferViews")
+    let accessors = rigField(doc,"accessors")
+    let start = 44*count+length*4
+    var bounds: RigBounds
+    assert(prepareMorph(0,&mut bounds) && nonzero(offsetNormal[0]))
+    // Duplicate the first sparse index, keeping the stream size intact.
+    rig[rigStart+start+4] = 0
+    assert(checkSparse(rigItem(accessors,4),views,3,start,payload,offsetPosition[..count]) == 0)
+    rig[rigStart+start+4] = 1
+    // Damage one normal component.
+    rig[rigStart+start+48+12] ^= 1
+    assert(checkSparse(rigItem(accessors,12),views,5,start+48,payload,offsetNormal[..count]) == 0)
+    count = 0
+    length = 0
+    pinCount = 0
+    pullCount = 0
+    actor = original
 }

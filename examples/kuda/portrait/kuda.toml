@@ -2,5 +2,9 @@
 name = "portrait"
 version = "0.1.0"
 
+[dependencies]
+selena_compiler = { path = "../../../adapter/kuda/compiler" }
+geometry = { path = "../../../adapter/kuda/geometry" }
+
 [targets]
 enabled = ["bin"]

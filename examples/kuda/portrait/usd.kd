@@ -1,0 +1,228 @@
+pkg portrait
+
+import (
+    std.math as numeric
+    std.text
+)
+
+// One bounded layer. No external textures, sidecars or runtime plugins.
+var usdBytes: [167772160]u8
+var usdPoints: [260000]V
+var usdNormals: [260000]V
+
+// USD point3f, normal3f, color3f and vector3f use binary32. Nine
+// significant decimal digits preserve all finite binary32 values.
+func usdFloat(b: &mut text.StringBuilder, value: f64) -> bool {
+    let f = value as f32
+    if f == 0.0f32 { return b.Append("0"); }
+    if f == 1.0f32 { return b.Append("1"); }
+    var buf: [24]u8
+    let s = text.FormatF64(f as f64,8,true,0,32,buf[..]) ?? b""
+    return s.len > 0 && b.Append(str.from_bytes(s))
+}
+
+func usdTriple(b: &mut text.StringBuilder, v: V) -> bool {
+    return b.Append("(") && usdFloat(b,v.x) && b.Append(",") && usdFloat(b,v.y) &&
+           b.Append(",") && usdFloat(b,v.z) && b.Append(")")
+}
+
+// Keep lines short enough for tools that inspect an ASCII layer directly.
+func usdComma(b: &mut text.StringBuilder, i: usize) -> bool {
+    if i == 0 { return true; }
+    if i%32 == 0 { return b.Append(",\n"); }
+    return b.Append(",")
+}
+
+// A static layer shows the requested pose even without a skeletal
+// evaluator. An animated layer uses this same mesh in its bind pose.
+func usdBase(e: Expression, animate: bool) -> bool {
+    if !e.valid || count == 0 || count > points.len || length == 0 ||
+       length > indices.len || length%3 != 0 { return false; }
+    for i in 0..count {
+        let v = portablePoint(i)
+        restPosition[i] = packedPoint(v.p)
+        restNormal[i] = packedPoint(v.n)
+        if !isUnit(restNormal[i]) { return false; }
+        usdPoints[i] = restPosition[i]
+        usdNormals[i] = restNormal[i]
+    }
+    if !sumFans(restArea[..],false) { return false; }
+    let weights = rigWeights(e)
+    for j in 0..weights.len {
+        let w = weights[j]
+        if !(w >= 0.0 && w <= 1.0) { return false; }
+        if animate || w == 0.0 { continue; }
+        var bounds: RigBounds
+        if !prepareMorph(j,&mut bounds) { return false; }
+        for i in 0..count {
+            usdPoints[i] = shift(usdPoints[i],offsetPosition[i],w)
+            usdNormals[i] = shift(usdNormals[i],offsetNormal[i],w)
+        }
+    }
+    return true
+}
+
+func usdMesh(b: &mut text.StringBuilder) -> bool {
+    if !b.Append("""
+        uniform token subdivisionScheme = "none"
+        uniform bool doubleSided = true
+        rel material:binding = </Liora/Look>
+        int[] faceVertexCounts = [
+        """) { return false; }
+    for i in 0..(length/3) {
+        if !usdComma(b,i) || !b.Append("3") { return false; }
+    }
+    if !b.Append("]\nint[] faceVertexIndices = [") { return false; }
+    for i in 0..length {
+        if !usdComma(b,i) || !b.AppendU64(indices[i] as u64) { return false; }
+    }
+    if !b.Append("]\npoint3f[] points = [") { return false; }
+    var bounds: RigBounds
+    for i in 0..count {
+        if !rigBounds(&mut bounds,i,usdPoints[i]) || !usdComma(b,i) || !usdTriple(b,usdPoints[i]) { return false; }
+    }
+    let a = bounds.low
+    let z = bounds.high
+    if !b.Append("]\nfloat3[] extent = [") || !usdTriple(b,vec(a[0] as f64,a[1] as f64,a[2] as f64)) ||
+       !b.Append(",") || !usdTriple(b,vec(z[0] as f64,z[1] as f64,z[2] as f64)) ||
+       !b.Append("]\nnormal3f[] normals = [") { return false; }
+    for i in 0..count {
+        let n = unit(usdNormals[i])
+        if !isUnit(n) || !usdComma(b,i) || !usdTriple(b,n) { return false; }
+    }
+    if !b.Append("] (interpolation = \"vertex\")\ncolor3f[] primvars:displayColor = [") { return false; }
+    for i in 0..count {
+        let c = portraitColor(i)
+        if !usdComma(b,i) || !usdTriple(b,vec(c[0] as f64,c[1] as f64,c[2] as f64)) { return false; }
+    }
+    return b.Append("] (interpolation = \"vertex\")\n")
+}
+
+func usdInput(j: usize) -> str {
+    let names = ["roughness","metallic","ior","clearcoat","clearcoatRoughness"]
+    return names[j]
+}
+
+// Indexed varying material fields share the portable surface table.
+// Each vertex can select its own finish without splitting the mesh.
+func usdPrimvars(b: &mut text.StringBuilder) -> bool {
+    for j in 0..5 {
+        let name = usdInput(j)
+        if !b.Append("float[] primvars:") || !b.Append(name) || !b.Append(" = [") { return false; }
+        for g in 0..surfaceCount {
+            let finish = surfaceFinish(g)
+            let values = [finish.roughness,finish.metallic,finish.ior,finish.coat,finish.coatRoughness]
+            if !usdComma(b,g) || !usdFloat(b,values[j]) { return false; }
+        }
+        if !b.Append("] (interpolation = \"vertex\")\nint[] primvars:") ||
+           !b.Append(name) || !b.Append(":indices = [") { return false; }
+        for i in 0..count {
+            let group = surfaceGroup(points[i].u as usize)
+            if group >= surfaceCount || !usdComma(b,i) || !b.AppendU64(group as u64) { return false; }
+        }
+        if !b.Append("]\n") { return false; }
+    }
+    return true
+}
+
+func usdLook(b: &mut text.StringBuilder) -> bool {
+    if !b.Append("""
+        def Material "Look" {
+            token outputs:surface.connect = </Liora/Look/Surface.outputs:surface>
+            def Shader "Color" {
+                uniform token info:id = "UsdPrimvarReader_float3"
+                string inputs:varname = "displayColor"
+                float3 outputs:result
+            }
+            def Shader "Surface" {
+                uniform token info:id = "UsdPreviewSurface"
+                token outputs:surface
+                color3f inputs:diffuseColor.connect = </Liora/Look/Color.outputs:result>
+        """) { return false; }
+    for i in 0..5 {
+        let name = usdInput(i)
+        if !b.Append("\n        float inputs:") || !b.Append(name) || !b.Append(".connect = </Liora/Look/") ||
+           !b.Append(name) || !b.Append(".outputs:result>") { return false; }
+    }
+    if !b.Append("\n    }\n") { return false; }
+    for i in 0..5 {
+        let name = usdInput(i)
+        if !b.Append("    def Shader \"") || !b.Append(name) || !b.Append("\" {\n") ||
+           !b.Append("        uniform token info:id = \"UsdPrimvarReader_float\"\n        string inputs:varname = \"") ||
+           !b.Append(name) || !b.Append("\"\n        float outputs:result\n    }\n") { return false; }
+    }
+    return b.Append("}\n")
+}
+
+func usdLayer(b: &mut text.StringBuilder, e: Expression, animate: bool) -> bool {
+    if !usdBase(e,animate) || !b.Append("""
+        #usda 1.0
+        (
+            defaultPrim = "Liora"
+            upAxis = "Y"
+            metersPerUnit = 0.1
+        """) { return false; }
+    if animate {
+        if !b.Append("\n    timeCodesPerSecond = 60\n    framesPerSecond = 60\n    startTimeCode = 0\n    endTimeCode = ") ||
+           !b.AppendU64((clipKeys-1) as u64) || !b.Append("\n)\ndef SkelRoot \"Liora\" {\n") ||
+           !usdRig(b,e) { return false; }
+    } else if !b.Append("\n)\ndef Xform \"Liora\" {\n") { return false; }
+    if !usdLook(b) || !b.Append("def Mesh \"Mesh\" (\n    prepend apiSchemas = [\"MaterialBindingAPI\"") ||
+       (animate && !b.Append(",\"SkelBindingAPI\"")) || !b.Append("]\n) {\n") ||
+       !usdMesh(b) || !usdPrimvars(b) || (animate && !usdTargets(b)) { return false; }
+    return b.Append("}\n}\n")
+}
+
+func writeUsd(dir: str, e: Expression, animate: bool) -> bool uses /fs:rw {
+    var b = text.NewStringBuilder(usdBytes[..])
+    return usdLayer(&mut b,e,animate) && saveStageFile(dir,"portrait.usda",b.Bytes())
+}
+
+test "USD float literals round-trip packed portrait values" {
+    let samples = [0.0,1.0,0.234567891,-0.00001191123,-1.28973124,2.0e-28,0.9999999341]
+    var buf: [64]u8
+    for x in samples {
+        var b = text.NewStringBuilder(buf[..])
+        assert(usdFloat(&mut b,x))
+        let y = match text.ParseFloat(b.Bytes()) {
+            Result.Ok(v) => v,
+            _ => 1.0e200,
+        }
+        assert((y as f32) == (x as f32))
+    }
+    var limited = text.NewStringBuilder(buf[..2])
+    assert(!usdFloat(&mut limited,0.35))
+    assert(!usdFloat(&mut limited,numeric.LdexpF64(1.0,1024)))
+}
+
+test "USD preserves the posed surface or a bound animated rest mesh" {
+    let original = actor
+    actor = defaults()
+    add(vec(0.15,0.36,0.7),5,0.0,0.0)
+    add(vec(0.20,0.36,0.7),5,1.0,0.0)
+    add(vec(0.15,0.39,0.7),5,0.0,1.0)
+    triangle(0,1,2)
+    for i in 0..3 { points[i].n = unit(points[i].n); }
+    let e = Expression.{ valid: true, brow: 0.5, gaze: 0.5 }
+    var layer = text.NewStringBuilder(usdBytes[..])
+    assert(usdLayer(&mut layer,e,false))
+    assert(str.starts_with(layer.String(),"#usda 1.0") && str.contains(layer.String(),"metersPerUnit = 0.1"))
+    assert(str.contains(layer.String(),"faceVertexIndices = [0,1,2]"))
+    assert(str.contains(layer.String(),"UsdPrimvarReader_float3") && str.contains(layer.String(),"UsdPreviewSurface"))
+    assert(str.contains(layer.String(),"primvars:metallic:indices = [2,2,2]"))
+    assert(!str.contains(layer.String(),"SkelAnimation") && usdPoints[0].y > restPosition[0].y)
+    layer.Reset()
+    assert(usdLayer(&mut layer,e,true))
+    assert(usdPoints[0].y == restPosition[0].y)
+    assert(str.contains(layer.String(),"def SkelRoot \"Liora\"") && str.contains(layer.String(),"endTimeCode = 960"))
+    assert(str.contains(layer.String(),"blendShapeWeights.timeSamples") && str.contains(layer.String(),"960: ["))
+    assert(str.contains(layer.String(),"rel skel:blendShapeTargets = [</Liora/Mesh/smile>"))
+    assert(str.contains(layer.String(),"def BlendShape \"brow\"") && str.contains(layer.String(),"pointIndices = [0,1,2]"))
+    assert(str.contains(layer.String(),"uniform vector3f[] normalOffsets = ["))
+    layer.Reset()
+    indices[2] = 3
+    assert(!usdLayer(&mut layer,e,false))
+    actor = original
+    count = 0
+    length = 0
+}

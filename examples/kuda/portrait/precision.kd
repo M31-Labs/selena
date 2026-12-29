@@ -1,0 +1,98 @@
+pkg portrait
+
+import (
+    std.math as numeric
+    std.text
+)
+
+struct Controls {
+    subdivisions: usize,
+    seed: usize,
+    curl: f64,
+    turns: f64,
+    clump: f64,
+    strandWidth: f64,
+    flyaway: f64,
+    dermis: [4]f64,
+    tissue: [4]f64,
+    fibers: [4]f64,
+    iris: [4]f64,
+    front: bool,
+}
+
+var actor: Controls
+
+func defaults() -> Controls {
+    return Controls.{ subdivisions: 2, curl: 0.004, turns: 1.8, clump: 0.23, strandWidth: 1.0, flyaway: 1.0,
+        dermis: [0.766,0.369,0.255,0.57], tissue: [0.65,0.5,0.5,0.5],
+        fibers: [0.172,0.043,0.016,0.5], iris: [0.036,0.496,0.481,0.53] }
+}
+
+// Parse exact arity, rejecting missing fields, extra components and nonfinite values.
+func numbers(arg: str, mut result: []mut f64) -> bool {
+    var pos: usize
+    for i in 0..result.len {
+        let start = pos
+        while pos < arg.len && arg[pos] != 44 { pos += 1; }
+        if start == pos || ((pos < arg.len) != (i+1 < result.len)) { return false; }
+        let x = match text.ParseFloat(arg.bytes()[start..pos]) {
+            Result.Ok(v) => v,
+            _ => 1.0e200,
+        }
+        if !numeric.IsFiniteF64(x) || math.abs(x) > 1.0e10 { return false; }
+        result[i] = x
+        pos += 1
+    }
+    return true
+}
+
+func setting(arg: str, mut seen: []mut bool) -> bool {
+    let names = ["--subdivisions=","--seed=","--curl=","--turns=","--clump=","--strand-width=","--flyaway=",
+                 "--dermis=","--tissue=","--fibers=","--iris="]
+    for i in 0..names.len {
+        if !str.starts_with(arg,names[i]) { continue; }
+        if seen[i] { return false; }
+        seen[i] = true
+        let value = str.slice(arg,names[i].len,arg.len)
+        if i < 2 {
+            let limit = if i == 0 { 2u64 } else { 65535u64 }
+            let n = text.ScanU64(value.bytes(),limit)
+            if !n.ok || n.consumed != value.len { return false; }
+            if i == 0 { actor.subdivisions = n.val as usize; } else { actor.seed = n.val as usize; }
+            return true
+        }
+        var v: [4]f64
+        if i < 7 {
+            let high = [0.04f64,8.0,1.0,2.0,2.0]
+            if !numbers(value,v[..1]) || v[0] < 0.0 || v[0] > high[i-2] || (i == 5 && v[0] < 0.35) { return false; }
+            if i == 2 { actor.curl = v[0]; }
+            if i == 3 { actor.turns = v[0]; }
+            if i == 4 { actor.clump = v[0]; }
+            if i == 5 { actor.strandWidth = v[0]; }
+            if i == 6 { actor.flyaway = v[0]; }
+            return true
+        }
+        if !numbers(value,v[..]) { return false; }
+        for j in 0..4 { if v[j] < 0.0 || v[j] > 1.0 { return false; } }
+        if i == 7 && v[3] >= 0.15 { actor.dermis = v; return true; }
+        if i == 8 { actor.tissue = v; return true; }
+        if i == 9 { actor.fibers = v; return true; }
+        if i == 10 && v[3] >= 0.15 && v[3] <= 0.72 { actor.iris = v; return true; }
+        return false
+    }
+    return false
+}
+
+func controlSource(code: &mut text.StringBuilder) -> bool {
+    let names = ["Dermis","Tissue","Fibers","Iris"]
+    let values = [actor.dermis,actor.tissue,actor.fibers,actor.iris]
+    for i in 0..names.len {
+        if !code.Append("\nfunc ") || !code.Append(names[i]) || !code.Append("() -> [4]f32 {\n    return [") { return false; }
+        for j in 0..4 {
+            if (j > 0 && !code.Append(", ")) || !code.AppendF64(values[i][j],9) || !code.Append("f32") { return false; }
+        }
+        if !code.Append("]\n}\n") { return false; }
+    }
+    let front = if actor.front { "true" } else { "false" }
+    return code.Append("\nfunc Frontal() -> bool { return ") && code.Append(front) && code.Append("; }\n")
+}

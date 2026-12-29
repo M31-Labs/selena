@@ -4,7 +4,7 @@ fn oval(p: vec2, center: vec2, radii: vec2) -> float {
     return exp(-dot(q,q))
 }
 
-fn freckles(p: vec2) -> float {
+fn freckles(p: vec2, amount: float) -> float {
     let q = p*36.0
     let id = floor(q)
     // Integer-valued cells and powers of two keep the pigment pattern
@@ -13,7 +13,8 @@ fn freckles(p: vec2) -> float {
     let h = fract(seed*(seed+37.0)/2048.0)
     let origin = 0.13 + 0.74*fract(vec2(h*37.7,h*8.3))
     let d = length(fract(q)-origin)
-    return smoothstep(0.63,0.88,h)*(1.0-smoothstep(0.025,0.21,d))
+    let threshold = 1.0-0.74*amount
+    return smoothstep(threshold,threshold+0.25,h)*(1.0-smoothstep(0.025,0.21,d))
 }
 
 
@@ -33,7 +34,35 @@ fn grain(p: vec2) -> float {
     return mix(a,b,w.y)
 }
 
-fn complexion(p: vec3, n: vec3, v: vec3, light: vec3, uv: vec2, id: float, footprint: float) -> vec3 {
+// Value and analytic gradient of the same height field. This gives a
+// continuous normal between pores, including across a tessellation seam.
+fn grainSlope(p: vec2) -> vec3 {
+    let d = fract(p)
+    let w = d*d*(vec2(3.0)-2.0*d)
+    let dw = 6.0*d*(vec2(1.0)-d)
+    let a = cell(p)
+    let b = cell(p+vec2(1.0,0.0))
+    let c = cell(p+vec2(0.0,1.0))
+    let e = cell(p+vec2(1.0))
+    let lower = mix(a,b,w.x)
+    let upper = mix(c,e,w.x)
+    return vec3(mix(lower,upper,w.y),dw.x*mix(b-a,e-c,w.y),dw.y*(upper-lower))
+}
+
+// The light's angular radius broadens the two surface lobes. Both share
+// the same Fresnel budget. The cosine belongs outside the BRDF.
+fn skinReflection(n: vec3, v: vec3, light: vec3, roughness: float, radius: float, fresnel: float) -> float {
+    let nl = saturate(dot(n,light))
+    let nv = saturate(dot(n,v))
+    let nh = saturate(dot(n,normalize(light+v)))
+    let slope = roughness*roughness
+    let a2 = clamp(slope*slope+radius*radius,0.0001,1.0)
+    let narrow = ggxDielectric(nh,nl,nv,fresnel,sqrt(a2))
+    let broad = ggxDielectric(nh,nl,nv,fresnel,sqrt(mix(a2,1.0,0.24)))
+    return nl*mix(narrow,broad,0.26)
+}
+
+fn complexion(p: vec3, n: vec3, v: vec3, light: vec3, uv: vec2, id: float, footprint: float, base: vec4, detail: vec4) -> vec3 {
     let q = vec2(abs(p.x),p.y)
     let front = smoothstep(0.26,0.62,p.z)
     let cheek = oval(q,vec2(0.409,-0.131),vec2(0.245,0.178))
@@ -52,33 +81,36 @@ fn complexion(p: vec3, n: vec3, v: vec3, light: vec3, uv: vec2, id: float, footp
     // roughness vary across the forehead, cheeks and bridge of the nose.
     let st = p.xy + p.z*vec2(0.16,0.093)
     let fleck = grain(st*23.0)-0.5
-    let micro = grain(st*93.0)-0.5
-    let fine = 1.0-smoothstep(0.004,0.012,footprint)
-    let pores = vec2(micro,grain(st.yx*114.0)-0.5)
-    let b = normalize(n+vec3(pores*0.095*fine,0.0))
-    let rough = saturate(0.57-0.15*nose-0.112*cheek+0.16*micro*fine+0.08*fleck)
-    let spots = freckles(p.xy)*front*(0.83*cheek+0.32*nose)*fine
-    let complexionBase = vec3(0.766,0.369,0.255)*(1.0+0.057*fleck+0.036*micro*fine-0.34*spots)
-    let pigment = complexionBase*mix(vec3(1.0),vec3(1.125,0.637,0.768),peach)
+    let pores = grainSlope(st*122.0)
+    let fine = 1.0-smoothstep(0.37,0.82,122.0*footprint)
+    let poreStrength = detail.z*fine
+    let micro = poreStrength*(pores.x-0.5)
+    let slope = vec3(pores.yz,dot(pores.yz,vec2(0.16,0.093)))
+    let b = normalize(n-0.106*poreStrength*(slope-n*dot(n,slope)))
+    let rough = clamp(base.w*(1.0-0.212*nose-0.139*cheek)+0.17*micro+0.046*fleck,0.15,1.0)
+    let spots = freckles(p.xy,detail.y)*front*(0.83*cheek+0.32*nose)*fine
+    let melanin = transmittance(vec3(0.37,0.52,0.69),spots*(0.65+0.72*detail.y))
+    let blood = transmittance(vec3(0.015,0.552,0.322),2.0*detail.w*peach)
+    let pigment = min(vec3(1.0),base.rgb*melanin*blood*(1.0+0.065*fleck+0.078*micro))
     let makeup = front*oval(q,vec2(0.402,0.241),vec2(0.18,0.098))
     let foundation = pigment*mix(vec3(1.0),vec3(0.713,0.399,0.556),makeup)
 
-    // Red travels farther through skin. A wider red lobe softens the
-    // terminator while the specular lobes see the unwrapped surface.
-    let ndl = dot(b,light)
-    let diffuse = saturate((vec3(ndl)+vec3(0.62,0.29,0.19))/vec3(1.62,1.29,1.19))
+    let scatter = detail.x
+    let diffuse = diffuseWrap(dot(n,light),scatter*vec3(0.734,0.351,0.211))
+    let fresnel = fresnelSchlick(1.0,1.40,dot(v,normalize(light+v)))
+    let oil = skinReflection(b,v,light,rough,0.104,fresnel)
     let bounce = smoothstep(-0.43,0.96,dot(n,vec3(0.74,0.07,0.668)))
-    let fill = vec3(0.148,0.124,0.174)+vec3(0.112,0.247,0.418)*bounce
-    let softbox = vec3(1.204,1.105,0.92)*diffuse
-    let sheen = saturate(dot(b,normalize(light+v)))
-    let wide = pow(sheen,14.0+17.0*(1.0-rough))
-    let narrow = pow(sheen,198.0-161.0*rough)
-    let oil = vec3(1.0,0.899,0.793)*(0.061*wide+0.182*(1.0-rough)*narrow)
+    let fill = vec3(0.207,0.156,0.192)+vec3(0.13,0.256,0.426)*bounce
+    let direct = vec3(5.03,4.045,3.272)
+    let reflected = direct*(diffuse*foundation*(1.0-fresnel)+vec3(oil))
     let backlit = pow(saturate(dot(n,vec3(0.81,0.23,-0.54))),1.6)
-    let scatter = vec3(0.47,0.084,0.047)*(0.47*ear+0.19*nose+0.17*cheek)*(0.24+backlit)
+    // An optical depth map for thin tissue on the ear and nasal wing.
+    let thin = saturate(ear+0.44*nose+0.23*cheek)
+    let through = transmittance(vec3(1.02,2.87,3.42),1.76-0.94*thin)
+    let transmission = scatter*through*thin*(0.32+1.46*backlit)
     let fuzz = pow(1.0-saturate(dot(n,v)),3.6)
     let edge = vec3(0.497,0.741,0.925)*(0.193*fuzz+0.624*backlit)
-    var skin = (foundation*(fill+softbox)+oil)*ao+scatter+edge
+    var skin = (foundation*fill+reflected)*ao+transmission+edge
     if id == 12.0 {
         let rim = 1.0-smoothstep(0.0,0.72,uv.y)
         let crease = exp(-420.0*(uv.y-0.328)*(uv.y-0.328))
@@ -86,21 +118,25 @@ fn complexion(p: vec3, n: vec3, v: vec3, light: vec3, uv: vec2, id: float, footp
     }
     if id == 13.0 {
         let wet = 1.0-smoothstep(0.008,0.081,uv.y)
-        skin = skin+vec3(0.182,0.123,0.097)*wet*(0.33+0.67*wide)
+        skin = skin+vec3(0.182,0.123,0.097)*wet*(0.33+0.67*saturate(21.0*oil))
     }
     return skin
 }
 
 // Iris striations, limbal ring, a small caustic underneath the pupil and
 // a window reflected across the cornea. The pupil follows the same glints.
-fn iris(q: vec2, v: vec3) -> vec3 {
+fn iris(q: vec2, v: vec3, pigmentRadius: vec4) -> vec3 {
     let r = length(q)
     let a = atan2(q.y,q.x+0.00001)
-    let fiber = 0.56+0.19*sin(48.0*a+4.0*r)+0.14*sin(a*31.0-r*11.0)+0.068*sin(a*61.0-r*7.0)
-    let ocean = mix(vec3(0.004,0.032,0.073),vec3(0.036,0.496,0.481),fiber)
-    let gold = vec3(0.658,0.294,0.042)*(1.0-smoothstep(0.51,0.716+0.08*fiber,r))
-    let base = mix(ocean+gold,vec3(0.002,0.009,0.026),smoothstep(0.786,0.985,r))
-    let pigment = mix(vec3(0.0016,0.0011,0.0056),base,smoothstep(0.502,0.563,r))
+    // Radial fibers compress into the limbal ring when the pupil dilates.
+    let pupil = pigmentRadius.w
+    let radial = saturate((r-pupil)/(1.0-pupil))
+    let fiber = 0.56+0.19*sin(48.0*a+2.0*radial)+0.14*sin(a*31.0-radial*5.6)+0.088*sin(a*61.0-r*7.0)
+    let irisColor = pigmentRadius.rgb
+    let body = irisColor*(0.078+1.025*fiber)
+    let gold = vec3(0.734,0.328,0.052)*length(irisColor)*(1.0-smoothstep(0.0,0.34+0.19*fiber,radial))
+    let base = mix(body+gold,vec3(0.002,0.009,0.026),smoothstep(0.786,0.985,r))
+    let pigment = mix(vec3(0.0016,0.0011,0.0056),base,smoothstep(pupil-0.022,pupil+0.023,r))
     let pool = pigment*(1.0-0.884*smoothstep(-0.382,0.564,q.y))
     let view = q-0.38*v.xy
     let window = oval(view,vec2(-0.02,0.379),vec2(0.564,0.254))
@@ -108,7 +144,7 @@ fn iris(q: vec2, v: vec3) -> vec3 {
     let caustic = oval(q,vec2(0.143,-0.671),vec2(0.490,0.195))
     let glint = exp(-400.0*(r-0.767)*(r-0.767))*saturate(-q.y)
     return pool+vec3(0.054,0.071,0.123)*window+vec3(0.123,0.157,0.243)*strip
-        +vec3(0.106,0.209,0.161)*caustic+vec3(0.06,0.113,0.098)*glint
+        +(vec3(0.078,0.092,0.063)+0.221*irisColor)*caustic+vec3(0.06,0.113,0.098)*glint
 }
 
 // The wide locks bend continuously over the crown, fall along the temples
@@ -130,7 +166,7 @@ fn sweepDirection(p: vec3, n: vec3) -> vec3 {
 // Kajiya-Kay lobes shifted in opposite directions along the strand.
 // U crosses each lock. V follows the root to the tapered end. On a thin
 // flyaway U encodes pigment instead, so V's gradient supplies the tangent.
-fn groom(n: vec3, v: vec3, light: vec3, t: vec3, uv: vec2, fine: float, id: float) -> vec3 {
+fn groom(n: vec3, v: vec3, light: vec3, t: vec3, uv: vec2, fine: float, id: float, fiberTint: vec4) -> vec3 {
     let h = normalize(light+v)
     let axis = dot(h,t)
     let diffuse = 0.085+0.915*saturate(0.53+0.47*dot(n,light))
@@ -147,19 +183,26 @@ fn groom(n: vec3, v: vec3, light: vec3, t: vec3, uv: vec2, fine: float, id: floa
     let copper = pow(saturate(dot(n,vec3(-0.936,0.29,0.198))),4.0)
     var shade = 0.19+0.48*step(8.5,id)
     if id == 17.0 { shade = 0.14+0.81*uv.x }
-    let brown = mix(vec3(0.013,0.0031,0.0064),vec3(0.172,0.043,0.016),shade)
+    let pigment = fiberTint.rgb*(0.071+0.929*shade)
+    let glossTint = sqrt(fiberTint.rgb)
     let root = 0.62+0.38*smoothstep(0.0,0.22,uv.y)
-    let glossy = vec3(0.242,0.147,0.102)*primary+vec3(0.164,0.041,0.012)*secondary
+    let glossy = (vec3(0.091,0.073,0.061)+0.369*glossTint)*primary+0.929*fiberTint.rgb*secondary
     let edge = vec3(0.137,0.252,0.478)*(0.037*rim+0.29*kick)
     let thread = 0.61+0.68*split+0.13*fine*ribbon
-    let flare = vec3(0.181,0.046,0.010)*copper
-    return root*grainLevel*brown*diffuse+thread*(root*glossy+edge+flare)
+    let flare = fiberTint.rgb*vec3(1.05,1.03,0.873)*copper
+    return root*grainLevel*pigment*diffuse+thread*(2.0*fiberTint.w*root*glossy+edge+flare)
 }
 
 material Portrait {
     param expression : vec4
     param eye : vec4
     param performance : vec4
+    param dermis : vec4
+    param tissue : vec4
+    param fibers : vec4
+    param irisTint : vec4
+    param handleCount : float
+    param handles : array<vec4,48>
     varying rest : vec3
     varying normal : vec3
     varying detail : vec3
@@ -179,19 +222,25 @@ material Portrait {
         let arc = sqrt(max(0.0,1.0-side*side))*(1.0-0.16*side*side)
         var posed = p
         var n = geo.normal
+        var dx = vec3(0.0)
+        var dy = vec3(0.0)
+        var dz = vec3(0.0)
         // The cheek and the corners of the mouth share one displacement.
         // Only the oral lining follows the moving lips. The upper teeth
         // remain fixed to the skull.
         if (id == 0.0 || id == 6.0 || id == 7.0 || id == 14.0) && p.z > 0.0 {
             let corner = smoothstep(0.008,0.315,q.x)
             let region = (1.0-smoothstep(0.105,0.24,abs(q.y+0.476)))*(1.0-smoothstep(0.302,0.53,q.x))
-            let cheek = oval(q,vec2(0.398,-0.16),vec2(0.185,0.201))
+            let cheek = fieldWeight(p-vec3(sign(p.x)*0.398,-0.16,0.643),vec3(0.416,0.465,0.475))
             let front = smoothstep(0.23,0.65,p.z)
             let shift = smile*front*region*corner
-            let swell = smile*front*cheek
+            let swell = smile*cheek.w
             let brow = lift*front*oval(q,vec2(0.329,0.375),vec2(0.308,0.125))
             posed = p + vec3(sign(p.x)*0.022*shift,0.079*shift+0.024*swell+0.043*brow,0.019*swell+0.007*shift)
-            n = normalize(n+vec3(sign(p.x)*swell*(q.x-0.398),swell*(q.y+0.16),0.0))
+            let pull = smile*vec3(0.0,0.024,0.019)
+            dx = pull*cheek.x
+            dy = pull*cheek.y
+            dz = pull*cheek.z
         }
         // Keep the endpoints in sync with portrait/model.kd jawDelta.
         if id == 0.0 || id == 6.0 || id == 14.0 {
@@ -235,6 +284,35 @@ material Portrait {
             let rootArc = sqrt(max(0.0,1.0-u*u))*(1.0-0.16*u*u)
             posed = p+blink*vec3(0.0,-0.084*rootArc-0.055*uv.y,0.012+0.020*rootArc*rootArc+0.018*uv.y)
         }
+        // Sample all supports in rest space so overlapping handles compose
+        // additively. Transport the normal once through the total Jacobian.
+        for (var i = 0u; float(i) < handleCount; i += 1u) {
+            let row = 3u*i
+            let center = handles[row]
+            let driver = center.w
+            var amount = 1.0
+            if driver == 0.0 { amount = smile }
+            if driver == 1.0 { amount = expression.y }
+            if driver == 2.0 { amount = lift }
+            if driver == 3.0 { amount = max(0.0,1.0-2.0*expression.w) }
+            if driver == 4.0 { amount = max(0.0,2.0*expression.w-1.0) }
+            if driver == 5.0 { amount = performance.x }
+            if driver == 6.0 { amount = max(0.0,performance.y-expression.y) }
+            if driver == 7.0 { amount = max(0.0,performance.z-expression.y) }
+            let end = handles[row+1u].xyz
+            let support = handles[row+2u]
+            var pull = amount*end
+            var w = fieldWeight(p-center.xyz,support.xyz)
+            if support.w > 0.0 {
+                w = fieldFiber(p,center.xyz,end,support.x)
+                pull = amount*support.w*(center.xyz-end)
+            }
+            posed += pull*w.w
+            dx += pull*w.x
+            dy += pull*w.y
+            dz += pull*w.z
+        }
+        n = deformNormal(n,dx,dy,dz)
         rest = p
         normal = normalMatrix*n
         detail = vec3(uv,id)
@@ -266,7 +344,7 @@ material Portrait {
         var z = geo.fragCoord.z-1.0
 
         if id == 0.0 || id == 12.0 || id == 13.0 {
-            ink = complexion(p,n,v,light,uv,id,footprint)
+            ink = complexion(p,n,v,light,uv,id,footprint,dermis,tissue)
             z = -z
         }
         if id == 1.0 {
@@ -278,7 +356,7 @@ material Portrait {
         }
         if id >= 2.0 && id <= 4.0 {
             let cornea = (p.xy-vec2(sign(p.x)*0.319,0.136))/0.091
-            ink = iris(cornea,v)
+            ink = iris(cornea,v,irisTint)
             if id == 4.0 {
                 let dotLight = length((uv-vec2(0.5))*vec2(1.933,2.338))
                 ink = ink+vec3(2.25,2.09,1.863)*(1.0-smoothstep(0.395,1.0,dotLight))
@@ -290,7 +368,7 @@ material Portrait {
                 let stroke = uv.x*286.0-uv.y*(6.7+8.7*uv.x)+grain(uv*8.0)
                 let hairs = 0.65+fine*(0.096*sin(stroke)+0.076*sin(stroke*1.718))
                 let plume = smoothstep(0.18,0.52,abs(uv.y-0.5))
-                ink = vec3(0.062,0.017,0.013)*(0.37+diffuse)*(hairs+1.15*plume)
+                ink = (vec3(0.004,0.002,0.005)+0.335*fibers.rgb)*(0.37+diffuse)*(hairs+1.15*plume)
             }
         }
         if id == 6.0 {
@@ -311,7 +389,7 @@ material Portrait {
                 let tangent = dx*du.y+dy*dv.y
                 t = tangent/max(length(tangent),0.000000001)
             }
-            ink = groom(n,v,light,t,uv,fine,id)
+            ink = groom(n,v,light,t,uv,fine,id,fibers)
         }
         if id == 10.0 {
             let warp = sin(882.0*uv.x+2.41*sin(uv.y*21.0))

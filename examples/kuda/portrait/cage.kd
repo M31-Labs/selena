@@ -1,0 +1,89 @@
+pkg portrait
+
+import (
+    geometry
+    std.math as trig
+)
+
+// Keep the 80 by 56 control cage and the final 320 by 221 grid in
+// the same storage. The intermediate grid has 160 by 111 vertices.
+var skullGrid: [70720]geometry.Vec3
+var skullStep: [17760]geometry.Vec3
+
+func refineSkull(levels: usize) -> bool {
+    if levels > 2 { return false; }
+    for j in 0..56 {
+        let v = fraction(4*j+1,222)
+        // Concentrate rings on the face. Ring 16 follows the lip seam
+        // even when displaying the unrefined control cage.
+        let y = 0.12-1.12*trig.CosF64(pi*v+0.0933*trig.SinF64(tau*v))
+        let s = skull(y)
+        for i in 0..80 {
+            let u = fraction(i,80)
+            let a = trig.SinCosF64(tau*u-0.46*trig.SinF64(tau*u))
+            skullGrid[80*j+i] = geometry.Vec3.{ x: a.sin*s.width, y: y, z: s.center+a.cos*s.depth }
+        }
+    }
+    if levels == 0 { return true; }
+    if !geometry.CatmullClark(skullGrid[..4480],80,56,true,skullStep[..]) { return false; }
+    return levels == 1 || geometry.CatmullClark(skullStep[..],160,111,true,skullGrid[..])
+}
+
+// Displace after refinement so the cage smooths the cranium without
+// smoothing out the bridge of the nose, lid folds or oral cavity.
+func skullSurface(src: []geometry.Vec3, width: usize, rows: usize) {
+    let base = count
+    for j in 0..rows {
+        let y = src[j*width].y
+        let s = skull(y)
+        let v = (1.0+220.0*fraction(j,rows-1))/222.0
+        for i in 0..width {
+            let p = src[j*width+i]
+            let x = p.x
+            var z = p.z
+            let facing = (z-s.center)/s.depth
+            if facing > 0.06 {
+                z += relief(x,y)*ramp(facing,0.06,0.42)
+                if math.abs(y+0.476) < 0.10 && math.abs(x) < 0.30 {
+                    let widthScale = math.sqrt(math.max(0.0,1.0-sq(x/0.295)))
+                    let d = math.abs(y-lipLine(x))/(0.23+0.77*widthScale)
+                    z -= 0.124*(1.0-ramp(d,0.011,0.039))*(1.0-ramp(math.abs(x),0.176,0.287))
+                }
+            }
+            add(vec(x,y+0.066*ramp(y,-0.59,-0.985),z),0,fraction(i,width),v)
+        }
+    }
+    grid(base,width,rows,true,false)
+    add(vec(0.0,-0.934,skull(-1.0).center),0,0.5,0.0)
+    fan(base,width,count-1,true)
+    add(vec(0.0,1.24,skull(1.24).center),0,0.5,1.0)
+    fan(base+width*(rows-1),width,count-1,false)
+}
+
+test "skull levels retain the lip recess and nose profile across the seam" {
+    assert(!refineSkull(3))
+    let original = actor
+    actor = defaults()
+    let widths = [80usize,160,320]
+    let rows = [56usize,111,221]
+    for level in 0..3 {
+        actor.subdivisions = level
+        let width = widths[level]
+        let step = width/80
+        head()
+        assert(!overflow && count == width*rows[level]+2 && length == width*rows[level]*6)
+        let lip = points[16*step*width].p
+        assert(math.abs(lip.y-lipLine(lip.x)) < 0.002)
+        assert(math.abs(skin(lip.x,lip.y)-lip.z-0.124) < 0.002)
+        let center = 22*step*width
+        let nose = points[center].p
+        let left = points[center+width-1].p
+        let right = points[center+1].p
+        assert(math.abs(nose.x) < 0.0000001 && points[center].n.z > 0.0)
+        assert(math.abs(left.x+right.x) < 0.0000001 && math.abs(left.z-right.z) < 0.0000001)
+        assert(math.abs(skin(nose.x,nose.y)-nose.z) < 0.002)
+        count = 0
+        length = 0
+    }
+    actor = original
+}

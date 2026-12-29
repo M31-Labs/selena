@@ -203,36 +203,11 @@ func skin(x: f64, y: f64) -> f64 {
 }
 
 func head() {
-    let width: usize = 320
-    let rows: usize = 222
-    let base = count
-    for j in 0..rows {
-        let v = fraction(j+1,rows+1)
-        // Concentrate rings and meridians over the mobile face.
-        let y = 0.12-1.12*trig.CosF64(pi*v+0.064*trig.SinF64(tau*v))
-        let s = skull(y)
-        for i in 0..width {
-            let u = fraction(i,width)
-            let a = trig.SinCosF64(tau*u-0.46*trig.SinF64(tau*u))
-            let x = a.sin*s.width
-            var z = s.center + a.cos*s.depth
-            if a.cos > 0.06 {
-                z += relief(x,y)*ramp(a.cos,0.06,0.42)
-                // Leave room for the lining behind the vermilion border.
-                if math.abs(y+0.476) < 0.10 && math.abs(x) < 0.30 {
-                    let widthScale = math.sqrt(math.max(0.0,1.0-sq(x/0.295)))
-                    let d = math.abs(y-lipLine(x))/(0.23+0.77*widthScale)
-                    z -= 0.124*(1.0-ramp(d,0.011,0.039))*(1.0-ramp(math.abs(x),0.176,0.287))
-                }
-            }
-            add(vec(x,y+0.066*ramp(y,-0.59,-0.985),z),0,u,v)
-        }
-    }
-    grid(base,width,rows,true,false)
-    add(vec(0.0,-0.934,skull(-1.0).center),0,0.5,0.0)
-    fan(base,width,count-1,true)
-    add(vec(0.0,1.24,skull(1.24).center),0,0.5,1.0)
-    fan(base+width*(rows-1),width,count-1,false)
+    let levels = actor.subdivisions
+    if !refineSkull(levels) { overflow = true; return; }
+    if levels == 0 { skullSurface(skullGrid[..4480],80,56); }
+    if levels == 1 { skullSurface(skullStep[..],160,111); }
+    if levels == 2 { skullSurface(skullGrid[..],320,221); }
 }
 
 func eyeLine(u: f64) -> f64 { return 0.128 + 0.019*u; }

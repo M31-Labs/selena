@@ -28,6 +28,7 @@ func pose(mut out: []mut u8, face: u32, phase: u32, x: f32, y: f32) -> bool {
     let turn = trig.SinCosF32(cycle * 2.0f32)
     var yaw = -0.092f32 + 0.16f32 * turn.sin
     var pitch = 0.034f32 + 0.025f32 * breath.sin
+    if Frontal() { yaw = 0.0f32; pitch = 0.0f32; }
     if x >= 0 {
         yaw = (x - 0.5f32) * 0.86f32
         pitch = (0.5f32 - y) * 0.19f32
@@ -47,6 +48,12 @@ func pose(mut out: []mut u8, face: u32, phase: u32, x: f32, y: f32) -> bool {
     var view = paint.Defaults()
     view.expression = e
     view.performance = performance
+    view.dermis = Dermis()
+    view.tissue = Tissue()
+    view.fibers = Fibers()
+    view.irisTint = Iris()
+    view.handleCount = FieldCount()
+    view.handles = FieldData()
     view.eye = [a.sin*b.cos, b.sin, a.cos*b.cos, 0.0f32]
     view.normalMatrix = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
     let target = [0.0f32, -0.118f32, 0.25f32]

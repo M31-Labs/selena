@@ -9,8 +9,9 @@ each frame.
 
 Use the self-hosted Kuda CLI with
 [named weights](https://github.com/odvcencio/kuda/commit/159c2465eec57b18279558b8df55f085735fbe95)
-from the Selena checkout. The generator, mesh checks and both GLB writers run
-without a graphics device or an installed modeling tool.
+from the Selena checkout. The generator, mesh checks, GLB and USD writers
+and shader compiler run without a graphics device or modeling application.
+Give each run a new output directory.
 
 ```sh
 kuda run examples/kuda/portrait -- --self-test
@@ -18,6 +19,10 @@ kuda run examples/kuda/portrait -- dist/portrait --animate
 kuda run examples/kuda/portrait -- dist/rest --base
 kuda run examples/kuda/portrait -- dist/laugh --smile=94 --jaw=64 --brow=60 --blink=16 --gaze=72
 kuda run examples/kuda/portrait -- dist/wink --wink-left=100 --wink-right=0
+kuda run examples/kuda/portrait -- dist/spec --animate --usd \
+  --pin-px=512,766,512,798,310,210,205 \
+  --contract=0,0.56,-0.042,0.52,0.264,-0.476,0.714,0.162,0.054 \
+  --dermis=0.45,0.192,0.098,0.49 --tissue=0.62,0.82,0.70,0.31
 ```
 
 Each pose control takes a whole percentage from 0 through 100. Gaze 50 looks
@@ -28,11 +33,14 @@ smile, 22% brow lift and 12% jaw opening. `--base` removes that layer. An explic
 
 | File in the output directory | Use |
 |---|---|
-| `portrait.glb` | Edit eight glTF position morph targets, starting weights and an optional animation. The mesh carries vertex colors. |
-| `scene.glb` | Share the neutral geometry across poses in Selena. The UVs identify surfaces for the shader. |
+| `portrait.glb` | Edit eight sparse position and normal targets, starting weights and an optional animation. Nine material groups share vertex data. |
+| `portrait.usda`, `portrait.usdz` | Use `--usd` for a text layer and its self-contained package. Add `--animate` to export UsdSkel blend shapes and weights. |
+| `scene.glb` | Share the original neutral geometry across poses in Selena. The shader applies the edits using `stage.kd`. |
+| `measurements.json` | Inspect each pin in the rest pose. Pixel pins report the selected vertex and its projected position after GLB encoding. |
 | `expression.json` | Inspect each channel's value, winning layer and source path. |
 | `stage.kd` | Inspect the resolved input to the renderer. |
-| `scene.sel` | Open the interactive portrait with the integrated shader SDK. |
+| `scene.sel`, `*.sel` | Edit the render graph and its three pass sources. |
+| `shaders/<pass>/` | Inspect the generated WGSL, Metal, Kuda bindings, defaults and layout for each pass. |
 
 The portable GLB splits gaze into `gazeLeft` and `gazeRight` alongside
 `smile`, `blink`, `brow`, `jawOpen`, `winkLeft` and `winkRight`. Left
@@ -45,13 +53,73 @@ the viewer plays into a 16-second glTF weights track at 60 samples per
 second. The last sample repeats the first to close the loop. Omit the flag
 to export a posed mesh with no animation. The camera turn stays in the viewer.
 
-The GLB interpolates positions linearly and keeps the rest normals.
-The Selena shader adjusts the depth of the lids and pupils as they move.
-It supplies skin, iris, hair and fabric shading.
-The two formats can look different between endpoints. The portrait is a
-stylized character with separate surface patches.
+The [glTF](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) file
+uses vertex colors and material extensions for index of refraction,
+specular response, clearcoat and sheen. The [USDZ](https://openusd.org/release/spec_usdz.html)
+contains the USDA layer with Y up, 0.1 meters per unit and a
+`UsdPreviewSurface` driven by vertex attributes. The GLB root node scales
+the same local coordinates by 0.1 to convert them to meters. Static USD bakes the pose.
+Animated USD binds the mesh to one fixed joint and animates the same eight
+blend shapes. Both formats approximate the Selena look. Linear interpolation
+can differ from the shader's curved lid and pupil motion.
 
-Run `bin/kuda run dist/portrait/scene.sel` to preview the live shader.
+### Fit a shape to coordinates
+
+Start with `--base --front` for a neutral view. Supply up to 16 pins and
+actuators combined. The example solves all static pins together so moving
+one point can leave a nearby anchor fixed.
+
+- `--pin-px=x,y,X,Y,rx,ry,rz` casts through the original 1024 × 1024 front
+  view. Coordinates start at the top left and Y increases downwards.
+  The nearest corner of the frontmost triangle at `x,y` moves to `X,Y`
+  with its depth preserved. All three support radii use the same pixel
+  scale, 3.18 model units per 1024 pixels. This option sets `--front`.
+- `--pin=x,y,z,X,Y,Z,rx,ry,rz` maps a source point to a target in model
+  coordinates. Use equal source and target positions to fix an anchor.
+- `--drive=target,x,y,z,dx,dy,dz,rx,ry,rz` adds a local displacement
+  to a morph target. `--contract=target,baseX,baseY,baseZ,tipX,tipY,tipZ,radius,strength`
+  draws a segment toward its base by a fraction in (0, 1]. Both use
+  model units with Y up. Target indices 0 through 7 select smile, blink,
+  brow, left gaze, right gaze, jaw, left wink and right wink in order.
+
+Use positive radii. The fit rejects background picks, singular constraints
+and loss of precision during packing. A pixel residual measures the selected
+rest vertex. A model-space residual measures the continuous field, which may
+be between vertices. Large edits can still fold the surface. Inspect the
+mesh before using it for simulation.
+
+### Tune the surface
+
+The [portrait shader](../examples/kuda/visage/portrait.sel) evaluates
+procedural detail in rest coordinates. Two GGX lobes reflect the studio
+light. The [resolve pass](../examples/kuda/visage/resolve.sel) uses depth
+to limit screen-space scattering near the eyes, lips and hair. It reads
+a 2048 × 2048 linear RGBA16F target before mapping highlights to the display.
+Use linear RGB and values from 0 through 1 unless a range is given.
+
+| Option | Meaning |
+|---|---|
+| `--dermis=R,G,B,roughness` | Skin pigment and perceptual roughness from 0.15 to 1 |
+| `--tissue=scatter,freckles,pores,blush` | Channel-dependent scattering and local skin detail |
+| `--fibers=R,G,B,sheen` | Hair pigment and highlight strength |
+| `--iris=R,G,B,pupil` | Iris color and pupil size from 0.15 to 0.72 |
+| `--subdivisions=N` | 0, 1 or 2 Catmull-Clark steps on the head cage before fine displacement |
+| `--seed=N` | Strand seed from 0 to 65535 |
+| `--curl=N`, `--turns=N`, `--clump=N` | Radius from 0 to 0.04 model units, 0 to 8 turns and attraction to the guide |
+| `--strand-width=N`, `--flyaway=N` | Width multiplier from 0.35 to 2 and flyaway amount from 0 to 2 |
+
+### Preview the live shaders
+
+Use the [integrated SDK](#build-the-compiler) for browser packaging.
+Build a fresh driver so it includes the same intrinsics as the generator.
+The last command serves the bundle with the self-hosted CLI.
+
+```sh
+PATH="$PWD/bin:$PATH" KUDA="$PWD/bin/kuda" bin/kuda run adapter/kuda/standalone/main.kd -- dist/selena
+KUDA="$PWD/bin/kuda" dist/selena --stream dist/spec dist/spec-web
+kuda run serve.kd -- --stream dist/spec-web
+```
+
 Drag left or right to turn the head. Drag up to smile and open the jaw,
 or down to blink.
 The arrow keys adjust the pose and Escape restores the authored controls.
@@ -228,6 +296,59 @@ depth. Other built-ins include `sdSphere`, `sdCapsule`, `sdTorus`, `sdShell`,
 `sdUnion`, `sdIntersection` and `bezier3`. See the [distant runners](../examples/kuda/procession/distance.sel).
 Shader distances affect rendering. Exportable surfaces need explicit mesh
 geometry from the Kuda side.
+
+### Move a point and its normal together
+
+The following fragment uses an ellipsoidal displacement. `p` and `n` are
+the position and normal before the edit. The fourth field component is
+the influence and the first three are its spatial gradient.
+
+```selena
+let w = fieldWeight(p - vec3(0.0, 0.1, 0.0), vec3(0.25, 0.1, 0.5))
+let delta = vec3(0.0, 0.025, 0.0)
+let moved = p + delta * w.w
+let normal = deformNormal(n, delta * w.x, delta * w.y, delta * w.z)
+```
+
+For overlapping fields, sum the displacements and their three derivatives
+at the original point. Call `deformNormal` once with those derivatives.
+It applies the cofactor of the position Jacobian. Keep the magnitude of
+each gradient until after combining the fields.
+
+| Selena function | Result |
+|---|---|
+| `fieldSphere(p, radius)`, `fieldCapsule(p, a, b, radius)` | Signed distance and gradient as a `vec4` |
+| `fieldUnion(a, b, width)` | Smooth minimum of two such fields, or the nearer field at zero width |
+| `fieldWeight(offset, radii)` | Compact influence with continuous first and second derivatives |
+| `fieldFiber(p, base, tip, radius)` | Radial influence along a segment, zero at the base and one at the tip |
+| `fresnelSchlick(incident, transmitted, cosine)` | Reflectance from two indices of refraction and the view to half-vector cosine |
+| `ggxDielectric(nh, nl, nv, fresnel, slope)` | GGX reflection with correlated Smith visibility. Square perceptual roughness for slope and multiply the result by the positive light cosine. |
+| `transmittance(absorption, distance)` | Beer-Lambert transmission for three nonnegative absorption coefficients |
+| `diffuseWrap(cosine, wrap)` | Diffuse response with a separate wrap amount for each RGB channel |
+
+The compiler emits only the helpers a shader uses. See the [numeric GPU
+probes](../adapter/kuda/testdata/fields/sample.sel) for boundary cases.
+For mesh operations, add the [geometry package](../adapter/kuda/geometry)
+as a local Kuda dependency as in [the example](../examples/kuda/portrait/kuda.toml).
+It has double-precision field functions, `RayTriangle`, `FitPins`,
+`Pinned` and `PinnedNormal`. `CatmullClark` refines rectangular quad grids
+with open edges or a wrapped row. `CurveAt`, `StrandOffset`, `TaperWidth`
+and `RibbonAt` construct a strip along a guide.
+
+### Compile a Selena pass inside a Kuda program
+
+Import the local `selena_compiler` package from
+[`adapter/kuda/compiler`](../adapter/kuda/compiler/main.kd). Call
+`CompileStage(source, directory)` on a single shader of at most 1 MiB.
+Create the directory first and check the boolean result. The function
+rejects existing stage outputs. The [example](../examples/kuda/portrait/stage.kd)
+writes one directory per pass. To run the checks from the checkout, use
+
+```sh
+kuda test adapter/kuda/geometry
+kuda test examples/kuda/portrait
+kuda test adapter/kuda/testdata/fields/check
+```
 
 ## Animate a crowd on the GPU
 
