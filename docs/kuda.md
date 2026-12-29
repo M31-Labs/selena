@@ -55,7 +55,8 @@ Both textures stay live across frames.
   and compute kernels to buffers or depth textures. A `post` pass uses `selScene` for its
   scene color.
 - Use `color(a, b)` for two outputs in location order. Each target has one
-  clear writer. One later pass may use `load(a)` to draw over its contents.
+  clear writer. Later passes may use `load(a)` to draw over its contents
+  in declaration order. A texture reader sees the final layer.
   The optional `clear(r, g, b, a)` applies to all color attachments.
   Color defaults to opaque black and depth to 1.
 - Use `texture2d(rgba16float, size)` or `textureDepth2d(size)` for
@@ -924,6 +925,76 @@ Once all pages arrive, the producer sends an 80-byte camera update and
 four 32-bit words for the tick, finest level, replay control and first
 index. The [replay checks](../adapter/kuda/native/README.md#check-the-moving-fleet)
 verify the upload schedule and compare culling against flat traversal.
+
+### Page geometry for a million ships
+
+```sh
+bin/kuda run examples/kuda/meridian/fleet -- dist/million --million
+bin/kuda check dist/million/scene.sel
+bin/kuda run dist/million/scene.sel
+```
+
+The [graph](../examples/kuda/meridian/fleet/million/graph.sel) animates
+1,048,576 ships in two fleets. Both update their bounds every frame.
+A flight contains 64 ships and a branch contains eight flights.
+
+| Fleet | Ships | Flights | Branches | Draws per tick |
+|---|---:|---:|---:|---|
+| Near | 100,352 | 1,568 | 196 | Ten indexed shadow draws and ten indexed camera draws |
+| Distant | 948,224 | 14,816 | 1,852 | One indirect draw of camera-facing quads |
+
+The [near shader](../examples/kuda/meridian/fleet/million/animate.sel)
+rotates each hull around its own center and changes its scale. The fourth
+pose component packs scale, yaw and the detail fade into 24 bits. The
+sign selects the side of the fade. The camera, shadow and depth shaders
+apply the same transform. Meshlet culling rotates the sphere centers and
+normal cones with the hull. The cone test rounds both directions to a
+1/1,024 grid so the dot product fits exactly in a 32-bit float. Two
+extra grid steps account for rounding and keep grazing triangles visible.
+
+The [distant shader](../examples/kuda/meridian/fleet/million/distant.sel)
+generates positions, roll and scale from the ship ID and tick. The GPU
+tests branches, flights and individual ships against the camera. A prefix
+sum gives each visible flight a stable range in the draw buffer. The
+[silhouette material](../examples/kuda/meridian/fleet/million/impostor.sel)
+draws the distant formations over the sky before the near ships load
+the same color attachment. These ships stay in the distant group.
+
+#### Feed the vertex cache
+
+1. Call `std.scene3d.MeshVertexDirectory` with the spatial index order,
+   one scratch byte per vertex and a destination of
+   `4 * (levels + 1 + vertexCount)` bytes. The directory records
+   cumulative vertex counts from coarse to fine, the page size and
+   original vertex IDs in order of first use.
+2. Call `GpuStreamSpatialArchive` with the directory. Kuda sends the
+   coarsest records on tick zero, then at most 768 vertices and 1,365
+   triangles per tick in this example. Stop once both streams finish.
+3. The [request shader](../examples/kuda/meridian/fleet/million/request.sel)
+   estimates demand from the largest ship and queues one page ahead.
+   On the next tick the [fill shader](../examples/kuda/meridian/fleet/million/fill.sel)
+   writes those records to their original vertex IDs. Both views use
+   the finest complete level shared by the vertex and index streams.
+
+Use `vertices(buffer)` after an indexed draw to bind a computed mesh.
+Each vertex occupies two consecutive `vec4` records for position,
+normal and UV. The compiler schedules the writer before the draw.
+
+```selena
+pass sun = render shadow(light) indirect(casters, shadowDraw, 10)
+    vertices(resident) -> depth(atlas)
+```
+
+The first upload sends 718 of the 4,241 vertices for the authored
+levels or 2,449 for `--auto`. After both streams finish, Kuda sends
+only 80 bytes of camera data and a 16-byte clock per tick.
+
+The GPU services requests across frames without CPU readback. Source
+data comes from the bundled mesh. The graph reserves storage for both
+the incoming archive and the draw cache. Eviction clears records in the
+draw cache and leaves the allocation and archive intact. Use the
+[pressure replay](../adapter/kuda/native/README.md#force-geometry-eviction)
+to see the fallback and recovery.
 
 ### Generate mesh levels at build time
 

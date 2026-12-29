@@ -107,6 +107,22 @@ animation data. Append `--auto` after `--motion` to generate the detail
 levels from the glTF mesh. Use [native replay](adapter/kuda/native/README.md#check-the-moving-fleet)
 to compare the moving fleet with a frozen one.
 
+### Watch a million ships in motion
+
+```sh
+bin/kuda run examples/kuda/meridian/fleet -- dist/million --million
+bin/kuda run dist/million/scene.sel
+```
+
+Drag to orbit the exhibit. Watch the near hulls turn as the distant
+formations cross the sky. Selena animates **1,048,576 ships**. The
+100,352 near ships use indexed meshes. The other 948,224 use small
+camera-facing silhouettes with independent position, roll and size.
+
+The [GPU page queue](docs/kuda.md#page-geometry-for-a-million-ships)
+keeps the coarse hull available while finer vertices and triangles
+arrive. Append `--auto` after `--million` to try generated detail levels.
+
 ## Try Solstice
 
 ```sh

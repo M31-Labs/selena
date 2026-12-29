@@ -206,6 +206,29 @@ counts and both endpoint images must agree. Use `--no-cones` or
 `--control` to count saved triangles. The reported number of skipped
 pages is a CPU estimate.
 
+## Force geometry eviction
+
+Run `million` for authored levels or `million-auto` for generated levels.
+Use a fresh directory for each capture. Add `--windows` before
+`--timing` for Windows Vulkan.
+
+```sh
+bin/kuda run adapter/kuda/native/replay -- --timing million dist/million-sweep --sweep
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/million-sweep --sweep
+mkdir dist/pressure-trace
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/million-sweep --pressure dist/pressure-trace
+bin/kuda run adapter/kuda/native/replay -- --timing --trace dist/pressure-trace dist/pressure
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/pressure --compare dist/million-sweep
+```
+
+The control evicts the finer vertices on tick 8. The pinned coarse
+level covers ticks 8 through 11. The GPU refills the cache from the
+archive without asking Kuda to upload the mesh again. The checker
+reconstructs the vertex and index streams, checks that fallback changes
+near draws, verifies the distant counts stay unchanged and compares
+both endpoint images. Use `--flat` to check all 693 indirect counts
+against traversal with both hierarchies disabled.
+
 ## Measure GPU time and calibrate occlusion
 
 Use the integrated Kuda compiler from the repository root. These commands
@@ -229,7 +252,7 @@ same device. If timing is unavailable the replay still renders and
 reports the reason.
 
 `--tune` accepts `meridian`, `fleet`, `fleet-auto`, `spatial`,
-`spatial-auto`, `motion` and `motion-auto`. For example, to
+`spatial-auto`, `motion`, `motion-auto`, `million` and `million-auto`. For example, to
 calibrate the automatically simplified fleet on a moving camera, run
 
 ```sh
@@ -245,7 +268,7 @@ the input, pipeline table and both endpoint images with the zero control.
 It needs 32 valid warm device timings per run. Try `--sweep` or
 `--sweep=896` in place of `--size=896` to calibrate the moving camera.
 
-The two motion presets keep the depth pass off for the first 16 ticks
+The motion and million presets keep the depth pass off for the first 16 ticks
 while detail levels arrive and start fading in. The tuner checks all
 32 warm samples and scores the 17 eligible frames on ticks 16 through 32.
 The full timings remain in `timing.bin`.
