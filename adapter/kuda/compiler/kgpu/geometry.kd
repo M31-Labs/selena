@@ -510,7 +510,7 @@ func Geometry() -> str {
         func MeshVertexDirectory(data: []u8, extra: []u8, levels: u32, order: []u8, limit: u32, mut marks: []mut u8, mut dst: []mut u8) -> bool {
             let m = ReadMeshLOD(data, extra, levels)
             let n = m.vertexCount as usize
-            if m.partCount == 0 || limit == 0 || marks.len < n || order.len != (m.indexCount as usize) * 4 ||
+            if m.partCount == 0 || limit == 0 || limit > 524288 || marks.len < n || order.len != (m.indexCount as usize) * 4 ||
                 dst.len != (n + (levels as usize) + 1) * 4 || !ValidateMesh(data) || !validMeshLODIndices(data, m, order) { return false; }
             for i in 0..n { marks[i] = 0; }
             var start: usize
@@ -537,37 +537,75 @@ func Geometry() -> str {
         }
 
         // Allocate the shared vertices and full index capacity once.
-        // Validate only the incoming triangles before recording a write.
         func GpuStreamSpatialMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, triangles: u32, tick: u32) -> bool {
-            return streamMesh(b, vertices, indices, data, extra, levels, order, triangles, tick, false)
+            return streamMesh(b, vertices, indices, data, extra, levels, order, order[0..0], triangles, tick)
         }
 
-        // A graph-owned archive already has a storage buffer. The GPU
-        // fills a separate vertex stream from it as requests complete.
-        func GpuStreamSpatialArchive(mut b: []mut u8, archive: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, triangles: u32, tick: u32) -> bool {
-            return streamMesh(b, archive, indices, data, extra, levels, order, triangles, tick, true)
+        // A graph-owned archive receives records in first-use order.
+        // The GPU can fill its vertex cache independently of the producer.
+        func GpuStreamSpatialArchive(mut b: []mut u8, archive: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, directory: []u8, triangles: u32, tick: u32) -> bool {
+            if directory.len == 0 { return false; }
+            return streamMesh(b, archive, indices, data, extra, levels, order, directory, triangles, tick)
         }
 
-        func streamMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, triangles: u32, tick: u32, allocated: bool) -> bool {
+        func streamMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, directory: []u8, triangles: u32, tick: u32) -> bool {
             let m = ReadMeshLOD(data, extra, levels)
             if m.partCount == 0 || !meshHandles(vertices, indices) || order.len != (m.indexCount as usize) * 4 { return false; }
             let page = MeshStreamPage(data, extra, levels, triangles, tick)
             if page.tier >= levels { return false; }
-            if page.count == 0 { return true; }
+            var at: u32
+            var count: u32
+            var records: u32
+            if tick == 0 {
+                if !ValidateMesh(data) { return false; }
+                records = 1
+                if directory.len == 0 {
+                    count = m.vertexCount
+                    records += 1
+                }
+            }
+            let header = ((levels + 1) * 4) as usize
+            if directory.len != 0 {
+                if directory.len != header + (m.vertexCount as usize) * 4 { return false; }
+                let coarse = word(directory, 0)
+                let limit = word(directory, header - 4)
+                if coarse == 0 || coarse > m.vertexCount || limit == 0 || limit > 524288 ||
+                    word(directory, header - 8) != m.vertexCount { return false; }
+                if tick == 0 {
+                    count = coarse
+                } else if tick <= (m.vertexCount - coarse + limit - 1) / limit {
+                    at = coarse + (tick - 1) * limit
+                    count = m.vertexCount - at
+                    if count > limit { count = limit; }
+                }
+                for i in 0..(count as usize) {
+                    if word(directory, header + ((at as usize) + i) * 4) >= m.vertexCount { return false; }
+                }
+            }
+            if count == 0 && page.count == 0 { return true; }
             let slice = order[((page.offset * 4) as usize)..(((page.offset + page.count) * 4) as usize)]
             if !validMeshLODIndices(data, m, slice) { return false; }
-            let bytes = ((page.count * 4 + 15) / 16) * 16
+            if count != 0 { records += 1; }
+            if page.count != 0 { records += 1; }
+            let bytes = count * 32 + ((page.count * 4 + 15) / 16) * 16
+            if !meshSpace(b.as_bytes(), records * 24, records, bytes) { return false; }
             if tick == 0 {
-                let v = m.vertexCount * 32
-                var records: u32 = 4
-                if allocated { records = 3; }
-                if !ValidateMesh(data) || !meshSpace(b.as_bytes(), records * 24, records, v + bytes) { return false; }
-                let start = (32 + m.partCount * 64) as usize
-                if !allocated { GpuResBuffer(b, vertices, v, 40); }
+                if directory.len == 0 { GpuResBuffer(b, vertices, m.vertexCount * 32, 40); }
                 GpuResBuffer(b, indices, m.indexCount * 4, 24)
-                GpuOpWriteBuffer(b, vertices, 0, data[start..(start + (v as usize))])
-            } else if !meshSpace(b.as_bytes(), 24, 1, bytes) { return false; }
-            GpuOpWriteBuffer(b, indices, page.offset * 4, slice)
+            }
+            let start = (32 + m.partCount * 64) as usize
+            if count != 0 && directory.len == 0 {
+                GpuOpWriteBuffer(b, vertices, 0, data[start..(start + (count as usize) * 32)])
+            } else if count != 0 {
+                let dst = bulkSpace(b, (count as usize) * 32)
+                if dst == 0 || record(b, 0x30, 4, vertices, at * 32, dst as u32, count * 32, 0) == 0 { return false; }
+                for i in 0..(count as usize) {
+                    let id = word(directory, header + ((at as usize) + i) * 4)
+                    let src = start + (id as usize) * 32
+                    for j in 0..32 { b[dst + i * 32 + j] = data[src + j]; }
+                }
+            }
+            if page.count != 0 { GpuOpWriteBuffer(b, indices, page.offset * 4, slice); }
             return true
         }
 

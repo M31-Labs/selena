@@ -337,9 +337,29 @@ func streamed(data: []u8, extra: []u8, order: []u8) {
     // A graph-owned archive already exists. Only the index allocation
     // and the two writes belong to the first frame.
     assert(gpu.GpuBeginFrameV2(frame[..], 80, 1, 1, 1, digest[..].as_bytes()))
-    assert(gpu.GpuStreamSpatialArchive(frame[..], v, i, data, extra, 3, order, 1, 0))
+    let pages = directory[..].as_bytes()
+    assert(!gpu.GpuStreamSpatialArchive(frame[..], v, i, data, extra, 3, order, pages[0..28], 1, 0))
+    assert(gpu.GpuStreamSpatialArchive(frame[..], v, i, data, extra, 3, order, pages, 1, 0))
     assert(get(frame[..].as_bytes(), 36) == 72)
     assert(get(frame[..].as_bytes(), 104) == i && get(frame[..].as_bytes(), 128) == v)
+    assert(get(frame[..].as_bytes(), 140) == 96)
+    let firstVertex = get(frame[..].as_bytes(), 136) as usize
+    for k in 0..32 {
+        assert(frame[firstVertex + 32 + k] == data[224 + k])
+        assert(frame[firstVertex + 64 + k] == data[256 + k])
+    }
+    assert(gpu.GpuOpSubmit(frame[..]) != 0)
+    assert(gpu.GpuBeginFrameV2(frame[..], 56, 1, 1, 1, digest[..].as_bytes()))
+    put(directory[..], 28, 4)
+    assert(!gpu.GpuStreamSpatialArchive(frame[..], v, i, data, extra, 3, order, pages, 1, 1))
+    assert(get(frame[..].as_bytes(), 36) == 0)
+    put(directory[..], 28, 1)
+    assert(gpu.GpuStreamSpatialArchive(frame[..], v, i, data, extra, 3, order, pages, 1, 1))
+    assert(get(frame[..].as_bytes(), 108) == 96 && get(frame[..].as_bytes(), 116) == 32)
+    let lastVertex = get(frame[..].as_bytes(), 112) as usize
+    for k in 0..32 {
+        assert(frame[lastVertex + k] == data[192 + k])
+    }
     assert(gpu.GpuOpSubmit(frame[..]) != 0)
 }
 
