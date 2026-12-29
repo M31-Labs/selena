@@ -124,25 +124,26 @@ Append `--auto` after `--million` to generate the detail levels. The
 [native replays](adapter/kuda/native/README.md#force-geometry-eviction)
 test what happens when the cache shrinks or every mesh slot fills.
 
-### Fly four aircraft with a shared geometry budget
+### Fly six aircraft with one geometry heap
 
 ```sh
 bin/kuda run examples/kuda/meridian/fleet -- dist/convoy --convoy
 bin/kuda run dist/convoy/scene.sel
 ```
 
-Orbit the airship, biplane, twin-hull packet and racer. The million-ship
-convoy keeps two levels of each model ready. Only **two aircraft types**
-can use full detail at once. A [Selena compute shader](examples/kuda/meridian/fleet/convoy/request.sel)
-ranks the moving aircraft on screen and requests pages from Kuda. It
-also decides which slot to replace. The camera and sun use the same slots.
+Orbit the airship, biplane, twin-hull packet, racer, glider and seaplane.
+The million-ship convoy keeps two levels of each model ready. A
+[Selena compute shader](examples/kuda/meridian/fleet/convoy/request.sel)
+ranks the aircraft on screen and asks Kuda for the most important missing
+mesh. The GPU evicts lower-priority pages and packs the remaining meshes
+together before the camera and shadow passes.
 
-Kuda checks a [400 KiB geometry budget](docs/kuda.md#share-fine-detail-slots-across-aircraft)
-at build time. Each fine mesh takes only the bytes its triangles need.
-WebGPU reads the GPU requests as you fly and serves them from the bundle.
-The [native replay and checker](adapter/kuda/native/README.md#check-the-shared-geometry-cache)
-exercise asynchronous file reads, inspect the GPU's slot assignments and
-measure how much work depth and back-face culling save.
+The [400 KiB geometry budget](docs/kuda.md#share-a-geometry-heap-across-aircraft)
+includes a 180 KiB heap. The camera sweep draws three aircraft types at
+full detail together. WebGPU serves pages from the browser bundle.
+[Native Vulkan](adapter/kuda/native/README.md#check-the-shared-geometry-cache)
+sends each frame’s feedback directly to Kuda while a worker reads the
+requested pages from disk.
 
 ## Try Solstice
 

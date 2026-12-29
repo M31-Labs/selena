@@ -1,7 +1,10 @@
 # Native KGPU playback
 
-From the Selena checkout on little-endian Linux, use Kuda 0.14, the 0.15
-self-hosted CLI with its stage 0 companion, or the integrated CLI.
+From the Selena checkout on little-endian Linux, use the
+[integrated CLI](../../../docs/kuda.md#build-the-compiler) or run
+the convoy tools with Kuda 0.16 and keep `bin/kuda` in the checkout.
+The runner detects `bin/kuda` and uses it to build the scene. You can
+also use Kuda 0.14 or the 0.15 self-hosted CLI with its stage 0 companion.
 Install a C compiler for the Vulkan binding, the Vulkan development headers and loader, a Vulkan 1.1 driver,
 Naga and `spirv-val`. The driver needs a
 graphics and compute queue and support for the image formats the project
@@ -31,6 +34,10 @@ The recorder builds with `--target=native`. To use it separately, run
 `./producer inputs.bin > frames.bin` in a fresh capture directory.
 The producer writes the pipeline table to `pipelines.bin` and the command
 stream to stdout. The replay command handles redirection for you.
+To feed a recorded sequence of GPU replies to a feedback producer, run
+`./producer inputs.bin --feedback < feedback.bin > frames.bin` with
+the corresponding `scene.pages`. This uses synchronous page delivery.
+For live feedback, run the [convoy example](#check-the-shared-geometry-cache).
 
 To render another project, replace the demo name with the directory
 containing its [Kuda producer and Selena shaders](../../../docs/kuda.md#build-a-multi-pass-project).
@@ -258,43 +265,60 @@ because the control changes the geometry.
 
 ## Check the shared geometry cache
 
-In `convoy`, four aircraft share two fine-detail slots. Each keeps its
-coarse and medium meshes resident. Run the 33-frame sweep, then repeat
-at 80 × 80 to test rendering without fine uploads.
+Six aircraft share a 180 KiB fine-detail heap. Run the 33-frame
+sweep, then repeat at 80 × 80 to test the pinned meshes alone.
 
 ```sh
 bin/kuda run adapter/kuda/native/replay -- --timing convoy dist/convoy-sweep --sweep
 bin/kuda run --target=native adapter/kuda/native/convoycheck -- dist/convoy-sweep
-bin/kuda run adapter/kuda/native/replay -- --timing convoy dist/convoy-lite --sweep=80
+bin/kuda run adapter/kuda/native/replay -- convoy dist/convoy-lite --sweep=80
 bin/kuda run --target=native adapter/kuda/native/convoycheck -- dist/convoy-lite --fallback
 ```
 
-Keep `feedback.size`, `async.pages` and `scene.pages` beside the native
-producer. The [Linux recorder](replay/main.kd) validates a whole recording
-before passing it to Vulkan, so replay runs the graph twice.
+Graphs with `scene_feedback` run live by default. Keep `feedback.size`,
+`async.pages` and `scene.pages` beside the native producer. The
+[Kuda runner](replay/live.kd) holds one Vulkan device open for the capture.
 
-1. The GPU draws from pinned geometry and records a 64-byte request
-   record per frame in `requests.bin`. Its priorities depend on the
-   animated leaders and camera, independently of slot ownership.
-2. Kuda passes each record to the producer before the following frame.
-   A separate Kuda worker reads and verifies one variable-sized page at
-   a time. A simulated 16 ms clock advances capture while reads are
-   pending. Vulkan replays the result and writes the actual slot state
-   to `feedback.bin`.
+1. The producer appends a frame. Kuda checks its checksum, resources
+   and commands, retaining the bindings and index ranges from earlier
+   frames. It compiles any new shaders before sending the frame to Vulkan.
+2. Vulkan submits the frame once and returns 64 bytes of GPU feedback.
+   The producer calls `SceneFeedback` before starting the next frame.
+   A missing or partial reply fails the capture, including the last frame.
+3. The GPU requests the highest-priority missing mesh. A separate Kuda
+   worker reads and verifies one page at a time. Drawing continues from
+   resident geometry while the worker runs. The GPU can reject a late
+   page if the view has changed.
 
-From WSL, add `--windows` before `--timing` for both Vulkan passes on
-Windows. Recording and page reads stay on Linux. Timings cover the
-second GPU pass and exclude recording and disk access.
+From WSL, add `--windows` before `--timing` to run Vulkan on Windows.
+The producer, validator and page worker stay on Linux. GPU timings
+exclude validation, the return trip to Kuda and page I/O.
 
-The [checker](convoycheck/cache.kd) verifies the request mask, upload
-order, per-slot vertex counts and actual GPU admissions and evictions.
-It compares fine uploads with `scene.pages` when present and checks
-1,749 indirect counts across 33 frames. Each frame has four depth
-contributors, 24 shadow batches, one billboard batch and 24 camera batches.
+```sh
+kuda run adapter/kuda/native/replay -- --windows --timing convoy dist/convoy-live --sweep=1024
+kuda run adapter/kuda/native/convoycheck -- dist/convoy-live
+```
+
+The [checker](convoycheck/cache.kd) reconstructs allocations from the
+uploads, verifies moves, evictions and the GPU’s next request, and checks
+2,607 indirect draw records. Each frame has six depth draws, 36 shadow
+batches, one billboard batch and 36 camera batches. The sweep requires
+all six models at fine detail over the run and at least three together.
 `--fallback` requires zero fine uploads and zero fine draws.
 
+For a byte-for-byte comparison with Wasm, use `--sync-pages`. The GPU
+still returns live feedback. Kuda reads the requested page on the same
+tick as the bundled producer, independent of worker scheduling. Use
+`--trace` to reproduce which pages arrived on each frame.
+
+```sh
+bin/kuda run adapter/kuda/native/replay -- --sync-pages convoy dist/convoy-sync --sweep
+bin/kuda run adapter/kuda/native/replay -- --trace dist/convoy-sweep dist/convoy-repeat
+bin/kuda run adapter/kuda/native/compare -- dist/convoy-sweep dist/convoy-repeat
+```
+
 To test reloading, revisit earlier camera positions as the fleet moves.
-The checker requires a previously evicted model to regain a slot.
+The checker requires a previously evicted model to return to the heap.
 
 ```sh
 bin/kuda run adapter/kuda/native/replay -- convoy dist/convoy-return --revisit
@@ -320,11 +344,11 @@ Counts are batch instances. A ship can contribute to both normal groups
 and, during a fade, two detail levels. The two savings overlap.
 
 The [geometry budget](../../../examples/kuda/meridian/fleet/convoy.kd)
-covers 335,416 of 409,600 bytes for resident vertices, one staging page,
-indices and the GPU request queue. It excludes the disk archive, host
-memory, the 48-byte cone table, simulation and instance buffers,
-textures and render targets. The graph accounts for GPU buffers and
-targets separately.
+covers 403,408 of 409,600 bytes. This includes pinned and fine vertices,
+the staging window, indices, feedback, cone cuts, relocation records
+and both traversal directories. The graph separately budgets simulation
+buffers, instance data, textures and render targets. Host memory and
+the file archive are outside the GPU budget.
 
 ## Measure GPU time and calibrate occlusion
 
@@ -487,7 +511,9 @@ kuda run adapter/kuda/native/compare -- dist/windows dist/second
 ```
 
 [Compare](compare/main.kd) requires identical input, command and pipeline
-bytes and indirect counts. It checks both RGBA readbacks against the
+bytes and indirect counts. For feedback graphs it also checks every
+feedback record and all five words of each indirect draw. It compares
+both RGBA readbacks against the
 same tolerances as WebGPU. Alpha must match exactly. Mean absolute RGB
 error must be at most 0.25 on the 0–255 scale and at most 0.1% of RGB
 channels may differ by more than 8.
@@ -520,6 +546,8 @@ window or presentation loop.
 | `N.wgsl`, `N.spv` | Submitted shader and translated module for artifact N |
 | `first.rgba`, `last.rgba` | Raw RGBA8 bytes in top-to-bottom order |
 | `indirect.bin` | One little-endian `u32` instance count per indirect draw, in frame and draw order |
+| `feedback.bin` | For feedback graphs, one 64-byte GPU reply per frame |
+| `arguments.bin` | For feedback graphs, five little-endian `u32` words per indirect draw. Plain draws end in a zero word |
 | `timestamps.bin` | With timing enabled, raw KTS1 queue metadata, query status and frame and pass ticks |
 | `timing.bin` | When timing succeeds, one little-endian `u64` frame span in nanoseconds per input, including the cold frame |
 
