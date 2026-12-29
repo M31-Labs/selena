@@ -1,0 +1,9 @@
+[package]
+name = "asyncpage"
+version = "0.1.0"
+
+[dependencies]
+selena_compiler = { path = "../../compiler" }
+
+[targets]
+enabled = ["bin", "native"]

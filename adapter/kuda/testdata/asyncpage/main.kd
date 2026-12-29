@@ -1,0 +1,125 @@
+// In a fresh directory, generate and run the same native pipe as capture.
+// kuda run --target=native "$SELENA/adapter/kuda/testdata/asyncpage"
+// kuda build --target=native -o producer .
+// bash -o pipefail -C -c './producer inputs.bin --async 3>&1 >frames.bin | ./producer --page-worker'
+pkg asyncpage
+
+import (
+    selena_compiler as compiler
+    std.crypto
+    std.text
+)
+
+func checks() -> str {
+    return """
+        pkg pagetest
+
+        import (
+            std.crypto
+            std.wire
+        )
+
+        const AssetCount: u32 = 4
+        const AssetBytes: usize = 81920
+        const GeometryBytes: usize = 327680
+
+        // Only this test harness loops to simulate subsequent frames.
+        // A pending or failed poll must not modify the caller's buffer.
+        func receive(wanted: u32, expected: u32) uses /fs:rw, /io/stderr:wo {
+            var dst: [AssetBytes]u8
+            for i in 0..dst.len { dst[i] = 255 }
+            for frame in 0..1000000 {
+                let result = PagePoll(wanted, dst[..])
+                if result == 0 {
+                    assert(dst[0] == 255 && dst[AssetBytes - 1] == 255)
+                    continue
+                }
+                assert(result == expected)
+                for j in 0..AssetBytes {
+                    if result <= AssetCount {
+                        let offset = ((result - 1) as usize) * AssetBytes
+                        assert(dst[j] == ((offset + j) % 251) as u8)
+                    } else {
+                        assert(dst[j] == 255)
+                    }
+                }
+                return
+            }
+            assert(false)
+        }
+
+        func main() -> i32 uses /env:ro, /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+            if os.argc() == 2 && os.argv(1) == "--page-worker" {
+                // Hold the worker until the producer has explicitly polled
+                // a sleeping queue. Wall-clock timing cannot hide a stall.
+                for attempt in 0..1000000 {
+                    if fs.exists("release.worker") { return PageWorker(); }
+                }
+                return 3
+            }
+            if os.argc() != 3 || os.argv(2) != "--async" { return 2; }
+            var dst: [AssetBytes]u8
+            assert(PagePoll(4, dst[..]) == 4)
+            assert(PagePoll(2, dst[..]) == 5)
+            assert(PageAsync())
+            defer PageClose()
+            assert(PagePoll(0, dst[0..0]) == 0)
+            assert(PagePoll(5, dst[..]) == 5)
+            assert(PagePoll(1, dst[0..4]) == 5)
+            for i in 0..32 { assert(PagePoll(1, dst[..]) == 0) }
+            assert(PagePoll(3, dst[..]) == 0)
+            assert(PagePoll(0, dst[0..0]) == 0)
+            assert(pageChannel.serial == 1)
+            let release = fs.write_file("release.worker", b"ready")
+            assert(release.err == 0 && release.val == 5)
+
+            // Request the same ID after it was dropped. The first reply
+            // belongs to the old serial and must not satisfy this request.
+            receive(1, 1)
+            assert(pageChannel.serial == 2)
+            receive(3, 3)
+            receive(2, 5)
+            receive(4, 4)
+            assert(PagePoll(0, dst[..]) == 0 && pageChannel.serial == 5)
+            // Exiting with an outstanding request must still release stdin.
+            assert(PagePoll(3, dst[..]) == 0)
+            println("32 pending frames, stale reply discarded, corrupt page rejected")
+            return 0
+        }
+
+        """
+}
+
+func save(name: str, data: []u8) uses /fs:rw {
+    let result = fs.write_file(name, data)
+    assert(result.err == 0 && result.val == data.len)
+}
+
+func main() -> i32 uses /fs:rw, /io/stderr:wo {
+    let files = ["scene.pages", "pages.sha256", "kuda.toml", "main.kd", "page.reply", "release.worker"]
+    for name in files {
+        if fs.exists(name) {
+            eprintln("asyncpage requires a fresh directory")
+            return 2
+        }
+    }
+    var raw: [327680]u8
+    var digests: [2560]u8
+    for i in 0..raw.len { raw[i] = (i % 251) as u8 }
+    for i in 0..80 {
+        let bytes = raw[(i * 4096)..(i * 4096 + 4096)].as_bytes()
+        assert(crypto.Sha256Into(bytes, digests[(i * 32)..(i * 32 + 32)]))
+    }
+    raw[163839] = 255
+    save("scene.pages", raw[..].as_bytes())
+    save("pages.sha256", digests[..].as_bytes())
+    save("kuda.toml", b"[package]\nname = \"pagetest\"\nversion = \"0.1.0\"\n")
+    var code: [24576]u8
+    var source = text.NewStringBuilder(code[..])
+    assert(text.AppendStr(&mut source, checks()))
+    assert(text.AppendStr(&mut source, compiler.PageReaderSource()))
+    assert(text.AppendStr(&mut source, "\n"))
+    assert(text.AppendStr(&mut source, compiler.WorkerSource()))
+    save("main.kd", text.BuilderString(&source).bytes())
+    return 0
+}

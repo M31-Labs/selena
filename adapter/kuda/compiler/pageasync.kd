@@ -1,0 +1,175 @@
+pkg selena_compiler
+
+// The producer and worker are separate invocations of the same native
+// binary. Descriptor 3 is the write end of a pipe to the worker's stdin.
+// One outstanding request bounds the pipe to 16 bytes and the reply file
+// to one asset plus a tag. The worker sleeps between requests.
+func WorkerSource() -> str {
+    return """
+        struct PageChannel {
+            enabled: bool,
+            reply: i32,
+            guard: i32,
+            serial: u32,
+            pending: u32,
+            obsolete: bool,
+        }
+        var pageChannel: PageChannel
+
+        func pageBankValid() -> bool {
+            return AssetCount > 0 && AssetCount <= 16 && AssetBytes > 0 && AssetBytes <= 262144 &&
+                   GeometryBytes == (AssetCount as usize) * AssetBytes
+        }
+
+        func pageTag(mut dst: []mut u8, serial: u32, asset: u32, value: u32) -> bool {
+            var w = wire.NewByteWriter(dst)
+            return wire.WriteU32LE(&mut w, 0x3147504b) && wire.WriteU32LE(&mut w, serial) &&
+                   wire.WriteU32LE(&mut w, asset) && wire.WriteU32LE(&mut w, value)
+        }
+
+        // Worker-only entry point. The last 16 bytes commit the payload.
+        // The next request cannot arrive until the producer retires this one.
+        func PageWorker() -> i32 uses /fs:rw, /io/stdin:ro, /io/stderr:wo {
+            if !pageBankValid() { return 2; }
+            var reply: [262160]u8
+            var previous: u32
+            while true {
+                arena command(16B) {
+                    let input: []u8 = io.read_stdin(command)
+                    if input.len == 0 { return 0; }
+                    if input.len != 16 { return 2; }
+                    var r = wire.NewByteReader(input)
+                    let magic = wire.ReadU32LE(&mut r)
+                    let serial = wire.ReadU32LE(&mut r)
+                    let asset = wire.ReadU32LE(&mut r)
+                    let n = wire.ReadU32LE(&mut r)
+                    if magic != 0x3147504b || serial != previous + 1 || asset == 0 ||
+                       asset > AssetCount || n != (AssetBytes as u32) { return 2; }
+                    previous = serial
+                    let start = ((asset - 1) as usize) * AssetBytes
+                    var result = asset
+                    if !ReadGeometryRange(start, reply[0..AssetBytes]) {
+                        result = AssetCount + 1
+                        for i in 0..AssetBytes { reply[i] = 0 }
+                    }
+                    if !pageTag(reply[AssetBytes..], serial, asset, result) { return 2; }
+                    let sent = fs.write_file("page.reply", reply[0..(AssetBytes + 16)].as_bytes())
+                    if sent.err != 0 || sent.val != AssetBytes + 16 {
+                        eprintln("page reply failed, errno {}", sent.err)
+                        return 1
+                    }
+                }
+            }
+            return 0
+        }
+
+        func PageAsync() -> bool uses /fs:rw, /io/stderr:wo {
+            if pageChannel.enabled || !pageBankValid() { return false; }
+            let pipe = fs.fsize(3)
+            if pipe.err != 0 || pipe.val != 0 {
+                eprintln("expected a page request pipe on fd 3, errno {}", pipe.err)
+                return false
+            }
+            // Keep a read endpoint open so reopening fd 3 cannot block if
+            // the worker exits early. The launcher checks both exit codes.
+            let guard = fs.open_ro("/proc/self/fd/3")
+            if guard.err != 0 {
+                eprintln("page pipe guard failed, errno {}", guard.err)
+                return false
+            }
+            // Linux reports ESPIPE on a positioned read from a pipe.
+            // Never treat a regular file inherited as fd 3 as a queue.
+            var probe: [1]u8
+            if fs.pread(guard.val, 0, probe[..]).err != 29 {
+                fs.close(guard.val)
+                return false
+            }
+            let reset = fs.write_file("page.reply", b"")
+            if reset.err != 0 {
+                fs.close(guard.val)
+                eprintln("page reply setup failed, errno {}", reset.err)
+                return false
+            }
+            let file = fs.open_ro("page.reply")
+            if file.err != 0 {
+                fs.close(guard.val)
+                eprintln("page reply open failed, errno {}", file.err)
+                return false
+            }
+            pageChannel = PageChannel.{ enabled: true, reply: file.val, guard: guard.val }
+            return true
+        }
+
+        func PageClose() uses /fs:ro {
+            if pageChannel.enabled {
+                fs.close(3)
+                fs.close(pageChannel.guard)
+                fs.close(pageChannel.reply)
+                pageChannel.enabled = false
+            }
+        }
+
+        // A short or stale tag is not a completion. Never wait for its
+        // contents on the render thread. Recheck on the next frame.
+        func pageCompletion(mut dst: []mut u8) -> u32 uses /fs:ro, /io/stderr:wo {
+            var tail: [16]u8
+            let seen = fs.pread(pageChannel.reply, AssetBytes as u64, tail[..])
+            if seen.err != 0 {
+                eprintln("page tag read failed, errno {}", seen.err)
+                return AssetCount + 1
+            }
+            if seen.val != tail.len { return 0; }
+            var r = wire.NewByteReader(tail[..].as_bytes())
+            let magic = wire.ReadU32LE(&mut r)
+            let serial = wire.ReadU32LE(&mut r)
+            if serial != pageChannel.serial { return 0; }
+            let asset = wire.ReadU32LE(&mut r)
+            let result = wire.ReadU32LE(&mut r)
+            if magic != 0x3147504b || asset != pageChannel.pending { return AssetCount + 1; }
+            if pageChannel.obsolete { return asset; }
+            if result != asset { return AssetCount + 1; }
+            let data = fs.pread(pageChannel.reply, 0, dst[0..AssetBytes])
+            if data.err != 0 || data.val != AssetBytes {
+                eprintln("page reply read failed, errno {}", data.err)
+                return AssetCount + 1
+            }
+            return asset
+        }
+
+        // A positive ID requests one asset. Zero drops demand. Return the
+        // delivered ID, zero while pending, or AssetCount + 1 on failure.
+        // Direct captures without PageAsync use the same verified reader.
+        func PagePoll(wanted: u32, mut dst: []mut u8) -> u32 uses /fs:rw, /io/stderr:wo {
+            if !pageBankValid() || wanted > AssetCount || (wanted != 0 && dst.len != AssetBytes) {
+                return AssetCount + 1
+            }
+            if !pageChannel.enabled {
+                if wanted == 0 { return 0; }
+                let start = ((wanted - 1) as usize) * AssetBytes
+                if !ReadGeometryRange(start, dst[0..AssetBytes]) { return AssetCount + 1; }
+                return wanted
+            }
+            if pageChannel.pending != 0 {
+                if wanted != pageChannel.pending { pageChannel.obsolete = true }
+                let ready = pageCompletion(dst)
+                if ready == 0 { return 0; }
+                pageChannel.pending = 0
+                if ready > AssetCount || !pageChannel.obsolete { return ready; }
+            }
+            if wanted == 0 { return 0; }
+            if pageChannel.serial == 0xffffffff { return AssetCount + 1; }
+            let serial = pageChannel.serial + 1
+            var request: [16]u8
+            if !pageTag(request[..], serial, wanted, AssetBytes as u32) { return AssetCount + 1; }
+            let sent = fs.write_file("/proc/self/fd/3", request[..].as_bytes())
+            if sent.err != 0 || sent.val != request.len {
+                eprintln("page request failed, errno {}", sent.err)
+                return AssetCount + 1
+            }
+            pageChannel.pending = wanted
+            pageChannel.serial = serial
+            pageChannel.obsolete = false
+            return 0
+        }
+        """
+}

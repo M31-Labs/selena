@@ -145,6 +145,16 @@ jobs:
             kuda run --target=native "$fixture"
             kuda run --target=native .
           )
+          mkdir "$RUNNER_TEMP/asyncpage"
+          (
+            fixture="$PWD/adapter/kuda/testdata/asyncpage"
+            cd "$RUNNER_TEMP/asyncpage"
+            kuda run --target=native "$fixture"
+            kuda build --target=native -o producer .
+            bash -o pipefail -C -c './producer inputs.bin --async 3>&1 >frames.bin | ./producer --page-worker'
+            grep -Fx "32 pending frames, stale reply discarded, corrupt page rejected" frames.bin
+            test "$(wc -c < page.reply)" -eq 81936
+          )
           kuda build --target=wasm32 --no-cache -o "$RUNNER_TEMP/geometry.wasm" adapter/kuda/testdata/geometry
           node -e 'const m=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));if(new WebAssembly.Instance(m).exports.geometry_check()!==1)process.exit(1)' "$RUNNER_TEMP/geometry.wasm"
           kuda selena testdata/conformance/water-step.sel "$RUNNER_TEMP/feedback"
