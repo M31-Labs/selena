@@ -865,6 +865,66 @@ the stand collapses skip this test. The shadow pass stays two-sided.
 Use [paired replays](../adapter/kuda/native/README.md#check-spatial-traversal-and-normal-cones)
 to measure tree, cone and combined savings on your GPU.
 
+### Animate and refit a moving fleet
+
+```sh
+bin/kuda run examples/kuda/meridian/fleet -- dist/motion --motion
+bin/kuda check dist/motion/scene.sel
+bin/kuda run dist/motion/scene.sel
+```
+
+The [Kuda producer](../examples/kuda/meridian/fleet/motion.kd) sends
+100,352 starting positions and scales once. The [render graph](../examples/kuda/meridian/fleet/motion/graph.sel)
+then runs these steps on the GPU every tick.
+
+1. [Animate](../examples/kuda/meridian/fleet/motion/animate.sel) moves
+   each ship from its starting position. The three translation curves
+   have per-ship phase offsets and repeat after 512 ticks. Each workgroup
+   reduces 64 moving spheres into one enclosing sphere.
+2. [Refit](../examples/kuda/meridian/fleet/motion/refit.sel) groups the
+   1,568 new spheres into 196 parent spheres. The membership stays fixed.
+   The camera and sun traverse the same updated hierarchy independently.
+3. Each view selects detail from the complete levels, tests meshlets
+   and writes ten indexed indirect draws. The optional depth pass reads
+   the same moving poses. The camera can request up to three occluders
+   from tick 16. A fading contributor disables depth rejection.
+
+The shared vertex data and the complete coarsest index range arrive on
+tick zero. Kuda reserves the full index buffer and fills it from the end
+in pages of at most 1,365 triangles (16,380 bytes) per later tick. The
+source is the bundled mesh. Streaming here controls GPU transfers and
+when a level becomes usable. It needs no network or disk reads during play.
+
+| Level source | Near / middle / far meshlets | Middle available | Near available |
+|---|---|---|---|
+| Authored | 3 / 2 / 5 | Tick 2 | Tick 6 |
+| `--motion --auto` | 2 / 2 / 6 | Tick 3 | Tick 7 |
+
+To stream another spatial mesh, pass the index order following the
+48-byte meshlet records to `std.scene3d.GpuStreamSpatialMesh`. Use
+the same page size and tick for both calls. In this example the ten
+records occupy 480 bytes.
+
+```kuda
+let page = gpu.MeshStreamPage(data, extra, 3, 1365, tick)
+if page.tier >= 3 { return 0; }
+mesh.firstIndex = page.firstIndex
+if page.count != 0 && !gpu.GpuStreamSpatialMesh(out, s.vertices, s.indices,
+    data, extra, 3, pieces[480..], 1365, tick) { return 0; }
+```
+
+`offset` and `count` describe the current transfer in indices.
+`firstIndex` points to the finest **complete** level, even when part of
+the next level has arrived. Advance the tick only after recording succeeds.
+Clamp both sides of each fade to the available levels and subtract
+`firstIndex` from the start of each resident draw. Clear all five
+indirect arguments for unavailable levels.
+
+Once all pages arrive, the producer sends an 80-byte camera update and
+four 32-bit words for the tick, finest level, replay control and first
+index. The [replay checks](../adapter/kuda/native/README.md#check-the-moving-fleet)
+verify the upload schedule and compare culling against flat traversal.
+
 ### Generate mesh levels at build time
 
 Put a [static model](#import-a-static-gltf-model) beside the stream

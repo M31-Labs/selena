@@ -93,6 +93,20 @@ and rejects groups of triangles that face away from the camera. The
 uses the same adaptive depth passes and keeps the shadow view independent.
 Append `--auto` after `--spatial` to simplify the model at build time.
 
+### Animate 100,352 ships on the GPU
+
+```sh
+bin/kuda run examples/kuda/meridian/fleet -- dist/motion --motion
+bin/kuda run dist/motion/scene.sel
+```
+
+The first frame draws the coarse hull. Kuda streams finer triangles
+while [Selena moves the ships and refits their bounds](docs/kuda.md#animate-and-refit-a-moving-fleet).
+After the final upload, each frame sends just 96 bytes of camera and
+animation data. Append `--auto` after `--motion` to generate the detail
+levels from the glTF mesh. Use [native replay](adapter/kuda/native/README.md#check-the-moving-fleet)
+to compare the moving fleet with a frozen one.
+
 ## Try Solstice
 
 ```sh

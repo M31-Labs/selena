@@ -177,6 +177,35 @@ Each comparison requires identical first and last images on the same GPU.
 | `--no-cones` | Keep back-facing meshlets | Compare submitted camera triangles. Shadow counts must agree. |
 | `--control` | Disable all meshlet tests | Measure combined savings with the same tree, ship frustum tests and fades. |
 
+## Check the moving fleet
+
+Use `motion` for authored levels or `motion-auto` for automatic levels.
+These commands replay [100,352 moving ships](../../../docs/kuda.md#animate-and-refit-a-moving-fleet)
+and then freeze the ships while the camera and streaming continue.
+Use fresh directories. Add `--windows` before `--timing` for Windows.
+
+```sh
+bin/kuda run adapter/kuda/native/replay -- --timing motion dist/motion-sweep --sweep
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/motion-sweep --sweep
+mkdir dist/frozen-trace
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/motion-sweep --frozen dist/frozen-trace
+bin/kuda run adapter/kuda/native/replay -- --timing --trace dist/frozen-trace dist/frozen
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/frozen --compare dist/motion-sweep
+```
+
+The checker reconstructs each completed index range and projects the
+moving ships independently on the CPU. The sweep checks every phase
+triple for uniqueness, movement on tick one and an exact return to
+the starting position on tick 512. With depth rejection active it
+checks count bounds. Otherwise it checks exact counts. The frozen run
+must match the opening image and counts, change at least one later
+count and produce a different final image.
+
+Replace `--frozen` with `--flat` to bypass the hierarchy. All 660 draw
+counts and both endpoint images must agree. Use `--no-cones` or
+`--control` to count saved triangles. The reported number of skipped
+pages is a CPU estimate.
+
 ## Measure GPU time and calibrate occlusion
 
 Use the integrated Kuda compiler from the repository root. These commands
@@ -199,8 +228,8 @@ presentation and browser overhead. Use it to compare GPU work on the
 same device. If timing is unavailable the replay still renders and
 reports the reason.
 
-`--tune` accepts `meridian`, `fleet`, `fleet-auto`, `spatial` and
-`spatial-auto`. For example, to
+`--tune` accepts `meridian`, `fleet`, `fleet-auto`, `spatial`,
+`spatial-auto`, `motion` and `motion-auto`. For example, to
 calibrate the automatically simplified fleet on a moving camera, run
 
 ```sh
@@ -215,6 +244,11 @@ checks the forced count on every frame, runs the relevant scene checker and comp
 the input, pipeline table and both endpoint images with the zero control.
 It needs 32 valid warm device timings per run. Try `--sweep` or
 `--sweep=896` in place of `--size=896` to calibrate the moving camera.
+
+The two motion presets keep the depth pass off for the first 16 ticks
+while detail levels arrive and start fading in. The tuner checks all
+32 warm samples and scores the 17 eligible frames on ticks 16 through 32.
+The full timings remain in `timing.bin`.
 
 A count qualifies if its median beats zero by at least 3% and its 95th
 percentile rises by at most 5% in **both** rounds. The lowest combined
@@ -312,6 +346,9 @@ The Kuda runner stays in WSL. It uses Zig to build the same C binding
 as a Windows executable, linking against `/mnt/c/Windows/System32/vulkan-1.dll`.
 The Windows driver renders the frames. The runner prints the adapter and
 driver it used. This path needs no Windows Vulkan SDK.
+
+If WSL reports a socket timeout before the player starts, Kuda retries
+the launch up to twice. A Vulkan error stops the replay.
 
 ```sh
 kuda run adapter/kuda/native/replay -- --windows solstice dist/windows
