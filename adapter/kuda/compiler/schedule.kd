@@ -211,8 +211,8 @@ func indirectWords(indexed: bool) -> usize {
 func indirectEdges(g: &mut Graph, deps: &mut GraphDependencies, i: usize) -> bool {
     let p = g.passes[i]
     let batches = p.indirectCount
-    if batches == 0 || batches > 64 || p.materialCount > p.materials.len || (p.materialCount != 1 && p.materialCount != batches) {
-        return graphPassError(g, "expected 1..64 indirect batches with one material or up to 16 with one per batch", i)
+    if batches == 0 || batches > 128 || p.materialCount > p.materials.len || (p.materialCount != 1 && p.materialCount != batches) {
+        return graphPassError(g, "expected 1..128 indirect batches with one material or up to 16 with one per batch", i)
     }
     if p.instances >= g.bufferCount || p.arguments >= g.bufferCount {
         return graphPassError(g, "unknown indirect draw buffer", i)
@@ -796,21 +796,21 @@ func bufferChecks() -> bool {
     }
     g.buffers[0].count = 8
     g.passes[1].vertexSource = 0
-    // A single material can cover 64 clusters. Do not grow the material
+    // A single material can cover 128 clusters. Do not grow the material
     // table or allow mismatched ranges to spill into the next batch.
     g.buffers[1].count = 65536
     g.buffers[1].bytes = 1048576
-    g.buffers[2].count = 320
-    g.buffers[2].bytes = 1280
-    g.passes[1].indirectCount = 64
-    if !scheduleGraph(&mut g) || g.bufferBytes != 1049984 {
+    g.buffers[2].count = 640
+    g.buffers[2].bytes = 2560
+    g.passes[1].indirectCount = 128
+    if !scheduleGraph(&mut g) || g.bufferBytes != 1051264 {
         return false
     }
-    g.passes[1].indirectCount = 65
-    g.buffers[1].count = 65
-    g.buffers[1].bytes = 1040
-    g.buffers[2].count = 325
-    g.buffers[2].bytes = 1300
+    g.passes[1].indirectCount = 129
+    g.buffers[1].count = 129
+    g.buffers[1].bytes = 2064
+    g.buffers[2].count = 645
+    g.buffers[2].bytes = 2580
     if !scheduleRejected(&mut g) {
         return false
     }

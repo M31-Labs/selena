@@ -483,8 +483,8 @@ func graphPass(p: &mut Parser, g: &mut Graph) -> bool {
                 return false
             }
             stage.indirectCount = size(p)
-            if stage.indirectCount == 0 || stage.indirectCount > 64 || !need(p, ")") {
-                return diagnose(p, "1..64 indirect draws")
+            if stage.indirectCount == 0 || stage.indirectCount > 128 || !need(p, ")") {
+                return diagnose(p, "1..128 indirect draws")
             }
         } else if stage.materialCount != 1 {
             return diagnose(p, "indirect draws for multiple materials")
