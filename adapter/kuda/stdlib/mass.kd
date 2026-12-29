@@ -1,0 +1,160 @@
+pkg std.selena
+
+const SolidBadCount: u32 = 1
+const SolidBadCoordinate: u32 = 2
+const SolidBadIndex: u32 = 3
+const SolidDegenerate: u32 = 4
+const SolidOpen: u32 = 5
+const SolidInverted: u32 = 6
+const SolidUnstable: u32 = 7
+
+struct SolidMoments {
+    status: u32,
+    volumeMm3: f64,
+    areaMm2: f64,
+    centerMm: [3]f64,
+    // Centroidal inertia for unit density in xx, yy, zz, xy, xz, yz order.
+    // Off-diagonals are negative products of inertia. Multiply the six
+    // values by density in kg/mm³ to obtain the tensor in kg·mm².
+    inertiaMm5: [6]f64,
+}
+
+struct SolidSum {
+    total: f64,
+    error: f64,
+}
+
+// Neumaier compensation also handles signed tetrahedra larger than
+// the partial sum, as occur around bores and undercuts.
+func solidAdd(s: &mut SolidSum, v: f64) {
+    let next = s.total + v
+    if math.abs(s.total) >= math.abs(v) {
+        s.error += (s.total - next) + v
+    } else {
+        s.error += (v - next) + s.total
+    }
+    s.total = next
+}
+
+func solidValue(s: SolidSum) -> f64 {
+    return s.total + s.error
+}
+
+func solidError(status: u32) -> SolidMoments {
+    var m: SolidMoments
+    m.status = status
+    return m
+}
+
+// Integrate the supplied triangular solid, including its faceted surface
+// area. Pass only the populated xyz and index slices from TurnMesh or
+// LoftMesh. Coordinates are in millimetres. The caller must supply a
+// welded, closed, outward-oriented mesh without self-intersections.
+// Normal and projected volume balance detect many holes and winding errors
+// but do not prove manifold topology. Cavities need the opposite winding
+// to the outer shell. Coordinate magnitudes must not exceed 1e45 mm.
+func SolidProperties(xyz: []f64, indices: []u32) -> SolidMoments {
+    if xyz.len < 12 || xyz.len % 3 != 0 || indices.len < 12 || indices.len % 3 != 0 {
+        return solidError(SolidBadCount)
+    }
+    let vertices = xyz.len / 3
+    var low: [3]f64
+    var high: [3]f64
+    var origin: [3]f64
+    for i in 0..vertices {
+        for k in 0..3 {
+            let x = xyz[3 * i + k]
+            // Leave headroom for the fifth powers in the inertia sums.
+            if !(x >= -1.0e45 && x <= 1.0e45) { return solidError(SolidBadCoordinate); }
+            if i == 0 || x < low[k] { low[k] = x; }
+            if i == 0 || x > high[k] { high[k] = x; }
+        }
+    }
+    // Compute local moments before adding the translation back to the
+    // centroid. No inertia term contains a world-space position squared.
+    for k in 0..3 {
+        origin[k] = low[k] + 0.5 * (high[k] - low[k])
+    }
+    var area2: SolidSum
+    var volume6: SolidSum
+    var balance: [3]SolidSum
+    var projected: [3]SolidSum
+    var first: [3]SolidSum
+    var second: [6]SolidSum
+    let row = [0usize, 1, 2, 0, 0, 1]
+    let col = [0usize, 1, 2, 1, 2, 2]
+    for face in 0..(indices.len / 3) {
+        let ia = indices[3 * face] as usize
+        let ib = indices[3 * face + 1] as usize
+        let ic = indices[3 * face + 2] as usize
+        if ia >= vertices || ib >= vertices || ic >= vertices { return solidError(SolidBadIndex); }
+        var a: [3]f64
+        var b: [3]f64
+        var c: [3]f64
+        var u: [3]f64
+        var v: [3]f64
+        var sum: [3]f64
+        for k in 0..3 {
+            a[k] = xyz[3 * ia + k] - origin[k]
+            b[k] = xyz[3 * ib + k] - origin[k]
+            c[k] = xyz[3 * ic + k] - origin[k]
+            u[k] = xyz[3 * ib + k] - xyz[3 * ia + k]
+            v[k] = xyz[3 * ic + k] - xyz[3 * ia + k]
+            sum[k] = a[k] + b[k] + c[k]
+        }
+        let nx = u[1] * v[2] - u[2] * v[1]
+        let ny = u[2] * v[0] - u[0] * v[2]
+        let nz = u[0] * v[1] - u[1] * v[0]
+        let length = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if !(length > 0.0) { return solidError(SolidDegenerate); }
+        solidAdd(&mut area2, length)
+        solidAdd(&mut balance[0], nx)
+        solidAdd(&mut balance[1], ny)
+        solidAdd(&mut balance[2], nz)
+        // Divergence theorem: each integral of x_i n_i dA equals the
+        // volume. This catches opposite missing caps even when their
+        // normals cancel. The common factor 1/6 is omitted here.
+        solidAdd(&mut projected[0], nx * sum[0])
+        solidAdd(&mut projected[1], ny * sum[1])
+        solidAdd(&mut projected[2], nz * sum[2])
+        // Tetrahedron (origin,a,b,c). Its signed volume is det/6.
+        // The averages of x and x*y are sum(x)/4 and
+        // (sum(x)*sum(y) + sum(x*y))/20, respectively.
+        let det = a[0] * nx + a[1] * ny + a[2] * nz
+        solidAdd(&mut volume6, det)
+        for k in 0..3 { solidAdd(&mut first[k], det * sum[k]); }
+        for k in 0..6 {
+            let i = row[k]
+            let j = col[k]
+            let prod = sum[i] * sum[j] + a[i] * a[j] + b[i] * b[j] + c[i] * c[j]
+            solidAdd(&mut second[k], det * prod)
+        }
+    }
+    let surface = solidValue(area2)
+    let six = solidValue(volume6)
+    for k in 0..3 {
+        if math.abs(solidValue(balance[k])) > surface * 1.0e-12 { return solidError(SolidOpen); }
+        let bound = surface * (high[k] - low[k]) * 1.0e-12
+        if math.abs(solidValue(projected[k]) - six) > bound { return solidError(SolidOpen); }
+    }
+    let volume = six / 6.0
+    if volume < 0.0 { return solidError(SolidInverted); }
+    if !(volume > 0.0) { return solidError(SolidDegenerate); }
+    var m: SolidMoments
+    m.volumeMm3 = volume
+    m.areaMm2 = surface * 0.5
+    var center: [3]f64
+    var moment: [6]f64
+    for k in 0..3 {
+        center[k] = solidValue(first[k]) / (24.0 * volume)
+        m.centerMm[k] = origin[k] + center[k]
+        if !(m.centerMm[k] >= low[k] && m.centerMm[k] <= high[k]) { return solidError(SolidUnstable); }
+    }
+    for k in 0..6 {
+        moment[k] = solidValue(second[k]) / 120.0 - volume * center[row[k]] * center[col[k]]
+        if k < 3 && !(moment[k] > 0.0) { return solidError(SolidUnstable); }
+    }
+    m.inertiaMm5 = [moment[1] + moment[2], moment[0] + moment[2], moment[0] + moment[1],
+                    -moment[3], -moment[4], -moment[5]]
+    return m
+}

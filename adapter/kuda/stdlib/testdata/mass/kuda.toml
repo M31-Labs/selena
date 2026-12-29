@@ -1,0 +1,6 @@
+[package]
+name = "mass"
+version = "0.1.0"
+
+[targets]
+enabled = ["bin", "native"]

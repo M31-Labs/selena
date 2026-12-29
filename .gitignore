@@ -26,6 +26,7 @@
 /adapter/kuda/stdlib/testdata/clock/.kuda/
 /adapter/kuda/stdlib/testdata/shape/.kuda/
 /adapter/kuda/stdlib/testdata/loft/.kuda/
+/adapter/kuda/stdlib/testdata/mass/.kuda/
 /adapter/kuda/compiler/.kuda/
 /adapter/kuda/testdata/lighting/.kuda/
 /adapter/kuda/testdata/capacity/.kuda/

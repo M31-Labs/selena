@@ -2,6 +2,7 @@ pkg turntable
 
 import (
     std.math as fit
+    std.selena
     std.path
     std.text
 )
@@ -227,7 +228,17 @@ func roundingUm(xyz: []f64, glb: bool) -> f64 {
     return fit.CeilF64(math.sqrt(worst) * 1000000000.0) / 1000000.0
 }
 
-func report(options: Options, part: Part, show: bool, xyz: []f64) uses /io/stdout:wo {
+// Preserve the authoring frame and units. An engine chooses its own
+// density and converts the tensor when it rotates into engine space.
+func reportSolid(m: selena.SolidMoments) uses /io/stdout:wo {
+    print("\"volume_mm3\":{},\"area_mm2\":{},", m.volumeMm3, m.areaMm2)
+    print("\"center_mm\":[{},{},{}],", m.centerMm[0], m.centerMm[1], m.centerMm[2])
+    let t = m.inertiaMm5
+    print("\"inertia_mm5\":[{},{},{},", t[0], t[1], t[2])
+    print("{},{},{}],", t[3], t[4], t[5])
+}
+
+func report(options: Options, part: Part, show: bool, xyz: []f64, m: selena.SolidMoments) uses /io/stdout:wo {
     if options.grip {
         print("{\"part\":\"grip\",\"fine\":{},\"sections\":{},", options.fine, (part.vertices-2)/part.segments)
     } else {
@@ -238,6 +249,7 @@ func report(options: Options, part: Part, show: bool, xyz: []f64) uses /io/stdou
         print("\"profile_bound_um\":{},\"chord_bound_um\":{},", spec.toleranceUm, upper)
     }
     print("\"diameter_um\":{},\"height_um\":{},\"segments\":{},", part.diameterUm, part.heightUm, part.segments)
+    reportSolid(m)
     print("\"glb_vertices\":{},\"glb_rounding_um\":{},", part.triangles * 3, roundingUm(xyz, true))
     if options.stl { print("\"stl_rounding_um\":{},", roundingUm(xyz, false)); }
     println("\"vertices\":{},\"triangles\":{},\"preview\":{},\"stl\":{}}", part.vertices, part.triangles, show, options.stl)
@@ -286,6 +298,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return 1
     }
     var part: Part
+    var moments: selena.SolidMoments
     if testing {
         if !checkPartInputs() {
             eprintln("Part or inspection check failed")
@@ -298,6 +311,11 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         if options.grip { bore = 0; }
         if !dimensionsMatch(part, positions[0..(part.vertices*3)], bore) {
             eprintln("Mesh does not match the specified height, bore or outer diameter")
+            return 1
+        }
+        moments = selena.SolidProperties(positions[0..(part.vertices*3)], faces[0..(part.triangles*3)])
+        if moments.status != 0 {
+            eprintln("Invalid solid for mass properties, status {}", moments.status)
             return 1
         }
     }
@@ -335,6 +353,6 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         eprintln("Could not write the inspection viewer in {}", dir)
         return 1
     }
-    report(options, part, show, xyz)
+    report(options, part, show, xyz, moments)
     return 0
 }

@@ -123,7 +123,7 @@ func stageFile(src: str, dest: str) -> bool uses /fs:rw, /io/stderr:wo {
 // Kuda embeds one module per stdlib file. Join only the declared Selena
 // sources so geometry tests and example exporters stay out of the SDK.
 func stageSelena(dest: str) -> bool uses /fs:rw, /io/stderr:wo {
-    let modules = [source, "adapter/kuda/stdlib/shape.kd", "adapter/kuda/stdlib/loft.kd"]
+    let modules = [source, "adapter/kuda/stdlib/shape.kd", "adapter/kuda/stdlib/loft.kd", "adapter/kuda/stdlib/mass.kd"]
     var buf: [131072]u8
     var n: usize
     if dest == "" || fs.exists(dest) { return false; }

@@ -141,6 +141,7 @@ jobs:
           kuda run --target=native adapter/kuda/stdlib/testdata/clock
           kuda run --target=native adapter/kuda/stdlib/testdata/shape
           kuda run --target=native adapter/kuda/stdlib/testdata/loft
+          kuda run --target=native adapter/kuda/stdlib/testdata/mass
           kuda run examples/kuda/turntable -- --self-test "$RUNNER_TEMP/turntable"
           if kuda run examples/kuda/turntable -- hub "$RUNNER_TEMP/rejected" --bore-um=40001; then
             echo "Accepted a bore with a fractional micrometre radius."
