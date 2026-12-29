@@ -84,6 +84,8 @@ static PipelineInfo table[65];
 static Image surface;
 static uint32_t surfaceId;
 static Buffer pixels, counts;
+static VkBuffer feedback;
+static FILE *feedbackFile;
 
 // Optional raw timestamp transport. The Kuda preflight permits 4096
 // passes per frame. Reset and read only the slots this frame actually uses.
@@ -427,6 +429,14 @@ static void createResource(uint32_t op, const uint32_t *w, const uint32_t *frame
     switch (op) {
     case BUFFER:
         res->buffer = makeBuffer(w[1], bufferUsage(w[2]));
+        // The graph reserves a 16-word STORAGE | COPY_SRC mailbox.
+        // Treat its contents as opaque, just like indirect counts.
+        if (w[1] == 64 && w[2] == (128 | 4)) {
+            REQUIRE(!feedback);
+            feedback = res->buffer.handle;
+            feedbackFile = fopen("feedback.bin", "wb");
+            REQUIRE(feedbackFile);
+        }
         break;
     case SHADER:
         res->shader = loadShader(w[1]);
@@ -661,6 +671,10 @@ static void endRender(Pass *pass, uint32_t first, uint32_t end) {
 }
 
 static void submit(void) {
+    if (feedback) {
+        VkBufferCopy copy = {.dstOffset = MAX_COMMANDS*4, .size = 64};
+        vkCmdCopyBuffer(cmd, feedback, counts.handle, 1, &copy);
+    }
     transition(&surface, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy copy = {.imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
         .imageExtent = {surface.size.width, surface.size.height, 1}};
@@ -790,6 +804,8 @@ static void replay(const uint32_t *frame, FILE *indirect) {
         }
     }
     REQUIRE(fwrite(counts.mapped, 4, drawCount, indirect) == drawCount);
+    if (feedbackFile)
+        REQUIRE(fwrite((const uint8_t *)counts.mapped + MAX_COMMANDS*4, 1, 64, feedbackFile) == 64);
     while (passes) {
         Pass *next = passes->next;
         vkDestroyFramebuffer(device, passes->framebuffer, NULL);
@@ -863,7 +879,7 @@ int main(int argc, char **argv) {
     REQUIRE(indirect);
     surface = makeImage(side, side, format(0), VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     pixels = makeBuffer(side*side*4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    counts = makeBuffer(MAX_COMMANDS*4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    counts = makeBuffer(MAX_COMMANDS*4 + 64, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     uint32_t header[24], frameCount = 0;
     while ((n = fread(header, 1, sizeof(header), frames)) != 0) {
         REQUIRE(n == sizeof(header) && frameCount < 256 && header[2] >= n && header[2] <= 67108864);
@@ -876,6 +892,7 @@ int main(int argc, char **argv) {
         if (frameCount++ == 0) writePixels("first.rgba");
     }
     REQUIRE(frameCount && !ferror(frames) && fclose(indirect) == 0);
+    if (feedbackFile) REQUIRE(fclose(feedbackFile) == 0);
     fclose(frames);
     writePixels("last.rgba");
     if (timestampPool) vkDestroyQueryPool(device, timestampPool, NULL);

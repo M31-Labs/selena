@@ -61,6 +61,8 @@ export async function compare(device, web, trace=web) {
   }
   const format = "rgba8unorm";
   const stream = await createStream(player,device,format,wasm,(id,b)=>buffers.set(id,b));
+  const records = stream.feedback && await bytes(new URL("feedback.bin",trace));
+  if (records && records.length !== inputs.length/12*64) throw new Error("Invalid feedback trace");
   const counts = expected.length && device?.createBuffer({size:expected.length,
     usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
   const target = device?.createTexture({size:[side,side],format,
@@ -69,6 +71,16 @@ export async function compare(device, web, trace=web) {
   try {
     for (let i=0; i<inputs.length; i+=12) {
       stream.draw(target?.createView() ?? {},inputs.subarray(i,i+12));
+      if (records) {
+        // In a browser wait only in this deterministic test. The preview
+        // consumes completed samples asynchronously. Node reuses Vulkan's.
+        const event = records.subarray((count-1)*64,count*64);
+        if (device) {
+          const actual = await stream.readFeedback();
+          if (!actual || actual.some((b,j)=>b!==event[j]))
+            throw new Error("GPU feedback mismatch at frame "+count);
+        } else stream.feedback(event);
+      }
       // Both shadow and geometry consume the same argument buffer.
       // Sample its instance counts after each frame, before the next dispatch.
       if (draws.length) {

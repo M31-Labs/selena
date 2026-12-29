@@ -85,7 +85,27 @@ func copyFile(src: str, dest: str) -> bool uses /fs:rw {
     return written.err == 0 && written.val == data.val.len
 }
 
-func record(work: str, kuda: str, project: str, trace: str, input: str) -> bool uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo {
+// Native replay validates a whole recording before GPU submission. Run
+// the same GPU graph over pinned geometry in a private directory first.
+// Kuda consumes record i only before frame i+1 in the delivery pass.
+func planRequests(work: str, trace: str, windows: bool, device: str) -> bool uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    var dir: [4096]u8
+    var a: [4096]u8
+    var b: [4096]u8
+    let plan = join(dir[..], work, "demand")
+    if fs.mkdir_all(plan).err != 0 ||
+        !copyFile(join(a[..], trace, "inputs.bin"), join(b[..], plan, "inputs.bin")) { return false; }
+    let producer = join(a[..], trace, "producer")
+    let capture = ["-C", plan, "sh", "-C", "-c", "exec \"$1\" inputs.bin > frames.bin", "plan", producer]
+    if !run(capture[..]) || !replay(work, plan, windows, device, false) { return false; }
+    if !copyFile(join(a[..], plan, "feedback.bin"), join(b[..], trace, "requests.bin")) {
+        eprintln("expected a feedback(u32, 16) buffer for scene_feedback")
+        return false
+    }
+    return true
+}
+
+func record(work: str, kuda: str, project: str, trace: str, input: str, windows: bool, device: str) -> bool uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
     var a: [4096]u8
     var b: [4096]u8
     var compiler = os.env("SELENA").unwrap_or("")
@@ -113,6 +133,9 @@ func record(work: str, kuda: str, project: str, trace: str, input: str) -> bool 
         }
     } else if !copyFile(input, file) {
         eprintln("cannot read packets from {}", input)
+        return false
+    }
+    if fs.exists(join(b[..], trace, "feedback.size")) && !planRequests(work, trace, windows, device) {
         return false
     }
     // Keep data out of proc.run's bounded diagnostic buffer. No paths
@@ -467,7 +490,7 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
         if !importTrace(source, trace) {
             return 1
         }
-    } else if !record(work, kuda, project, trace, input) {
+    } else if !record(work, kuda, project, trace, input, windows, device) {
         return 1
     }
     if !tune && !replay(work, trace, windows, device, timing) {

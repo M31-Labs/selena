@@ -274,8 +274,38 @@ func frameBudget(app: str, pkgName: str, capacity: usize) -> bool uses /fs:rw, /
     return emit(app, "budget.kd", source[0..code.n])
 }
 
-// Use the project's own producer functions on the host. Do not load
-// a WebAssembly runtime, emit a JS module, or depend on a browser SDK.
+// Replay a GPU feedback stream through the same callback as WebGPU.
+// A first pass without the sidecar produces demand from pinned geometry.
+func feedbackCapture(file: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let init = """
+        var state: [32]u8
+            var events: [16384]u8
+            let source = fs.open_ro("requests.bin")
+            if source.err != 0 && source.err != 2 { return false; }
+            let requested = source.err == 0
+            if requested {
+                defer fs.close(source.val)
+                let n = packets.len / 12 * 64
+                let bytes = fs.fsize(source.val)
+                if bytes.err != 0 || bytes.val != (n as u64) { return false; }
+                let loaded = fs.pread(source.val, 0, events[0..n])
+                if loaded.err != 0 || loaded.val != n { return false; }
+            }
+        """
+    let receive = """
+        if requested && i != 0 {
+                    let offset = (i - 1) * 64
+                    if SceneFeedback(state[..], events[offset..(offset + 64)].as_bytes()) != 1 {
+                        eprintln("Kuda rejected GPU feedback before frame {}", i + 1)
+                        return false
+                    }
+                }
+                let n = SceneFrame(
+        """
+    return kgpu.Edit(file, "var state: [32]u8", init) && kgpu.Edit(file, "let n = SceneFrame(", receive)
+}
+
+// Use the project's own producer functions on the host.
 func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, capacity: usize, request: &LevelSource) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
     var pathBuf: [4096]u8
     var buf: [512]u8
@@ -290,6 +320,7 @@ func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, c
         return false
     }
     if request.bank.count != 0 && !bankCapture(app) { return false; }
+    if request.feedback && !feedbackCapture(joined(pathBuf[..], app, "capture.kd")) { return false; }
     if request.paged && !stageGeometry(app, pkgName, fs.exists(joined(pathBuf[..], root, "writer")), &request.meshlets) {
         return false
     }
@@ -302,6 +333,7 @@ func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, c
     if !runBuild(build[..]) || fs.exists(output) || fs.mkdir_all(parent).err != 0 || !runBuild(create[..]) || !runBuild(publish[..]) {
         return false
     }
+    if request.feedback && !emit(output, "feedback.size", b"64\n") { return false; }
     if request.bank.count != 0 && !emit(output, "async.pages", b"1\n") { return false; }
     if request.paged || request.bank.count != 0 {
         let sidecar = ["cp", joined(pathBuf[..], app, "scene.pages"), output]

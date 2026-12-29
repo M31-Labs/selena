@@ -222,6 +222,9 @@ func indirectEdges(g: &mut Graph, deps: &mut GraphDependencies, i: usize) -> boo
     if instances.upload || instances.ty != "vec4" || instances.count % batches != 0 || instances.bytes % 16 != 0 || instances.count != instances.bytes / 16 {
         return graphBufferError(g, "indirect instances require equal batches of computed vec4 values", p.instances)
     }
+    if arguments.feedback {
+        return graphBufferError(g, "a feedback buffer cannot also be indirect arguments", p.arguments)
+    }
     let words = batches * indirectWords(p.indexed)
     if arguments.upload || arguments.ty != "u32" || arguments.count != words || arguments.bytes != words * 4 {
         if p.indexed {

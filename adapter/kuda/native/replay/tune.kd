@@ -265,7 +265,7 @@ func tuneMeridian(work: str, kuda: str, preset: str, project: str, root: str, in
                 limit = chooseCap(runs[..])
                 println("Selected adaptive occluder cap {} for this GPU and input", limit)
             }
-            if !tuneSource(project, scene, policy, limit) || !record(work, kuda, scene, dir, input) {
+            if !tuneSource(project, scene, policy, limit) || !record(work, kuda, scene, dir, input, windows, device) {
                 return false
             }
         }

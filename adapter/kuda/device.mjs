@@ -219,7 +219,7 @@ function streamDescriptors({memory, plan, gpu_plan, gpu_format}, surface) {
 // The host supplies a surface view and resolves descriptor IDs from the plan.
 export async function createStream(createGPUPlayer, device, format, wasm, onGPUBuffer) {
   const {instance} = await WebAssembly.instantiate(wasm, {});
-  const {memory, scene_frame} = instance.exports;
+  const {memory, scene_frame, scene_feedback} = instance.exports;
   const descriptors = streamDescriptors(instance.exports, format);
   const capacity = instance.exports.gpu_frame_capacity?.() ?? 65536;
   if (!Number.isInteger(capacity) || capacity < 96 || capacity > 64*1024*1024)
@@ -230,9 +230,39 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
   // retry resource creation, and a failed update must not flip buffers.
   const committed = new Uint8Array(32);
   const slice = (p,n) => BigInt(p) | (BigInt(n) << 32n);
-  let currentView, failure;
+  let currentView, failure, mailbox, staging, pending, closed = false;
+  // Kuda owns the 64-byte record format. Transfer at most one outstanding
+  // sample, without serializing the draw loop on mapAsync.
+  function feedback(bytes) {
+    if (!scene_feedback || bytes.byteLength !== 64 || closed) throw new Error("Invalid KGPU feedback");
+    new Uint8Array(memory.buffer,state,32).set(committed);
+    new Uint8Array(memory.buffer,output,64).set(bytes);
+    if (scene_feedback(slice(state,32),slice(output,64)) !== 1) throw new Error("Kuda rejected GPU feedback");
+    committed.set(new Uint8Array(memory.buffer,state,32));
+  }
+  function sample() {
+    if (!mailbox || pending) return;
+    staging ??= device.createBuffer({size:64,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    const copy = device.createCommandEncoder();
+    copy.copyBufferToBuffer(mailbox,0,staging,0,64);
+    device.queue.submit([copy.finish()]);
+    pending = staging.mapAsync(GPUMapMode.READ).then(() => {
+      if (closed) return;
+      const bytes = new Uint8Array(staging.getMappedRange()).slice();
+      staging.unmap();
+      feedback(bytes);
+      return bytes;
+    }).catch(error => {
+      if (!closed) failure = error;
+    }).finally(() => { pending = undefined; });
+  }
   const player = createGPUPlayer({
-    gpuDevice: device, gpuFormat: format, onGPUBuffer,
+    gpuDevice: device, gpuFormat: format,
+    onGPUBuffer(id,buffer) {
+      onGPUBuffer?.(id,buffer);
+      if (scene_feedback && buffer.size === 64 && buffer.usage === (GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC))
+        mailbox = buffer;
+    },
     onGPUError(error) { failure = error; },
     gpuSurfaceView() { return currentView; },
     ...descriptors,
@@ -250,12 +280,24 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
       const result = player.replay(new Uint8Array(memory.buffer,output,n));
       if (result !== n) throw failure ?? new Error("KGPU replay failed ("+result+")");
       committed.set(new Uint8Array(memory.buffer,state,32));
+      sample();
       return n;
     } finally {
       currentView = undefined;
     }
   }
-  return {draw, destroy: () => player.close()};
+  function destroy() {
+    closed = true;
+    staging?.destroy();
+    player.close();
+  }
+  return {draw, destroy, feedback:scene_feedback ? feedback : undefined,
+    async readFeedback() {
+      const bytes = await pending;
+      if (failure) throw failure;
+      return bytes;
+    }};
+
 }
 
 // Shared 12-byte input packet for square previews and native recordings.

@@ -10,6 +10,7 @@ import (
 // to build them from the same packed mesh that will reach the GPU.
 struct LevelSource {
     embedded: bool,
+    feedback: bool,
     paged: bool,
     levels: u32,
     bank: MeshBank,
@@ -50,6 +51,14 @@ func levelSource(src: str, request: &mut LevelSource) -> bool {
         }
         let start = p.start
         shaderToken(&mut p)
+        if p.token == "export" {
+            shaderToken(&mut p)
+            if p.token == "(" {
+                shaderToken(&mut p)
+                if shaderLiteral(p.token) == "scene_feedback" { request.feedback = true; }
+            }
+            continue
+        }
         if p.token == "mesh_bank" {
             if !bankSource(&mut p, start, &mut request.bank) { return false; }
             continue
@@ -255,6 +264,10 @@ func levelChecks() -> bool {
     var plain: LevelSource
     var authored: LevelSource
     var generated: LevelSource
+    var withFeedback: LevelSource
+    var plain: LevelSource
+    if !levelSource("@export(\"scene_feedback\") func SceneFeedback()", &mut withFeedback) || !withFeedback.feedback ||
+        !levelSource("// @export(\"scene_feedback\")\n@export(\"scene_frame\")", &mut plain) || plain.feedback { return false; }
     let example = "let levels = @mesh_lod ( 3 ) // @mesh_lod(12)"
     if !levelSource(src, &mut plain) || plain.embedded || plain.levels != 0 || !levelSource("let lod = @embed_bytes ( \"levels.bin\" )", &mut authored) || !authored.embedded {
         return false
