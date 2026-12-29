@@ -386,7 +386,13 @@ func graphDrawPass(out: &mut Code, g: &Graph, i: usize) {
             // Direct draws address the original mesh starting at index zero.
             put(out, "    if mesh.firstIndex != 0 { return 0; }\n")
         }
-        put(out, "    if !gpu.GpuBindMesh(out, s.vertices, s.indices, mesh) { return 0; }\n")
+        if p.vertexSource == 0 {
+            put(out, "    if !gpu.GpuBindMesh(out, s.vertices, s.indices, mesh) { return 0; }\n")
+        } else {
+            let b = g.buffers[p.vertexSource - 1]
+            graphNumber(out, "    if mesh.vertexCount > ", b.count / 2, " { return 0; }\n")
+            graphText(out, "    if !gpu.GpuBindMesh(out, s.", b.id, ", s.indices, mesh) { return 0; }\n")
+        }
     }
     if p.indirectCount != 0 {
         graphBatches(out, g, index)

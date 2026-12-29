@@ -504,9 +504,51 @@ func Geometry() -> str {
             return page
         }
 
+        // A page directory lists vertex IDs in order of first use, from
+        // coarse to fine. Keep the original IDs for material lookup. The
+        // header holds cumulative vertex counts, then the transfer limit.
+        func MeshVertexDirectory(data: []u8, extra: []u8, levels: u32, order: []u8, limit: u32, mut marks: []mut u8, mut dst: []mut u8) -> bool {
+            let m = ReadMeshLOD(data, extra, levels)
+            let n = m.vertexCount as usize
+            if m.partCount == 0 || limit == 0 || marks.len < n || order.len != (m.indexCount as usize) * 4 ||
+                dst.len != (n + (levels as usize) + 1) * 4 || !ValidateMesh(data) || !validMeshLODIndices(data, m, order) { return false; }
+            for i in 0..n { marks[i] = 0; }
+            var start: usize
+            for tier in 0..(levels as usize) {
+                let end = start + (MeshLODCount(data, extra, levels, tier as u32) as usize)
+                for j in start..end {
+                    marks[word(order, j * 4) as usize] = tier as u8
+                }
+                start = end
+            }
+            var count: u32
+            for group in 0..(levels as usize) {
+                let tier = levels - 1 - (group as u32)
+                for i in 0..n {
+                    if (marks[i] as u32) == tier {
+                        put(dst, ((levels + 1 + count) as usize) * 4, i as u32)
+                        count += 1
+                    }
+                }
+                put(dst, group * 4, count)
+            }
+            put(dst, (levels as usize) * 4, limit)
+            return true
+        }
+
         // Allocate the shared vertices and full index capacity once.
         // Validate only the incoming triangles before recording a write.
         func GpuStreamSpatialMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, triangles: u32, tick: u32) -> bool {
+            return streamMesh(b, vertices, indices, data, extra, levels, order, triangles, tick, false)
+        }
+
+        // A graph-owned archive already has a storage buffer. The GPU
+        // fills a separate vertex stream from it as requests complete.
+        func GpuStreamSpatialArchive(mut b: []mut u8, archive: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, triangles: u32, tick: u32) -> bool {
+            return streamMesh(b, archive, indices, data, extra, levels, order, triangles, tick, true)
+        }
+
+        func streamMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, triangles: u32, tick: u32, allocated: bool) -> bool {
             let m = ReadMeshLOD(data, extra, levels)
             if m.partCount == 0 || !meshHandles(vertices, indices) || order.len != (m.indexCount as usize) * 4 { return false; }
             let page = MeshStreamPage(data, extra, levels, triangles, tick)
@@ -517,9 +559,11 @@ func Geometry() -> str {
             let bytes = ((page.count * 4 + 15) / 16) * 16
             if tick == 0 {
                 let v = m.vertexCount * 32
-                if !ValidateMesh(data) || !meshSpace(b.as_bytes(), 96, 4, v + bytes) { return false; }
+                var records: u32 = 4
+                if allocated { records = 3; }
+                if !ValidateMesh(data) || !meshSpace(b.as_bytes(), records * 24, records, v + bytes) { return false; }
                 let start = (32 + m.partCount * 64) as usize
-                GpuResBuffer(b, vertices, v, 40)
+                if !allocated { GpuResBuffer(b, vertices, v, 40); }
                 GpuResBuffer(b, indices, m.indexCount * 4, 24)
                 GpuOpWriteBuffer(b, vertices, 0, data[start..(start + (v as usize))])
             } else if !meshSpace(b.as_bytes(), 24, 1, bytes) { return false; }

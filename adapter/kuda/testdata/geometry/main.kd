@@ -270,6 +270,19 @@ func lod() {
 // A one-triangle budget takes five warm frames to finish the two
 // finer levels. A partial transfer must never grow the draw range.
 func streamed(data: []u8, extra: []u8, order: []u8) {
+    // The coarse triangle uses IDs 0, 3, 2. The middle tier only
+    // needs one additional vertex. The near tier reuses all four.
+    var directory: [32]u8
+    var marks: [4]u8
+    assert(gpu.MeshVertexDirectory(data, extra, 3, order, 512, marks[..], directory[..]))
+    let words = [3u32, 4u32, 4u32, 512u32, 0u32, 2u32, 3u32, 1u32]
+    for j in 0..words.len {
+        assert(get(directory[..].as_bytes(), j * 4) == words[j])
+    }
+    assert(!gpu.MeshVertexDirectory(data, extra, 3, order, 0, marks[..], directory[..]))
+    assert(!gpu.MeshVertexDirectory(data, extra, 3, order, 1, marks[0..3], directory[..]))
+    assert(!gpu.MeshVertexDirectory(data, extra, 3, order, 1, marks[..], directory[0..28]))
+    assert(!gpu.MeshVertexDirectory(data, extra, 3, order[0..60], 1, marks[..], directory[..]))
     let first = [15u32, 15u32, 9u32, 9u32, 9u32, 0u32, 0u32]
     let tier = [2u32, 2u32, 1u32, 1u32, 1u32, 0u32, 0u32]
     let v: u32 = 65537
@@ -321,6 +334,13 @@ func streamed(data: []u8, extra: []u8, order: []u8) {
     m.firstIndex = m.indexCount
     assert(!gpu.GpuBindMesh(frame[..], v, i, m))
     assert(get(frame[..].as_bytes(), 36) == 0)
+    // A graph-owned archive already exists. Only the index allocation
+    // and the two writes belong to the first frame.
+    assert(gpu.GpuBeginFrameV2(frame[..], 80, 1, 1, 1, digest[..].as_bytes()))
+    assert(gpu.GpuStreamSpatialArchive(frame[..], v, i, data, extra, 3, order, 1, 0))
+    assert(get(frame[..].as_bytes(), 36) == 72)
+    assert(get(frame[..].as_bytes(), 104) == i && get(frame[..].as_bytes(), 128) == v)
+    assert(gpu.GpuOpSubmit(frame[..]) != 0)
 }
 
 func mapUpload() {

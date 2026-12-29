@@ -1,8 +1,8 @@
 pkg selena_compiler
 
 // Writer indices are one-based so a missing writer is distinct from pass 0.
-// Every consumer observes the final version of its target. A loading pass
-// alone sees the initial clear through the attachment, never as a texture.
+// Texture consumers observe the last layer. Attachment loads form a chain
+// in declaration order starting at the unique clear, wherever it appears.
 struct GraphDependencies {
     clear: [64]usize,
     layer: [64]usize,
@@ -144,7 +144,11 @@ func graphWriters(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
             }
             if p.load {
                 if deps.layer[id] != 0 {
-                    return graphResourceError(g, "multiple load writers", id)
+                    let prev = deps.layer[id] - 1
+                    if prev == i || g.passes[prev].once != p.once {
+                        return graphResourceError(g, "distinct layers of the same frequency", id)
+                    }
+                    deps.needs[i] = deps.needs[i] | passBit(prev)
                 }
                 deps.layer[id] = i + 1
             } else {
@@ -254,11 +258,29 @@ func graphEdges(g: &mut Graph, deps: &mut GraphDependencies) -> bool {
             if g.passes[clear - 1].once != g.passes[layer - 1].once {
                 return graphResourceError(g, "clear and load must have the same frequency", id)
             }
-            deps.needs[layer - 1] = deps.needs[layer - 1] | passBit(clear - 1)
         }
     }
     for i in 0..g.passCount {
         let p = g.passes[i]
+        if p.load {
+            for j in 0..p.colorCount {
+                deps.needs[i] = deps.needs[i] | passBit(deps.clear[p.colors[j]] - 1)
+            }
+        }
+        if p.vertexSource != 0 {
+            let id = p.vertexSource - 1
+            if !p.indexed || id >= g.bufferCount {
+                return graphPassError(g, "vertices require an indexed mesh pass", i)
+            }
+            let b = g.buffers[id]
+            if b.ty != "vec4" || b.count < 6 || b.count % 2 != 0 || (p.indirectCount != 0 || p.instanceLimit != 0) && id == p.instances {
+                return graphBufferError(g, "two vec4 values per mesh vertex, separate from instances", id)
+            }
+            if !bufferEdge(g, deps, i, id, 0) {
+                return false
+            }
+            g.buffers[id].instance = true
+        }
         if p.indirectCount != 0 && !indirectEdges(g, deps, i) {
             return false
         }
@@ -547,6 +569,17 @@ func layeredChecks() -> bool {
     if !scheduleGraph(&mut g) || g.order[0] != 3 || g.order[1] != 2 || g.order[2] != 1 || g.order[3] != 0 {
         return false
     }
+    g.passCount = 5
+    g.passes[4] = GraphPass.{ id: "foreground", colorCount: 1, load: true }
+    g.passes[4].colors[0] = 1
+    if !scheduleGraph(&mut g) || g.order[2] != 1 || g.order[3] != 4 || g.order[4] != 0 {
+        return false
+    }
+    g.passes[4].once = true
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passCount = 4
     g.passes[1].load = false
     if !scheduleRejected(&mut g) {
         return false
@@ -746,6 +779,20 @@ func bufferChecks() -> bool {
     if !scheduleGraph(&mut g) || g.bufferBytes != 296 {
         return false
     }
+    g.passes[1].vertexSource = 2
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.passes[1].vertexSource = 1
+    if !scheduleGraph(&mut g) || !g.buffers[0].instance {
+        return false
+    }
+    g.buffers[0].count = 7
+    if !scheduleRejected(&mut g) {
+        return false
+    }
+    g.buffers[0].count = 8
+    g.passes[1].vertexSource = 0
     // A single material can cover 64 clusters. Do not grow the material
     // table or allow mismatched ranges to spill into the next batch.
     g.buffers[1].count = 65536

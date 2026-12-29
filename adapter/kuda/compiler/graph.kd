@@ -43,6 +43,7 @@ struct GraphPass {
     uniformIndex: usize,
     dispatch: [3]usize,
     indexCount: usize,
+    vertexSource: usize,
     instanceLimit: usize,
     indirectCount: usize,
     instances: usize,
@@ -495,6 +496,15 @@ func graphPass(p: &mut Parser, g: &mut Graph) -> bool {
             }
             if stage.indexCount == 0 || stage.indexCount % 3 != 0 || !need(p, ")") {
                 return diagnose(p, "a positive index count divisible by three")
+            }
+        }
+        if take(p, "vertices") {
+            if stage.kind != "render" || !need(p, "(") {
+                return diagnose(p, "a vertex stream on a mesh render pass")
+            }
+            stage.vertexSource = graphBufferRef(p, g) + 1
+            if !need(p, ")") {
+                return false
             }
         }
         if !need(p, "->") {
