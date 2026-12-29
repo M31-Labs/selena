@@ -1,0 +1,65 @@
+// Refit both views from the current poses. The environment is the only
+// static pass. Each of ten meshlets can draw every ship during a fade.
+@budget(vram = 128MiB, commands = 8192, maxSide = 2048)
+graph Meridian(size: uvec2) {
+    uniform light: shadow
+    uniform camera: hull
+
+    buffer fleet: mapped(vec4, 100352)
+    buffer bounds: upload(vec4, 2)
+    buffer clock: upload(u32, 4)
+    buffer poses: storage(vec4, 100352)
+    buffer leaves: storage(vec4, 1568)
+    buffer branches: storage(vec4, 196)
+    buffer clusters: upload(vec4, 30)
+    buffer sunPages: storage(u32, 3140)
+    buffer lightHistory: history(u32, 100352)
+    buffer casters: storage(vec4, 1003520)
+    buffer shadowDraw: storage(u32, 50)
+    buffer viewPages: storage(u32, 3140)
+    buffer viewHistory: history(u32, 100352)
+    buffer pieces: storage(vec4, 1003520)
+    buffer clusterDraw: storage(u32, 50)
+    buffer noDepth: upload(float, 1)
+    buffer pyramid: storage(float, 348161)
+
+    resource atlas: textureDepth2d(1024, 1024)
+    resource occlusion: textureDepth2d(size)
+    resource depth: textureDepth2d(size)
+    resource probe: texture2d(rgba16float, 256, 768) repeat
+    resource color: texture2d(rgba16float, size)
+    external paint: texture2d(rgba8unorm_srgb) repeat
+    external finish: texture2d(rgba8unorm) repeat
+
+    pass lighting = once render environment(light) -> color(probe)
+    pass move = compute animate.animate(frame: camera, seeds: fleet, bounds: bounds,
+        clock: clock, fleet: poses, leaves: leaves) dispatch(1568, 1, 1)
+    pass refitTree = compute refit.refit(frame: camera, leaves: leaves,
+        branches: branches) dispatch(4, 1, 1)
+
+    pass lightTree = compute traverse.traverse(frame: light, branches: branches, leaves: leaves,
+        pages: sunPages, clock: clock) dispatch(1, 1, 1)
+    pass cullLight = compute visibility.classify(frame: light, fleet: poses,
+        bounds: bounds, pages: sunPages, history: lightHistory) dispatch(1568, 1, 1)
+    pass cullCasters = compute meshlets.cullClusters(frame: light, fleet: poses,
+        history: lightHistory, clusters: clusters, instances: casters, args: shadowDraw,
+        pyramid: noDepth, pages: sunPages) dispatch(10, 1, 1)
+    pass sun = render shadow(light) indirect(casters, shadowDraw, 10) -> depth(atlas)
+    // Draw the full-detail prefix for the exhibit and up to two carriers.
+    // A zero count omits both passes and binds a zero extent in cullPieces.
+    pass silhouette = when(occluders) render occluder(camera) indexed(13512, poses, 3) -> depth(occlusion)
+    pass buildDepth = when(occluders) compute occluder.reduce(frame: camera, occlusionMap: occlusion,
+        pyramid: pyramid) dispatch(tiles(32), tiles(32), 1)
+    pass viewTree = compute traverse.traverse(frame: camera, branches: branches, leaves: leaves,
+        pages: viewPages, clock: clock) dispatch(1, 1, 1)
+    pass cullView = compute visibility.classify(frame: camera, fleet: poses,
+        bounds: bounds, pages: viewPages, history: viewHistory) dispatch(1568, 1, 1)
+    pass cullPieces = compute meshlets.cullClusters(frame: camera, fleet: poses,
+        history: viewHistory, clusters: clusters, instances: pieces, args: clusterDraw,
+        pyramid: pyramid or noDepth, pages: viewPages) dispatch(10, 1, 1)
+    pass dusk = render sky(camera) -> color(color)
+    pass ship = render hull(camera, atlas: atlas, paintMap: paint,
+                            finishMap: finish, skyMap: probe)
+        indirect(pieces, clusterDraw, 10) -> load(color), depth(depth)
+    pass edges = post resolve(light, selScene: color) -> color(swapchain)
+}

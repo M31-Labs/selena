@@ -1,0 +1,123 @@
+pkg fleet
+
+// The distant rings cross the sky, ridges and valley. Tint subpixel
+// silhouettes toward the backdrop to keep them from sparkling in motion.
+func flightHaze() -> str {
+    return """
+        let clipView = mvp * vec4f(p,1.0)
+                let row = -0.5 * clipView.y / clipView.w
+                let horizon = mix(vec3(0.07,0.16,0.26),vec3(0.86,0.47,0.30),smoothstep(-0.20,0.19,row))
+                let valley = mix(vec3(0.30,0.21,0.23),vec3(0.030,0.050,0.11),smoothstep(0.27,0.45,row))
+                let air = mix(horizon,valley,smoothstep(0.18,0.31,row))
+                let scatter = 0.55*haze + 0.28*smoothstep(6.0,18.0,distance)
+                return mix(displayRGB(key+rim+env),air,scatter)
+        """
+}
+
+// Stage the same 64 lead ships as Meridian. Their escorts follow curved
+// flight paths in four concentric rings, each with 49 wings of 512 ships.
+// The producer emits only rest poses. The GPU updates the live table.
+func expansion() -> str {
+    return """
+        func flights(poses: &mut MeridianFleet, mesh: gpu.Mesh) -> bool {
+            for branch in 0..196 {
+                let ring = (branch / 49) as f32
+                let angle = ((branch % 49) as f32 + 0.33f32 * ring) * (tau / 49.0f32)
+                let turn = trig.SinCosF32(angle)
+                let distance = 6.9f32 + 5.8f32 * ring + 0.78f32 * trig.SinF32(5.0f32 * angle + ring)
+                let height = (0.7f32 - ring) * 1.3f32 + (2.2f32 + ring) * trig.SinF32(3.0f32 * angle + 2.1f32 * ring)
+                for flight in 0..8 {
+                    let page = branch * 8 + flight
+                    if page == 0 { continue; }
+                    let echelon = (flight / 2) as f32 - 1.5f32
+                    let wing = (flight % 2) as f32 - 0.5f32
+                    let step = 0.050f32 + 0.018f32 * ring
+                    for k in 0..64 {
+                        let column = (k % 8) as f32 - 3.5f32
+                        let row = (k / 8) as f32 - 3.5f32
+                        let stagger = (k % 2) as f32 - 0.5f32
+                        let x = (9.0f32 * wing + column + row * 0.14f32) * step
+                        let y = height + step * (row + 0.28f32 * stagger + echelon * 2.0f32) + 0.58f32 * x
+                        let z = distance + step * (11.0f32 * echelon + 2.1f32 * math.abs(column) - row)
+                        let scale = step * (0.44f32 + 0.07f32 * stagger)
+                        if !place(poses, mesh, page * 64 + k, x * turn.cos + z * turn.sin, y, z * turn.cos - x * turn.sin, scale) { return false; }
+                    }
+                }
+            }
+            return true
+        }
+
+        func formation(
+        """
+}
+
+func motion(dir: str, plain: str, lod: str, triangles: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let empty: [1]str = [""]
+    let shaders: [6]str = ["fleet/motion/animate.sel", "fleet/motion/refit.sel", "fleet/motion/traverse.sel", "fleet/motion/visibility.sel", "fleet/motion/meshlets.sel", "fleet/motion/graph.sel"]
+    let targets: [6]str = ["animate.sel", "refit.sel", "traverse.sel", "visibility.sel", "meshlets.sel", "scene.sel"]
+    for i in 0..shaders.len {
+        if !stage(dir, shaders[i], targets[i], empty[0..0], empty[0..0]) {
+            return false
+        }
+    }
+    let imports = """
+        import shader "hull.sel" as hull
+        import shader "animate.sel" as animate
+        import shader "refit.sel" as refit
+        import shader "traverse.sel" as traverse
+        import shader "visibility.sel" as visibility
+        import shader "meshlets.sel" as meshlets
+        """
+    let setup = """
+            var fleet = MapMeridianFleet(out, s)
+            if fleet.bytes.len == 0 || gpu.MeshLODCount(data, extra, 3, 0) != 13512 { return false; }
+            var bounds: MeridianBounds
+        """
+    let build = """
+            if !flights(&mut fleet, mesh) { return false; }
+            UploadMeridianBounds(out, s, &bounds)
+        """
+    let budget = """
+        let page = gpu.MeshStreamPage(data, extra, 3, trianglesPerPage, tick)
+            if page.tier >= 3 { return 0; }
+            mesh.firstIndex = page.firstIndex
+            var uploads = gpu.RenderBudget.{ writes: 3 }
+            if page.count > 0 { uploads.writes = 4; }
+        """
+    // The automatic far level contains 2,043 triangles instead of 494.
+    // Give it a sixth cluster so its back-facing surfaces can be culled.
+    var pieces = "let s = AllocateMeridian(&mut slots)\n    let pieces = @spatial_meshlets(3, 2, 5)"
+    if lod != plain {
+        pieces = "let s = AllocateMeridian(&mut slots)\n    let pieces = @spatial_meshlets(2, 2, 6)"
+    }
+    let submit = """
+        // Upload only the next page. Both views see exactly the complete
+            // levels in the resident suffix, even between page boundaries.
+            if pieces.len <= 480 { return 0; }
+            if tick == 0 { gpu.GpuOpWriteBuffer(out, s.clusters, 0, pieces[0..480]); }
+            if page.count != 0 && !gpu.GpuStreamSpatialMesh(out, s.vertices, s.indices, data, extra, 3, pieces[480..], trianglesPerPage, tick) { return 0; }
+            var step: MeridianClock
+            if !SetMeridianClock(&mut step, 0, tick) || !SetMeridianClock(&mut step, 1, page.tier) ||
+               !SetMeridianClock(&mut step, 2, 0) || !SetMeridianClock(&mut step, 3, page.firstIndex) { return 0; }
+            UploadMeridianClock(out, &s, &step)
+            if !camera(out, &s, mesh, tick, dir, occluders) {
+        """
+    let hull = "import shader \"hull.sel\" as hull"
+    let scratch = "// Stage up to three complete ranges of 13,512 u32 indices on frame\n// zero. Keep this scratch outside the WebAssembly call stack.\nvar indexScratch: [162144]u8"
+    let entry = "func formation("
+    let levels = "    var fleet: MeridianFleet\n    var bounds: MeridianBounds\n    var levels: MeridianLevels\n    for i in 0..3 {\n        let count = gpu.MeshLODCount(data, extra, 3, i as u32)\n        // The silhouette pass must cover only the original mesh. A\n        // different base count could draw indices from a coarser level.\n        if i == 0 && count != 13512 { return false; }\n        if count == 0 || !SetMeridianLevels(&mut levels, i, count) { return false; }\n    }"
+    let upload = "    UploadMeridianFleet(out, s, &fleet)\n    UploadMeridianBounds(out, s, &bounds)\n    UploadMeridianLevels(out, s, &levels)"
+    let meshData = "return gpu.GpuUploadMeshLOD(out, s.vertices, s.indices, data, extra, 3, indexScratch[..])"
+    let farPlane = "7.5f32 * r"
+    let readMesh = "let mesh = gpu.ReadMeshLOD(data, extra, 3)"
+    let initialBudget = "var uploads = gpu.RenderBudget.{ writes: 2 }"
+    let cold = "textures: 2, writes: 7"
+    let policy = "let occluders = chooseDepth(side, dir, last, previous, middle, far)"
+    let slots = "let s = AllocateMeridian(&mut slots)"
+    let parameters = "if !camera(out, &s, mesh, tick, dir, occluders) {"
+    let keys: [14]str = [hull, scratch, entry, levels, upload, meshData, farPlane, plain, readMesh, initialBudget, cold, policy, slots, parameters]
+    let values: [14]str = [imports, "const trianglesPerPage: u32 = 1365", expansion(), setup, build, "return true", "32.0f32 * r", lod, "var mesh = gpu.ReadMeshLOD(data, extra, 3)", budget, "textures: 2, writes: 8", "var occluders: u32\n    if tick >= 16 && page.tier == 0 { occluders = chooseDepth(side, dir, last, previous, middle, far); }", pieces, submit]
+    let labels: [3]str = ["Study 05 &nbsp; / &nbsp; The fleet", "494–4,504 triangles", "64 ships &nbsp; / &nbsp; 3 levels"]
+    let info: [3]str = ["Study 08 &nbsp; / &nbsp; Trade winds", triangles, "100,352 ships &nbsp; / &nbsp; GPU animation"]
+    return stage(dir, "main.kd", "main.kd", keys[..], values[..]) && stage(dir, "index.html", "index.html", labels[..], info[..])
+}

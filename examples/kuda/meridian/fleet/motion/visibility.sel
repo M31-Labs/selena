@@ -1,0 +1,84 @@
+// Clear history even for rejected pages. Re-entering ships should start
+// at their current detail level without fading from an old view.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read fleet: [100352]vec4;
+    @group(0) @binding(2) storage read bounds: [2]vec4;
+    @group(0) @binding(3) storage read pages: [3140]u32;
+    @group(0) @binding(4) storage read_write history: [100352]u32;
+
+    @workgroup(64) kernel classify(gid: global_invocation_id) {
+        let i = gid.x;
+        if pages[4u + (i >> 6u)] == 0u {
+            history[i] = 0u;
+            return;
+        }
+        let pose = fleet[i];
+        let center = vec4f(pose.xyz + bounds[0].xyz * pose.w, 1.0);
+        let radius = bounds[0].w * pose.w;
+        let rows = transpose(frame.mvp);
+        let l = rows[3] + rows[0];
+        let r = rows[3] - rows[0];
+        let b = rows[3] + rows[1];
+        let t = rows[3] - rows[1];
+        let n = rows[2];
+        let f = rows[3] - rows[2];
+        var phase = 0u;
+        var nextState = 0u;
+        let inView =
+            dot(l, center) >= -radius * length(l.xyz) &&
+            dot(r, center) >= -radius * length(r.xyz) &&
+            dot(b, center) >= -radius * length(b.xyz) &&
+            dot(t, center) >= -radius * length(t.xyz) &&
+            dot(n, center) >= -radius * length(n.xyz) &&
+            dot(f, center) >= -radius * length(f.xyz);
+        let detail = bounds[1];
+        if pose.w > 0.0 && inView {
+            // Diameter as a fraction of viewport height. Orthographic w
+            // is one. A sphere crossing the eye needs the finest level.
+            let diameter = detail.x * pose.w * length(rows[1].xyz) / max(dot(rows[3], center), 0.0001);
+            // The low two bits hold the previous destination plus one.
+            // Reset on culling so a returning ship starts at the right size.
+            var prior = 0u;
+            if (u32(frame.eye.w) & 1u) != 0u { prior = history[i]; }
+            var gates = detail.yz;
+            if prior != 0u {
+                let last = prior & 3u;
+                gates = detail.yz * 1.08;
+                if last == 1u { gates.x = detail.y * 0.92; }
+                if last <= 2u { gates.y = detail.z * 0.92; }
+            }
+            var tier = 0u;
+            if diameter < gates.x { tier = 1u; }
+            if diameter < gates.y { tier = 2u; }
+            // Camera carriers keep their full mesh across policy changes.
+            // The orthographic sun still chooses its own detail levels.
+            if i > 0u && i < 3u && dot(rows[3].xyz, rows[3].xyz) > 0.0 {
+                tier = 0u;
+            }
+
+            // Pinning can request a finer level than the one resident
+            // this frame. Both the target and the whole fade must fit.
+            tier = max(tier, pages[2]);
+
+            // Phase 0, 8 and 16 are solid near, medium and far draws.
+            // Move one step even on reversal. A large jump crosses medium.
+            let goal = tier * 8u;
+            phase = goal;
+            if prior != 0u {
+                phase = max(prior >> 2u, pages[2] * 8u);
+                if phase < goal { phase = phase + 1u; }
+                if phase > goal { phase = phase - 1u; }
+            }
+            nextState = (phase << 2u) | (tier + 1u);
+        }
+        history[i] = nextState;
+    }
+}
