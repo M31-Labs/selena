@@ -1,0 +1,108 @@
+pkg visage
+
+import source "stage.kd"
+import shader "portrait.sel" as portrait
+import shader "backdrop.sel" as backdrop
+import shader "resolve.sel" as resolve
+
+import (
+    std.math as trig
+    std.scene3d as gpu
+    std.selena as sim
+    std.wire
+)
+
+// Quicker closure than release. Each unit is one 60 Hz simulation step.
+func blink(t: f32, at: f32) -> f32 {
+    let d = t - at
+    let u = math.max(0.0f32, math.min(1.0f32, 1.0f32 + math.min(d / 4.0f32, -d / 8.0f32)))
+    return u * u * (3.0f32 - 2.0f32*u)
+}
+
+// The composed expression is the first frame. The idle cycle adds motion
+// only in the remaining range, keeping a fully closed eye closed.
+func pose(mut out: []mut u8, face: u32, phase: u32, x: f32, y: f32) -> bool {
+    var e = Expression()
+    for i in 0..4 {
+        if !trig.IsFiniteF32(e[i]) || e[i] < 0 || e[i] > 1 { return false; }
+    }
+    let t = phase as f32
+    let cycle = t * (6.28318530718f32 / 960.0f32)
+    let breath = trig.SinCosF32(cycle * 3.0f32)
+    let turn = trig.SinCosF32(cycle * 2.0f32)
+    var yaw = -0.092f32 + 0.16f32 * turn.sin
+    var pitch = 0.034f32 + 0.025f32 * breath.sin
+    if x >= 0 {
+        yaw = (x - 0.5f32) * 0.86f32
+        pitch = (0.5f32 - y) * 0.19f32
+        e[0] = math.min(1.0f32, math.max(0.0f32, 1.35f32 - 1.9f32*y))
+        e[1] = math.min(1.0f32, math.max(0.0f32, (y - 0.72f32) / 0.23f32))
+        e[2] = (1.0f32-y)*(1.0f32-y)
+        e[3] = x
+    } else {
+        let close = blink(t, 145.0f32) + blink(t, 358.0f32) + blink(t, 423.0f32) + blink(t, 722.0f32)
+        e[0] += (1.0f32-e[0]) * 0.18f32 * (1.0f32-breath.cos)
+        e[1] += (1.0f32-e[1]) * close
+        e[2] += (1.0f32-e[2]) * 0.11f32 * (1.0f32-turn.cos)
+        e[3] = math.max(0.0f32, math.min(1.0f32, e[3] + 0.18f32 * turn.sin))
+    }
+    let a = trig.SinCosF32(yaw)
+    let b = trig.SinCosF32(pitch)
+    var view = portrait.Defaults()
+    view.expression = e
+    view.eye = [a.sin*b.cos, b.sin, a.cos*b.cos, 0.0f32]
+    view.normalMatrix = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let target = [0.0f32, -0.118f32, 0.25f32]
+    let eye = [4.0f32*view.eye[0], target[1]+4.0f32*view.eye[1], target[2]+4.0f32*view.eye[2]]
+    if !gpu.OrthographicMatrix(view.mvp[..], eye[..], target[..], 3.18f32, 3.18f32, 0.2f32, 7.0f32) { return false; }
+    var block: portrait.UniformBlock
+    if !portrait.Pack(block.bytes[..], &view) { return false; }
+    gpu.GpuOpWriteBuffer(out, face, 0, block.bytes[..].as_bytes())
+    return true
+}
+
+@export("scene_frame")
+func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len < 32 || (packet.len != 12 && packet.len != 16) { return 0; }
+    var input = wire.NewByteReader(packet)
+    let side = wire.ReadU32LE(&mut input)
+    let x = wire.ReadF32LE(&mut input)
+    let y = wire.ReadF32LE(&mut input)
+    if side == 0 || side > VisageMaxSide || !trig.IsFiniteF32(x) || !trig.IsFiniteF32(y) ||
+        (x < 0 && x != -1) || x > 1 || (y < 0 && !(x == -1 && y == -1)) || y > 1 { return 0; }
+
+    var current = wire.NewByteReader(state.as_bytes())
+    let tick = wire.ReadU32LE(&mut current)
+    let priorSide = wire.ReadU32LE(&mut current)
+    var phase = wire.ReadU32LE(&mut current)
+    var fraction = wire.ReadU32LE(&mut current)
+    if tick >= 32768 * 65535 || (tick != 0 && priorSide != side) { return 0; }
+    if packet.len == 16 {
+        let delta = sim.AdvanceSimulation(fraction, wire.ReadU32LE(&mut input), 60, 4)
+        if !delta.valid { return 0; }
+        fraction = delta.remainder
+        phase = (phase + delta.steps) % 960
+    } else {
+        phase = tick % 960
+    }
+
+    let data = @embed_bytes("scene.ksm")
+    let mesh = gpu.ReadMesh(data)
+    if mesh.partCount == 0 { return 0; }
+    var uploads = gpu.RenderBudget.{ writes: 1 }
+    if tick == 0 { uploads.meshes = 1; }
+    if !BeginVisage(out, tick, side, uploads) { return 0; }
+    var slots: gpu.ResourceSlots
+    let s = AllocateVisage(&mut slots)
+    if tick == 0 && (!CreateVisage(out, &s, side) || !gpu.GpuUploadMesh(out, s.vertices, s.indices, data)) { return 0; }
+    if !pose(out, s.face, phase, x, y) { return 0; }
+    let n = DrawVisage(out, &s, tick, mesh)
+    if n != 0 {
+        var next = wire.NewByteWriter(state)
+        wire.WriteU32LE(&mut next, tick + 1)
+        wire.WriteU32LE(&mut next, side)
+        wire.WriteU32LE(&mut next, phase)
+        wire.WriteU32LE(&mut next, fraction)
+    }
+    return n
+}

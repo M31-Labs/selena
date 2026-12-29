@@ -1,0 +1,129 @@
+pkg portrait
+
+import (
+    std.json
+    std.path
+    std.text
+    std.wire
+)
+
+// At most 260,000 interleaved vertices, six u32 indices per vertex,
+// and one aligned block for the GLB and JSON headers.
+var glb: [14564096]u8
+
+func extrema(b: &mut text.StringBuilder, values: []f32) -> bool {
+    for j in 0..3 {
+        var buf: [32]u8
+        let s = text.FormatF64(values[j] as f64, 8, true, 0, 32, buf[..]) ?? b""
+        if s.len == 0 || (j > 0 && !b.Append(",")) || !b.Append(str.from_bytes(s)) { return false; }
+    }
+    return true
+}
+
+func header() -> usize {
+    var low: [3]f32
+    var high: [3]f32
+    for i in 0..count {
+        let p = points[i].p
+        let xyz = [p.x as f32,p.y as f32,p.z as f32]
+        for j in 0..3 {
+            if i == 0 || xyz[j] < low[j] { low[j] = xyz[j]; }
+            if i == 0 || xyz[j] > high[j] { high[j] = xyz[j]; }
+        }
+    }
+    let vb = count*32
+    let ib = length*4
+    var b = text.NewStringBuilder(glb[20..4088])
+    if !b.Append("""
+        {"asset":{"version":"2.0","generator":"Kuda Portrait"},
+         "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+         "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3}]}],
+         "buffers":[{"byteLength":
+        """) || !b.AppendU64((vb+ib) as u64) ||
+       !b.Append("}],\"bufferViews\":[{\"buffer\":0,\"target\":34962,\"byteStride\":32,\"byteLength\":") ||
+       !b.AppendU64(vb as u64) || !b.Append("},{\"buffer\":0,\"target\":34963,\"byteOffset\":") ||
+       !b.AppendU64(vb as u64) || !b.Append(",\"byteLength\":") || !b.AppendU64(ib as u64) ||
+       !b.Append("}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"type\":\"VEC3\",\"count\":") ||
+       !b.AppendU64(count as u64) || !b.Append(",\"min\":[") || !extrema(&mut b,low[..]) ||
+       !b.Append("],\"max\":[") || !extrema(&mut b,high[..]) ||
+       !b.Append("]},{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"type\":\"VEC3\",\"count\":") ||
+       !b.AppendU64(count as u64) ||
+       !b.Append("},{\"bufferView\":0,\"byteOffset\":24,\"componentType\":5126,\"type\":\"VEC2\",\"count\":") ||
+       !b.AppendU64(count as u64) ||
+       !b.Append("},{\"bufferView\":1,\"componentType\":5125,\"type\":\"SCALAR\",\"count\":") ||
+       !b.AppendU64(length as u64) || !b.Append("}]}") { return 0; }
+    let end = match json.ReadValue(glb[20..(20+b.count)].as_bytes(),0) {
+        Result.Ok(span) => span.end,
+        _ => 0usize,
+    }
+    if end != b.count { return 0; }
+    while b.count%4 != 0 { if !b.Append(" ") { return 0; } }
+    let start = b.count+28
+    var file = wire.NewByteWriter(glb[0..20])
+    var data = wire.NewByteWriter(glb[(start-8)..start])
+    if !wire.WriteU32LE(&mut file,0x46546c67) || !wire.WriteU32LE(&mut file,2) ||
+       !wire.WriteU32LE(&mut file,(start+vb+ib) as u32) || !wire.WriteU32LE(&mut file,b.count as u32) ||
+       !wire.WriteU32LE(&mut file,0x4e4f534a) || !wire.WriteU32LE(&mut data,(vb+ib) as u32) ||
+       !wire.WriteU32LE(&mut data,0x004e4942) { return 0; }
+    return start
+}
+
+func encode() -> usize {
+    let start = header()
+    if start == 0 { return 0; }
+    var w = wire.NewByteWriter(glb[start..])
+    for i in 0..count {
+        let v = points[i]
+        let values = [v.p.x,v.p.y,v.p.z,v.n.x,v.n.y,v.n.z,v.u,v.v]
+        for j in 0..8 {
+            if !wire.WriteU32LE(&mut w, math.f32_bits(values[j] as f32)) { return 0; }
+        }
+    }
+    for i in 0..length {
+        if !wire.WriteU32LE(&mut w,indices[i]) { return 0; }
+    }
+    return start+w.pos
+}
+
+// Read back the packed float normals, channel coordinates and draw
+// indices. Every triangle must address one channel, including the seams.
+func validMesh(bytes: []u8) -> bool {
+    if bytes.len < 28 || count == 0 || length%3 != 0 { return false; }
+    var h = wire.NewByteReader(bytes)
+    if wire.ReadU32LE(&mut h) != 0x46546c67 || wire.ReadU32LE(&mut h) != 2 ||
+       (wire.ReadU32LE(&mut h) as usize) != bytes.len { return false; }
+    let size = wire.ReadU32LE(&mut h) as usize
+    if size%4 != 0 || size+28 > bytes.len || wire.ReadU32LE(&mut h) != 0x4e4f534a { return false; }
+    let payload = count*32+length*4
+    if bytes.len != size+28+payload { return false; }
+    var r = wire.NewByteReader(bytes[(20+size)..])
+    if (wire.ReadU32LE(&mut r) as usize) != payload || wire.ReadU32LE(&mut r) != 0x004e4942 { return false; }
+    for i in 0..count {
+        let v = points[i]
+        let lanes = [v.p.x,v.p.y,v.p.z,v.n.x,v.n.y,v.n.z,v.u,v.v]
+        var norm: f32
+        for j in 0..8 {
+            let x = wire.ReadF32LE(&mut r)
+            if x != (lanes[j] as f32) { return false; }
+            if j >= 3 && j < 6 { norm += x*x; }
+        }
+        if !(norm > 0.99999f32 && norm < 1.00001f32) { return false; }
+    }
+    var channel: usize
+    for i in 0..length {
+        let index = wire.ReadU32LE(&mut r)
+        if index != indices[i] || (index as usize) >= count { return false; }
+        let id = points[index as usize].u as usize
+        if i%3 == 0 { channel = id; }
+        if id != channel { return false; }
+    }
+    return true
+}
+
+func writeMesh(dir: str, size: usize) -> bool uses /fs:rw {
+    var buf: [4096]u8
+    let file = path.JoinInto(dir.bytes(), b"scene.glb", buf[..]) ?? b""
+    if file.len == 0 || fs.exists(str.from_bytes(file)) { return false; }
+    let result = fs.write_file(str.from_bytes(file), glb[0..size].as_bytes())
+    return result.err == 0 && result.val == size
+}

@@ -4,6 +4,21 @@ Selena is Kuda’s shader language. Write materials and compute
 kernels in the same `.sel` file. Selena checks their interfaces and emits GPU
 shaders, typed host bindings and a plan for dispatching kernels and drawing.
 
+## Sculpt and pose a face
+
+[The portrait example](docs/kuda.md#sculpt-and-pose-a-face) builds a head
+from parametric surfaces and swept hair strands. Layer a smile, blink,
+brow lift and gaze over the neutral expression with `std.scene`.
+
+```sh
+kuda run examples/kuda/portrait -- dist/liora --smile=85 --brow=42 --gaze=64
+```
+
+Use a standalone Kuda compiler with `scene.ResolveWeights`. The command
+writes an editable `portrait.glb` with five glTF blend shapes and a
+Selena viewer. Open it with `bin/kuda run dist/liora/scene.sel` using
+the [integrated shader SDK](docs/kuda.md#build-the-compiler).
+
 ## Compose a scene with Kuda
 
 Kuda’s built-in `std.scene` layers placement, finish and physics edits over

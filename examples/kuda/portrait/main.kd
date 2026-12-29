@@ -1,0 +1,78 @@
+pkg portrait
+
+import std.text
+
+struct PortraitOptions {
+    base: bool,
+    smile: i32,
+    blink: i32,
+    brow: i32,
+    gaze: i32,
+}
+
+func usage() -> i32 uses /io/stderr:wo {
+    eprintln("kuda run examples/kuda/portrait -- NEWDIR [--base] [--smile=N] [--blink=N] [--brow=N] [--gaze=N]")
+    eprintln("Use whole percentages from 0 through 100, or run with --self-test.")
+    return 2
+}
+
+func options(o: &mut PortraitOptions) -> bool uses /env:ro {
+    let keys = ["--smile=", "--blink=", "--brow=", "--gaze="]
+    var values = [-1i32,-1i32,-1i32,-1i32]
+    for i in 2..os.argc() {
+        let arg = os.argv(i)
+        if arg == "--base" && !o.base {
+            o.base = true
+            continue
+        }
+        var key: usize
+        while key < keys.len && !str.starts_with(arg,keys[key]) { key += 1; }
+        if key == keys.len || values[key] >= 0 { return false; }
+        let number = text.ScanU64(arg.bytes()[keys[key].len..],100)
+        if !number.ok || number.consumed != arg.len-keys[key].len { return false; }
+        values[key] = number.val as i32
+    }
+    o.smile = values[0]
+    o.blink = values[1]
+    o.brow = values[2]
+    o.gaze = values[3]
+    return true
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 { return usage(); }
+    let dir = os.argv(1)
+    let test = dir == "--self-test"
+    if test && os.argc() != 2 { return usage(); }
+    var o: PortraitOptions
+    if !test {
+        if dir.len == 0 || dir.len > 4080 || str.starts_with(dir,"-") || !options(&mut o) { return usage(); }
+        if fs.exists(dir) {
+            eprintln("Choose a new output directory. {} already exists.",dir)
+            return 1
+        }
+    }
+    if !sculpt() {
+        eprintln("Invalid portrait mesh ({} vertices, {} indices)",count,length)
+        return 1
+    }
+    let size = encode()
+    if size == 0 {
+        eprintln("Could not encode portrait mesh")
+        return 1
+    }
+    if test {
+        if !checkExpressions() || !testRig() || !validMesh(glb[0..size].as_bytes()) ||
+           validMesh(glb[0..(size-1)].as_bytes()) { return 1; }
+        println("{\"self_test\":true,\"vertices\":{},\"triangles\":{}}",count,length/3)
+        return 0
+    }
+    let e = portraitStage(dir,o)
+    if !e.valid || !writeMesh(dir,size) || !writeRig(dir,e) {
+        eprintln("Could not publish portrait in {}",dir)
+        return 1
+    }
+    print("{\"vertices\":{},\"triangles\":{},\"bytes\":{},",count,length/3,size)
+    println("\"smile\":{},\"blink\":{},\"brow\":{},\"gaze\":{}}",e.smile,e.blink,e.brow,e.gaze)
+    return 0
+}

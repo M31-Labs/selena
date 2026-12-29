@@ -1,0 +1,585 @@
+pkg portrait
+
+import std.math as trig
+
+const pi: f64 = 3.141592653589793
+const tau: f64 = 6.283185307179586
+
+struct V {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+func vec(x: f64, y: f64, z: f64) -> V {
+    return V.{ x: x, y: y, z: z }
+}
+
+func sub(a: V, b: V) -> V {
+    return vec(a.x-b.x, a.y-b.y, a.z-b.z)
+}
+
+func shift(a: V, b: V, scale: f64) -> V {
+    return vec(a.x + b.x*scale, a.y + b.y*scale, a.z + b.z*scale)
+}
+
+func cross(a: V, b: V) -> V {
+    return vec(a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x)
+}
+
+func dot(a: V, b: V) -> f64 {
+    return a.x*b.x + a.y*b.y + a.z*b.z
+}
+
+func unit(a: V) -> V {
+    let d = math.sqrt(dot(a, a))
+    if d == 0.0 { return V.{}; }
+    return vec(a.x/d, a.y/d, a.z/d)
+}
+
+func sq(x: f64) -> f64 { return x*x; }
+func fraction(i: usize, n: usize) -> f64 { return (i as f64) / (n as f64); }
+func mix(a: f64, b: f64, t: f64) -> f64 { return a + (b-a)*t; }
+
+func ramp(x: f64, a: f64, b: f64) -> f64 {
+    let t = math.max(0.0, math.min(1.0, (x-a)/(b-a)))
+    return t*t*(3.0-2.0*t)
+}
+
+func bump(x: f64, y: f64, w: f64, h: f64) -> f64 {
+    let r2 = sq(x/w) + sq(y/h)
+    if r2 > 18.0 { return 0.0; }
+    return trig.ExpF64(-r2)
+}
+
+struct Vertex {
+    p: V,
+    n: V,
+    u: f64,
+    v: f64,
+}
+
+var points: [260000]Vertex
+var indices: [1560000]u32
+var count: usize
+var length: usize
+var overflow: bool
+
+// Preserve a margin between channels. Integer U selects a surface,
+// while the fractional U and V are coordinates within that surface.
+func add(p: V, surface: usize, u: f64, v: f64) {
+    if count >= points.len { overflow = true; return; }
+    points[count] = Vertex.{ p: p, u: (surface as f64)+0.1+0.8*u, v: v }
+    count += 1
+}
+
+func triangle(a: usize, b: usize, c: usize) {
+    if overflow || length + 3 > indices.len || a >= count || b >= count || c >= count {
+        overflow = true
+        return
+    }
+    let n = cross(sub(points[b].p, points[a].p), sub(points[c].p, points[a].p))
+    if dot(n,n) < 1.0e-28 { overflow = true; return; }
+    points[a].n = shift(points[a].n, n, 1.0)
+    points[b].n = shift(points[b].n, n, 1.0)
+    points[c].n = shift(points[c].n, n, 1.0)
+    indices[length] = a as u32
+    indices[length+1] = b as u32
+    indices[length+2] = c as u32
+    length += 3
+}
+
+func grid(base: usize, width: usize, rows: usize, loop: bool, reverse: bool) {
+    var edges = width-1
+    if loop { edges = width; }
+    for j in 0..(rows-1) {
+        for i in 0..edges {
+            let a = base+j*width+i
+            let b = base+j*width+(i+1)%width
+            if reverse {
+                triangle(a, a+width, b)
+                triangle(b, a+width, b+width)
+            } else {
+                triangle(a, b, a+width)
+                triangle(b, b+width, a+width)
+            }
+        }
+    }
+}
+
+func fan(base: usize, width: usize, center: usize, reverse: bool) {
+    for i in 0..width {
+        let a = base+i
+        let b = base+(i+1)%width
+        if reverse { triangle(center, b, a); } else { triangle(center, a, b); }
+    }
+}
+
+struct Skull {
+    width: f64,
+    depth: f64,
+    center: f64,
+}
+
+// The chin comes forward as the jaw narrows. Keep the cranium full
+// behind the temples instead of reflecting the facial profile to the back.
+func skull(y: f64) -> Skull {
+    let ellipse = math.sqrt(math.max(0.0, 1.0-sq((y-0.12)/1.12)))
+    let jaw = ramp(y, -0.16, -0.85)
+    return Skull.{
+        width: 0.812*ellipse*(1.0 - 0.155*jaw + 0.018*bump(y+0.09,0.0,0.19,1.0)),
+        depth: 0.84*ellipse,
+        center: -0.034 + 0.465*ramp(y,-0.40,-1.0),
+    }
+}
+
+// Relief in the front hemisphere. The same field places the contact
+// edges of the lips, nostrils, orbital rims and eyebrows on the skin.
+func relief(x: f64, y: f64) -> f64 {
+    let a = math.abs(x)
+    var z = 0.069*bump(a-0.425,y+0.097,0.238,0.185)
+    z += 0.032*bump(a-0.367,y-0.341,0.243,0.092)
+    z -= 0.054*bump(a-0.322,y-0.145,0.194,0.119)
+    z += 0.048*bump(a-0.487,y-0.132,0.167,0.156)
+    z -= 0.011*bump(a-0.335,y-0.019,0.165,0.039)
+    z += 0.142*bump(x,y+0.005,0.094,0.302)
+    z += 0.177*bump(x,y+0.162,0.106,0.084)
+    z += 0.099*bump(a-0.105,y+0.206,0.068,0.052)
+    z += 0.055*bump(x,y+0.236,0.037,0.041)
+    z -= 0.014*bump(a-0.163,y+0.221,0.031,0.040)
+    z += 0.085*bump(x,y+0.450,0.357,0.212)
+    z += 0.012*bump(a-0.041,y+0.344,0.023,0.071)
+    z -= 0.019*bump(a-0.290,y+0.466,0.048,0.048)
+    z -= 0.021*bump(x,y+0.611,0.190,0.053)
+    z += 0.046*bump(x,y+0.749,0.207,0.143)
+    return z
+}
+
+func skin(x: f64, y: f64) -> f64 {
+    let s = skull(y)
+    let facing = math.sqrt(math.max(0.0, 1.0-sq(x/s.width)))
+    return s.center + s.depth*facing + relief(x,y)*ramp(facing,0.06,0.42)
+}
+
+func head() {
+    let width: usize = 320
+    let rows: usize = 222
+    let base = count
+    for j in 0..rows {
+        let v = fraction(j+1,rows+1)
+        let y = 0.12-1.12*trig.CosF64(pi*v)
+        let s = skull(y)
+        for i in 0..width {
+            let u = fraction(i,width)
+            let a = trig.SinCosF64(tau*u)
+            let x = a.sin*s.width
+            var z = s.center + a.cos*s.depth
+            if a.cos > 0.06 { z += relief(x,y)*ramp(a.cos,0.06,0.42); }
+            add(vec(x,y+0.066*ramp(y,-0.59,-0.985),z),0,u,v)
+        }
+    }
+    grid(base,width,rows,true,false)
+    add(vec(0.0,-0.934,skull(-1.0).center),0,0.5,0.0)
+    fan(base,width,count-1,true)
+    add(vec(0.0,1.24,skull(1.24).center),0,0.5,1.0)
+    fan(base+width*(rows-1),width,count-1,false)
+}
+
+func eyeLine(u: f64) -> f64 { return 0.128 + 0.019*u; }
+
+func eyeRim(u: f64, top: bool) -> f64 {
+    var h = -0.071
+    if top { h = 0.084; }
+    return eyeLine(u) + h*math.sqrt(math.max(0.0,1.0-u*u))*(1.0-0.16*u*u)
+}
+
+func globe(x: f64, y: f64) -> f64 {
+    let u = (math.abs(x)-0.323)/0.201
+    let v = (y-eyeLine(u))/0.105
+    let axis = skin(0.323,0.128) + 0.113
+    return math.max(skin(x,y)+0.010, axis - 0.059*u - 0.086*u*u - 0.025*v*v)
+}
+
+// Disk coordinates stay circular in UV even where the surface bends
+// around the eye. Constrain the eye inserts to the palpebral opening.
+func disk(cx: f64, cy: f64, rx: f64, ry: f64, tilt: f64, depth: f64, id: usize, eye: bool) {
+    let width: usize = 64
+    let rings: usize = 10
+    let base = count
+    for j in 0..(rings+1) {
+        var n = width
+        if j == 0 { n = 1; }
+        for i in 0..n {
+            let a = trig.SinCosF64(tau*fraction(i,width))
+            var radius = 1.0
+            if id == 2 {
+                // Clip each polar ray, retaining the original iris UVs.
+                var lo = 0.0
+                for k in 0..12 {
+                    let mid = (lo+radius)*0.5
+                    let param = (math.abs(cx+rx*a.cos*mid)-0.323)/0.201
+                    let y = cy+ry*a.sin*mid
+                    if y < eyeRim(param,false) || y > eyeRim(param,true) { radius = mid; }
+                    else { lo = mid; }
+                }
+            }
+            let u = a.cos*fraction(j,rings)*radius
+            let v = a.sin*fraction(j,rings)*radius
+            let x = cx + rx*u
+            let y = cy + ry*v + tilt*u
+            var z = globe(x,y)
+            if !eye { z = skin(x,y); }
+            add(vec(x,y,z+depth),id,0.5+0.5*u,0.5+0.5*v)
+        }
+    }
+    fan(base+1,width,base,false)
+    grid(base+1,width,rings,true,true)
+}
+
+func eye(side: f64) {
+    let samples: usize = 100
+    let rows: usize = 24
+    let start = count
+    for j in 0..(rows+1) {
+        let v = fraction(j,rows)
+        for i in 0..(samples+1) {
+            let t = fraction(i,samples)
+            let u = -0.9999*trig.CosF64(pi*t)
+            let x = side*(0.323+u*0.201)
+            let y = mix(eyeRim(u,false),eyeRim(u,true),v)
+            add(vec(x,y,globe(x,y)),1,t,v)
+        }
+    }
+    grid(start,samples+1,rows+1,false,side<0.0)
+    let cx = side*0.319
+    disk(cx,0.136,0.091,0.091,0.0,0.002,2,true)
+    disk(cx,0.136,0.048,0.048,0.0,0.004,3,true)
+    disk(cx-0.023,0.166,0.014,0.014,0.0,0.007,4,true)
+    disk(cx+0.023,0.116,0.0055,0.0055,0.0,0.007,4,true)
+    for band in 0..3 {
+        let top = band != 0
+        let liner = band == 2
+        let base = count
+        var id: usize = 13
+        if top { id = 12; }
+        if liner { id = 5; }
+        for j in 0..13 {
+            let v = fraction(j,12)
+            for i in 0..(samples+1) {
+                let t = fraction(i,samples)
+                let u = -0.9999*trig.CosF64(pi*t)
+                let h = math.sqrt(1.0-u*u)
+                let rim = eyeRim(u,top)
+                var delta = -0.100
+                if top { delta = 0.115; }
+                let x0 = side*(0.323+u*0.201)
+                var x = x0 + side*u*0.052*v
+                var y = rim + delta*h*v
+                let offset = globe(x0,rim)+0.002-skin(x0,rim)
+                var z = skin(x,y) + offset*sq(1.0-v) + 0.028*v*sq(1.0-v)*h - 0.0005*v
+                if liner {
+                    x = x0
+                    y = rim + (v-0.35)*(0.003+0.016*h*(1.0+u*0.65))
+                    z = globe(x0,rim)+0.008
+                }
+                add(vec(x,y,z),id,0.5+0.5*u,v)
+            }
+        }
+        grid(base,samples+1,13,false,(side<0.0) == top)
+    }
+    // Taper the brow into a fine tail over the outer canthus.
+    let brow = count
+    for j in 0..11 {
+        let v = fraction(j,10)
+        for i in 0..81 {
+            let t = fraction(i,80)
+            let x = side*(0.115+0.491*t)
+            let half = 0.001 + 0.026*math.sqrt(math.max(0.0,1.0-t))*math.sqrt(ramp(t,0.0,0.09))
+            let y = 0.336+0.065*trig.SinF64(pi*t)-0.016*t+(2.0*v-1.0)*half
+            let z = skin(x,y)+0.004 + 0.27*half*trig.SinF64(pi*v)
+            add(vec(x,y,z),5,t,v)
+        }
+    }
+    grid(brow,81,11,false,side<0.0)
+    disk(side*0.090,-0.235,0.037,0.012,side*0.005,0.004,7,false)
+}
+
+func mouth() {
+    // Three ribbons share a rolling contact line and two dimples.
+    for band in 0..3 {
+        let start = count
+        var id: usize = 6
+        if band == 1 { id = 7; }
+        for j in 0..21 {
+            let v = fraction(j,20)
+            for i in 0..129 {
+                let t = fraction(i,128)
+                let u = 1.998*t-0.999
+                let x = u*0.294
+                let taper = math.sqrt((1.0-u*u)*math.sqrt(1.0-u*u))
+                let center = -0.476+0.009*u*u-0.003*bump(x,0.0,0.051,1.0)
+                let gap = 0.006*taper
+                var y = center + (2.0*v-1.0)*gap
+                var d = 0.033*taper
+                if band == 0 {
+                    y = center-gap-v*0.076*taper
+                    d = taper*(0.034*(1.0-v)+0.036*trig.SinF64(pi*v))
+                }
+                if band == 2 {
+                    let cupid = 0.055 + 0.018*bump(math.abs(x)-0.081,0.0,0.067,1.0)
+                    y = center+gap+v*cupid*taper
+                    d = taper*(0.035*(1.0-v)+0.022*trig.SinF64(pi*v))
+                }
+                add(vec(x,y,skin(x,y)+0.002+d),id,t,v)
+            }
+        }
+        grid(start,129,21,false,band==0)
+    }
+}
+
+func ear(side: f64) {
+    // Vary depth around the bowl to form the helix and the inner ridge.
+    let base = count
+    for j in 0..33 {
+        let r = fraction(j,32)
+        var n: usize = 72
+        if j == 0 { n = 1; }
+        for i in 0..n {
+            let a = trig.SinCosF64(tau*fraction(i,72))
+            let u = a.cos*r
+            let v = a.sin*r
+            let x = side*(0.805 + 0.118*u*(1.0+0.22*v) + 0.015*v)
+            let y = -0.067 + 0.222*v
+            let z = 0.067 - 0.091*u + 0.040*bump(r-0.84,0.0,0.124,1.0)
+                      + 0.020*bump(r-0.45,v-0.2,0.114,0.54) - 0.046*ramp(r,0.89,1.0)
+            add(vec(x,y,z),0,0.5+0.5*u,0.5+0.5*v)
+        }
+    }
+    fan(base+1,72,base,side<0.0)
+    grid(base+1,72,32,true,side>0.0)
+
+    let hoop = count
+    for j in 0..57 {
+        let v = fraction(j,56)
+        let a = trig.SinCosF64(v*tau)
+        for i in 0..10 {
+            let u = fraction(i,10)
+            let b = trig.SinCosF64(tau*u)
+            let x = side*(0.827 + (0.065+0.008*b.cos)*a.cos)
+            let y = -0.348+(0.111+0.008*b.cos)*a.sin
+            let z = 0.108 + 0.008*b.sin + 0.029*a.cos
+            add(vec(x,y,z),11,u,v)
+        }
+    }
+    grid(hoop,10,57,true,side>0.0)
+}
+
+func shoulders() {
+    let n: usize = 128
+    let neck = count
+    for j in 0..41 {
+        let t = fraction(j,40)
+        let y = -1.66+1.10*t
+        let r = 0.300 + 0.230*sq(1.0-t) + 0.092*sq(t)
+        for i in 0..n {
+            let u = fraction(i,n)
+            let a = trig.SinCosF64(tau*u)
+            let x = a.sin*r
+            let z = -0.043 + a.cos*r*0.94 + 0.021*bump(math.abs(x)-0.258*t,t-0.44,0.046,0.40)
+            add(vec(x,y,z),0,u,t)
+        }
+    }
+    grid(neck,n,41,true,false)
+    let cloth = count
+    for j in 0..49 {
+        let t = fraction(j,48)
+        let r = 1.196-0.799*(1.0-math.sqrt(1.0-sq(t)))
+        for i in 0..n {
+            let u = fraction(i,n)
+            let a = trig.SinCosF64(tau*u)
+            let x = a.sin*r
+            let y = -1.78+0.461*t-0.049*t*a.cos
+            let z = -0.067 + a.cos*(0.422 + 0.24*math.sqrt(1.0-t*t))
+            add(vec(x,y,z),10,u,t)
+        }
+    }
+    grid(cloth,n,49,true,false)
+    add(vec(0.0,-1.78,-0.067),10,0.5,0.0)
+    fan(cloth,n,count-1,true)
+
+    // A raised collar with a narrow inlaid gold edge.
+    let collar = count
+    for j in 0..18 {
+        let t = fraction(j,17)
+        for i in 0..n {
+            let u = fraction(i,n)
+            let a = trig.SinCosF64(tau*u)
+            let r = 0.456-0.043*t+0.011*trig.SinF64(pi*t)
+            let y = -1.382+0.194*t-0.049*a.cos
+            add(vec(a.sin*r,y,-0.051+a.cos*r),10,u,t)
+        }
+    }
+    grid(collar,n,18,true,false)
+    let trim = count
+    for j in 0..13 {
+        let t = fraction(j,12)
+        let b = trig.SinCosF64(-0.5*pi+t*tau)
+        for i in 0..n {
+            let u = fraction(i,n)
+            let a = trig.SinCosF64(tau*u)
+            let r = 0.403+0.021*b.cos
+            let y = -1.188-0.049*a.cos+0.014*b.sin
+            add(vec(a.sin*r,y,-0.051+a.cos*r),11,u,t)
+        }
+    }
+    grid(trim,n,13,true,false)
+}
+
+func hairCap() {
+    let start = count
+    let width: usize = 224
+    let rows: usize = 80
+    for j in 0..rows {
+        let v = fraction(j,rows)
+        let t = trig.SinF64(0.5*pi*math.max(0.0,(v-0.05)/0.95))
+        for i in 0..width {
+            let u = fraction(i,width)
+            let a = trig.SinCosF64(tau*u)
+            let hairline = -0.902+1.013*ramp(a.cos,-0.64,0.05)+0.553*ramp(a.cos,0.13,0.84)
+            let y = mix(hairline,1.395,t)
+            let height = (y-0.12)/1.275
+            let ribs = 0.006*trig.CosF64(32.0*tau*u+3.0*v) + 0.004*trig.CosF64(48.0*tau*u+6.0*v)
+            let r = math.sqrt(math.max(0.0,1.0-height*height))*(0.81+0.19*ramp(v,0.0,0.051)+ribs)
+            add(vec(0.931*a.sin*r,y,-0.079+0.988*a.cos*r),8,u,v)
+        }
+    }
+    grid(start,width,rows,true,false)
+    add(vec(0.0,1.395,-0.079),8,0.5,1.0)
+    fan(start+width*(rows-1),width,count-1,false)
+}
+
+func cubic(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    return mix(mix(mix(a,b,t),mix(b,c,t),t),mix(mix(b,c,t),mix(c,d,t),t),t)
+}
+
+struct Lock {
+    part: usize,
+    side: f64,
+    layer: f64,
+    width: f64,
+    channel: usize,
+}
+
+// Front locks sweep from the side part along the cranium. Longer locks
+// spiral behind each ear, with two free wisps curving toward the cheek.
+func centerline(lock: Lock, t: f64) -> V {
+    let s = lock.side
+    let k = lock.layer
+    if lock.part == 0 {
+        var x = cubic(0.279+0.107*k,0.112+0.157*k,-0.570-0.106*k,-0.817+0.152*k,t)
+        var y = cubic(0.741+0.172*k,0.451+0.826*k,0.831+0.550*k,0.223+0.698*k,t)
+        if s > 0.0 {
+            x = cubic(0.268+0.103*k,0.532+0.091*k,0.729+0.049*k,0.808-0.088*k,t)
+            y = cubic(0.743+0.162*k,0.692+0.423*k,0.685+0.135*k,0.228+0.458*k,t)
+        }
+        let r = 1.0 - sq(x/0.936) - sq((y-0.12)/1.28)
+        return vec(x,y,-0.061+0.993*math.sqrt(math.max(0.0,r)))
+    }
+    if lock.part == 1 {
+        let a = trig.SinCosF64(1.64 + 1.45*k)
+        let wave = trig.SinCosF64(7.2*t+tau*k*1.4+0.5*s)
+        let r = cubic(0.560,1.160,1.064,0.351+0.038*s,t)
+        let y = cubic(0.841+0.097*k,0.290,-1.247,-1.142+0.086*wave.cos-0.125*k,t)
+        return vec(s*(a.sin*r + 0.061*wave.sin),y,-0.135+a.cos*r+0.096*wave.cos+0.107*sq(t))
+    }
+    let a = trig.SinCosF64(7.9*t + 0.71*s + 1.25*k)
+    let x = s*(cubic(0.666,0.859,0.595,0.695+0.072*k,t) + 0.055*a.sin)
+    let y = 0.526 - (1.365-0.246*k+0.09*s)*t
+    // Start inside the swept fringe so a turned head hides the root.
+    let z = 0.601+0.048*a.cos-0.042*t-0.022*k - 0.174*(1.0-ramp(t,0.0,0.118))
+    return vec(x,y,z)
+}
+
+func sweep(lock: Lock) {
+    let base = count
+    let rows: usize = 68
+    let width: usize = 24
+    for j in 0..(rows+1) {
+        let t = fraction(j,rows)
+        let center = centerline(lock,t)
+        let tangent = unit(sub(centerline(lock,t+0.0001),centerline(lock,t-0.0001)))
+        let outward = vec(center.x, 0.60*(center.y-0.12), center.z+0.079)
+        let across = unit(cross(tangent,outward))
+        let normal = cross(across,tangent)
+        var taper = trig.SinF64(pi*t)
+        if lock.part == 1 { taper = (0.80 + 0.20*trig.SinF64(pi*t))*(1.0-ramp(t,0.8,1.0)); }
+        if lock.part == 2 { taper = 1.0-sq(t); }
+        let r = lock.width*(0.018+0.982*math.sqrt(math.max(0.0,taper)))
+        for i in 0..width {
+            let u = fraction(i,width)
+            let a = trig.SinCosF64(tau*u)
+            let ridge = 1.0+0.028*trig.CosF64(6.0*tau*u+2.7*t)
+            let p = shift(shift(center,across,r*a.cos*ridge),normal,r*0.77*a.sin*ridge)
+            add(p,lock.channel,u,t)
+        }
+    }
+    grid(base,width,rows+1,true,true)
+    add(centerline(lock,0.0),lock.channel,0.5,0.0)
+    fan(base,width,count-1,false)
+    add(centerline(lock,1.0),lock.channel,0.5,1.0)
+    fan(base+rows*width,width,count-1,true)
+}
+
+func hair() {
+    hairCap()
+    for j in 0..2 {
+        let side = 2.0*(j as f64)-1.0
+        for i in 0..7 {
+            let t = fraction(i,6)
+            var color: usize = 8
+            if i == 1 || i == 4 { color = 9; }
+            var width = 0.103 + 0.057*t
+            if side > 0 { width *= 0.81; }
+            sweep(Lock.{ side: side, layer: t, width: width, channel: color })
+        }
+        for i in 0..9 {
+            var color: usize = 8
+            if i % 3 == 1 { color = 9; }
+            sweep(Lock.{ part: 1, side: side, layer: fraction(i,8), width: 0.207, channel: color })
+        }
+        sweep(Lock.{ part: 2, side: side, layer: 0.0, width: 0.054, channel: 8 })
+        sweep(Lock.{ part: 2, side: side, layer: 1.0, width: 0.027, channel: 9 })
+    }
+}
+
+func sculpt() -> bool {
+    head()
+    mouth()
+    eye(-1.0)
+    eye(1.0)
+    ear(-1.0)
+    ear(1.0)
+    shoulders()
+    hair()
+    if overflow || count == 0 || length == 0 { return false; }
+    var seen: [14]bool
+    for i in 0..count {
+        let v = points[i]
+        if !(dot(v.p,v.p) < 9.0) || !(dot(v.n,v.n) > 0.0) || !(v.u >= 0.0 && v.u < 14.0) ||
+           !(v.v >= 0.0 && v.v <= 1.0) { return false; }
+        var n = unit(v.n)
+        if v.u >= 12.0 {
+            // Blend the lid normals into the cheek and brow near the rim.
+            let x = v.p.x
+            let y = v.p.y
+            let tx = skin(x-0.0005,y) - skin(x+0.0005,y)
+            let ty = skin(x,y-0.0005) - skin(x,y+0.0005)
+            let face = unit(vec(tx,ty,0.001))
+            n = unit(shift(face,sub(n,face),0.35*(1.0-v.v)))
+        }
+        points[i].n = n
+        seen[v.u as usize] = true
+    }
+    for i in 0..seen.len { if !seen[i] { return false; } }
+    return true
+}

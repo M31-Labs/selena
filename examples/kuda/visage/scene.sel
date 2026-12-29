@@ -1,0 +1,9 @@
+@budget(vram = 80MiB, commands = 2048, maxSide = 2048)
+graph Visage(size: uvec2) {
+    uniform face: portrait
+    resource depth: textureDepth2d(size)
+    resource color: texture2d(rgba16float, size)
+    pass studio = render backdrop(face) -> color(color)
+    pass model = render portrait(face) -> load(color), depth(depth)
+    pass finish = post resolve(face, selScene: color) -> color(swapchain)
+}

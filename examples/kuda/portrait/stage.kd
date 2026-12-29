@@ -1,0 +1,166 @@
+pkg portrait
+
+import (
+    std.path
+    std.scene
+    std.text
+)
+
+struct Expression {
+    valid: bool,
+    smile: f64,
+    blink: f64,
+    brow: f64,
+    gaze: f64,
+}
+
+// One rest mesh can be referenced by several shots. Author only the
+// controls being changed. A zero is different from an omitted option.
+func resolvePose(o: PortraitOptions, mut channels: []mut scene.WeightResult) -> Expression {
+    let names = ["face:smile", "face:blink", "face:brow", "face:gaze"]
+    let neutral = [
+        scene.Weight.{ name: names[0] },
+        scene.Weight.{ name: names[1] },
+        scene.Weight.{ name: names[2] },
+        scene.Weight.{ name: names[3], value: 0.5f32 }
+    ]
+    let performance = [
+        scene.Weight.{ name: names[0], value: 0.64f32 },
+        scene.Weight.{ name: names[2], value: 0.22f32 }
+    ]
+    var edited: [4]scene.Weight
+    let flags = [o.smile, o.blink, o.brow, o.gaze]
+    var n: usize
+    for i in 0..names.len {
+        if flags[i] == -1 { continue; }
+        if flags[i] < 0 || flags[i] > 100 { return Expression.{}; }
+        edited[n] = scene.Weight.{ name: names[i], value: (flags[i] as f32) / 100.0f32 }
+        n += 1
+    }
+    let source = "/Cast/Liora"
+    let actor = "/Shot/Liora"
+    let assets = [
+        scene.Edit.{ path: source, fields: scene.Asset, values: scene.Values.{ asset: "portrait" }, weights: neutral[..] },
+        scene.Edit.{ path: actor, fields: scene.Reference, reference: source }
+    ]
+    let take = [scene.Edit.{ path: actor, weights: performance[..] }]
+    let edits = [scene.Edit.{ path: actor, weights: edited[..n] }]
+    var layers: [3]scene.Layer
+    layers[0] = scene.Layer.{ name: "cast", edits: assets[..] }
+    var count: usize = 1
+    if !o.base {
+        layers[count] = scene.Layer.{ name: "performance", edits: take[..] }
+        count += 1
+    }
+    layers[count] = scene.Layer.{ name: "overrides", edits: edits[..] }
+    let result = scene.ResolveWeights(layers[..(count+1)], actor, names[..], channels)
+    if result.status != scene.Ok || result.values.asset != "portrait" { return Expression.{}; }
+    for i in 0..names.len {
+        if !channels[i].authored { return Expression.{}; }
+    }
+    return Expression.{ valid: true, smile: channels[0].value as f64, blink: channels[1].value as f64,
+                       brow: channels[2].value as f64, gaze: channels[3].value as f64 }
+}
+
+func checkExpressions() -> bool {
+    var a: [4]scene.WeightResult
+    var b: [4]scene.WeightResult
+    var options = PortraitOptions.{ base: true, smile: -1, blink: -1, brow: -1, gaze: -1 }
+    let rest = resolvePose(options, a[..])
+    if !rest.valid || rest.smile != 0 || rest.gaze != 0.5 { return false; }
+    options.base = false
+    let pose = resolvePose(options, b[..])
+    if !pose.valid || pose.smile < 0.63 || b[0].origin.layer != "performance" ||
+       b[1].origin.path != "/Cast/Liora" || scene.WeightChanges(&a[1], &b[1]) != 0 { return false; }
+    options.smile = 0
+    options.gaze = 75
+    options.blink = 100
+    let edit = resolvePose(options, a[..])
+    if !edit.valid || edit.smile != 0 || edit.brow != pose.brow || edit.gaze != 0.75 ||
+       edit.blink != 1 || a[0].origin.layer != "overrides" || a[2].origin.layer != "performance" { return false; }
+    let effects = scene.WeightChanges(&a[0], &b[0])
+    if (effects & scene.GeometryChange) != 0 || (effects & scene.DeformationChange) == 0 { return false; }
+    options.blink = 101
+    return !resolvePose(options, a[..]).valid
+}
+
+func stageFilePath(mut buf: []mut u8, dir: str, name: str) -> str {
+    let file = path.JoinInto(dir.bytes(), name.bytes(), buf) ?? b""
+    return str.from_bytes(file)
+}
+
+func saveStageFile(dir: str, name: str, data: []u8) -> bool uses /fs:rw {
+    var buf: [4096]u8
+    let file = stageFilePath(buf[..], dir, name)
+    if file.len == 0 || fs.exists(file) || data.len == 0 { return false; }
+    let write = fs.write_file(file, data)
+    return write.err == 0 && write.val == data.len
+}
+
+func posePage(template: str, channels: []scene.WeightResult, mut out: []mut u8) -> usize {
+    let tags = ["{{smile}}", "{{blink}}", "{{brow}}", "{{gaze}}"]
+    var page = text.NewStringBuilder(out)
+    var offset: usize
+    for i in 0..tags.len {
+        let pos = text.Find(template.bytes()[offset..], tags[i].bytes()) ?? template.len
+        if pos >= template.len - offset { return 0; }
+        let percent = (channels[i].value * 100.0f32 + 0.5f32) as u64
+        if !page.Append(str.slice(template, offset, offset+pos)) || !page.AppendU64(percent) { return 0; }
+        offset += pos + tags[i].len
+    }
+    if !page.Append(str.slice(template, offset, template.len)) || str.contains(page.String(), "{{") { return 0; }
+    return page.Len()
+}
+
+// Names and origins in this example come from fixed scene identifiers.
+// Persist the resolved channels with provenance and feed the same values
+// to the shader, independent of mesh generation.
+func poseSources(channels: []scene.WeightResult, code: &mut text.StringBuilder, report: &mut text.StringBuilder) -> bool {
+    if !code.Append("pkg visage\n\nfunc Expression() -> [4]f32 {\n    return [") ||
+       !report.Append("{\"path\":\"/Shot/Liora\",\"reference\":\"/Cast/Liora\",\"weights\":{") { return false; }
+    for i in 0..channels.len {
+        let w = channels[i]
+        if i != 0 && (!code.Append(", ") || !report.Append(",")) { return false; }
+        if !code.AppendF64(w.value as f64, 2) || !code.Append("f32") ||
+           !report.Append("\"") || !report.Append(w.name) || !report.Append("\":{\"value\":") ||
+           !report.AppendF64(w.value as f64, 2) || !report.Append(",\"layer\":\"") ||
+           !report.Append(w.origin.layer) || !report.Append("\",\"path\":\"") ||
+           !report.Append(w.origin.path) || !report.Append("\"}") { return false; }
+    }
+    return code.Append("]\n}\n") && report.Append("}}\n")
+}
+
+func portraitStage(dir: str, options: PortraitOptions) -> Expression uses /fs:rw, /io/stderr:wo {
+    var channels: [4]scene.WeightResult
+    let pose = resolvePose(options, channels[..])
+    if !pose.valid || dir.len == 0 || dir.len > 4080 || fs.exists(dir) { return Expression.{}; }
+    let files = ["app.mjs", "kuda.toml", "main.kd", "scene.sel", "portrait.sel", "backdrop.sel", "resolve.sel"]
+    var src: [256]u8
+    for i in 0..files.len {
+        let folder = if i == 0 { "examples/kuda/inspection" } else { "examples/kuda/visage" }
+        if !fs.exists(stageFilePath(src[..], folder, files[i])) {
+            eprintln("Missing {}. Run from the Selena checkout.", files[i])
+            return Expression.{}
+        }
+    }
+    let template = fs.mmap_ro("examples/kuda/visage/index.html")
+    if template.err != 0 { return Expression.{}; }
+    defer fs.munmap(template.val)
+    var html: [16384]u8
+    let count = posePage(str.from_bytes(template.val), channels[..], html[..])
+    var kd: [512]u8
+    var json: [1024]u8
+    var code = text.NewStringBuilder(kd[..])
+    var report = text.NewStringBuilder(json[..])
+    if count == 0 || !poseSources(channels[..], &mut code, &mut report) || fs.mkdir_all(dir).err != 0 ||
+       !saveStageFile(dir, "stage.kd", code.Bytes()) || !saveStageFile(dir, "expression.json", report.Bytes()) ||
+       !saveStageFile(dir, "index.html", html[0..count].as_bytes()) { return Expression.{}; }
+    for i in 0..files.len {
+        let folder = if i == 0 { "examples/kuda/inspection" } else { "examples/kuda/visage" }
+        let input = fs.mmap_ro(stageFilePath(src[..], folder, files[i]))
+        if input.err != 0 { return Expression.{}; }
+        defer fs.munmap(input.val)
+        if !saveStageFile(dir, files[i], input.val) { return Expression.{}; }
+    }
+    return pose
+}

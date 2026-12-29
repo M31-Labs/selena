@@ -1,0 +1,16 @@
+// A warm studio sweep and a diagonal band of diffuse window light.
+material Backdrop kind screen {
+    render { blend opaque depth off }
+
+    surface(screen) -> color {
+        let uv = screen.uv
+        let center = uv-vec2(0.59,0.39)
+        let glow = exp(-3.8*dot(center,center))
+        let falloff = mix(vec3(0.269,0.142,0.240),vec3(0.664,0.309,0.332),1.0-uv.y)
+        let wall = mix(falloff,vec3(0.996,0.719,0.523),glow)
+        let strip = uv.x-0.57*uv.y
+        let light = smoothstep(0.20,0.43,strip)*(1.0-smoothstep(0.55,0.77,strip))
+        let grain = fract(52.982*fract(dot(screen.uv,vec2(66.271,5.976))))-0.5
+        return saturate(wall+vec3(0.186,0.150,0.088)*light+vec3(0.018*grain))
+    }
+}

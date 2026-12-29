@@ -1,0 +1,70 @@
+pkg portrait
+
+// Portable glTF consumers interpolate target deltas linearly. Capture the
+// endpoints of the Selena vertex deformation in object space. Split the
+// curved path of the pupil into two movements from the neutral gaze.
+func morphDelta(index: usize, target: usize) -> V {
+    let v = points[index]
+    let p = v.p
+    let id = v.u as usize
+    let x = math.abs(p.x)
+    var sign = 1.0
+    if p.x < 0.0 { sign = -1.0; }
+    let side = (x-0.323)/0.201
+    if (id == 0 || id == 6 || id == 7) && p.z > 0.0 {
+        let front = ramp(p.z, 0.23, 0.65)
+        if target == 0 {
+            let region = (1.0-ramp(math.abs(p.y+0.476), 0.105, 0.24))*(1.0-ramp(x, 0.302, 0.53))
+            let corner = front*region*ramp(x, 0.008, 0.315)
+            let swell = front*bump(x-0.398, p.y+0.16, 0.185, 0.201)
+            return vec(sign*0.022*corner, 0.079*corner+0.024*swell, 0.019*swell+0.007*corner)
+        }
+        if target == 2 {
+            return vec(0.0, 0.043*front*bump(x-0.329, p.y-0.375, 0.308, 0.125), 0.0)
+        }
+    }
+    if id == 5 && p.y >= 0.30 && target == 2 {
+        let lift = 1.0-0.56*ramp(x, 0.11, 0.64)
+        return vec(0.0, 0.098*lift, 0.014*lift)
+    }
+    if target == 1 {
+        let arc = math.sqrt(math.max(0.0, 1.0-side*side))*(1.0-0.16*side*side)
+        if id >= 1 && id <= 4 { return vec(0.0, eyeLine(side)-p.y, -0.028); }
+        if id == 12 || id == 13 {
+            let close = 1.0-v.v
+            var travel = 0.020
+            if id == 13 { travel = 0.012; }
+            return vec(0.0, (eyeLine(side)-p.y)*close, (0.008+travel*arc*arc)*close)
+        }
+        if id == 5 && p.y < 0.30 {
+            return vec(0.0, -0.084*arc, 0.012+0.020*arc*arc)
+        }
+    }
+    if id >= 2 && id <= 4 && (target == 3 || target == 4) {
+        var gaze = -0.024
+        if target == 4 { gaze = 0.024; }
+        let delta = sign*gaze/0.201
+        return vec(gaze, 0.019*delta, -delta*(0.059+0.086*(2.0*side+delta)))
+    }
+    return V.{}
+}
+
+// Linear base colors keep the editable asset legible without the custom
+// shader. Lighting, specular highlights and fine skin detail stay in Selena.
+func portraitColor(index: usize) -> [3]f32 {
+    let v = points[index]
+    let id = v.u as usize
+    if id == 1 { return [0.89f32, 0.84f32, 0.78f32]; }
+    if id == 2 { return [0.026f32, 0.27f32, 0.23f32]; }
+    if id == 3 { return [0.004f32, 0.003f32, 0.009f32]; }
+    if id == 4 { return [1.0f32, 0.99f32, 0.93f32]; }
+    if id == 5 { return [0.032f32, 0.009f32, 0.01f32]; }
+    if id == 6 { return [0.52f32, 0.049f32, 0.087f32]; }
+    if id == 7 { return [0.097f32, 0.012f32, 0.023f32]; }
+    if id == 8 { return [0.083f32, 0.021f32, 0.016f32]; }
+    if id == 9 { return [0.16f32, 0.043f32, 0.021f32]; }
+    if id == 10 { return [0.009f32, 0.19f32, 0.17f32]; }
+    if id == 11 { return [0.94f32, 0.47f32, 0.13f32]; }
+    let blush = bump(math.abs(v.p.x)-0.436, v.p.y+0.127, 0.238, 0.159)*ramp(v.p.z,0.25,0.65)
+    return [0.80f32, (0.396-0.10*blush) as f32, (0.262-0.032*blush) as f32]
+}

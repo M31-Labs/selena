@@ -1,0 +1,172 @@
+// Keep paint and muscle falloffs attached to points on the neutral mesh.
+fn oval(p: vec2, center: vec2, radii: vec2) -> float {
+    let q = (p-center)/radii
+    return exp(-dot(q,q))
+}
+
+fn freckles(p: vec2) -> float {
+    let q = p*36.0
+    let id = floor(q)
+    // Integer-valued cells and powers of two keep the pigment pattern
+    // consistent across GPU implementations of the shader.
+    let seed = fract(dot(id,vec2(73.0,163.0))/2048.0)*2048.0
+    let h = fract(seed*(seed+37.0)/2048.0)
+    let origin = 0.13 + 0.74*fract(vec2(h*37.7,h*8.3))
+    let d = length(fract(q)-origin)
+    return smoothstep(0.63,0.88,h)*(1.0-smoothstep(0.025,0.21,d))
+}
+
+// The iris, pupil and glints share one corneal reflection. Use the eye's
+// local position so a clipped disk still has a circular limbal ring.
+fn iris(q: vec2) -> vec3 {
+    let r = length(q)
+    let a = atan2(q.y,q.x+0.00001)
+    let fiber = 0.62+0.12*sin(49.0*a+4.0*r)+0.13*sin(a*31.0-r*7.0)
+    let ocean = mix(vec3(0.058,0.128,0.164),vec3(0.182,0.659,0.595),fiber)
+    let gold = vec3(0.53,0.37,0.085)*(1.0-smoothstep(0.46,0.78,r))
+    let base = mix(ocean+gold,vec3(0.038,0.038,0.065),smoothstep(0.73,0.985,r))
+    let pigment = mix(vec3(0.027,0.014,0.037),base,smoothstep(0.503,0.558,r))
+    let pool = pigment*(1.0-0.77*smoothstep(-0.32,0.47,q.y))
+    let skylight = oval(q,vec2(-0.123,0.34),vec2(0.66,0.29))
+    let caustic = oval(q,vec2(0.14,-0.674),vec2(0.45,0.183))
+    return pool + vec3(0.136,0.155,0.206)*skylight + vec3(0.186,0.196,0.112)*caustic
+}
+
+material Portrait {
+    param expression : vec4
+    param eye : vec4
+    varying rest : vec3
+    varying normal : vec3
+    varying detail : vec3
+
+    vertex(geo) -> vec4 {
+        let p = geo.position
+        let id = floor(geo.uv.x)
+        let q = vec2(abs(p.x),p.y)
+        let uv = vec2((fract(geo.uv.x)-0.10)*1.25,geo.uv.y)
+        let smile = expression.x
+        let blink = expression.y
+        let lift = expression.z
+        let follow = (expression.w-0.5)*0.048
+        let side = (q.x-0.323)/0.201
+        let line = 0.128+0.019*side
+        let arc = sqrt(max(0.0,1.0-side*side))*(1.0-0.16*side*side)
+        var posed = p
+        var n = geo.normal
+        // The cheek and the corners of the mouth share one displacement.
+        // Keep nostrils fixed. The upper and lower lips stay joined.
+        if (id == 0.0 || id == 6.0 || id == 7.0) && p.z > 0.0 {
+            let corner = smoothstep(0.008,0.315,q.x)
+            let region = (1.0-smoothstep(0.105,0.24,abs(q.y+0.476)))*(1.0-smoothstep(0.302,0.53,q.x))
+            let cheek = oval(q,vec2(0.398,-0.16),vec2(0.185,0.201))
+            let front = smoothstep(0.23,0.65,p.z)
+            let shift = smile*front*region*corner
+            let swell = smile*front*cheek
+            let brow = lift*front*oval(q,vec2(0.329,0.375),vec2(0.308,0.125))
+            posed = p + vec3(sign(p.x)*0.022*shift,0.079*shift+0.024*swell+0.043*brow,0.019*swell+0.007*shift)
+            n = normalize(n+vec3(sign(p.x)*swell*(q.x-0.398),swell*(q.y+0.16),0.0))
+        }
+        // Eye patches meet at one sloping seam. Feather both lids into
+        // the skin at the outer edge, retaining a visible lash line.
+        if id >= 1.0 && id <= 4.0 {
+            let gaze = step(2.0,id)*follow
+            // Follow the tilt and quadratic depth of globe() in model.kd.
+            // Sliding just in X would bury one iris behind the eye white.
+            let delta = sign(p.x)*gaze/0.201
+            let depth = -delta*(0.059+0.086*(2.0*side+delta))
+            posed = vec3(p.x+gaze,mix(p.y,line,blink)+0.019*delta,p.z+depth-0.028*blink*blink)
+            n = vec3(n.x,n.y*(1.0-0.85*blink),n.z)
+        }
+        if id == 12.0 || id == 13.0 {
+            let close = blink*(1.0-uv.y)
+            let travel = mix(0.020,0.012,step(12.5,id))
+            posed = vec3(p.x,mix(p.y,line,close),p.z+(0.008+travel*arc*arc)*close)
+        }
+        if id == 5.0 {
+            if p.y < 0.30 {
+                posed = vec3(p.x,p.y-0.084*arc*blink,p.z+(0.012+0.020*arc*arc)*blink)
+            }
+            if p.y >= 0.30 {
+                let raise = lift*(1.0-0.56*smoothstep(0.11,0.64,q.x))
+                posed = p+vec3(0.0,0.098*raise,0.014*raise)
+            }
+        }
+        rest = p
+        normal = normalMatrix*n
+        detail = vec3(uv,id)
+        return mvp * vec4f(posed,1.0)
+    }
+
+    surface(geo) -> color {
+        let p = geo.rest
+        let id = round(geo.detail.z)
+        let uv = geo.detail.xy
+        let n = normalize(geo.normal)
+        let v = normalize(eye.xyz)
+        let key = vec3(-0.52,0.58,0.627)
+        let halfLight = normalize(key+v)
+        let facing = saturate(dot(n,v))
+        let diffuse = smoothstep(-0.53,0.92,dot(n,key))
+        let spec = saturate(dot(n,halfLight))
+        let rim = pow(1.0-facing,2.8)
+        let kick = pow(saturate(dot(n,vec3(0.76,0.41,-0.50))),2.0)
+        let sunset = vec3(1.00,0.591,0.304)*(0.22*rim+0.68*kick)
+        let q = vec2(abs(p.x),p.y)
+        let front = smoothstep(0.29,0.66,p.z)
+        var ink = vec3(0.0)
+
+        if id == 0.0 || id >= 12.0 {
+            let cheek = oval(q,vec2(0.436,-0.127),vec2(0.238,0.159))
+            let nose = oval(q,vec2(0.0,-0.198),vec2(0.128,0.078))
+            let socket = oval(q,vec2(0.323,0.208),vec2(0.226,0.172))
+            let underNose = oval(q,vec2(0.0,-0.275),vec2(0.137,0.048))
+            let underLip = oval(q,vec2(0.0,-0.59),vec2(0.164,0.047))
+            let hairline = smoothstep(0.375,0.705,p.y+0.326*p.x*p.x-0.112*p.x)
+            let neck = (1.0-smoothstep(-0.85,-0.61,p.y))*(1.0-smoothstep(0.30,0.55,p.z))
+            let chin = neck*smoothstep(-1.23,-0.90,p.y)
+            let shade = front*(0.16*socket+0.27*underNose+0.16*underLip)+0.235*hairline+0.18*neck+0.35*chin
+            let flush = front*(0.68*cheek+0.36*nose)
+            let base = mix(vec3(0.536,0.259,0.261),vec3(0.988,0.725,0.576),diffuse)
+            let blush = base+vec3(0.066,-0.129,-0.068)*flush
+            let spots = freckles(p.xy)*front*(cheek+0.36*nose)
+            let soft = blush*(1.0-shade-0.231*spots)
+            let silk = vec3(1.0,0.792,0.574)*(0.057*pow(spec,15.0)+0.081*pow(spec,73.0))
+            ink = soft+silk+sunset
+            if id == 12.0 { ink = ink*mix(vec3(0.931,0.788,0.836),vec3(1.0),smoothstep(0.0,0.86,uv.y)) }
+        }
+        if id == 1.0 {
+            let shade = 0.70*smoothstep(0.39,1.0,uv.y) + 0.42*smoothstep(0.51,1.0,abs(q.x-0.323)/0.201)
+            ink = mix(vec3(0.982,0.936,0.896),vec3(0.55,0.394,0.42),shade)
+        }
+        if id >= 2.0 && id <= 4.0 {
+            let cornea = (p.xy-vec2(sign(p.x)*0.319,0.136))/0.091
+            ink = iris(cornea)
+            if id == 4.0 {
+                let dotLight = length((uv-vec2(0.5))*vec2(2.0,2.18))
+                ink = mix(ink,vec3(1.0,0.984,0.901),1.0-smoothstep(0.51,1.0,dotLight))
+            }
+        }
+        if id == 5.0 { ink = vec3(0.087,0.027,0.042)+vec3(0.093,0.035,0.018)*diffuse }
+        if id == 6.0 {
+            let lower = 1.0-smoothstep(-0.505,-0.46,p.y)
+            let rose = mix(vec3(0.597,0.116,0.161),vec3(0.908,0.288,0.327),lower)
+            ink = rose*(0.70+0.335*diffuse)+0.162*vec3(1.0,0.829,0.702)*pow(spec,38.0)+0.28*sunset
+        }
+        if id == 7.0 { ink = vec3(0.214,0.039,0.066)*(0.72+0.35*diffuse) }
+        if id == 8.0 || id == 9.0 {
+            let strand = 0.92+0.054*sin(206.0*uv.x+4.0*sin(uv.y*8.0))+0.027*sin(367.0*uv.x)
+            let brown = mix(vec3(0.074,0.028,0.057),vec3(0.245,0.090,0.066),diffuse)
+            let accent = vec3(0.157,0.072,0.024)*step(8.5,id)
+            let shine = vec3(0.39,0.21,0.166)*pow(spec,18.0)
+            ink = (brown+accent+shine)*strand+sunset
+        }
+        if id == 10.0 {
+            ink = mix(vec3(0.024,0.072,0.124),vec3(0.043,0.359,0.370),diffuse)+0.77*sunset+vec3(0.09,0.14,0.13)*pow(spec,18.0)
+        }
+        if id == 11.0 {
+            let gold = mix(vec3(0.377,0.143,0.040),vec3(1.00,0.731,0.314),diffuse)
+            ink = gold+sunset+vec3(1.00,0.993,0.812)*pow(spec,31.0)
+        }
+        return saturate(ink)
+    }
+}
