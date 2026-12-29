@@ -6,9 +6,8 @@ import (
     std.wire
 )
 
-// @mesh_bank pins two tiers of each model before a shared fine heap.
-// heap(vertices) separates resident capacity from the maximum transfer.
-// A plain number still selects the original fixed-page layout.
+// A slot count or heap(vertices) pins two tiers per model. tree(vertices)
+// pins only the coarse tier and streams both children from one archive.
 struct MeshBank {
     start: usize,
     end: usize,
@@ -18,9 +17,20 @@ struct MeshBank {
     page: usize,
     slots: usize,
     fine: usize,
+    tree: bool,
     indices: usize,
     budget: usize,
     bytes: usize,
+}
+
+func bankPinned(b: &MeshBank) -> usize {
+    if b.tree { return b.count * b.coarse; }
+    return b.count * (b.coarse + b.middle)
+}
+
+func bankPages(b: &MeshBank) -> usize {
+    if b.tree { return b.count * 2; }
+    return b.count
 }
 
 func bankSource(p: &mut ShaderCursor, start: usize, b: &mut MeshBank) -> bool {
@@ -31,8 +41,9 @@ func bankSource(p: &mut ShaderCursor, start: usize, b: &mut MeshBank) -> bool {
         shaderToken(p)
         if (i == 0 && p.token != "(") || (i != 0 && p.token != ",") { return false; }
         shaderToken(p)
-        if i == 4 && p.token == "heap" {
+        if i == 4 && (p.token == "heap" || p.token == "tree") {
             pooled = true
+            b.tree = p.token == "tree"
             shaderToken(p)
             if p.token != "(" { return false; }
             shaderToken(p)
@@ -51,7 +62,10 @@ func bankSource(p: &mut ShaderCursor, start: usize, b: &mut MeshBank) -> bool {
     shaderToken(p)
     if p.token != ")" || v[0] > 16 || v[1] % 3 != 0 || v[2] % 3 != 0 ||
         v[1] >= v[2] || v[2] >= v[3] || v[3] > 8192 { return false; }
-    let pinned = v[0] * (v[1] + v[2])
+    b.count = v[0]
+    b.coarse = v[1]
+    b.middle = v[2]
+    let pinned = bankPinned(b)
     if pinned > v[3] { return false; }
     var fine = v[4]
     var indices = pinned + fine
@@ -70,9 +84,6 @@ func bankSource(p: &mut ShaderCursor, start: usize, b: &mut MeshBank) -> bool {
     if bytes > v[5] { return false; }
     b.start = start
     b.end = p.at
-    b.count = v[0]
-    b.coarse = v[1]
-    b.middle = v[2]
     b.page = v[3]
     if !pooled { b.slots = v[4]; }
     b.fine = fine
@@ -106,18 +117,65 @@ func bankLevelBytes(data: []u8) -> usize {
     return vertices * 32
 }
 
-// KMB2 stores assetCount + 1 absolute byte offsets. Adjacent offsets
-// delimit a complete triangle list, with no alignment gaps between pages.
-func packBank(src: str, app: str, b: &MeshBank, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
+// Read each mesh once. Place the streamed tiers in directory order in
+// compiler scratch, reserving one maximum-sized range per page. Tree
+// IDs 1..count are middle meshes and count+1..2*count are fine meshes.
+func bankMesh(b: &MeshBank, i: usize, data: []u8, mut lengths: []mut usize) -> bool {
     let coarse = b.coarse * 32
     let mid = b.middle * 32
-    let pinned = (coarse + mid) * b.count
     let page = b.page * 32
-    let header = 12 + 4 * b.count
+    if data.len <= coarse + mid || data.len > coarse + mid + page { return false; }
+    let middle = bankLevelBytes(data[coarse..(coarse + mid)])
+    let fine = bankLevelBytes(data[(coarse + mid)..])
+    if middle == 0 || fine == 0 || bankLevelBytes(data[0..coarse]) == 0 { return false; }
+    for j in 0..coarse { pageArchive[i * coarse + j] = data[j]; }
+    let start = bankPinned(b) * 32 + 12 + 4 * bankPages(b)
+    var child = i
+    if b.tree {
+        lengths[i] = middle
+        for j in 0..middle { pageArchive[start + i * page + j] = data[coarse + j]; }
+        child += b.count
+    } else {
+        for j in 0..mid { pageArchive[b.count * coarse + i * mid + j] = data[coarse + j]; }
+    }
+    lengths[child] = fine
+    for j in 0..fine { pageArchive[start + child * page + j] = data[coarse + mid + j]; }
+    return true
+}
+
+// Compact toward lower addresses. The destination never overtakes the
+// source because each preceding payload fits its reserved range.
+func bankDirectory(b: &MeshBank, lengths: []usize) -> usize {
+    let pinned = bankPinned(b) * 32
+    let count = bankPages(b)
+    let header = 12 + 4 * count
     var bytes = header
     var index = wire.NewByteWriter(pageArchive[pinned..(pinned + header)])
-    if !wire.WriteU32LE(&mut index, 0x32424d4b) || !wire.WriteU32LE(&mut index, b.count as u32) ||
-       !wire.WriteU32LE(&mut index, header as u32) { return false; }
+    if !wire.WriteU32LE(&mut index, 0x32424d4b) || !wire.WriteU32LE(&mut index, count as u32) ||
+       !wire.WriteU32LE(&mut index, header as u32) { return 0; }
+    for i in 0..count {
+        let size = lengths[i]
+        if size == 0 || size > b.page * 32 || size % 96 != 0 { return 0; }
+        let from = pinned + header + i * b.page * 32
+        let to = pinned + bytes
+        if from != to {
+            for j in 0..size { pageArchive[to + j] = pageArchive[from + j]; }
+        }
+        let payload = pageArchive[to..(to + size)].as_bytes()
+        if !crypto.Sha256Into(payload, pageDigests[(i * 32)..(i * 32 + 32)]) { return 0; }
+        bytes += size
+        if !wire.WriteU32LE(&mut index, bytes as u32) { return 0; }
+    }
+    return bytes
+}
+
+func packBank(src: str, app: str, b: &MeshBank, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
+    let pinned = bankPinned(b) * 32
+    let count = bankPages(b)
+    let header = 12 + 4 * count
+    let page = b.page * 32
+    var lengths: [32]usize
+    if count > lengths.len || pinned + header + count * page > pageArchive.len { return false; }
     var buf: [4096]u8
     var nameBuf: [32]u8
     for i in 0..b.count {
@@ -131,29 +189,21 @@ func packBank(src: str, app: str, b: &MeshBank, identity: &mut crypto.Sha256Stat
             eprintln("missing mesh bank asset {}", path)
             return false
         }
-        let data = file.val
-        var size: usize
-        if data.len > coarse + mid && data.len <= coarse + mid + page &&
-           bankLevelBytes(data[0..coarse]) != 0 && bankLevelBytes(data[coarse..(coarse + mid)]) != 0 {
-            size = bankLevelBytes(data[(coarse + mid)..])
-        }
-        if size == 0 {
-            fs.munmap(file.val)
+        let ok = bankMesh(b, i, file.val, lengths[..])
+        fs.munmap(file.val)
+        if !ok {
             eprintln("invalid mesh bank geometry in {}", path)
             return false
         }
-        for j in 0..coarse { pageArchive[i * coarse + j] = data[j]; }
-        for j in 0..mid { pageArchive[b.count * coarse + i * mid + j] = data[coarse + j]; }
-        for j in 0..size { pageArchive[pinned + bytes + j] = data[coarse + mid + j]; }
-        fs.munmap(file.val)
-        let payload = pageArchive[(pinned + bytes)..(pinned + bytes + size)].as_bytes()
-        if !crypto.Sha256Into(payload, pageDigests[(i * 32)..(i * 32 + 32)]) { return false; }
-        bytes += size
-        if !wire.WriteU32LE(&mut index, bytes as u32) { return false; }
     }
+    let bytes = bankDirectory(b, lengths[..])
+    if bytes == 0 { return false; }
     let pages = pageArchive[pinned..(pinned + bytes)].as_bytes()
     var size = b.slots
-    if b.slots == 0 {
+    if b.tree {
+        crypto.Sha256Update(identity, b"selena.mesh_tree.v2\n")
+        size = b.fine
+    } else if b.slots == 0 {
         crypto.Sha256Update(identity, b"selena.mesh_heap.v2\n")
         size = b.fine
     } else {
@@ -161,14 +211,15 @@ func packBank(src: str, app: str, b: &MeshBank, identity: &mut crypto.Sha256Stat
     }
     var meta: [24]u8
     var w = wire.NewByteWriter(meta[..])
-    for item in [b.count, b.coarse, b.middle, b.page, size, b.budget] {
+    let fields = [b.count, b.coarse, b.middle, b.page, size, b.budget]
+    for item in fields {
         if !wire.WriteU32LE(&mut w, item as u32) { return false; }
     }
     crypto.Sha256Update(identity, meta[..].as_bytes())
     crypto.Sha256Update(identity, pageArchive[0..(pinned + bytes)].as_bytes())
     *capacity += page + (pinned / 32 + b.fine) * 4 + 16
     return emit(app, "pinned.bin", pageArchive[0..pinned]) && emit(app, "scene.pages", pages) &&
-        emit(app, "pages.index", pages[0..header]) && emit(app, "pages.sha256", pageDigests[0..(b.count * 32)])
+        emit(app, "pages.index", pages[0..header]) && emit(app, "pages.sha256", pageDigests[0..(count * 32)])
 }
 
 // A bundled producer services the same ticket one tick after issue.
@@ -203,8 +254,8 @@ func bankRuntime(app: str, pkgName: str, b: &MeshBank, native: bool) -> bool use
     let bytes = pages.val.len
     fs.munmap(pages.val)
     let names = ["AssetCount: u32", "AssetBytes: usize", "GeometryBytes: usize", "BankBytes: usize", "BankSlots: usize", "BankVertices: u32", "BankIndices: u32", "BankPinnedVertices: u32", "BankHeapVertices: u32"]
-    let pinned = b.count * (b.coarse + b.middle)
-    let values = [b.count, b.page * 32, bytes, b.bytes, b.slots, pinned + b.fine, b.indices, pinned, b.fine]
+    let pinned = bankPinned(b)
+    let values = [bankPages(b), b.page * 32, bytes, b.bytes, b.slots, pinned + b.fine, b.indices, pinned, b.fine]
     for i in 0..names.len {
         put(&mut c, "\nconst ")
         put(&mut c, names[i])
@@ -291,5 +342,54 @@ func bankChecks() -> bool {
         if levelSource(heaps[i], &mut r) != (i == 0) { return false; }
         if i == 0 && (r.bank.bytes != 351424 || r.bank.slots != 0 || r.bank.fine != 4320 || r.bank.indices != 7200) { return false; }
     }
-    return true
+    let trees = ["@mesh_bank(16,96,264,2880,tree(5760),354880)",
+        "@mesh_bank(16,96,264,2880,tree(5760),354879)", "@mesh_bank(17,96,264,2880,tree(5760),409600)",
+        "@mesh_bank(16,96,264,1440,tree(5760),409600)", "@mesh_bank(16,96,264,2880,tree(2877),409600)",
+        "@mesh_bank(16,96,264,2880,tree(5761),409600)", "@mesh_bank(16,96,264,2880,heap(5760),409600)"]
+    for i in 0..trees.len {
+        var r: LevelSource
+        if levelSource(trees[i], &mut r) != (i == 0) { return false; }
+        if i == 0 && (bankPages(&r.bank) != 32 || bankPinned(&r.bank) != 1536 ||
+           r.bank.bytes != 354880 || r.bank.indices != 7296) { return false; }
+    }
+    return bankTreeChecks()
+}
+
+// One triangle per pin plus zero padding. Alternate the child lengths
+// and tag their vertices with page IDs to catch a transposed directory.
+func bankTreeChecks() -> bool {
+    var request: LevelSource
+    if !levelSource("@mesh_bank(16,6,9,96,tree(192),65536)", &mut request) { return false; }
+    var lengths: [32]usize
+    for i in 0..16 {
+        var data: [864]u8
+        let middle = 3 + (i % 2) * 3
+        let fine = 9 + (i % 2) * 3
+        for j in 0..3 { data[j * 32 + 15] = 63; }
+        for j in 0..middle {
+            data[(6 + j) * 32] = (i + 1) as u8
+            data[(6 + j) * 32 + 15] = 63
+        }
+        for j in 0..fine {
+            data[(15 + j) * 32] = (i + 17) as u8
+            data[(15 + j) * 32 + 15] = 63
+        }
+        if !bankMesh(&request.bank, i, data[..], lengths[..]) ||
+           lengths[i] != middle * 32 || lengths[i + 16] != fine * 32 { return false; }
+    }
+    let size = bankDirectory(&request.bank, lengths[..])
+    let base = bankPinned(&request.bank) * 32
+    if size < 140 { return false; }
+    let pages = pageArchive[base..(base + size)].as_bytes()
+    if lodWord(pages, 0) != 0x32424d4b || lodWord(pages, 4) != 32 || lodWord(pages, 8) != 140 { return false; }
+    var begin: usize = 140
+    for i in 0..32 {
+        let end = lodWord(pages, 12 + i * 4) as usize
+        if end != begin + lengths[i] || end > size || pages[begin] != (i + 1) as u8 { return false; }
+        var digest: [32]u8
+        if !crypto.Sha256Into(pages[begin..end], digest[..]) { return false; }
+        for j in 0..32 { if digest[j] != pageDigests[i * 32 + j] { return false; } }
+        begin = end
+    }
+    return begin == size && bankLevelBytes(pageArchive[0..192].as_bytes()) == 96
 }

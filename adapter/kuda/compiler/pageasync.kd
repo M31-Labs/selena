@@ -22,7 +22,7 @@ func BankDirectorySource() -> str {
 
         func pageBankValid() -> bool {
             let index = @embed_bytes("pages.index")
-            if AssetCount == 0 || AssetCount > 16 || AssetBytes == 0 || AssetBytes > 262144 ||
+            if AssetCount == 0 || AssetCount > 32 || AssetBytes == 0 || AssetBytes > 262144 ||
                index.len != 12 + 4 * (AssetCount as usize) || bankOffset(0) != index.len ||
                bankOffset(AssetCount) != GeometryBytes { return false; }
             var r = wire.NewByteReader(index)
@@ -67,7 +67,7 @@ func BankReaderSource() -> str {
             defer fs.close(file.val)
             let size = fs.fsize(file.val)
             if size.err != 0 || size.val != (GeometryBytes as u64) { return false; }
-            var header: [76]u8
+            var header: [140]u8
             let n = 12 + (AssetCount as usize) * 4
             if n > header.len { return false; }
             let first = fs.pread(file.val, 0, header[0..n])
@@ -303,9 +303,9 @@ func WorkerSource() -> str {
             return ready
         }
 
-        func pageQueued(order: []u8, wanted: u32, mut dst: []mut u8) -> u32 uses /fs:rw, /io/stderr:wo {
+        func pageQueued(order: []u8, wanted: u32, mut dst: []mut u8) -> u64 uses /fs:rw, /io/stderr:wo {
             if !secondPage.enabled || !pageRetire(&mut pageChannel, wanted, dst) ||
-               !pageRetire(&mut secondPage, wanted, dst) { return AssetCount + 1; }
+               !pageRetire(&mut secondPage, wanted, dst) { return (AssetCount + 1) as u64; }
             // Both completions can be ready. Take the higher ranked one
             // first. If it is late the other one can use this frame.
             var ready: u32
@@ -315,7 +315,7 @@ func WorkerSource() -> str {
                 if ready == 0 { ready = pageTake(&mut secondPage, id, dst); }
                 if ready != 0 { break; }
             }
-            if ready > AssetCount { return ready; }
+            if ready > AssetCount { return ready as u64; }
             // Refill the two active tickets in rank order. Busy canceled
             // slots stay unavailable until their own completions arrive.
             var pending: u32
@@ -330,15 +330,15 @@ func WorkerSource() -> str {
                 } else if secondPage.pending == id {
                     if secondPage.obsolete { continue; }
                 } else if pageChannel.pending == 0 {
-                    if pageSubmit(&mut pageChannel, "/proc/self/fd/3", id) != 0 { return AssetCount + 1; }
+                    if pageSubmit(&mut pageChannel, "/proc/self/fd/3", id) != 0 { return (AssetCount + 1) as u64; }
                 } else if secondPage.pending == 0 {
-                    if pageSubmit(&mut secondPage, "/proc/self/fd/5", id) != 0 { return AssetCount + 1; }
+                    if pageSubmit(&mut secondPage, "/proc/self/fd/5", id) != 0 { return (AssetCount + 1) as u64; }
                 } else {
                     continue
                 }
                 pending |= 1u32 << (id - 1)
             }
-            return ready | (pending << 8)
+            return (ready as u64) | ((pending as u64) << 8)
         }
         """
 }
@@ -350,14 +350,30 @@ func BankQueue(c: &mut Code, native: bool) {
     if native { put(c, " uses /fs:rw, /io/stderr:wo"); }
     put(c, """
          {
-            if order.len > (AssetCount as usize) || dst.len != AssetBytes || (prior >> AssetCount) != 0 { return AssetCount + 1; }
+            // The original ticket has only 24 bits above the delivery ID.
+            if AssetCount > 24 { return AssetCount + 1; }
+            return MeshTreeStream(order, prior, dst) as u32
+        }
+        """)
+    put(c, "\nfunc MeshTreeStream(order: []u8, prior: u32, mut dst: []mut u8) -> u64")
+    if native { put(c, " uses /fs:rw, /io/stderr:wo"); }
+    put(c, """
+         {
+            let failed = (AssetCount + 1) as u64
+            // Widen before shifting. Page 32 uses bit 31 of the mask.
+            if order.len > (AssetCount as usize) || dst.len != AssetBytes ||
+               ((prior as u64) >> (AssetCount as u64)) != 0 { return failed; }
+            if prior != 0 {
+                let rest = prior & (prior - 1)
+                if rest != 0 && (rest & (rest - 1)) != 0 { return failed; }
+            }
             var seen: u32
             var wanted: u32
             for i in 0..order.len {
                 let id = order[i] as u32
-                if id == 0 || id > AssetCount { return AssetCount + 1; }
+                if id == 0 || id > AssetCount { return failed; }
                 let flag = 1u32 << (id - 1)
-                if (seen & flag) != 0 { return AssetCount + 1; }
+                if (seen & flag) != 0 { return failed; }
                 seen |= flag
                 if i < 2 { wanted |= flag; }
             }
@@ -373,13 +389,13 @@ func BankQueue(c: &mut Code, native: bool) {
                 let flag = 1u32 << (id - 1)
                 if ready == 0 && (prior & wanted & flag) != 0 {
                     ready = PagePoll(id, dst)
-                    if ready != id { return AssetCount + 1; }
+                    if ready != id { return failed; }
                 } else if count < 2 {
                     pending |= flag
                     count += 1
                 }
             }
-            return ready | (pending << 8)
+            return (ready as u64) | ((pending as u64) << 8)
         }
         """)
     put(c, "\n")

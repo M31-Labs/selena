@@ -156,6 +156,12 @@ jobs:
             test "$(wc -c < page.reply)" -eq 81936
             bash -o pipefail -C -c '{ ./producer inputs.bin --queue 3>&1 >queue.bin | ./producer --slow-worker 5>&-; } 5>&1 | ./producer --page-worker2'
             grep -Fx 'Two pending reads, out-of-order completion, stale cancellation, one staged page and bad digest checks passed' queue.bin
+            mkdir tree
+            cd tree
+            kuda run --target=native "$fixture" -- --tree
+            kuda build --target=native -o producer .
+            bash -o pipefail -C -c '{ ./producer inputs.bin --queue 3>&1 >queue.bin | ./producer --page-worker 5>&-; } 5>&1 | ./producer --page-worker2'
+            grep -Fx '32 mesh pages passed high-bit, order, directory and digest checks' queue.bin
           )
           kuda build --target=wasm32 --no-cache -o "$RUNNER_TEMP/geometry.wasm" adapter/kuda/testdata/geometry
           node -e 'const m=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));if(new WebAssembly.Instance(m).exports.geometry_check()!==1)process.exit(1)' "$RUNNER_TEMP/geometry.wasm"

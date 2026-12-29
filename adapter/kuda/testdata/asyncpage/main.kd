@@ -3,6 +3,8 @@
 // kuda build --target=native -o producer .
 // bash -o pipefail -C -c './producer inputs.bin --async 3>&1 >frames.bin | ./producer --page-worker'
 // bash -o pipefail -C -c '{ ./producer inputs.bin --queue 3>&1 >queue.bin | ./producer --slow-worker 5>&-; } 5>&1 | ./producer --page-worker2'
+// Pass --tree to the generator for the 32-page fixture. Run its --queue
+// command with --page-worker in place of --slow-worker.
 pkg asyncpage
 
 import (
@@ -111,7 +113,7 @@ func checks() -> str {
         """
 }
 
-func queueFixture() -> str {
+func queueHelpers() -> str {
     return """
         // Observe the committed serial without consuming the ticket. Only
         // this test waits so it can force both orders of completion.
@@ -136,6 +138,11 @@ func queueFixture() -> str {
             for i in n..dst.len { assert(dst[i] == 0) }
         }
 
+        """
+}
+
+func queueFixture() -> str {
+    return """
         func queueChecks() -> i32 uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
             var dst: [AssetBytes]u8
             let order = [1u8, 3, 4]
@@ -219,14 +226,113 @@ func save(name: str, data: []u8) uses /fs:rw {
     assert(result.err == 0 && result.val == data.len)
 }
 
-func main() -> i32 uses /fs:rw, /io/stderr:wo {
-    let files = ["scene.pages", "pages.index", "pages.sha256", "kuda.toml", "main.kd", "page.reply", "page2.reply", "release.worker", "release.queue"]
-    for name in files {
-        if fs.exists(name) {
-            eprintln("asyncpage requires a fresh directory")
-            return 2
+func treeChecks() -> str {
+    return """
+        pkg pagetest
+
+        import (
+            std.crypto
+            std.wire
+        )
+
+        const AssetCount: u32 = 32
+        const AssetBytes: usize = 192
+        const GeometryBytes: usize = 4748
+
+        func main() -> i32 uses /env:ro, /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+            if os.argc() == 2 && os.argv(1) == "--page-worker" { return PageWorker(); }
+            if os.argc() == 2 && os.argv(1) == "--page-worker2" { return pageServe("page2.reply"); }
+            if os.argc() != 3 || os.argv(2) != "--queue" { return 2; }
+            var dst: [AssetBytes]u8
+            let index = @embed_bytes("pages.index")
+            assert(index.len == 140 && bankHeader(index) && !bankHeader(index[0..139]))
+            for i in 0..index.len { dst[i] = index[i]; }
+            dst[136] ^= 1
+            assert(!bankHeader(dst[..].as_bytes()))
+            assert(bankOffset(0) == 140 && bankOffset(16) == 1676 && bankOffset(32) == GeometryBytes)
+            assert(MeshBankBytes(0) == 0 && MeshBankBytes(33) == 0)
+            for id in 1..33 {
+                let size = MeshBankBytes(id as u32)
+                if id <= 16 { assert(size == 96); } else { assert(size == 192); }
+            }
+
+            let order = [32u8, 16, 17]
+            let reverse = [16u8, 32]
+            let pair: u32 = 0x80008000
+            assert(MeshBankStream(order[..], 0, dst[..]) == 33)
+            assert(MeshTreeStream(order[..], 0, dst[..]) == 0x8000800000u64)
+            assert(MeshTreeStream(order[..], pair, dst[..]) == 0x1800020u64)
+            staged(dst[..].as_bytes(), 32)
+            assert(MeshTreeStream(reverse[..], pair, dst[..]) == 0x8000000010u64)
+            staged(dst[..].as_bytes(), 16)
+
+            assert(PageAsync())
+            defer PageClose()
+            assert(pageOpen(&mut secondPage, 5, "/proc/self/fd/5", "page2.reply"))
+            let duplicate = [32u8, 16, 32]
+            let bad = [0u8, 33, 255]
+            assert(MeshTreeStream(duplicate[..], 0, dst[..]) == 33)
+            for i in 0..bad.len { assert(MeshTreeStream(bad[i..(i + 1)], 0, dst[..]) == 33) }
+            assert(MeshTreeStream(order[..], pair | 1, dst[..]) == 33)
+            assert(MeshTreeStream(order[..], 0, dst[0..96]) == 33)
+            assert(pageChannel.serial == 0 && secondPage.serial == 0)
+
+            // The high bit crosses both worker pipes. Reprioritize the
+            // second worker first and refill it without a staging gap.
+            assert(MeshTreeStream(reverse[..], 0, dst[..]) == 0x8000800000u64)
+            assert(pageChannel.pending == 16 && secondPage.pending == 32)
+            waitForReply(&pageChannel)
+            waitForReply(&secondPage)
+            assert(MeshTreeStream(order[..], pair, dst[..]) == 0x1800020u64)
+            staged(dst[..].as_bytes(), 32)
+            waitForReply(&secondPage)
+            let refill = [17u8, 16]
+            assert(MeshTreeStream(refill[..], 0x18000, dst[..]) == 0x800011u64)
+            staged(dst[..].as_bytes(), 17)
+            assert(MeshTreeStream(reverse[0..1], 0x8000, dst[..]) == 16)
+            staged(dst[..].as_bytes(), 16)
+
+            // The corrupt page next to page 32 fails its own digest.
+            // Rejecting it leaves the other ticket and staged data intact.
+            let mixed = [32u8, 31]
+            let corrupt = [31u8, 32]
+            assert(MeshTreeStream(mixed[..], 0, dst[..]) == 0xc000000000u64)
+            waitForReply(&pageChannel)
+            waitForReply(&secondPage)
+            assert(MeshTreeStream(corrupt[..], 0xc0000000, dst[..]) == 33)
+            staged(dst[..].as_bytes(), 16)
+            assert(MeshTreeStream(mixed[0..1], 0x80000000, dst[..]) == 32)
+            staged(dst[..].as_bytes(), 32)
+            println("32 mesh pages passed high-bit, order, directory and digest checks")
+            return 0
         }
+
+        """
+}
+
+func treeFiles() uses /fs:rw {
+    var raw: [4748]u8
+    var digests: [1024]u8
+    var w = wire.NewByteWriter(raw[..])
+    assert(wire.WriteU32LE(&mut w, 0x32424d4b) && wire.WriteU32LE(&mut w, 32))
+    var start: usize = 140
+    assert(wire.WriteU32LE(&mut w, start as u32))
+    for i in 0..32 {
+        var end = start + 96
+        if i >= 16 { end += 96; }
+        assert(wire.WriteU32LE(&mut w, end as u32))
+        for j in start..end { raw[j] = (j % 251) as u8 }
+        assert(crypto.Sha256Into(raw[start..end].as_bytes(), digests[(i * 32)..(i * 32 + 32)]))
+        start = end
     }
+    assert(start == raw.len && w.pos == 140)
+    raw[raw.len - 193] ^= 1
+    save("pages.index", raw[0..w.pos].as_bytes())
+    save("scene.pages", raw[..].as_bytes())
+    save("pages.sha256", digests[..].as_bytes())
+}
+
+func linearFiles() uses /fs:rw {
     // Exercise a tiny page, two partial pages and a full-capacity reply.
     var raw: [89244]u8
     var digests: [128]u8
@@ -243,11 +349,30 @@ func main() -> i32 uses /fs:rw, /io/stderr:wo {
     raw[3291] = 255
     save("scene.pages", raw[..].as_bytes())
     save("pages.sha256", digests[..].as_bytes())
+}
+
+func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo {
+    let tree = os.argc() == 2 && os.argv(1) == "--tree"
+    if !tree && os.argc() != 1 { return 2; }
+    let files = ["scene.pages", "pages.index", "pages.sha256", "kuda.toml", "main.kd", "page.reply", "page2.reply", "release.worker", "release.queue"]
+    for name in files {
+        if fs.exists(name) {
+            eprintln("asyncpage requires a fresh directory")
+            return 2
+        }
+    }
     save("kuda.toml", b"[package]\nname = \"pagetest\"\nversion = \"0.1.0\"\n")
     var code: [32768]u8
     var source = text.NewStringBuilder(code[..])
-    assert(text.AppendStr(&mut source, checks()))
-    assert(text.AppendStr(&mut source, queueFixture()))
+    if tree {
+        treeFiles()
+        assert(text.AppendStr(&mut source, treeChecks()))
+    } else {
+        linearFiles()
+        assert(text.AppendStr(&mut source, checks()))
+        assert(text.AppendStr(&mut source, queueFixture()))
+    }
+    assert(text.AppendStr(&mut source, queueHelpers()))
     assert(text.AppendStr(&mut source, compiler.BankDirectorySource()))
     assert(text.AppendStr(&mut source, "\n"))
     assert(text.AppendStr(&mut source, compiler.BankReaderSource()))
