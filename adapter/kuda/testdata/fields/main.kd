@@ -1,0 +1,26 @@
+pkg probes
+
+import shader "sample.sel" as sample
+import std.scene3d as gpu
+
+@export("scene_frame")
+func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len == 0 || packet.len != 12 || packet[0] != 0 || packet[1] != 1 ||
+       packet[2] != 0 || packet[3] != 0 { return 0; }
+    let tick = state[0] as u32
+    var slots: gpu.ResourceSlots
+    let s = AllocateProbes(&mut slots)
+    var uploads: gpu.RenderBudget
+    if tick == 0 { uploads.writes = 1; }
+    if !BeginProbes(out,tick,256,uploads) { return 0; }
+    if tick == 0 {
+        if !CreateProbes(out,&s,256) { return 0; }
+        var params = sample.Defaults()
+        params.point = [0.3f32,0.4f32,0.0f32,0.25f32]
+        var block: sample.UniformBlock
+        if !sample.Pack(block.bytes[..],&params) { return 0; }
+        gpu.GpuOpWriteBuffer(out,s.frame,0,block.bytes[..].as_bytes())
+    }
+    state[0] += 1
+    return DrawProbes(out,&s,tick)
+}

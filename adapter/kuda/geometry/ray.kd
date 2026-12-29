@@ -1,0 +1,121 @@
+pkg geometry
+
+import std.math as numeric
+
+struct Hit {
+    valid: bool,
+    t: f64,
+    weights: Vec3,
+}
+
+// Permute the dominant ray axis onto Z, then shear so the ray projects
+// onto the origin. Adjacent triangles project their shared vertices with
+// the same arithmetic, independent of winding.
+func rayAxes(v: Vec3, axis: usize) -> Vec3 {
+    if axis == 0 { return Vec3.{ x: v.y, y: v.z, z: v.x }; }
+    if axis == 1 { return Vec3.{ x: v.z, y: v.x, z: v.y }; }
+    return v
+}
+
+func rayEdge(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let a = ax*by
+    let b = ay*bx
+    // Round near-cancelling products to the closed edge. The tolerance
+    // is relative to the products so it does not depend on model units.
+    if math.abs(a-b) <= 8.89e-16*(math.abs(a)+math.abs(b)) { return 0.0; }
+    return a-b
+}
+
+// A hit satisfies origin + direction*t = a*weights.x + b*weights.y +
+// c*weights.z. Both sides and all three edges are included. Direction
+// can have any nonzero length. Parallel rays have no unique hit.
+func RayTriangle(origin: Vec3, direction: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Hit {
+    if !vecFinite(origin) || !vecFinite(direction) || !vecFinite(a) || !vecFinite(b) || !vecFinite(c) {
+        return Hit.{}
+    }
+    var axis: usize = 2
+    let x = math.abs(direction.x)
+    let y = math.abs(direction.y)
+    let z = math.abs(direction.z)
+    if x > z && x >= y { axis = 0; }
+    if y > z && y > x { axis = 1; }
+    let d = rayAxes(direction,axis)
+    if d.z == 0.0 { return Hit.{}; }
+    let p = rayAxes(vecAdd(a,origin,-1.0),axis)
+    let q = rayAxes(vecAdd(b,origin,-1.0),axis)
+    let r = rayAxes(vecAdd(c,origin,-1.0),axis)
+    let sx = d.x/d.z
+    let sy = d.y/d.z
+    // Apply the same cancellation rule to the shear. Even when the ray
+    // points exactly at a vertex, division by d.z may round its slope.
+    let px = rayEdge(p.x,p.z,sx,1.0)
+    let py = rayEdge(p.y,p.z,sy,1.0)
+    let qx = rayEdge(q.x,q.z,sx,1.0)
+    let qy = rayEdge(q.y,q.z,sy,1.0)
+    let rx = rayEdge(r.x,r.z,sx,1.0)
+    let ry = rayEdge(r.y,r.z,sy,1.0)
+    let width = math.max(math.abs(px),math.max(math.abs(qx),math.abs(rx)))
+    let height = math.max(math.abs(py),math.max(math.abs(qy),math.abs(ry)))
+    if width == 0.0 || height == 0.0 { return Hit.{}; }
+    // Keep products bounded even on very small or very large meshes.
+    let u = rayEdge(qx/width,qy/height,rx/width,ry/height)
+    let v = rayEdge(rx/width,ry/height,px/width,py/height)
+    let w = rayEdge(px/width,py/height,qx/width,qy/height)
+    if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) { return Hit.{}; }
+    let area = u+v+w
+    if area == 0.0 { return Hit.{}; }
+    let weights = Vec3.{ x: u/area, y: v/area, z: w/area }
+    let t = (weights.x*p.z+weights.y*q.z+weights.z*r.z)/d.z
+    if t < 0.0 || !numeric.IsFiniteF64(t) { return Hit.{}; }
+    return Hit.{ valid: true, t: t, weights: weights }
+}
+
+test "RayTriangle returns ordered barycentrics on both sides at any scale" {
+    let scales = [1.0e-180,1.0,1.0e180]
+    for s in scales {
+        let origin = Vec3.{ x: 0.25*s, y: 0.125*s, z: 3.0*s }
+        let direction = Vec3.{ z: -2.0*s }
+        let a = Vec3.{}
+        let b = Vec3.{ x: s }
+        let c = Vec3.{ y: s }
+        let hit = RayTriangle(origin,direction,a,b,c)
+        let reversed = RayTriangle(origin,direction,c,b,a)
+        assert(hit.valid && reversed.valid)
+        assert(math.abs(hit.t-1.5) < 1.0e-12 && math.abs(reversed.t-1.5) < 1.0e-12)
+        assert(math.abs(hit.weights.x-0.625) < 1.0e-12 && math.abs(hit.weights.y-0.25) < 1.0e-12)
+        assert(math.abs(hit.weights.z-0.125) < 1.0e-12 && math.abs(reversed.weights.z-0.625) < 1.0e-12)
+    }
+}
+
+test "RayTriangle covers shared edges and vertices under oblique rays" {
+    let a = Vec3.{}
+    let b = Vec3.{ y: 1.0 }
+    let c = Vec3.{ z: 1.0 }
+    let d = Vec3.{ y: 1.0, z: 1.0 }
+    let direction = Vec3.{ x: 2.0, y: 0.25, z: -0.25 }
+    let origin = Vec3.{ x: -2.0, y: 0.25, z: 0.75 }
+    let first = RayTriangle(origin,direction,a,b,c)
+    let second = RayTriangle(origin,direction,d,c,b)
+    assert(first.valid && second.valid && first.weights.x == 0.0 && second.weights.x == 0.0)
+    assert(first.t == 1.0 && second.t == 1.0)
+    let vertex = RayTriangle(a,b,a,c,Vec3.{ x: 1.0 })
+    assert(vertex.valid && vertex.t == 0.0 && vertex.weights.x == 1.0)
+    let tip = Vec3.{ x: 0.5, z: 1.9 }
+    let onTip = RayTriangle(a,tip,tip,Vec3.{ x: 1.5, z: 1.9 },Vec3.{ x: 0.5, y: 1.0, z: 1.9 })
+    assert(onTip.valid && onTip.weights.x == 1.0 && onTip.t == 1.0)
+}
+
+test "RayTriangle rejects backward, parallel, outside and malformed cases" {
+    let a = Vec3.{}
+    let b = Vec3.{ x: 1.0 }
+    let c = Vec3.{ y: 1.0 }
+    let origin = Vec3.{ x: 0.4, y: 0.4, z: 1.0 }
+    let down = Vec3.{ z: -1.0 }
+    assert(!RayTriangle(origin,Vec3.{ z: 1.0 },a,b,c).valid)
+    assert(!RayTriangle(origin,b,a,b,c).valid)
+    assert(!RayTriangle(origin,a,a,b,c).valid)
+    assert(!RayTriangle(Vec3.{ x: 0.5, y: 0.500001, z: 1.0 },down,a,b,c).valid)
+    assert(!RayTriangle(origin,down,a,a,b).valid)
+    assert(!RayTriangle(origin,down,a,b,Vec3.{ x: 2.0 }).valid)
+    assert(!RayTriangle(origin,down,a,b,Vec3.{ y: numeric.LdexpF64(1.0,1024) }).valid)
+}

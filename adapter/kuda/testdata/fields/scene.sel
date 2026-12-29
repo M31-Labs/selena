@@ -1,0 +1,5 @@
+@budget(vram = 1MiB, maxSide = 256, commands = 1024)
+graph Probes(size: uvec2) {
+    uniform frame: sample
+    pass readout = render sample(frame) -> color(swapchain)
+}

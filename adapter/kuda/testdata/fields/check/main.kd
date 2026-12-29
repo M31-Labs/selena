@@ -1,0 +1,144 @@
+pkg fieldcheck
+
+import (
+    geometry
+    std.math as trig
+)
+
+const pi: f64 = 3.141592653589793
+const frameBytes: usize = 262144
+
+func field(f: geometry.Field) -> [4]f64 {
+    return [f.gradient.x,f.gradient.y,f.gradient.z,f.value]
+}
+
+// Evaluate the correlated Smith term independently from the shader's
+// rearranged GGX expression, at N.H = .8, N.L = .5 and N.V = .75.
+func oblique() -> f64 {
+    let a2 = 0.45*0.45
+    let d = 1.0+(a2-1.0)*0.8*0.8
+    let density = a2/(pi*d*d)
+    let g = 2.0/(math.sqrt(1.0+a2*(1.0/(0.5*0.5)-1.0))+math.sqrt(1.0+a2*(1.0/(0.75*0.75)-1.0)))
+    return density*0.25*g/(4.0*0.5*0.75)
+}
+
+// Each row has 32 equal stripes. Keep the CPU reference in f64 until
+// the last step so it is independent of rounding on the GPU.
+func probes() -> [32][4]f64 {
+    let p = geometry.Vec3.{ x: 0.3, y: 0.4 }
+    let zero = geometry.Vec3.{}
+    let a = geometry.Vec3.{ z: 1.0 }
+    let one = geometry.Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    let sphere = geometry.FieldSphere(p,0.25)
+    let capsule = geometry.FieldCapsule(geometry.Vec3.{ x: -0.3, y: 0.4 },geometry.Vec3.{ z: -1.0 },a,0.125)
+    let n = geometry.DeformNormal(a,geometry.Vec3.{ z: 0.5 },geometry.Vec3.{ z: -0.25 },zero)
+    let flat = geometry.DeformNormal(sphere.gradient,geometry.Vec3.{ x: -1.0 },geometry.Vec3.{ y: -1.0 },zero)
+    let tip = geometry.Vec3.{ z: 2.0 }
+    let below = geometry.Vec3.{ z: -1.0 }
+    let side = geometry.Vec3.{ x: p.x, y: p.y, z: 1.0 }
+    let opposite = geometry.Vec3.{ x: -p.x, y: -p.y }
+    let flipped = geometry.DeformNormal(a,geometry.Vec3.{ x: -2.0 },zero,zero)
+    return [
+        field(sphere),field(geometry.FieldSphere(zero,0.25)),
+        field(capsule),field(geometry.FieldCapsule(zero,p,p,0.25)),
+        field(geometry.FieldUnion(sphere,capsule,0.5)),field(geometry.FieldUnion(capsule,sphere,0.0)),
+        field(geometry.FieldWeight(geometry.Vec3.{ x: 0.6, y: 0.4 },geometry.Vec3.{ x: 2.0, y: 1.0, z: 1.0 })),
+        field(geometry.FieldWeight(zero,geometry.Vec3.{ x: 1.0, z: 1.0 })),
+        [n.x,n.y,n.z,1.0],[flat.x,flat.y,flat.z,1.0],
+        [0.25/pi,oblique(),0.0,1.0],[0.04,0.04+0.96*0.75*0.75*0.75*0.75*0.75,1.0,1.0],
+        [1.0,trig.ExpF64(-0.75),trig.ExpF64(-2.25),1.0],
+        [0.0,0.25/(pi*1.35*1.35),0.61/(pi*1.71*1.71),1.0],
+        field(geometry.FieldWeight(zero,one)),field(geometry.FieldWeight(a,one)),
+        field(geometry.FieldFiber(zero,zero,tip,1.0)),field(geometry.FieldFiber(tip,zero,tip,1.0)),
+        field(geometry.FieldFiber(a,zero,tip,1.0)),field(geometry.FieldFiber(side,zero,tip,1.0)),
+        field(geometry.FieldFiber(geometry.Vec3.{ z: 2.5 },zero,tip,1.0)),
+        field(geometry.FieldFiber(a,zero,zero,1.0)),field(geometry.FieldFiber(a,zero,tip,0.0)),
+        field(geometry.FieldFiber(p,below,geometry.Vec3.{ x: 1.0, z: 1.0 },1.2)),
+        field(geometry.FieldFiber(geometry.Vec3.{ x: p.x, y: p.y, z: 2.0 },zero,tip,1.5)),
+        field(geometry.FieldFiber(geometry.Vec3.{ z: 0.5 },tip,zero,1.0)),
+        field(geometry.FieldWeight(geometry.Vec3.{ z: 0.375 },one)),
+        field(geometry.FieldUnion(sphere,geometry.FieldSphere(opposite,0.25),0.0)),
+        field(geometry.FieldSphere(opposite,0.0)),field(geometry.FieldCapsule(below,zero,p,0.5)),
+        field(geometry.FieldCapsule(side,zero,p,0.25)),[flipped.x,flipped.y,flipped.z,1.0]
+    ]
+}
+
+func code(stripe: usize, value: f64) -> f64 {
+    // The second set includes gradients larger than one.
+    let scale = if stripe < 16 { 112.0 } else { 64.0 }
+    return 128.5+scale*value
+}
+
+func expected() -> [128]u8 {
+    let values = probes()
+    var bytes: [128]u8
+    for i in 0..values.len {
+        for c in 0..4 { bytes[4*i+c] = code(i,values[i][c]) as u8; }
+    }
+    return bytes
+}
+
+func channel(offset: usize) -> usize {
+    return 4*((offset/32)%32)+offset%4
+}
+
+func mismatch(image: []u8, codes: []u8) -> usize {
+    if image.len != frameBytes { return 0; }
+    for i in 0..image.len {
+        if image[i] != codes[channel(i)] { return i; }
+    }
+    return frameBytes
+}
+
+func main() -> i32 uses /env:ro, /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() < 2 {
+        eprintln("expected a 256 by 256 replay image, e.g. first.rgba")
+        return 2
+    }
+    let codes = expected()
+    for i in 1..os.argc() {
+        let file = os.argv(i)
+        let image = fs.mmap_ro(file)
+        if image.err != 0 || image.val.len != frameBytes {
+            eprintln("cannot read a 256 by 256 RGBA frame from {}",file)
+            return 1
+        }
+        defer fs.munmap(image.val)
+        let at = mismatch(image.val,codes[..])
+        if at < frameBytes {
+            let c = channel(at)
+            eprintln("{} probe {} channel {} expected {} got {}",file,c/4,c%4,codes[c],image.val[at])
+            return 1
+        }
+    }
+    println("All 32 GPU probes match the Kuda reference")
+    return 0
+}
+
+test "fixed point probes avoid saturation and rounding ties" {
+    let values = probes()
+    for i in 0..values.len {
+        for c in 0..4 {
+            let x = code(i,values[i][c])
+            assert(x > 1.0 && x < 255.0)
+            let fraction = x-((x as u8) as f64)
+            assert(fraction > 0.001 && fraction < 0.999)
+        }
+    }
+}
+
+test "reject a changed channel in any stripe and a truncated frame" {
+    let codes = expected()
+    var image: [262144]u8
+    for p in 0..65536 {
+        for c in 0..4 { image[4*p+c] = codes[4*((p%256)/8)+c]; }
+    }
+    assert(mismatch(image[..],codes[..]) == frameBytes)
+    assert(mismatch(image[..(frameBytes-1)],codes[..]) != frameBytes)
+    for i in 0..128 {
+        let at = frameBytes-1024+32*(i/4)+28+i%4
+        image[at] += 1
+        assert(mismatch(image[..],codes[..]) == at)
+        image[at] -= 1
+    }
+}

@@ -1,0 +1,59 @@
+// Each column carries one result in signed fixed point. Alpha stores
+// the field value alongside the gradient in RGB. No display transform.
+fn probe(i: float, p: vec4) -> vec4 {
+    let zero = vec3(0.0)
+    let a = vec3(0.0,0.0,1.0)
+    let sphere = fieldSphere(p.xyz,p.w)
+    let capsule = fieldCapsule(vec3(-p.x,p.y,p.z),-a,a,0.125)
+    if i == 0.0 { return sphere }
+    if i == 1.0 { return fieldSphere(zero,p.w) }
+    if i == 2.0 { return capsule }
+    if i == 3.0 { return fieldCapsule(zero,p.xyz,p.xyz,p.w) }
+    if i == 4.0 { return fieldUnion(sphere,capsule,0.5) }
+    if i == 5.0 { return fieldUnion(capsule,sphere,0.0) }
+    if i == 6.0 { return fieldWeight(vec3(2.0*p.x,p.y,p.z),vec3(2.0,1.0,1.0)) }
+    if i == 7.0 { return fieldWeight(zero,vec3(1.0,0.0,1.0)) }
+    if i == 8.0 { return vec4(deformNormal(a,0.5*a,-p.w*a,zero),1.0) }
+    if i == 9.0 { return vec4(deformNormal(sphere.xyz,vec3(-1.0,0.0,0.0),vec3(0.0,-1.0,0.0),zero),1.0) }
+    if i == 10.0 {
+        return vec4(ggxDielectric(1.0,1.0,1.0,p.w,0.5),ggxDielectric(0.8,0.5,0.75,p.w,0.45),
+                    ggxDielectric(0.8,-0.5,0.75,p.w,0.45),1.0)
+    }
+    if i == 11.0 {
+        return vec4(fresnelSchlick(1.0,1.5,1.0),fresnelSchlick(1.0,1.5,p.w),fresnelSchlick(1.0,1.5,0.0),1.0)
+    }
+    if i == 12.0 { return vec4(transmittance(vec3(0.0,0.5,1.5),1.5),1.0) }
+    if i == 13.0 { return vec4(diffuseWrap(-0.1,vec3(0.0,0.35,0.71)),1.0) }
+    if i == 14.0 { return fieldWeight(zero,vec3(1.0)) }
+    if i == 15.0 { return fieldWeight(a,vec3(1.0)) }
+
+    // Sample both axial and radial derivatives, including the cap.
+    let tip = 2.0*a
+    if i == 16.0 { return fieldFiber(zero,zero,tip,1.0) }
+    if i == 17.0 { return fieldFiber(tip,zero,tip,1.0) }
+    if i == 18.0 { return fieldFiber(a,zero,tip,1.0) }
+    if i == 19.0 { return fieldFiber(p.xyz+a,zero,tip,1.0) }
+    if i == 20.0 { return fieldFiber(2.5*a,zero,tip,1.0) }
+    if i == 21.0 { return fieldFiber(a,zero,zero,1.0) }
+    if i == 22.0 { return fieldFiber(a,zero,tip,0.0) }
+    if i == 23.0 { return fieldFiber(p.xyz,-a,vec3(1.0,0.0,1.0),1.2) }
+    if i == 24.0 { return fieldFiber(p.xyz+tip,zero,tip,1.5) }
+    if i == 25.0 { return fieldFiber(0.5*a,tip,zero,1.0) }
+    if i == 26.0 { return fieldWeight(0.375*a,vec3(1.0)) }
+    if i == 27.0 { return fieldUnion(sphere,fieldSphere(-p.xyz,p.w),0.0) }
+    if i == 28.0 { return fieldSphere(-p.xyz,0.0) }
+    if i == 29.0 { return fieldCapsule(-a,zero,p.xyz,0.5) }
+    if i == 30.0 { return fieldCapsule(p.xyz+a,zero,p.xyz,p.w) }
+    return vec4(deformNormal(a,vec3(-2.0,0.0,0.0),zero,zero),1.0)
+}
+
+material Sample kind screen {
+    param point: vec4
+    render { blend opaque depth off }
+    output encoded: vec4
+    surface(screen) -> Fragment {
+        let stripe = floor(screen.uv.x*32.0)
+        let scale = mix(112.0,64.0,step(16.0,stripe))
+        return Fragment(floor(vec4(128.5)+scale*probe(stripe,point))/255.0)
+    }
+}

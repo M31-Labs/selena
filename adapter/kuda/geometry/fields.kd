@@ -25,6 +25,22 @@ func FieldWeight(q: Vec3, radii: Vec3) -> Field {
     }
 }
 
+// A compact radial field around the segment with a fixed base and full
+// influence at the tip. Inside the segment the radial offset is normal
+// to the axis, so its gradient already lies in the transverse plane.
+func FieldFiber(q: Vec3, base: Vec3, tip: Vec3, radius: f64) -> Field {
+    let axis = vecAdd(tip,base,-1.0)
+    let length2 = vecLength2(axis)
+    if radius <= 0.0 || length2 <= 1.0e-24 { return Field.{}; }
+    let delta = vecAdd(q,base,-1.0)
+    let t = math.max(0.0,math.min(1.0,fieldDot(delta,axis)/length2))
+    let radial = FieldWeight(vecAdd(delta,axis,-t),Vec3.{ x: radius, y: radius, z: radius })
+    let axial = t*t*(3.0-2.0*t)
+    let slope = 6.0*t*(1.0-t)/length2
+    let g = vecAdd(Vec3.{},radial.gradient,axial)
+    return Field.{ gradient: vecAdd(g,axis,radial.value*slope), value: radial.value*axial }
+}
+
 // Signed distance and outward gradient. The center has zero gradient.
 func FieldSphere(q: Vec3, r: f64) -> Field {
     let d = math.sqrt(vecLength2(q))
@@ -74,18 +90,38 @@ test "field gradients agree with central differences in all three axes" {
     let axes = [Vec3.{ x: 1.0 },Vec3.{ y: 1.0 },Vec3.{ z: 1.0 }]
     let step = 0.000001
     for i in 0..3 {
-        var samples: [3][4]Field
+        var samples: [3][5]Field
         for j in 0..3 {
             let p = vecAdd(q,axes[i],((j as f64)-1.0)*step)
             let sphere = FieldSphere(p,0.28)
             let capsule = FieldCapsule(p,a,b,0.15)
-            samples[j] = [sphere,capsule,FieldUnion(sphere,capsule,0.4),FieldWeight(p,radii)]
+            samples[j] = [sphere,capsule,FieldUnion(sphere,capsule,0.4),FieldWeight(p,radii),FieldFiber(p,a,b,0.7)]
         }
-        for j in 0..4 {
+        for j in 0..5 {
             let slope = (samples[2][j].value-samples[0][j].value)/(2.0*step)
             assert(math.abs(slope-fieldDot(samples[1][j].gradient,axes[i])) < 1.0e-8)
         }
     }
+}
+
+test "fiber transports a radial push from a fixed base through the rounded tip" {
+    let base = Vec3.{}
+    let tip = Vec3.{ z: 2.0 }
+    let start = FieldFiber(base,base,tip,1.0)
+    let end = FieldFiber(tip,base,tip,1.0)
+    let mid = FieldFiber(Vec3.{ z: 1.0 },base,tip,1.0)
+    let side = FieldFiber(Vec3.{ x: 0.5, z: 1.0 },base,tip,1.0)
+    let cap = FieldFiber(Vec3.{ z: 2.5 },base,tip,1.0)
+    assert(start.value == 0.0 && vecLength2(start.gradient) == 0.0)
+    assert(end.value == 1.0 && vecLength2(end.gradient) == 0.0)
+    assert(mid.value == 0.5 && mid.gradient.z == 0.75)
+    assert(side.value == 0.09375 && side.gradient.x == -0.625 && side.gradient.z == 0.140625)
+    assert(cap.value == 0.1875 && cap.gradient.z == -1.25)
+    assert(FieldFiber(Vec3.{ z: -0.2 },base,tip,1.0).value == 0.0)
+    assert(FieldFiber(Vec3.{ x: 1.0, z: 1.9 },base,tip,1.0).value == 0.0)
+    assert(FieldFiber(tip,base,tip,0.0).value == 0.0)
+    assert(FieldFiber(tip,tip,tip,1.0).value == 0.0)
+    assert(FieldFiber(Vec3.{ z: 1.0e-13 },base,Vec3.{ z: 1.0e-13 },1.0).value == 0.0)
 }
 
 test "compact field vanishes smoothly at its support and guards collapsed axes" {
