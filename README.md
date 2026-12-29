@@ -7,16 +7,17 @@ shaders, typed host bindings and a plan for dispatching kernels and drawing.
 ## Sculpt and pose a face
 
 [The portrait example](docs/kuda.md#sculpt-and-pose-a-face) builds a head
-from parametric surfaces and swept hair strands. Layer a smile, blink,
-brow lift and gaze over the neutral expression with `std.scene`.
+from parametric surfaces and swept hair strands. Use `std.scene` to
+layer a smile, open jaw, brow lift, gaze, blink and independent winks.
 
 ```sh
-kuda run examples/kuda/portrait -- dist/liora --smile=85 --brow=42 --gaze=64
+kuda run examples/kuda/portrait -- dist/liora --animate --smile=85 --jaw=32 --gaze=64
 ```
 
 Use a standalone Kuda compiler with `scene.ResolveWeights`. The command
-writes an editable `portrait.glb` with five glTF blend shapes and a
-Selena viewer. Open it with `bin/kuda run dist/liora/scene.sel` using
+writes an editable `portrait.glb` with eight blend shapes and a 16-second
+facial animation. Open the accompanying Selena viewer with
+`bin/kuda run dist/liora/scene.sel` using
 the [integrated shader SDK](docs/kuda.md#build-the-compiler).
 
 ## Compose a scene with Kuda

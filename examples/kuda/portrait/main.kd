@@ -4,25 +4,33 @@ import std.text
 
 struct PortraitOptions {
     base: bool,
+    animate: bool,
     smile: i32,
     blink: i32,
     brow: i32,
     gaze: i32,
+    jaw: i32,
+    winkLeft: i32,
+    winkRight: i32,
 }
 
 func usage() -> i32 uses /io/stderr:wo {
-    eprintln("kuda run examples/kuda/portrait -- NEWDIR [--base] [--smile=N] [--blink=N] [--brow=N] [--gaze=N]")
+    eprintln("kuda run examples/kuda/portrait -- NEWDIR [--base] [--animate] [--smile=N] [--blink=N] [--brow=N] [--gaze=N] [--jaw=N] [--wink-left=N] [--wink-right=N]")
     eprintln("Use whole percentages from 0 through 100, or run with --self-test.")
     return 2
 }
 
 func options(o: &mut PortraitOptions) -> bool uses /env:ro {
-    let keys = ["--smile=", "--blink=", "--brow=", "--gaze="]
-    var values = [-1i32,-1i32,-1i32,-1i32]
+    let keys = ["--smile=", "--blink=", "--brow=", "--gaze=", "--jaw=", "--wink-left=", "--wink-right="]
+    var values = [-1i32,-1i32,-1i32,-1i32,-1i32,-1i32,-1i32]
     for i in 2..os.argc() {
         let arg = os.argv(i)
         if arg == "--base" && !o.base {
             o.base = true
+            continue
+        }
+        if arg == "--animate" && !o.animate {
+            o.animate = true
             continue
         }
         var key: usize
@@ -36,6 +44,9 @@ func options(o: &mut PortraitOptions) -> bool uses /env:ro {
     o.blink = values[1]
     o.brow = values[2]
     o.gaze = values[3]
+    o.jaw = values[4]
+    o.winkLeft = values[5]
+    o.winkRight = values[6]
     return true
 }
 
@@ -68,11 +79,12 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return 0
     }
     let e = portraitStage(dir,o)
-    if !e.valid || !writeMesh(dir,size) || !writeRig(dir,e) {
+    if !e.valid || !writeMesh(dir,size) || !writeRig(dir,e,o.animate) {
         eprintln("Could not publish portrait in {}",dir)
         return 1
     }
     print("{\"vertices\":{},\"triangles\":{},\"bytes\":{},",count,length/3,size)
-    println("\"smile\":{},\"blink\":{},\"brow\":{},\"gaze\":{}}",e.smile,e.blink,e.brow,e.gaze)
+    print("\"smile\":{},\"blink\":{},\"brow\":{},\"gaze\":{},",e.smile,e.blink,e.brow,e.gaze)
+    println("\"jaw\":{},\"winkLeft\":{},\"winkRight\":{}}",e.jaw,e.winkLeft,e.winkRight)
     return 0
 }

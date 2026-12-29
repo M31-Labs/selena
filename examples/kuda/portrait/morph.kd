@@ -7,11 +7,12 @@ func morphDelta(index: usize, target: usize) -> V {
     let v = points[index]
     let p = v.p
     let id = v.u as usize
+    if target == 5 { return jawDelta(index); }
     let x = math.abs(p.x)
     var sign = 1.0
     if p.x < 0.0 { sign = -1.0; }
     let side = (x-0.323)/0.201
-    if (id == 0 || id == 6 || id == 7) && p.z > 0.0 {
+    if (id == 0 || id == 6 || id == 7 || id == 14) && p.z > 0.0 {
         let front = ramp(p.z, 0.23, 0.65)
         if target == 0 {
             let region = (1.0-ramp(math.abs(p.y+0.476), 0.105, 0.24))*(1.0-ramp(x, 0.302, 0.53))
@@ -27,7 +28,12 @@ func morphDelta(index: usize, target: usize) -> V {
         let lift = 1.0-0.56*ramp(x, 0.11, 0.64)
         return vec(0.0, 0.098*lift, 0.014*lift)
     }
-    if target == 1 {
+    if target == 1 || (target == 6 && p.x < 0.0) || (target == 7 && p.x >= 0.0) {
+        if id == 16 {
+            let u = 2.0*((v.u-16.1)/0.8)-1.0
+            let arch = math.sqrt(math.max(0.0, 1.0-u*u))*(1.0-0.16*u*u)
+            return vec(0.0, -0.084*arch-0.055*v.v, 0.012+0.020*arch*arch+0.018*v.v)
+        }
         let arc = math.sqrt(math.max(0.0, 1.0-side*side))*(1.0-0.16*side*side)
         if id >= 1 && id <= 4 { return vec(0.0, eyeLine(side)-p.y, -0.028); }
         if id == 12 || id == 13 {
@@ -65,6 +71,13 @@ func portraitColor(index: usize) -> [3]f32 {
     if id == 9 { return [0.16f32, 0.043f32, 0.021f32]; }
     if id == 10 { return [0.009f32, 0.19f32, 0.17f32]; }
     if id == 11 { return [0.94f32, 0.47f32, 0.13f32]; }
+    if id == 14 { return [0.058f32, 0.004f32, 0.015f32]; }
+    if id == 15 { return [0.82f32, 0.76f32, 0.64f32]; }
+    if id == 16 { return [0.012f32, 0.005f32, 0.008f32]; }
+    if id == 17 {
+        let shade = ((v.u-17.1)/0.8) as f32
+        return [0.044f32+0.18f32*shade, 0.011f32+0.063f32*shade, 0.012f32+0.021f32*shade]
+    }
     let blush = bump(math.abs(v.p.x)-0.436, v.p.y+0.127, 0.238, 0.159)*ramp(v.p.z,0.25,0.65)
     return [0.80f32, (0.396-0.10*blush) as f32, (0.262-0.032*blush) as f32]
 }

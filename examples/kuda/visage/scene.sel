@@ -1,9 +1,10 @@
 @budget(vram = 80MiB, commands = 2048, maxSide = 2048)
 graph Visage(size: uvec2) {
-    uniform face: portrait
-    resource depth: textureDepth2d(size)
-    resource color: texture2d(rgba16float, size)
+    uniform face: paint
+    // Four coverage samples per output pixel at the 1024 px preview size.
+    resource depth: textureDepth2d(2048, 2048)
+    resource color: texture2d(rgba16float, 2048, 2048)
     pass studio = render backdrop(face) -> color(color)
-    pass model = render portrait(face) -> load(color), depth(depth)
+    pass model = render paint(face) -> load(color), depth(depth)
     pass finish = post resolve(face, selScene: color) -> color(swapchain)
 }

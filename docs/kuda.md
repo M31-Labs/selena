@@ -14,41 +14,53 @@ without a graphics device or an installed modeling tool.
 
 ```sh
 kuda run examples/kuda/portrait -- --self-test
-kuda run examples/kuda/portrait -- dist/portrait
+kuda run examples/kuda/portrait -- dist/portrait --animate
 kuda run examples/kuda/portrait -- dist/rest --base
-kuda run examples/kuda/portrait -- dist/laugh --smile=94 --brow=60 --blink=16 --gaze=72
+kuda run examples/kuda/portrait -- dist/laugh --smile=94 --jaw=64 --brow=60 --blink=16 --gaze=72
+kuda run examples/kuda/portrait -- dist/wink --wink-left=100 --wink-right=0
 ```
 
-Each option takes a whole percentage from 0 through 100. Gaze 50 looks
+Each pose control takes a whole percentage from 0 through 100. Gaze 50 looks
 straight ahead. The cast layer supplies the neutral head at `/Cast/Liora`.
 The shot references it at `/Shot/Liora`. The performance layer sets a 64%
-smile and 22% brow lift. `--base` removes that layer. An explicit
+smile, 22% brow lift and 12% jaw opening. `--base` removes that layer. An explicit
 `--smile=0` leaves the other controls alone.
 
 | File in the output directory | Use |
 |---|---|
-| `portrait.glb` | Edit the five glTF position morph targets and their starting weights. The mesh carries vertex colors. |
+| `portrait.glb` | Edit eight glTF position morph targets, starting weights and an optional animation. The mesh carries vertex colors. |
 | `scene.glb` | Share the neutral geometry across poses in Selena. The UVs identify surfaces for the shader. |
 | `expression.json` | Inspect each channel's value, winning layer and source path. |
 | `stage.kd` | Inspect the resolved input to the renderer. |
 | `scene.sel` | Open the interactive portrait with the integrated shader SDK. |
 
 The portable GLB splits gaze into `gazeLeft` and `gazeRight` alongside
-`smile`, `blink` and `brow`. It interpolates positions linearly and keeps
-the rest normals. The Selena shader also adjusts the depth of the lids and
-pupils as they move. It supplies skin, iris, hair and fabric shading.
+`smile`, `blink`, `brow`, `jawOpen`, `winkLeft` and `winkRight`. Left
+and right follow the image as you look at the face head-on. Each eye
+uses the greater of its wink and the shared blink. Because glTF adds the
+weights, the exporter stores only the extra closure on each wink.
+
+`--animate` bakes the [same Kuda performance](../examples/kuda/portrait/motion.kd)
+the viewer plays into a 16-second glTF weights track at 60 samples per
+second. The last sample repeats the first to close the loop. Omit the flag
+to export a posed mesh with no animation. The camera turn stays in the viewer.
+
+The GLB interpolates positions linearly and keeps the rest normals.
+The Selena shader adjusts the depth of the lids and pupils as they move.
+It supplies skin, iris, hair and fabric shading.
 The two formats can look different between endpoints. The portrait is a
 stylized character with separate surface patches.
 
 Run `bin/kuda run dist/portrait/scene.sel` to preview the live shader.
-Drag left or right to turn the head. Drag up to smile and down to blink.
+Drag left or right to turn the head. Drag up to smile and open the jaw,
+or down to blink.
 The arrow keys adjust the pose and Escape restores the authored controls.
 The viewer's download button saves the neutral mesh. Use `portrait.glb`
 from the export directory for an editable expression.
 
 ### Add an expression channel
 
-[The stage](../examples/kuda/portrait/stage.kd) requests four names in
+[The stage](../examples/kuda/portrait/stage.kd) requests seven names in
 a single `scene.ResolveWeights` call. Each channel follows references
 independently and records its own origin. A zero weight is an authored
 value. Omit the weight to inherit. Channel names can include namespaces
@@ -56,7 +68,8 @@ such as `face:jaw:open`. The library accepts any finite signed weight.
 Choose the range and meaning in the consuming material or character.
 
 The [sculpt](../examples/kuda/portrait/model.kd) builds the head, mouth,
-eyes, ears and swept locks. The
+eyes, ears and swept locks. The [groom](../examples/kuda/portrait/groom.kd)
+adds tapered strands along the locks and around the silhouette. The
 [vertex shader](../examples/kuda/visage/portrait.sel) deforms points in
 object space before projection. The
 [portable deltas](../examples/kuda/portrait/morph.kd) reproduce its endpoint

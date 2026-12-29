@@ -1,16 +1,27 @@
-// A warm studio sweep and a diagonal band of diffuse window light.
+// A warm backlight crosses a cool, defocused studio wall. Leave depth
+// at zero so the backdrop cannot occlude the subject in the final pass.
+fn lens(p: vec2, offset: vec2, radius: float) -> float {
+    let d = length(p-offset)/radius
+    return 1.0-smoothstep(0.64,1.28,d)
+}
+
 material Backdrop kind screen {
     render { blend opaque depth off }
+    output hdr : vec4
 
-    surface(screen) -> color {
+    surface(screen) -> Fragment {
         let uv = screen.uv
-        let center = uv-vec2(0.59,0.39)
-        let glow = exp(-3.8*dot(center,center))
-        let falloff = mix(vec3(0.269,0.142,0.240),vec3(0.664,0.309,0.332),1.0-uv.y)
-        let wall = mix(falloff,vec3(0.996,0.719,0.523),glow)
-        let strip = uv.x-0.57*uv.y
-        let light = smoothstep(0.20,0.43,strip)*(1.0-smoothstep(0.55,0.77,strip))
-        let grain = fract(52.982*fract(dot(screen.uv,vec2(66.271,5.976))))-0.5
-        return saturate(wall+vec3(0.186,0.150,0.088)*light+vec3(0.018*grain))
+        let center = uv-vec2(0.407,0.385)
+        let glow = exp(-4.1*dot(center,center))
+        let wall = mix(vec3(0.027,0.030,0.076),vec3(0.136,0.194,0.297),1.0-uv.y)
+        let sunset = vec3(0.826,0.302,0.146)*smoothstep(0.11,0.86,1.0-uv.x)
+        let sweep = mix(wall,vec3(0.144,0.171,0.211)+sunset,glow)
+        let lane = uv.x-0.46*uv.y
+        let beam = smoothstep(-0.24,-0.011,lane)*(1.0-smoothstep(0.03,0.295,lane))
+        let lights = 0.129*lens(uv,vec2(0.129,0.602),0.085)+0.085*lens(uv,vec2(0.053,0.712),0.049)
+            +0.046*lens(uv,vec2(0.156,0.295),0.043)+0.100*lens(uv,vec2(0.111,0.318),0.068)
+        let window = 0.089*lens(uv,vec2(0.895,0.315),0.104)+0.058*lens(uv,vec2(0.944,0.435),0.062)
+        let room = sweep+vec3(1.0,0.656,0.358)*(lights+0.163*beam)+vec3(0.482,0.683,1.0)*window
+        return Fragment(vec4(room,0.0))
     }
 }

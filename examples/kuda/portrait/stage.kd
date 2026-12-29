@@ -12,24 +12,32 @@ struct Expression {
     blink: f64,
     brow: f64,
     gaze: f64,
+    jaw: f64,
+    winkLeft: f64,
+    winkRight: f64,
 }
 
 // One rest mesh can be referenced by several shots. Author only the
 // controls being changed. A zero is different from an omitted option.
 func resolvePose(o: PortraitOptions, mut channels: []mut scene.WeightResult) -> Expression {
-    let names = ["face:smile", "face:blink", "face:brow", "face:gaze"]
+    let names = ["face:smile", "face:blink", "face:brow", "face:gaze",
+                 "face:jaw:open", "face:wink:left", "face:wink:right"]
     let neutral = [
         scene.Weight.{ name: names[0] },
         scene.Weight.{ name: names[1] },
         scene.Weight.{ name: names[2] },
-        scene.Weight.{ name: names[3], value: 0.5f32 }
+        scene.Weight.{ name: names[3], value: 0.5f32 },
+        scene.Weight.{ name: names[4] },
+        scene.Weight.{ name: names[5] },
+        scene.Weight.{ name: names[6] }
     ]
     let performance = [
         scene.Weight.{ name: names[0], value: 0.64f32 },
-        scene.Weight.{ name: names[2], value: 0.22f32 }
+        scene.Weight.{ name: names[2], value: 0.22f32 },
+        scene.Weight.{ name: names[4], value: 0.12f32 }
     ]
-    var edited: [4]scene.Weight
-    let flags = [o.smile, o.blink, o.brow, o.gaze]
+    var edited: [7]scene.Weight
+    let flags = [o.smile, o.blink, o.brow, o.gaze, o.jaw, o.winkLeft, o.winkRight]
     var n: usize
     for i in 0..names.len {
         if flags[i] == -1 { continue; }
@@ -59,13 +67,14 @@ func resolvePose(o: PortraitOptions, mut channels: []mut scene.WeightResult) -> 
         if !channels[i].authored { return Expression.{}; }
     }
     return Expression.{ valid: true, smile: channels[0].value as f64, blink: channels[1].value as f64,
-                       brow: channels[2].value as f64, gaze: channels[3].value as f64 }
+                       brow: channels[2].value as f64, gaze: channels[3].value as f64,
+                       jaw: channels[4].value as f64, winkLeft: channels[5].value as f64, winkRight: channels[6].value as f64 }
 }
 
 func checkExpressions() -> bool {
-    var a: [4]scene.WeightResult
-    var b: [4]scene.WeightResult
-    var options = PortraitOptions.{ base: true, smile: -1, blink: -1, brow: -1, gaze: -1 }
+    var a: [7]scene.WeightResult
+    var b: [7]scene.WeightResult
+    var options = PortraitOptions.{ base: true, smile: -1, blink: -1, brow: -1, gaze: -1, jaw: -1, winkLeft: -1, winkRight: -1 }
     let rest = resolvePose(options, a[..])
     if !rest.valid || rest.smile != 0 || rest.gaze != 0.5 { return false; }
     options.base = false
@@ -74,9 +83,12 @@ func checkExpressions() -> bool {
        b[1].origin.path != "/Cast/Liora" || scene.WeightChanges(&a[1], &b[1]) != 0 { return false; }
     options.smile = 0
     options.gaze = 75
+    options.jaw = 0
+    options.winkLeft = 63
     options.blink = 100
     let edit = resolvePose(options, a[..])
     if !edit.valid || edit.smile != 0 || edit.brow != pose.brow || edit.gaze != 0.75 ||
+       edit.jaw != 0 || pose.jaw <= 0 || edit.winkLeft < 0.62 || edit.winkRight != 0 ||
        edit.blink != 1 || a[0].origin.layer != "overrides" || a[2].origin.layer != "performance" { return false; }
     let effects = scene.WeightChanges(&a[0], &b[0])
     if (effects & scene.GeometryChange) != 0 || (effects & scene.DeformationChange) == 0 { return false; }
@@ -98,7 +110,7 @@ func saveStageFile(dir: str, name: str, data: []u8) -> bool uses /fs:rw {
 }
 
 func posePage(template: str, channels: []scene.WeightResult, mut out: []mut u8) -> usize {
-    let tags = ["{{smile}}", "{{blink}}", "{{brow}}", "{{gaze}}"]
+    let tags = ["{{smile}}", "{{blink}}", "{{brow}}", "{{gaze}}", "{{jaw}}", "{{winkLeft}}", "{{winkRight}}"]
     var page = text.NewStringBuilder(out)
     var offset: usize
     for i in 0..tags.len {
@@ -116,28 +128,37 @@ func posePage(template: str, channels: []scene.WeightResult, mut out: []mut u8) 
 // Persist the resolved channels with provenance and feed the same values
 // to the shader, independent of mesh generation.
 func poseSources(channels: []scene.WeightResult, code: &mut text.StringBuilder, report: &mut text.StringBuilder) -> bool {
-    if !code.Append("pkg visage\n\nfunc Expression() -> [4]f32 {\n    return [") ||
+    if !code.Append("pkg portrait\n\nfunc Expression() -> [4]f32 {\n    return [") ||
        !report.Append("{\"path\":\"/Shot/Liora\",\"reference\":\"/Cast/Liora\",\"weights\":{") { return false; }
     for i in 0..channels.len {
         let w = channels[i]
-        if i != 0 && (!code.Append(", ") || !report.Append(",")) { return false; }
+        if i != 0 && !report.Append(",") { return false; }
+        if i == 4 {
+            if !code.Append("]\n}\n\nfunc Performance() -> [4]f32 {\n    return [") { return false; }
+        } else if i != 0 && !code.Append(", ") { return false; }
         if !code.AppendF64(w.value as f64, 2) || !code.Append("f32") ||
            !report.Append("\"") || !report.Append(w.name) || !report.Append("\":{\"value\":") ||
            !report.AppendF64(w.value as f64, 2) || !report.Append(",\"layer\":\"") ||
            !report.Append(w.origin.layer) || !report.Append("\",\"path\":\"") ||
            !report.Append(w.origin.path) || !report.Append("\"}") { return false; }
     }
-    return code.Append("]\n}\n") && report.Append("}}\n")
+    return code.Append(", 0.0f32]\n}\n") && report.Append("}}\n")
+}
+
+func sourceFolder(file: str) -> str {
+    if file == "app.mjs" { return "examples/kuda/inspection"; }
+    if file == "motion.kd" { return "examples/kuda/portrait"; }
+    return "examples/kuda/visage"
 }
 
 func portraitStage(dir: str, options: PortraitOptions) -> Expression uses /fs:rw, /io/stderr:wo {
-    var channels: [4]scene.WeightResult
+    var channels: [7]scene.WeightResult
     let pose = resolvePose(options, channels[..])
     if !pose.valid || dir.len == 0 || dir.len > 4080 || fs.exists(dir) { return Expression.{}; }
-    let files = ["app.mjs", "kuda.toml", "main.kd", "scene.sel", "portrait.sel", "backdrop.sel", "resolve.sel"]
+    let files = ["app.mjs", "kuda.toml", "main.kd", "scene.sel", "portrait.sel", "backdrop.sel", "resolve.sel", "motion.kd"]
     var src: [256]u8
     for i in 0..files.len {
-        let folder = if i == 0 { "examples/kuda/inspection" } else { "examples/kuda/visage" }
+        let folder = sourceFolder(files[i])
         if !fs.exists(stageFilePath(src[..], folder, files[i])) {
             eprintln("Missing {}. Run from the Selena checkout.", files[i])
             return Expression.{}
@@ -156,7 +177,7 @@ func portraitStage(dir: str, options: PortraitOptions) -> Expression uses /fs:rw
        !saveStageFile(dir, "stage.kd", code.Bytes()) || !saveStageFile(dir, "expression.json", report.Bytes()) ||
        !saveStageFile(dir, "index.html", html[0..count].as_bytes()) { return Expression.{}; }
     for i in 0..files.len {
-        let folder = if i == 0 { "examples/kuda/inspection" } else { "examples/kuda/visage" }
+        let folder = sourceFolder(files[i])
         let input = fs.mmap_ro(stageFilePath(src[..], folder, files[i]))
         if input.err != 0 { return Expression.{}; }
         defer fs.munmap(input.val)

@@ -1,0 +1,190 @@
+pkg portrait
+
+import std.math as trig
+
+// A guide carries its own outward direction so the strand retains its
+// shape when viewed in profile. Width is the half-width at the root.
+struct StrandPoint {
+    p: V,
+    normal: V,
+}
+
+// Repeatable offsets keep every export of the same rest mesh identical.
+func fleck(seed: usize) -> f64 {
+    let x = (331*seed + 713)%2053
+    return fraction((131*x*x + 19*x)%2053,2053)
+}
+
+func strand(guide: []StrandPoint, width: f64, shade: f64) {
+    let start = count
+    for i in 0..guide.len {
+        let t = fraction(i,guide.len-1)
+        var first = i
+        var last = i
+        if i > 0 { first -= 1; }
+        if i+1 < guide.len { last += 1; }
+        let tangent = unit(sub(guide[last].p,guide[first].p))
+        let side = unit(cross(tangent,guide[i].normal))
+        let half = width*(0.29+0.71*ramp(t,0.0,0.15))*(1.0-0.972*ramp(t,0.39,1.0))
+        add(shift(guide[i].p,side,-half),17,shade,t)
+        add(shift(guide[i].p,side,half),17,shade,t)
+    }
+    grid(start,2,guide.len,false,false)
+    if overflow { return; }
+    // Roll the edge normals for a round highlight on a two-vertex strip.
+    for i in 0..guide.len {
+        let a = start+2*i
+        let side = unit(sub(points[a+1].p,points[a].p))
+        points[a].n = shift(unit(points[a].n),side,-0.48)
+        points[a+1].n = shift(unit(points[a+1].n),side,0.48)
+    }
+}
+
+// Follow the elliptical section of sweep(). Vary the path around it and
+// let occasional strands lift clear of the surface between their anchors.
+func comb(lock: Lock, bundle: usize, strands: usize) {
+    for i in 0..strands {
+        let seed = 47*bundle+i
+        let pos = (i as f64)+fleck(seed)
+        let angle = pi*(0.025+0.95*pos/(strands as f64))
+        let phase = tau*fleck(seed+61)
+        var width = 0.00145+0.0046*sq(fleck(seed+85))
+        var lift = 0.004+0.008*fleck(seed+39)
+        if i%5 == 0 {
+            lift = 0.021+0.051*fleck(seed+27)
+            width *= 0.62
+        }
+        if lock.part == 2 { width *= 0.70; }
+        var guide: [33]StrandPoint
+        for j in 0..guide.len {
+            let v = fraction(j,guide.len-1)
+            let t = mix(0.013+0.12*fleck(seed+44),0.99-0.11*fleck(seed+7),v)
+            let center = centerline(lock,t)
+            let tangent = unit(sub(centerline(lock,t+0.0001),centerline(lock,t-0.0001)))
+            let outward = vec(center.x,0.60*(center.y-0.12),center.z+0.079)
+            let side = unit(cross(tangent,outward))
+            let normal = cross(side,tangent)
+            let fall = trig.SinF64(pi*t)
+            var taper = fall
+            if lock.part == 1 { taper = (0.80+0.20*fall)*(1.0-ramp(t,0.8,1.0)); }
+            if lock.part == 2 { taper = 1.0-sq(t); }
+            let twist = angle+0.132*trig.SinF64(6.5*v+phase)+0.072*trig.SinF64(9.3*v+0.9*angle)
+            let a = trig.SinCosF64(twist)
+            let radius = lock.width*(0.018+0.982*math.sqrt(taper))*(1.0+0.028*trig.CosF64(6.0*twist+2.7*t))
+            let p = shift(shift(center,side,radius*a.cos),normal,0.77*radius*a.sin)
+            let n = unit(shift(shift(V.{},side,0.77*a.cos),normal,a.sin))
+            let free = ramp(v,0.0,0.13)*(1.0-ramp(v,0.89,1.0))
+            let h = -0.004+free*(0.007+lift*sq(trig.SinF64(pi*v)))
+            guide[j] = StrandPoint.{ p: shift(p,n,h), normal: n }
+        }
+        strand(guide[..],width,fleck(seed+24))
+    }
+}
+
+// Sweep from the side part over the crown. A few lifted loops interrupt
+// the scalp silhouette, with their roots and tips below the hair cap.
+func crown(side: f64, offset: usize) {
+    for i in 0..34 {
+        let seed = offset+i
+        let part = 0.77-1.34*fraction(i,33)
+        let start = 0.34*side+0.12*fleck(seed)
+        let end = 1.12+0.55*fleck(seed+80)
+        var lift = 0.014+0.024*fleck(seed+67)
+        if i%5 == 1 { lift += 0.039*fleck(seed+43); }
+        var guide: [29]StrandPoint
+        for j in 0..guide.len {
+            let t = fraction(j,guide.len-1)
+            let arc = trig.SinCosF64(mix(start,end,t))
+            let sway = trig.SinCosF64(part-0.23*t+0.049*trig.SinF64(8.0*t+tau*fleck(seed+27)))
+            let n = vec(side*arc.sin,arc.cos*sway.cos,arc.cos*sway.sin)
+            let p = vec(0.932*n.x,0.12+1.275*n.y,-0.079+0.988*n.z)
+            let h = -0.014+(0.014+lift)*trig.SinF64(pi*t)
+            guide[j] = StrandPoint.{ p: shift(p,n,h), normal: n }
+        }
+        strand(guide[..],0.0021+0.0027*fleck(seed+63),fleck(seed+37))
+    }
+}
+
+// Measure the curl by distance below the temple. Both the main lock and
+// its shorter neighbour turn together even when the ends are staggered.
+func templeLock(side: f64, layer: f64, t: f64) -> V {
+    let fall = 1.365+0.094*side
+    let u = t*(1.0-0.194*layer)
+    let curl = trig.SinCosF64(0.12+0.16*side+7.32*u+1.54*sq(u))
+    let spread = 0.046+0.035*ramp(u,0.0,0.36)
+    let x = 0.693+0.018*u-0.023*sq(u)+(0.053+0.012*u+0.005*side)*curl.sin+layer*spread
+    // Ease out of the root over the whole curve. A sharp bend here can
+    // turn more tightly than the width of the lock and fold the surface.
+    let root = sq(sq(sq(1.0-u)))
+    let z = 0.605+0.056*curl.cos-0.043*u-0.057*layer-0.27*root
+    return vec(side*x,0.535-fall*u,z)
+}
+
+// Finer strands diverge gradually from the inside and outside edges.
+func tendrils(side: f64, offset: usize) {
+    for i in 0..16 {
+        let seed = i+offset
+        let group = fraction(i/4,3)
+        let fan = mix(-0.089,0.129,group)+0.024*(fleck(seed)-0.5)
+        let reach = 1.045-0.22*group+0.125*(fleck(seed+8)-0.5)
+        let width = 0.0016+0.0029*sq(fleck(seed+19))
+        var guide: [39]StrandPoint
+        for j in 0..guide.len {
+            let t = fraction(j,guide.len-1)
+            let p = templeLock(side,0.0,reach*t)
+            let drift = trig.SinCosF64(7.5*t+tau*fleck(seed+27))
+            let x = fan*(0.37+0.63*ramp(t,0.0,0.42))+0.012*drift.sin
+            let z = p.z+0.029*drift.cos+0.038-0.078*group
+            guide[j] = StrandPoint.{ p: vec(p.x+side*x,p.y,z), normal: vec(side*0.36,0.0,1.0) }
+        }
+        strand(guide[..],width,fleck(seed+60))
+    }
+}
+
+// Only a few strands clear the silhouette. Each pair emerges at a
+// different height and returns to the long lock behind the earring.
+func flyaways(side: f64, offset: usize) {
+    let lock = Lock.{ part: 1, side: side }
+    let peaks = [0.39f64,0.64,0.53,0.29]
+    let spans = [0.214f64,0.182,0.267,0.147]
+    for i in 0..8 {
+        let seed = offset+i
+        let group = i/2
+        let center = peaks[group]+side*0.046+0.047*(fleck(seed)-0.5)
+        let lift = 0.118-0.017*(group as f64)-0.009*((i%2) as f64)
+        let width = 0.0012+0.00088*fleck(seed+29)
+        var guide: [52]StrandPoint
+        for j in 0..guide.len {
+            let v = fraction(j,guide.len-1)
+            let t = mix(0.057,0.91,v)
+            let p = centerline(lock,t)
+            let s = trig.SinF64(pi*v)
+            let curve = bump(t-center,0.0,spans[group],1.0)
+            let x = (0.086+lift*curve)*(0.72+0.28*s)
+            let z = (0.076+0.119*fleck(seed+31))*s+0.025*curve
+            guide[j] = StrandPoint.{ p: vec(p.x+side*x,p.y,p.z+z), normal: vec(side*0.64,0.0,1.0) }
+        }
+        strand(guide[..],width,fleck(seed+32))
+    }
+}
+
+func groom() {
+    for j in 0..2 {
+        let side = 2.0*(j as f64)-1.0
+        let offset = j*18
+        for i in 0..7 {
+            let t = fraction(i,6)
+            var width = 0.103+0.057*t
+            if side > 0.0 { width *= 0.81; }
+            comb(Lock.{ side: side, layer: t, width: width },offset+i,14)
+        }
+        for i in 0..9 {
+            comb(Lock.{ part: 1, side: side, layer: fraction(i,8), width: 0.207 },offset+7+i,7)
+        }
+        comb(Lock.{ part: 2, side: side, width: 0.054 },offset+16,14)
+        comb(Lock.{ part: 2, side: side, layer: 1.0, width: 0.027 },offset+17,14)
+        crown(side,1700+j*53)
+        tendrils(side,1820+j*31)
+        flyaways(side,1900+j*41)
+    }
+}

@@ -1,20 +1,105 @@
-// Filter along the local silhouette. Uniformly shaded pixels are left alone.
+// Signed inverse depth is stored in the unused fourth channel of the
+// opaque HDR target. A positive sign identifies skin. Zero is the studio.
 fn brightness(c: vec3) -> float {
     return dot(c,vec3(0.299,0.587,0.114))
+}
+
+fn diffuseTap(tap: vec4, center: vec4, tolerance: float) -> vec3 {
+    let boundary = smoothstep(0.0,tolerance,abs(tap.w-center.w))
+    return mix(tap.rgb,center.rgb,boundary)
+}
+
+// Compare opposite taps. A smooth slope cancels itself. Only creases
+// and nearby silhouettes reduce the ambient light.
+fn crease(a: float, b: float, z: float, radius: float) -> float {
+    let d = abs(vec2(a,b))-vec2(z)
+    let slope = d / sqrt(d*d+vec2(radius*radius))
+    let near = vec2(1.0)-smoothstep(vec2(0.017),vec2(0.093),abs(d))
+    return saturate(dot(slope,near)-0.08)
+}
+
+// Test against the projected softbox ray. The penumbra grows with
+// separation, and depth discontinuities beyond the head fade away.
+fn shadow(depth: float, z: float, expected: float) -> float {
+    let dz = abs(depth)-z
+    return smoothstep(0.001+expected*1.12,0.004+expected*2.41,dz)*(1.0-smoothstep(0.115,0.224,dz))
+}
+
+fn highlight(c: vec3) -> vec3 {
+    return c*smoothstep(0.44,1.15,brightness(c))
+}
+
+// Smooth shoulder on highlights, with no hard clip on gold or cornea.
+fn display(c: vec3) -> vec3 {
+    let x = max(vec3(0.0),c)
+    let peak = max(x.r,max(x.g,x.b))
+    let shoulder = 0.703+0.297*(1.0-exp(-3.367*max(0.0,peak-0.703)))
+    let screenRGB = sqrt(x*(shoulder/max(shoulder,peak)))
+    return mix(screenRGB,smoothstep(vec3(0.0),vec3(1.0),screenRGB),0.092)
 }
 
 material Resolve kind post {
     surface(screen) -> color {
         let uv = screen.uv
         let px = vec2(1.0)/sceneSize()
-        let center = sceneColor(uv).rgb
-        let l = brightness(sceneColor(uv-vec2(px.x,0.0)).rgb)
-        let r = brightness(sceneColor(uv+vec2(px.x,0.0)).rgb)
-        let t = brightness(sceneColor(uv-vec2(0.0,px.y)).rgb)
-        let b = brightness(sceneColor(uv+vec2(0.0,px.y)).rgb)
-        let tangent = vec2(t-b,r-l)
-        let offset = 0.64*px*tangent / max(0.001,length(tangent))
-        let smoothed = 0.5*(sceneColor(uv-offset).rgb+sceneColor(uv+offset).rgb)
-        return mix(center,smoothed,0.68*smoothstep(0.06,0.33,length(tangent)))
+        let center = sceneColor(uv)
+        let l = sceneColor(uv-vec2(px.x,0.0)).rgb
+        let r = sceneColor(uv+vec2(px.x,0.0)).rgb
+        let t = sceneColor(uv-vec2(0.0,px.y)).rgb
+        let b = sceneColor(uv+vec2(0.0,px.y)).rgb
+        let edge = vec2(brightness(t-b),brightness(r-l))
+        let offset = 0.725*px*edge / max(0.001,length(edge))
+        let smooth = 0.5*(sceneColor(uv-offset).rgb+sceneColor(uv+offset).rgb)
+        var lit = mix(center.rgb,smooth,0.58*smoothstep(0.035,0.24,length(edge)))
+        // The gradient cancels across isolated subpixel lashes and hairs.
+        // Blend those pixels a little without softening the entire portrait.
+        let average = 0.25*(l+r+t+b)
+        let isolated = smoothstep(0.072,0.20,abs(brightness(center.rgb-average)))
+            *(1.0-smoothstep(0.05,0.29,length(edge)))
+        lit = mix(lit,average,0.30*isolated)
+        let z = abs(center.w)
+        if z > 0.08 {
+            let q = vec2(0.0031,0.00135)
+            let w = vec2(-q.y,q.x)
+            let a1 = sceneColorLevel(uv+q,0.0)
+            let a2 = sceneColorLevel(uv-q,0.0)
+            let b1 = sceneColorLevel(uv+w,0.0)
+            let b2 = sceneColorLevel(uv-w,0.0)
+            let c1 = sceneColorLevel(uv+vec2(0.009,0.0),0.0)
+            let c2 = sceneColorLevel(uv-vec2(0.009,0.0),0.0)
+            let d1 = sceneColorLevel(uv+vec2(0.0,0.009),0.0)
+            let d2 = sceneColorLevel(uv-vec2(0.0,0.009),0.0)
+            if center.w > 0.08 {
+                // Red diffuses wider than green. Keep lips, eyes and
+                // foreground flyaways out of the skin filter.
+                let small = (diffuseTap(a1,center,0.006)+diffuseTap(a2,center,0.006)+diffuseTap(b1,center,0.006)+diffuseTap(b2,center,0.006))*0.25
+                let broad = (diffuseTap(c1,center,0.011)+diffuseTap(c2,center,0.011)+diffuseTap(d1,center,0.011)+diffuseTap(d2,center,0.011))*0.25
+                lit = mix(lit,small,vec3(0.233,0.144,0.083))
+                lit = mix(lit,broad,vec3(0.146,0.060,0.012))
+            }
+            let ao = crease(a1.w,a2.w,z,0.0021)+crease(b1.w,b2.w,z,0.0021)
+                +crease(c1.w,c2.w,z,0.0046)+crease(d1.w,d2.w,z,0.0046)
+            // Stratify the softbox ray and spread the taps across its
+            // width. A fixed subpixel phase avoids rows of shadow bands.
+            let ray = vec2(-0.00308,-0.00322)
+            let crossRay = vec2(-ray.y,ray.x)
+            let phase = fract(52.982*fract(dot(floor(uv/px),vec2(0.06711056,0.00583715))))
+            var blocked = 0.0
+            for (var i = 0i; i < 14i; i += 1i) {
+                let k = float(i)
+                let along = k+0.25+0.78*phase
+                let across = 0.206*(fract(k*0.618034+phase)-0.5)
+                let d = sceneColorLevel(uv+along*(ray+across*crossRay),0.0).w
+                blocked += shadow(d,z,along*0.00147)
+            }
+            let penumbra = blocked*(1.0/14.0)
+            lit = lit*(1.0-0.059*ao)*(vec3(1.0)-penumbra*vec3(0.31,0.358,0.326))
+            let glow = highlight(c1.rgb)+highlight(c2.rgb)+highlight(d1.rgb)+highlight(d2.rgb)
+            lit = lit+0.008*glow
+        }
+        let corner = uv-vec2(0.5)
+        let vignette = 1.0-0.42*dot(corner,corner)
+        let noise = fract(52.982*fract(dot(screen.uv,vec2(66.271,5.976))))-0.5
+        return saturate(display(lit*vignette)+vec3(0.005*noise))
     }
 }

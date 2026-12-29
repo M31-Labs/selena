@@ -25,11 +25,13 @@ canvas:active { cursor:grabbing }
 .label { font-weight:bold; color:var(--wine) }
 h1 { margin:.06em 0 .25em; font:normal clamp(4.8rem,8vw,8.2rem)/1 Georgia,"Times New Roman",serif; letter-spacing:-.064em }
 h1 i { color:var(--wine); font-size:.39em; vertical-align:top; margin-left:.48em; font-style:normal }
-dl { display:grid; grid-template-columns:repeat(4,1fr); margin:.68rem 0 1.45rem; padding:.9rem 0; border-block:1px solid var(--rule) }
+dl { display:grid; grid-template-columns:repeat(4,1fr); row-gap:1.1rem; margin:.68rem 0 1.45rem; padding:.9rem 0; border-block:1px solid var(--rule) }
 dt,dd { margin:0; justify-content:center }
 dt { color:var(--muted); font-size:11px }
 dd { margin-top:.25rem; font:1.3rem/1.25 var(--mono) }
 dl div+div { border-left:1px solid var(--rule) }
+dl div:nth-child(5) { border-left:none }
+dl div:last-child dd { font-size:.92rem; line-height:1.65rem }
 p { margin:0 0 1.55rem; max-width:40ch; color:var(--muted) }
 .controls { gap:.75rem }
 button,a { border:1px solid var(--ink); border-radius:4px; min-height:3rem; font:600 .97rem system-ui,sans-serif; cursor:pointer; flex:1; color:var(--ink); background:transparent; padding:.62rem .88rem }
@@ -79,8 +81,12 @@ footer { border-top:1px solid var(--rule); color:var(--muted); font-size:11px }
         <div><dt>Blink</dt><dd>{{blink}}%</dd></div>
         <div><dt>Brow</dt><dd>{{brow}}%</dd></div>
         <div><dt>Gaze</dt><dd>{{gaze}}%</dd></div>
+        <div><dt>Jaw</dt><dd>{{jaw}}%</dd></div>
+        <div><dt>Left wink</dt><dd>{{winkLeft}}%</dd></div>
+        <div><dt>Right wink</dt><dd>{{winkRight}}%</dd></div>
+        <div><dt>Rig</dt><dd>8 shapes</dd></div>
       </dl>
-      <p id="controls">Drag sideways to turn, up to smile or down to close the eyes. Use the arrow keys for small changes and Escape to reset.</p>
+      <p id="controls">Drag to turn, up to laugh or down to blink. Use the arrow keys for small changes and Escape to reset.</p>
       <div class="controls">
         <button id="pause" disabled>Pause</button>
         <button id="orbit" disabled>Reset pose</button>

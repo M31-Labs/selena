@@ -1,7 +1,8 @@
-pkg visage
+pkg portrait
 
 import source "stage.kd"
-import shader "portrait.sel" as portrait
+import source "motion.kd"
+import shader "portrait.sel" as paint
 import shader "backdrop.sel" as backdrop
 import shader "resolve.sel" as resolve
 
@@ -12,22 +13,17 @@ import (
     std.wire
 )
 
-// Quicker closure than release. Each unit is one 60 Hz simulation step.
-func blink(t: f32, at: f32) -> f32 {
-    let d = t - at
-    let u = math.max(0.0f32, math.min(1.0f32, 1.0f32 + math.min(d / 4.0f32, -d / 8.0f32)))
-    return u * u * (3.0f32 - 2.0f32*u)
-}
-
 // The composed expression is the first frame. The idle cycle adds motion
 // only in the remaining range, keeping a fully closed eye closed.
 func pose(mut out: []mut u8, face: u32, phase: u32, x: f32, y: f32) -> bool {
     var e = Expression()
+    var performance = Performance()
     for i in 0..4 {
         if !trig.IsFiniteF32(e[i]) || e[i] < 0 || e[i] > 1 { return false; }
+        if !trig.IsFiniteF32(performance[i]) || performance[i] < 0 || performance[i] > 1 { return false; }
     }
     let t = phase as f32
-    let cycle = t * (6.28318530718f32 / 960.0f32)
+    let cycle = t * (6.28318530718f32 / (actionTicks as f32))
     let breath = trig.SinCosF32(cycle * 3.0f32)
     let turn = trig.SinCosF32(cycle * 2.0f32)
     var yaw = -0.092f32 + 0.16f32 * turn.sin
@@ -39,24 +35,25 @@ func pose(mut out: []mut u8, face: u32, phase: u32, x: f32, y: f32) -> bool {
         e[1] = math.min(1.0f32, math.max(0.0f32, (y - 0.72f32) / 0.23f32))
         e[2] = (1.0f32-y)*(1.0f32-y)
         e[3] = x
+        let laugh = math.max(0.0f32, 1.0f32 - 2.4f32*y)
+        performance[0] = laugh*laugh*(3.0f32-2.0f32*laugh)
     } else {
-        let close = blink(t, 145.0f32) + blink(t, 358.0f32) + blink(t, 423.0f32) + blink(t, 722.0f32)
-        e[0] += (1.0f32-e[0]) * 0.18f32 * (1.0f32-breath.cos)
-        e[1] += (1.0f32-e[1]) * close
-        e[2] += (1.0f32-e[2]) * 0.11f32 * (1.0f32-turn.cos)
-        e[3] = math.max(0.0f32, math.min(1.0f32, e[3] + 0.18f32 * turn.sin))
+        let current = acting(phase, e, performance)
+        e = current.face
+        performance = current.jawEyes
     }
     let a = trig.SinCosF32(yaw)
     let b = trig.SinCosF32(pitch)
-    var view = portrait.Defaults()
+    var view = paint.Defaults()
     view.expression = e
+    view.performance = performance
     view.eye = [a.sin*b.cos, b.sin, a.cos*b.cos, 0.0f32]
     view.normalMatrix = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
     let target = [0.0f32, -0.118f32, 0.25f32]
     let eye = [4.0f32*view.eye[0], target[1]+4.0f32*view.eye[1], target[2]+4.0f32*view.eye[2]]
     if !gpu.OrthographicMatrix(view.mvp[..], eye[..], target[..], 3.18f32, 3.18f32, 0.2f32, 7.0f32) { return false; }
-    var block: portrait.UniformBlock
-    if !portrait.Pack(block.bytes[..], &view) { return false; }
+    var block: paint.UniformBlock
+    if !paint.Pack(block.bytes[..], &view) { return false; }
     gpu.GpuOpWriteBuffer(out, face, 0, block.bytes[..].as_bytes())
     return true
 }
@@ -81,9 +78,9 @@ func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
         let delta = sim.AdvanceSimulation(fraction, wire.ReadU32LE(&mut input), 60, 4)
         if !delta.valid { return 0; }
         fraction = delta.remainder
-        phase = (phase + delta.steps) % 960
+        phase = (phase + delta.steps) % actionTicks
     } else {
-        phase = tick % 960
+        phase = tick % actionTicks
     }
 
     let data = @embed_bytes("scene.ksm")
