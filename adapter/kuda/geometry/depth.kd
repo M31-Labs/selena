@@ -1,0 +1,215 @@
+pkg geometry
+
+import std.math as numeric
+
+// x, y and radius use the view's 1024-square pixel grid. Depth is the
+// positive distance from the camera plane along its unit ray, in model units.
+struct DepthTarget {
+    x: f64,
+    y: f64,
+    depth: f64,
+    radius: f64,
+}
+
+// Measure the infinity-norm condition number even when the requested
+// displacement is zero. Solve three columns of the inverse at a time.
+func depthStable(n: usize, a: []f64) -> bool {
+    var work: [1024]f64
+    var columns: [32]Vec3
+    var sums: [32]f64
+    var norm: f64
+    for i in 0..n {
+        var row: f64
+        for j in 0..n { row += math.abs(a[i*n+j]); }
+        norm = math.max(norm,row)
+    }
+    var first: usize
+    while first < n {
+        for k in 0..(n*n) { work[k] = a[k]; }
+        for i in 0..n { columns[i] = Vec3.{}; }
+        columns[first].x = 1.0
+        if first+1 < n { columns[first+1].y = 1.0; }
+        if first+2 < n { columns[first+2].z = 1.0; }
+        if !pinSolve(n,columns[..n],work[..(n*n)]) { return false; }
+        for i in 0..n {
+            let v = columns[i]
+            sums[i] += math.abs(v.x)+math.abs(v.y)+math.abs(v.z)
+            if !(norm*sums[i] <= 1.0e10) { return false; }
+        }
+        first += 3
+    }
+    return true
+}
+
+func depthInfluence(p: Vec3, basis: Pin, mask: []f64, index: usize) -> f64 {
+    let delta = vecAdd(p,basis.source,-1.0)
+    let weight = FieldWeight(delta,basis.radii).value
+    if mask.len == 0 { return weight; }
+    return weight*mask[index]
+}
+
+// Fit up to 32 visible depths simultaneously with compact spherical
+// supports centered on the original surface. The optional vertex mask
+// runs from 0 (protected) to 1 (editable). Supply 3*N scratch vectors.
+// A fit commits only if every pixel still sees the same triangle at
+// the requested depth within the absolute tolerance, in model units.
+func FitDepth(view: SculptView, targets: []DepthTarget, mut points: []mut Vec3,
+              mut normals: []mut Vec3, indices: []u32, mask: []f64, tolerance: f64,
+              mut scratch: []mut Vec3) -> bool {
+    let n = points.len
+    let m = targets.len
+    if n == 0 || m > 32 || normals.len != n || scratch.len/3 < n || indices.len%3 != 0 ||
+       (mask.len != 0 && mask.len != n) || !numeric.IsFiniteF64(tolerance) || tolerance < 0.0 ||
+       !numeric.IsFiniteF64(view.span) || view.span <= 0.0 || !vecFinite(view.origin) ||
+       !vecFinite(view.right) || !vecFinite(view.up) ||
+       math.abs(vecLength2(view.right)-1.0) > 1.0e-8 || math.abs(vecLength2(view.up)-1.0) > 1.0e-8 ||
+       math.abs(fieldDot(view.right,view.up)) > 1.0e-8 { return false; }
+    for i in 0..n {
+        if !vecFinite(points[i]) || !vecFinite(normals[i]) || pinSize(normals[i]) == 0.0 ||
+           (mask.len != 0 && !(mask[i] >= 0.0 && mask[i] <= 1.0)) { return false; }
+    }
+    for index in indices { if (index as usize) >= n { return false; } }
+    if m == 0 { return true; }
+    var basis: [32]Pin
+    var hits: [32]SurfaceSample
+    var coefficients: [32]Vec3
+    var matrix: [1024]f64
+    for i in 0..m {
+        let t = targets[i]
+        let radius = view.span*(t.radius/1024.0)
+        if !numeric.IsFiniteF64(radius) || radius <= 0.0 ||
+           !numeric.IsFiniteF64(t.depth) || t.depth <= 0.0 { return false; }
+        let hit = PickSurface(view,t.x,t.y,points,normals,indices)
+        if !hit.valid || !vecFinite(hit.position) { return false; }
+        hits[i] = hit
+        basis[i] = Pin.{ source: hit.position, radii: Vec3.{ x: radius, y: radius, z: radius } }
+        coefficients[i].x = t.depth-hit.depth
+    }
+    // Translating along the ray leaves projected vertex positions and
+    // barycentrics fixed. Each row must interpolate the three vertex
+    // responses, since the mesh itself only moves at its vertices.
+    for i in 0..m {
+        let hit = hits[i]
+        let w = [hit.weights.x,hit.weights.y,hit.weights.z]
+        for j in 0..m {
+            var response: f64
+            for corner in 0..3 {
+                let k = indices[3*hit.face+corner] as usize
+                response += w[corner]*depthInfluence(points[k],basis[j],mask,k)
+            }
+            matrix[i*m+j] = response
+        }
+    }
+    if !depthStable(m,matrix[..(m*m)]) || !pinSolve(m,coefficients[..m],matrix[..(m*m)]) { return false; }
+    let direction = vecUnit(vecCross(view.up,view.right))
+    for i in 0..n {
+        var depth: f64
+        for j in 0..m { depth += coefficients[j].x*depthInfluence(points[i],basis[j],mask,i); }
+        scratch[i] = vecAdd(points[i],direction,depth)
+        if !vecFinite(scratch[i]) { return false; }
+    }
+    for i in 0..m {
+        let t = targets[i]
+        let hit = PickSurface(view,t.x,t.y,scratch[..n],normals,indices)
+        if !hit.valid || hit.face != hits[i].face || !(math.abs(hit.depth-t.depth) <= tolerance) { return false; }
+    }
+    if !TransportNormals(points,scratch[..n],normals,indices,scratch[n..]) { return false; }
+    for i in 0..n { points[i] = scratch[i]; }
+    return true
+}
+
+test "FitDepth couples masked barycentric constraints with a stationary target in a side view" {
+    let view = SculptView.{ origin: Vec3.{ x: 4.0 }, right: Vec3.{ z: -1.0 }, up: Vec3.{ y: 1.0 }, span: 2.0 }
+    var p = [Vec3.{},Vec3.{ z: -1.0 },Vec3.{ y: 1.0 }]
+    let normal = Vec3.{ x: 1.0 }
+    var normals = [normal,normal,normal]
+    let indices = [0u32,1,2]
+    let mask = [1.0,0.5,0.0]
+    let targets = [DepthTarget.{ x: 640.0, y: 384.0, depth: 3.95, radius: 640.0 },
+                   DepthTarget.{ x: 768.0, y: 384.0, depth: 4.0, radius: 700.0 }]
+    var scratch: [9]Vec3
+    assert(FitDepth(view,targets[..],p[..],normals[..],indices[..],mask[..],1.0e-12,scratch[..]))
+    // 0.5*x0+0.25*x1=0.05 and 0.25*x0+0.5*x1=0, since x2 is protected.
+    assert(math.abs(p[0].x-2.0/15.0) < 1.0e-12 && math.abs(p[1].x+1.0/15.0) < 1.0e-12)
+    assert(p[2].x == 0.0 && p[2].y == 1.0 && p[1].z == -1.0 && p[0].y == 0.0)
+    assert(math.abs(fieldDot(normals[0],vecAdd(p[1],p[0],-1.0))) < 1.0e-12)
+}
+
+test "FitDepth detects occlusion even with a loose tolerance and rejects a reversed face" {
+    var view = FrontView()
+    view.origin.z = 4.25
+    var p = [Vec3.{ z: 0.3 },Vec3.{ x: 1.0, z: 0.3 },Vec3.{ y: 1.0, z: 0.3 },
+             Vec3.{},Vec3.{ x: 1.0 },Vec3.{ y: 1.0 }]
+    let normal = Vec3.{ z: 1.0 }
+    var normals = [normal,normal,normal,normal,normal,normal]
+    let indices = [0u32,1,2,3,4,5]
+    let mask = [1.0]
+    var scratch: [18]Vec3
+    var target = [DepthTarget.{ x: 512.0, y: 512.0, depth: 4.35, radius: 128.0 }]
+    assert(!FitDepth(view,target[..],p[..],normals[..],indices[..],mask[..0],1.0,scratch[..]))
+    assert(p[0].z == 0.3 && p[3].z == 0.0 && normals[0].z == 1.0)
+    p[0].z = 0.0
+    p[1].z = 2.0
+    p[2].z = 0.0
+    target[0].depth = 1.25
+    assert(!FitDepth(view,target[..],p[..3],normals[..3],indices[..3],mask[..0],1.0e-9,scratch[..]))
+    assert(p[0].z == 0.0 && normals[0].z == 1.0)
+}
+
+test "FitDepth rejects unsupported, ill-conditioned and invalid constraints without moving the mesh" {
+    var view = FrontView()
+    view.origin.z = 4.25
+    var p = [Vec3.{},Vec3.{ x: 1.0 },Vec3.{ y: 1.0 }]
+    let normal = Vec3.{ z: 1.0 }
+    var normals = [normal,normal,normal]
+    let indices = [0u32,1,2]
+    var mask: [3]f64
+    let a = DepthTarget.{ x: 640.0, y: 384.0, depth: 4.0, radius: 640.0 }
+    var targets = [a,a]
+    var scratch: [9]Vec3
+    assert(!FitDepth(view,targets[..],p[..],normals[..],indices[..],mask[..0],1.0e-8,scratch[..]))
+    targets[1].x += 0.0000005
+    assert(!FitDepth(view,targets[..],p[..],normals[..],indices[..],mask[..0],1.0e-8,scratch[..]))
+    assert(!FitDepth(view,targets[..1],p[..],normals[..],indices[..],mask[..],1.0e-8,scratch[..]))
+    assert(!FitDepth(view,targets[..1],p[..],normals[..],indices[..],mask[..0],1.0e-8,scratch[..8]))
+    assert(!FitDepth(view,targets[..1],p[..],normals[..],indices[..],mask[..0],-1.0,scratch[..]))
+    targets[0].radius = 1.0
+    assert(!FitDepth(view,targets[..1],p[..],normals[..],indices[..],mask[..0],1.0e-8,scratch[..]))
+    targets[0] = a
+    targets[0].depth = 0.0
+    assert(!FitDepth(view,targets[..1],p[..],normals[..],indices[..],mask[..0],1.0e-8,scratch[..]))
+    targets[0] = a
+    targets[0].x = 140.0
+    assert(!FitDepth(view,targets[..1],p[..],normals[..],indices[..],mask[..0],1.0e-8,scratch[..]))
+    // Rounding at the camera origin erases this tiny positive depth.
+    // The exact residual check must still reject the proposed motion.
+    targets[0] = DepthTarget.{ x: 512.0, y: 512.0, depth: 1.0e-100, radius: 128.0 }
+    assert(!FitDepth(view,targets[..1],p[..],normals[..],indices[..],mask[..0],0.0,scratch[..]))
+    assert(p[0].z == 0.0 && p[1].z == 0.0 && p[2].z == 0.0 && normals[0].z == 1.0)
+}
+
+test "FitDepth handles 32 independent targets and rejects a 33rd" {
+    var view = FrontView()
+    view.origin.z = 4.25
+    var p: [96]Vec3
+    var normals: [96]Vec3
+    var indices: [96]u32
+    var scratch: [288]Vec3
+    var targets: [33]DepthTarget
+    let mask = [1.0]
+    for i in 0..32 {
+        let x = 16.0+32.0*(i as f64)
+        let u = (x-512.0)/512.0
+        p[3*i] = Vec3.{ x: u }
+        p[3*i+1] = Vec3.{ x: u+0.015625 }
+        p[3*i+2] = Vec3.{ x: u, y: 0.015625 }
+        targets[i] = DepthTarget.{ x: x, y: 512.0, depth: 4.25-0.0001*(i as f64), radius: 4.0 }
+    }
+    for j in 0..96 { indices[j] = j as u32; normals[j] = Vec3.{ z: 1.0 }; }
+    assert(!FitDepth(view,targets[..],p[..],normals[..],indices[..],mask[..0],1.0e-12,scratch[..]))
+    assert(FitDepth(view,targets[..32],p[..],normals[..],indices[..],mask[..0],1.0e-12,scratch[..]))
+    for i in 0..32 {
+        assert(math.abs(p[3*i].z-0.0001*(i as f64)) < 1.0e-12)
+        assert(p[3*i+1].z == 0.0 && p[3*i+2].z == 0.0)
+    }
+}

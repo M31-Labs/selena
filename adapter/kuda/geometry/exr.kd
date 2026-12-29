@@ -1,0 +1,191 @@
+pkg geometry
+
+import std.wire
+
+// Single-part, uncompressed scan lines with full-resolution FLOAT channels.
+// https://openexr.com/en/latest/OpenEXRFileLayout.html
+struct ExrLayout {
+    size: usize,
+    rowBytes: usize,
+    channelBytes: usize,
+    version: u32,
+}
+
+func exrBefore(a: str, b: str) -> bool {
+    for i in 0..a.len {
+        if i == b.len { return false; }
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    return a.len < b.len
+}
+
+func exrLayout(width: usize, height: usize, names: []str) -> ExrLayout {
+    // OpenEXR bounds window coordinates below INT_MAX/2. The channel
+    // attribute and the byte count in each scan line are signed int32.
+    if width == 0 || height == 0 || height > 0x3fffffff || names.len == 0 ||
+       width > 0x7fffffff/4/names.len { return ExrLayout.{}; }
+    var version: u32 = 2
+    var list: usize = 1
+    for i in 0..names.len {
+        let name = names[i]
+        if name.len == 0 || name.len > 255 || (i != 0 && !exrBefore(names[i-1],name)) {
+            return ExrLayout.{}
+        }
+        for j in 0..name.len {
+            if name[j] < 32 || name[j] > 126 { return ExrLayout.{}; }
+        }
+        if name.len > 31 { version |= 0x400; }
+        if list > 0x7fffffff-17-name.len { return ExrLayout.{}; }
+        list += name.len+17
+    }
+    // The fixed header occupies 258 bytes including magic and version.
+    // Each row adds one 64-bit offset, two 32-bit words and its samples.
+    let row = width*names.len*4
+    let bytes = 258u64+(list as u64)+(height as u64)*(16u64+(row as u64))
+    if ((bytes as usize) as u64) != bytes { return ExrLayout.{}; }
+    return ExrLayout.{ size: bytes as usize, rowBytes: row, channelBytes: list, version: version }
+}
+
+// Return the exact encoded byte count, or zero for unsupported dimensions
+// or names. Supply strictly ascending printable ASCII names of 1..255 bytes.
+func ExrSize(width: usize, height: usize, names: []str) -> usize {
+    return exrLayout(width,height,names).size
+}
+
+func exrString(w: &mut wire.ByteWriter, s: str) {
+    for i in 0..s.len { wire.WriteU8(w,s[i]); }
+    wire.WriteU8(w,0)
+}
+
+func exrAttribute(w: &mut wire.ByteWriter, name: str, kind: str, size: u32) {
+    exrString(w,name)
+    exrString(w,kind)
+    wire.WriteU32LE(w,size)
+}
+
+func exrWindow(w: &mut wire.ByteWriter, name: str, width: usize, height: usize) {
+    exrAttribute(w,name,"box2i",16)
+    wire.WriteU32LE(w,0)
+    wire.WriteU32LE(w,0)
+    wire.WriteU32LE(w,(width-1) as u32)
+    wire.WriteU32LE(w,(height-1) as u32)
+}
+
+// Input is a row-major array starting at the top left. Each pixel stores
+// one f32 per name, in order. Preserve signed and out-of-gamut samples.
+// Return the byte count, or zero without writing for invalid inputs.
+func EncodeExr(width: usize, height: usize, names: []str, interleaved: []f32, mut dst: []mut u8) -> usize {
+    let plan = exrLayout(width,height,names)
+    if plan.size == 0 || dst.len < plan.size || interleaved.len != (plan.rowBytes/4)*height { return 0; }
+    var w = wire.NewByteWriter(dst[..plan.size])
+    wire.WriteU32LE(&mut w,20000630)
+    wire.WriteU32LE(&mut w,plan.version)
+    exrAttribute(&mut w,"channels","chlist",plan.channelBytes as u32)
+    for i in 0..names.len {
+        exrString(&mut w,names[i])
+        wire.WriteU32LE(&mut w,2) // FLOAT
+        wire.WriteU32LE(&mut w,0) // pLinear and three reserved bytes
+        wire.WriteU32LE(&mut w,1) // xSampling
+        wire.WriteU32LE(&mut w,1) // ySampling
+    }
+    wire.WriteU8(&mut w,0)
+    exrAttribute(&mut w,"compression","compression",1)
+    wire.WriteU8(&mut w,0)
+    exrWindow(&mut w,"dataWindow",width,height)
+    exrWindow(&mut w,"displayWindow",width,height)
+    exrAttribute(&mut w,"lineOrder","lineOrder",1)
+    wire.WriteU8(&mut w,0)
+    exrAttribute(&mut w,"pixelAspectRatio","float",4)
+    wire.WriteF32LE(&mut w,1.0f32)
+    exrAttribute(&mut w,"screenWindowCenter","v2f",8)
+    wire.WriteF32LE(&mut w,0.0f32)
+    wire.WriteF32LE(&mut w,0.0f32)
+    exrAttribute(&mut w,"screenWindowWidth","float",4)
+    wire.WriteF32LE(&mut w,1.0f32)
+    wire.WriteU8(&mut w,0)
+
+    let first = w.pos+8*height
+    for y in 0..height {
+        wire.WriteU64LE(&mut w,(first+y*(8+plan.rowBytes)) as u64)
+    }
+    for y in 0..height {
+        wire.WriteU32LE(&mut w,y as u32)
+        wire.WriteU32LE(&mut w,plan.rowBytes as u32)
+        for c in 0..names.len {
+            let start = y*width*names.len+c
+            for x in 0..width {
+                wire.WriteF32LE(&mut w,interleaved[start+x*names.len])
+            }
+        }
+    }
+    if w.err != wire.CursorError.Ok || w.pos != plan.size { return 0; }
+    return w.pos
+}
+
+test "OpenEXR offsets address each planar scan line in top-down order" {
+    let names = ["D","N.X"]
+    let pixels = [-3.5f32,0.25,1.5,-1.0,0.0,0.625,2048.0,-0.125]
+    var dst: [362]u8
+    dst[361] = 91
+    assert(ExrSize(2,2,names[..]) == 361)
+    assert(EncodeExr(2,2,names[..],pixels[..],dst[..]) == 361 && dst[361] == 91)
+    let data = dst[..361].as_bytes()
+    var r = wire.NewByteReader(data)
+    assert(wire.ReadU32LE(&mut r) == 20000630 && wire.ReadU32LE(&mut r) == 2)
+    assert(str.from_bytes(data[8..16]) == "channels" && str.from_bytes(data[17..23]) == "chlist")
+    r.pos = 24
+    assert(wire.ReadU32LE(&mut r) == 39 && data[28] == 68 && data[29] == 0)
+    r.pos = 30
+    assert(wire.ReadU32LE(&mut r) == 2 && wire.ReadU32LE(&mut r) == 0)
+    assert(wire.ReadU32LE(&mut r) == 1 && wire.ReadU32LE(&mut r) == 1)
+    assert(str.from_bytes(data[46..49]) == "N.X" && data[49] == 0 && data[66] == 0)
+    assert(data[95] == 0 && data[197] == 0 && data[296] == 0)
+    r.pos = 117
+    assert(wire.ReadU64LE(&mut r) == 0 && wire.ReadU32LE(&mut r) == 1 && wire.ReadU32LE(&mut r) == 1)
+    r.pos = 297
+    assert(wire.ReadU64LE(&mut r) == 313 && wire.ReadU64LE(&mut r) == 337)
+    let planar = [-3.5f32,1.5,0.25,-1.0,0.0,2048.0,0.625,-0.125]
+    for y in 0..2 {
+        assert(wire.ReadU32LE(&mut r) == (y as u32) && wire.ReadU32LE(&mut r) == 16)
+        for i in 0..4 { assert(wire.ReadF32LE(&mut r) == planar[4*y+i]); }
+    }
+    assert(r.pos == data.len && r.err == wire.CursorError.Ok)
+}
+
+test "OpenEXR sets the long name flag only above 31 bytes" {
+    var buf: [256]u8
+    for i in 0..buf.len { buf[i] = 65; }
+    let lengths = [31usize,32,255,256]
+    let pixel = [-0.5f32]
+    var dst: [600]u8
+    for i in 0..lengths.len {
+        let n = lengths[i]
+        let names = [str.from_bytes(buf[..n].as_bytes())]
+        let size = EncodeExr(1,1,names[..],pixel[..],dst[..])
+        if n == 256 { assert(size == 0); continue; }
+        assert(size == 296+n)
+        var r = wire.NewByteReader(dst[4..8].as_bytes())
+        let version = wire.ReadU32LE(&mut r)
+        if n > 31 { assert(version == 0x402); } else { assert(version == 2); }
+    }
+}
+
+test "OpenEXR rejects bad names, overflowing dimensions and mismatched buffers" {
+    let names = ["D","D.X"]
+    let reversed = ["D.X","D"]
+    let repeated = ["N","N"]
+    let invalid = ["","X\n","é"]
+    assert(ExrSize(1,1,names[..]) != 0)
+    assert(ExrSize(1,1,reversed[..]) == 0 && ExrSize(1,1,repeated[..]) == 0)
+    for i in 0..invalid.len { assert(ExrSize(1,1,invalid[i..(i+1)]) == 0); }
+    assert(ExrSize(1,1,names[..0]) == 0 && ExrSize(0,1,names[..]) == 0 && ExrSize(1,0,names[..]) == 0)
+    assert(ExrSize(0x10000000,1,names[..]) == 0 && ExrSize(1,0x40000000,names[..]) == 0)
+    var dst: [362]u8
+    dst[0] = 71
+    var pixels: [9]f32
+    assert(EncodeExr(2,2,names[..],pixels[..8],dst[..360]) == 0)
+    assert(EncodeExr(2,2,names[..],pixels[..7],dst[..]) == 0)
+    assert(EncodeExr(2,2,names[..],pixels[..],dst[..]) == 0)
+    assert(EncodeExr(2,2,reversed[..],pixels[..8],dst[..]) == 0)
+    assert(dst[0] == 71)
+}

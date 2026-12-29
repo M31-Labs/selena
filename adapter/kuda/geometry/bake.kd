@@ -1,0 +1,195 @@
+pkg geometry
+
+import std.math as numeric
+
+struct BakeView {
+    origin: Vec3,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    span: f64,
+    side: usize,
+}
+
+func bakeProject(view: &BakeView, p: Vec3) -> Vec3 {
+    let d = vecAdd(p,view.origin,-1.0)
+    let side = view.side as f64
+    // The half-pixel offset puts pixel centers at integer coordinates.
+    return Vec3.{
+        x: (0.5+fieldDot(d,view.right)/view.span)*side-0.5,
+        y: (0.5-fieldDot(d,view.up)/view.span)*side-0.5,
+        z: fieldDot(d,view.forward),
+    }
+}
+
+func bakeFits(p: Vec3) -> bool {
+    return numeric.IsFiniteF32(p.x as f32) && numeric.IsFiniteF32(p.y as f32) && numeric.IsFiniteF32(p.z as f32)
+}
+
+// Temporarily borrow A and Z as two raw words per pixel. Comparing
+// positive f64 depths before rounding resolves nearly touching surfaces
+// without allocating a separate depth buffer.
+func bakeDepth(data: []f32, i: usize) -> u64 {
+    return ((math.f32_bits(data[i]) as u64) << 32) | (math.f32_bits(data[i+4]) as u64)
+}
+
+func bakeMix(a: Vec3, b: Vec3, c: Vec3, w: Vec3) -> Vec3 {
+    return vecAdd(vecAdd(vecAdd(Vec3.{},a,w.x),b,w.y),c,w.z)
+}
+
+func bakeFace(view: &BakeView, rest: []Vec3, edited: []Vec3, normals: []Vec3,
+              i: usize, j: usize, k: usize, mut data: []mut f32) {
+    let a = bakeProject(view,rest[i])
+    let b = bakeProject(view,rest[j])
+    let c = bakeProject(view,rest[k])
+    if a.z <= 0.0 && b.z <= 0.0 && c.z <= 0.0 { return; }
+    if rayEdge(b.x-a.x,b.y-a.y,c.x-a.x,c.y-a.y) == 0.0 { return; }
+    let edge = (view.side-1) as f64
+    let x0 = numeric.CeilF64(math.max(0.0,math.min(a.x,math.min(b.x,c.x))))
+    let x1 = math.min(edge,math.max(a.x,math.max(b.x,c.x)))
+    let y0 = numeric.CeilF64(math.max(0.0,math.min(a.y,math.min(b.y,c.y))))
+    let y1 = math.min(edge,math.max(a.y,math.max(b.y,c.y)))
+    if x0 > x1 || y0 > y1 { return; }
+    let da = vecAdd(edited[i],rest[i],-1.0)
+    let db = vecAdd(edited[j],rest[j],-1.0)
+    let dc = vecAdd(edited[k],rest[k],-1.0)
+    for row in (y0 as usize)..((y1 as usize)+1) {
+        let y = row as f64
+        for col in (x0 as usize)..((x1 as usize)+1) {
+            let x = col as f64
+            let u = rayEdge(b.x-x,b.y-y,c.x-x,c.y-y)
+            let v = rayEdge(c.x-x,c.y-y,a.x-x,a.y-y)
+            let w = rayEdge(a.x-x,a.y-y,b.x-x,b.y-y)
+            if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) { continue; }
+            let area = u+v+w
+            if area == 0.0 { continue; }
+            let weights = Vec3.{ x: u/area, y: v/area, z: w/area }
+            let depth = weights.x*a.z+weights.y*b.z+weights.z*c.z
+            if (depth as f32) <= 0.0f32 { continue; }
+            let at = (row*view.side+col)*8
+            let prior = bakeDepth(data,at)
+            let bits = math.f64_bits(depth)
+            if prior != 0 && prior <= bits { continue; }
+            let d = bakeMix(da,db,dc,weights)
+            var n = vecUnit(bakeMix(normals[i],normals[j],normals[k],weights))
+            // Opposing corner normals can exactly cancel on an edge.
+            if vecLength2(n) == 0.0 { n = vecUnit(normals[i]); }
+            data[at] = math.f32_from_bits((bits >> 32) as u32)
+            data[at+1] = n.z as f32
+            data[at+2] = n.y as f32
+            data[at+3] = n.x as f32
+            data[at+4] = math.f32_from_bits(bits as u32)
+            data[at+5] = d.x as f32
+            data[at+6] = d.y as f32
+            data[at+7] = d.z as f32
+        }
+    }
+}
+
+// Bake a square orthographic view of the rest triangles, top row first.
+// origin centers the near plane, right and up are orthonormal and the
+// view looks down -cross(right,up). span is the full width in model units.
+// Channels in order are A, B, G, R, Z, displacement.X, .Y and .Z. RGB
+// holds the signed edited normal in object space. Z and displacements
+// use model units. Uncovered pixels are zero, covered pixels have A = 1.
+func BakeMap(side: usize, origin: Vec3, right: Vec3, up: Vec3, span: f64, rest: []Vec3,
+             edited: []Vec3, normals: []Vec3, indices: []u32, mut data: []mut f32) -> bool {
+    if side == 0 || side > data.len/8/side || !vecFinite(origin) || !vecFinite(right) || !vecFinite(up) ||
+       math.abs(vecLength2(right)-1.0) > 1.0e-6 || math.abs(vecLength2(up)-1.0) > 1.0e-6 ||
+       math.abs(fieldDot(right,up)) > 1.0e-6 || !numeric.IsFiniteF64(span) || span <= 0.0 ||
+       rest.len < 3 || edited.len != rest.len || normals.len != rest.len ||
+       indices.len == 0 || indices.len%3 != 0 { return false; }
+    let view = BakeView.{ origin: origin, right: right, up: up, span: span, side: side,
+                          forward: vecAdd(Vec3.{},vecCross(right,up),-1.0) }
+    for i in 0..rest.len {
+        let n = normals[i]
+        if !bakeFits(bakeProject(&view,rest[i])) || !bakeFits(vecAdd(edited[i],rest[i],-1.0)) ||
+           !bakeFits(n) || vecLength2(n) == 0.0 { return false; }
+    }
+    for f in 0..(indices.len/3) {
+        let i = indices[f*3] as usize
+        let j = indices[f*3+1] as usize
+        let k = indices[f*3+2] as usize
+        if i >= rest.len || j >= rest.len || k >= rest.len || i == j || i == k || j == k { return false; }
+    }
+    for i in 0..(side*side*8) { data[i] = 0.0f32; }
+    for f in 0..(indices.len/3) {
+        bakeFace(&view,rest,edited,normals,indices[3*f] as usize,indices[3*f+1] as usize,indices[3*f+2] as usize,data)
+    }
+    for p in 0..(side*side) {
+        let at = 8*p
+        let bits = bakeDepth(data,at)
+        if bits == 0 { continue; }
+        data[at] = 1.0f32
+        data[at+4] = math.f64_from_bits(bits) as f32
+    }
+    return true
+}
+
+test "BakeMap samples rest triangles and preserves signed object-space edits" {
+    let x = Vec3.{ x: 1.0 }
+    let y = Vec3.{ y: 1.0 }
+    let rest = [Vec3.{ x: -1.0, y: 1.0 },Vec3.{ x: 1.0, y: 1.0, z: -2.0 },Vec3.{ x: -1.0, y: -1.0, z: -4.0 }]
+    let edited = [vecAdd(rest[0],x,-1.0),vecAdd(rest[1],y,1.0),vecAdd(rest[2],Vec3.{ z: 2.0 },1.0)]
+    let normals = [x,Vec3.{ y: -1.0 },Vec3.{ z: 1.0 }]
+    let face = [0u32,1,2]
+    var data: [33]f32
+    data[27] = 8.0f32
+    data[32] = 9.0f32
+    assert(BakeMap(2,Vec3.{ z: 2.0 },x,y,2.0,rest[..],edited[..],normals[..],face[..],data[..]))
+    // The top left center has barycentric weights (1/2, 1/4, 1/4).
+    assert(data[0] == 1 && data[4] == 3.5 && data[12] == 4.5 && data[20] == 5.5)
+    assert(data[1] == (1.0/math.sqrt(6.0)) as f32 && data[2] == -data[1] && data[3] == 2.0f32*data[1])
+    assert(data[5] == -0.5 && data[6] == 0.25 && data[7] == 0.5)
+    for i in 24..32 { assert(data[i] == 0); }
+    assert(data[32] == 9)
+}
+
+test "BakeMap clips to the square and resolves depth before f32 rounding" {
+    // Look along +X. All three triangles span the image. The two visible
+    // depths round to the same stored f32, so the closer normal identifies
+    // whether the test resolved them before encoding.
+    let x = Vec3.{ x: 1.0 }
+    let y = Vec3.{ y: 1.0 }
+    let z = Vec3.{ z: 1.0 }
+    let depths = [1.000000001f64,1.0,-1.0]
+    var p: [9]Vec3
+    for i in 0..3 {
+        p[3*i] = Vec3.{ x: depths[i], y: 4.0, z: -4.0 }
+        p[3*i+1] = Vec3.{ x: depths[i], y: 4.0, z: 4.0 }
+        p[3*i+2] = Vec3.{ x: depths[i], y: -4.0 }
+    }
+    let normals = [z,z,z,x,x,x,y,y,y]
+    let faces = [0u32,1,2,5,4,3,6,7,8]
+    var data: [32]f32
+    assert(BakeMap(2,Vec3.{},z,y,1.0,p[..],p[..],normals[..],faces[..],data[..]))
+    for i in 0..4 {
+        assert(data[8*i] == 1 && data[8*i+1] == 0 && data[8*i+2] == 0)
+        assert(data[8*i+3] == 1 && data[8*i+4] == 1)
+    }
+}
+
+test "BakeMap clips depth per sample and rejects malformed inputs before writing" {
+    let x = Vec3.{ x: 1.0 }
+    let y = Vec3.{ y: 1.0 }
+    let o = Vec3.{}
+    let p = [Vec3.{ x: -1.0, y: 1.0, z: 1.0 },Vec3.{ x: 1.0, y: 1.0, z: -1.0 },Vec3.{ x: -1.0, y: -1.0, z: -1.0 }]
+    var normals = [x,x,x]
+    var tri = [0u32,1,2]
+    var data: [32]f32
+    assert(BakeMap(2,o,x,y,2.0,p[..],p[..],normals[..],tri[..],data[..]))
+    assert(data[0] == 0 && data[8] == 1 && data[16] == 1 && data[24] == 0)
+    data[0] = 91
+    assert(!BakeMap(0,o,x,y,2.0,p[..],p[..],normals[..],tri[..],data[..]))
+    assert(!BakeMap(2,o,x,y,2.0,p[..],p[..],normals[..],tri[..],data[..31]))
+    assert(!BakeMap(2,o,x,x,2.0,p[..],p[..],normals[..],tri[..],data[..]))
+    assert(!BakeMap(2,o,x,y,0.0,p[..],p[..],normals[..],tri[..],data[..]))
+    assert(!BakeMap(2,o,x,y,2.0,p[..],p[..2],normals[..],tri[..],data[..]))
+    assert(!BakeMap(2,o,x,y,2.0,p[..],p[..],normals[..],tri[..2],data[..]))
+    tri[2] = 3
+    assert(!BakeMap(2,o,x,y,2.0,p[..],p[..],normals[..],tri[..],data[..]))
+    tri[2] = 2
+    normals[0].x = math.f64_from_bits(0x7ff8000000000000)
+    assert(!BakeMap(2,o,x,y,2.0,p[..],p[..],normals[..],tri[..],data[..]))
+    assert(data[0] == 91)
+}

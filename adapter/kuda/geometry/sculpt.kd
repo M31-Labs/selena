@@ -1,0 +1,209 @@
+pkg geometry
+
+import std.math as numeric
+
+// center and the three positive semi-axes are in model units.
+// 0 inflates along unit vertex normals by a signed length.
+// 1 flattens toward the plane through center perpendicular to normal.
+// 2 pinches toward the line through center parallel to normal.
+// 3 pinches and cuts inward along normal by one quarter of the shortest
+//   radius at full influence. Negative strength expands and raises.
+// 4 smooths toward the triangle-incidence-weighted one-ring average.
+// Modes 1 through 4 take a signed fraction in [-1,1].
+struct Brush {
+    mode: usize,
+    center: Vec3,
+    radii: Vec3,
+    normal: Vec3,
+    strength: f64,
+    mirror: bool,
+}
+
+func brushDirection(mode: usize, offset: Vec3, axis: Vec3, cut: f64) -> Vec3 {
+    let distance = fieldDot(offset,axis)
+    if mode == 1 { return vecAdd(Vec3.{},axis,-distance); }
+    return vecAdd(vecAdd(Vec3.{},offset,-1.0),axis,distance-cut)
+}
+
+// Supply two scratch vectors per point. An empty mask selects the whole
+// mesh, otherwise 0 protects a point and 1 allows the full brush effect.
+// Normals may be omitted except for inflate. Every triangle contributes
+// both neighbors to the Laplacian, including protected neighbors. All
+// displacements read the original mesh, so no point changes on failure.
+func Sculpt(mut points: []mut Vec3, normals: []Vec3, indices: []u32, mask: []f64,
+            brush: Brush, mut scratch: []mut Vec3) -> bool {
+    let n = points.len
+    let mode = brush.mode
+    let radii = brush.radii
+    if n == 0 || scratch.len/2 < n || mode > 4 || !vecFinite(brush.center) ||
+       !vecFinite(radii) || radii.x <= 0.0 || radii.y <= 0.0 || radii.z <= 0.0 ||
+       !vecFinite(brush.normal) || !numeric.IsFiniteF64(brush.strength) ||
+       (mode != 0 && math.abs(brush.strength) > 1.0) ||
+       (mask.len != 0 && mask.len != n) ||
+       (normals.len != n && (mode == 0 || normals.len != 0)) ||
+       indices.len%3 != 0 || (mode == 4 && indices.len == 0) { return false; }
+    let axis = vecUnit(brush.normal)
+    if mode >= 1 && mode <= 3 && vecLength2(axis) == 0.0 { return false; }
+    for i in 0..n {
+        if !vecFinite(points[i]) || (mask.len != 0 && !(mask[i] >= 0.0 && mask[i] <= 1.0)) ||
+           (normals.len != 0 && !vecFinite(normals[i])) { return false; }
+        scratch[i] = Vec3.{}
+        scratch[n+i] = Vec3.{}
+        if mode == 0 {
+            scratch[i] = vecUnit(normals[i])
+            if vecLength2(scratch[i]) == 0.0 { return false; }
+        }
+    }
+    for face in 0..(indices.len/3) {
+        let a = indices[3*face] as usize
+        let b = indices[3*face+1] as usize
+        let c = indices[3*face+2] as usize
+        if a >= n || b >= n || c >= n || a == b || b == c || c == a { return false; }
+        if mode != 4 { continue; }
+        let ids = [a,b,c]
+        for corner in 0..3 {
+            let i = ids[corner]
+            let q = points[ids[(corner+1)%3]]
+            let r = points[ids[(corner+2)%3]]
+            let dq = vecAdd(q,points[i],-1.0)
+            let dr = vecAdd(r,points[i],-1.0)
+            scratch[i] = vecAdd(vecAdd(scratch[i],dq,1.0),dr,1.0)
+            scratch[n+i].x += 2.0
+        }
+    }
+    let reflected = Vec3.{ x: -brush.center.x, y: brush.center.y, z: brush.center.z }
+    let reflectedAxis = Vec3.{ x: -axis.x, y: axis.y, z: axis.z }
+    var cut: f64
+    if mode == 3 { cut = 0.25*math.min(radii.x,math.min(radii.y,radii.z)); }
+    for i in 0..n {
+        let p = points[i]
+        let sum = scratch[i]
+        scratch[i] = p
+        var amount = brush.strength
+        if mask.len != 0 { amount *= mask[i]; }
+        if amount == 0.0 { continue; }
+        let q = vecAdd(p,brush.center,-1.0)
+        let r = vecAdd(p,reflected,-1.0)
+        let left = FieldWeight(q,radii).value
+        var right: f64
+        if brush.mirror { right = FieldWeight(r,radii).value; }
+        if left+right == 0.0 { continue; }
+        // Average the two C2 strokes by their own influence. Identical
+        // mirror footprints give exactly one stroke at the symmetry plane.
+        let a = left*left/(left+right)
+        let b = right*right/(left+right)
+        var delta: Vec3
+        if mode == 0 {
+            delta = vecAdd(Vec3.{},sum,a+b)
+        } else if mode == 4 {
+            let degree = scratch[n+i].x
+            if degree == 0.0 { continue; }
+            delta = vecAdd(Vec3.{},sum,(a+b)/degree)
+        } else {
+            if a > 0.0 { delta = vecAdd(delta,brushDirection(mode,q,axis,cut),a); }
+            if b > 0.0 { delta = vecAdd(delta,brushDirection(mode,r,reflectedAxis,cut),b); }
+        }
+        if brush.mirror && p.x == 0.0 { delta.x = 0.0; }
+        let next = vecAdd(p,delta,amount)
+        if !vecFinite(next) { return false; }
+        scratch[i] = next
+    }
+    for i in 0..n { points[i] = scratch[i]; }
+    return true
+}
+
+test "Sculpt inflates in model units and respects the mask and ellipsoidal support" {
+    var p = [Vec3.{},Vec3.{ x: 0.5 },Vec3.{ y: 0.5 },Vec3.{ z: 0.25 }]
+    let normal = Vec3.{ z: 3.0 }
+    let normals = [normal,normal,normal,normal]
+    let indices = [0u32,1,2]
+    let mask = [0.5,1.0,1.0,0.0]
+    var scratch: [8]Vec3
+    let brush = Brush.{ radii: Vec3.{ x: 1.0, y: 0.5, z: 2.0 }, strength: -2.0 }
+    assert(Sculpt(p[..],normals[..],indices[..],mask[..],brush,scratch[..]))
+    assert(p[0].z == -1.0 && p[1].z == -0.375 && p[2].z == 0.0 && p[3].z == 0.25)
+}
+
+test "Sculpt projects to the plane, pinches to its normal axis and cuts a crease" {
+    var p = [Vec3.{ x: 0.3, y: 0.4 }]
+    let normals = [Vec3.{}]
+    let indices = [0u32]
+    let mask = [1.0]
+    var scratch: [2]Vec3
+    let radii = Vec3.{ x: 1.0, y: 1.0, z: 2.0 }
+    var brush = Brush.{ mode: 1, normal: Vec3.{ y: 2.0 }, radii: radii, strength: 1.0 }
+    assert(Sculpt(p[..],normals[..0],indices[..0],mask[..0],brush,scratch[..]))
+    assert(p[0].x == 0.3 && math.abs(p[0].y-0.325) < 1.0e-12)
+    p[0] = Vec3.{ x: 0.3, y: 0.4 }
+    brush.mode = 2
+    assert(Sculpt(p[..],normals[..0],indices[..0],mask[..0],brush,scratch[..]))
+    assert(math.abs(p[0].x-0.24375) < 1.0e-12 && p[0].y == 0.4)
+    p[0] = Vec3.{ x: 0.3, y: 0.4 }
+    brush.mode = 3
+    assert(Sculpt(p[..],normals[..0],indices[..0],mask[..0],brush,scratch[..]))
+    assert(math.abs(p[0].x-0.24375) < 1.0e-12 && math.abs(p[0].y-0.353125) < 1.0e-12)
+}
+
+test "Sculpt mirrors the brush axis and keeps one stroke on the seam" {
+    var p = [Vec3.{ x: -0.5 },Vec3.{},Vec3.{ x: 0.5 }]
+    let normals = [Vec3.{}]
+    let indices = [0u32]
+    let mask = [1.0]
+    var scratch: [6]Vec3
+    let radii = Vec3.{ x: 1.0, y: 1.0, z: 1.0 }
+    let brush = Brush.{ mode: 3, center: Vec3.{ x: 0.5 }, normal: Vec3.{ x: 3.0, z: 4.0 },
+                       radii: radii, strength: 1.0, mirror: true }
+    assert(Sculpt(p[..],normals[..0],indices[..0],mask[..0],brush,scratch[..]))
+    assert(p[0].x == -p[2].x && math.abs(p[2].x-0.35) < 1.0e-12)
+    assert(p[0].z == p[2].z && math.abs(p[2].z+0.2) < 1.0e-12)
+    assert(p[1].x == 0.0 && math.abs(p[1].z+0.0825) < 1.0e-12)
+}
+
+test "Sculpt smooths simultaneously with protected neighbors and isolated points" {
+    var p = [Vec3.{},Vec3.{ x: 0.5 },Vec3.{ y: 0.5 },Vec3.{ z: 0.125 }]
+    let normals = [Vec3.{}]
+    let indices = [0u32,1,2]
+    let mask = [1.0,1.0,0.0,1.0]
+    var scratch: [8]Vec3
+    let brush = Brush.{ mode: 4, radii: Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, strength: 1.0 }
+    assert(Sculpt(p[..],normals[..0],indices[..],mask[..],brush,scratch[..]))
+    assert(p[0].x == 0.25 && p[0].y == 0.25)
+    assert(p[1].x == 0.40625 && p[1].y == 0.046875)
+    assert(p[2].x == 0.0 && p[2].y == 0.5 && p[3].z == 0.125)
+}
+
+test "Sculpt rejects malformed arrays, nonfinite inputs and overflow atomically" {
+    var p = [Vec3.{},Vec3.{ x: 0.5 },Vec3.{ y: 0.5 }]
+    var normals = [Vec3.{ z: 1.0 },Vec3.{ z: 1.0 },Vec3.{ z: 1.0 }]
+    var indices = [0u32,1,2]
+    var mask = [1.0,1.0,1.0]
+    var scratch: [6]Vec3
+    var brush = Brush.{ radii: Vec3.{ x: 1.0, y: 1.0, z: 1.0 }, strength: 1.0 }
+    assert(!Sculpt(p[..],normals[..],indices[..],mask[..],brush,scratch[..5]))
+    assert(!Sculpt(p[..],normals[..2],indices[..],mask[..],brush,scratch[..]))
+    assert(!Sculpt(p[..],normals[..],indices[..2],mask[..],brush,scratch[..]))
+    assert(!Sculpt(p[..],normals[..],indices[..],mask[..2],brush,scratch[..]))
+    mask[2] = -0.1
+    assert(!Sculpt(p[..],normals[..],indices[..],mask[..],brush,scratch[..]))
+    mask[2] = 1.0
+    indices[2] = 3
+    assert(!Sculpt(p[..],normals[..],indices[..],mask[..],brush,scratch[..]))
+    indices[2] = 2
+    normals[2] = Vec3.{}
+    assert(!Sculpt(p[..],normals[..],indices[..],mask[..],brush,scratch[..]))
+    normals[2].z = 1.0
+    brush.mode = 1
+    assert(!Sculpt(p[..],normals[..],indices[..],mask[..],brush,scratch[..]))
+    brush.normal.x = 1.0
+    brush.strength = 1.1
+    assert(!Sculpt(p[..],normals[..],indices[..],mask[..],brush,scratch[..]))
+    brush.strength = numeric.LdexpF64(1.0,1024)
+    brush.mode = 0
+    assert(!Sculpt(p[..],normals[..],indices[..],mask[..],brush,scratch[..]))
+    brush.strength = 1.7e308
+    brush.radii = Vec3.{ x: 1.0e308, y: 1.0e308, z: 1.0e308 }
+    p[2].z = 2.0e307
+    brush.center.z = p[2].z
+    assert(!Sculpt(p[..],normals[..],indices[..],mask[..],brush,scratch[..]))
+    assert(p[0].z == 0.0 && p[1].z == 0.0 && p[2].z == 2.0e307)
+}

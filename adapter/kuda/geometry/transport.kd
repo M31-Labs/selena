@@ -1,0 +1,107 @@
+pkg geometry
+
+func transportArea(vertices: []Vec3, a: usize, b: usize, c: usize, scale: f64) -> Vec3 {
+    let x = vecAdd(vertices[b],vertices[a],-1.0)
+    let y = vecAdd(vertices[c],vertices[a],-1.0)
+    let p = Vec3.{ x: x.x/scale, y: x.y/scale, z: x.z/scale }
+    let q = Vec3.{ x: y.x/scale, y: y.y/scale, z: y.z/scale }
+    return vecCross(p,q)
+}
+
+// Carry authored normals by the shortest rotation between the old and
+// new area-weighted triangle fans. This preserves painted tilts and leaves
+// stationary fans and isolated points untouched. Supply 2*N scratch vectors.
+// Reject collapsed faces and faces turning past 90 degrees in one stroke.
+// No normal changes if the mesh or a rotation fails validation.
+func TransportNormals(before: []Vec3, after: []Vec3, mut normals: []mut Vec3,
+                      indices: []u32, mut scratch: []mut Vec3) -> bool {
+    let n = before.len
+    if n == 0 || after.len != n || normals.len != n || scratch.len/2 < n ||
+       indices.len%3 != 0 { return false; }
+    // Use one common length scale to retain relative areas and keep
+    // cross products in range regardless of the input unit.
+    var scale: f64
+    for i in 0..n {
+        if !vecFinite(before[i]) || !vecFinite(after[i]) || !vecFinite(normals[i]) ||
+           pinSize(normals[i]) == 0.0 { return false; }
+        scale = math.max(scale,pinSize(vecAdd(before[i],before[0],-1.0)))
+        scale = math.max(scale,pinSize(vecAdd(after[i],after[0],-1.0)))
+        scratch[i] = Vec3.{}
+        scratch[n+i] = Vec3.{}
+    }
+    if indices.len == 0 { return true; }
+    if scale == 0.0 { return false; }
+    for face in 0..(indices.len/3) {
+        let a = indices[3*face] as usize
+        let b = indices[3*face+1] as usize
+        let c = indices[3*face+2] as usize
+        if a >= n || b >= n || c >= n { return false; }
+        let old = transportArea(before,a,b,c,scale)
+        let next = transportArea(after,a,b,c,scale)
+        if !vecFinite(old) || !vecFinite(next) || pinSize(old) == 0.0 ||
+           pinSize(next) <= 1.0e-10*pinSize(old) || fieldDot(old,next) < 0.0 { return false; }
+        let corners = [a,b,c]
+        for j in corners {
+            scratch[j] = vecAdd(scratch[j],old,1.0)
+            scratch[n+j] = vecAdd(scratch[n+j],next,1.0)
+        }
+    }
+    for i in 0..n {
+        let old = scratch[i]
+        let next = scratch[n+i]
+        let authored = normals[i]
+        scratch[i] = authored
+        if old.x == next.x && old.y == next.y && old.z == next.z { continue; }
+        let a = vecUnit(old)
+        let b = vecUnit(next)
+        let denominator = 1.0+fieldDot(a,b)
+        if pinSize(a) == 0.0 || pinSize(b) == 0.0 || denominator <= 1.0e-12 { return false; }
+        let axis = vecCross(a,b)
+        if vecLength2(axis) <= 1.0e-28 { continue; }
+        let turn = vecCross(axis,authored)
+        let rotated = vecAdd(vecAdd(authored,turn,1.0),vecCross(axis,turn),1.0/denominator)
+        let normal = vecUnit(rotated)
+        if pinSize(normal) == 0.0 || !vecFinite(normal) { return false; }
+        scratch[i] = normal
+    }
+    for i in 0..n { normals[i] = scratch[i]; }
+    return true
+}
+
+test "TransportNormals rotates painted tilts across scales and preserves stationary normals" {
+    let scales = [1.0e-180,1.0,1.0e180]
+    for s in scales {
+        let mesh = [Vec3.{},Vec3.{ x: s },Vec3.{ y: s },Vec3.{ z: s }]
+        let posed = [mesh[0],mesh[1],Vec3.{ y: 0.8*s, z: -0.6*s },mesh[3]]
+        let tilted = Vec3.{ x: 0.6, z: 0.8 }
+        let normal = Vec3.{ z: 1.0 }
+        var normals = [normal,tilted,normal,tilted]
+        let indices = [0u32,1,2]
+        var scratch: [8]Vec3
+        assert(TransportNormals(mesh[..],mesh[..],normals[..],indices[..],scratch[..]))
+        assert(normals[1].x == tilted.x && normals[1].z == tilted.z)
+        assert(TransportNormals(mesh[..],posed[..],normals[..],indices[..],scratch[..]))
+        assert(math.abs(normals[0].y-0.6) < 1.0e-12 && math.abs(normals[0].z-0.8) < 1.0e-12)
+        assert(math.abs(normals[1].x-0.6) < 1.0e-12 && math.abs(normals[1].y-0.48) < 1.0e-12)
+        assert(math.abs(normals[1].z-0.64) < 1.0e-12)
+        assert(normals[3].x == tilted.x && normals[3].z == tilted.z)
+    }
+}
+
+test "TransportNormals leaves the whole array intact on a collapsed or reversed trailing face" {
+    let mesh = [Vec3.{},Vec3.{ x: 1.0 },Vec3.{ y: 1.0 },Vec3.{ y: -1.0 }]
+    var posed = [mesh[0],mesh[1],Vec3.{ y: 0.8, z: -0.6 },mesh[1]]
+    let normal = Vec3.{ z: 1.0 }
+    var normals = [normal,normal,normal,normal]
+    let indices = [0u32,1,2,1,0,3]
+    var scratch: [8]Vec3
+    assert(!TransportNormals(mesh[..],posed[..],normals[..],indices[..],scratch[..]))
+    posed[3] = mesh[2]
+    assert(!TransportNormals(mesh[..],posed[..],normals[..],indices[..],scratch[..]))
+    assert(!TransportNormals(mesh[..],mesh[..],normals[..],indices[..],scratch[..7]))
+    for v in normals { assert(v.x == 0.0 && v.y == 0.0 && v.z == 1.0); }
+    posed[3] = mesh[3]
+    assert(TransportNormals(mesh[..],posed[..],normals[..],indices[..],scratch[..]))
+    assert(math.abs(normals[0].z-3.0*normals[0].y) < 1.0e-12)
+    assert(normals[3].z == 1.0)
+}

@@ -1,0 +1,239 @@
+pkg geometry
+
+import (
+    std.text
+    std.wire
+)
+
+const plyVertices: str = "ply\nformat binary_little_endian 1.0\nelement vertex "
+const plyFaces: str = "\nproperty double x\nproperty double y\nproperty double z\nproperty double nx\nproperty double ny\nproperty double nz\nelement face "
+const plyEnd: str = "\nproperty list uchar int vertex_indices\nend_header\n"
+
+func plyHeader(vertices: usize, triangles: usize, mut dst: []mut u8) -> usize {
+    var b = text.NewStringBuilder(dst)
+    if !b.Append(plyVertices) || !b.AppendU64(vertices as u64) || !b.Append(plyFaces) ||
+       !b.AppendU64(triangles as u64) || !b.Append(plyEnd) { return 0; }
+    return b.Len()
+}
+
+// Exact byte count including the variable-length ASCII header. Counts
+// must fit signed 32-bit PLY readers. Zero faces denotes a point cloud.
+func PlySize(vertices: usize, triangles: usize) -> usize {
+    if vertices == 0 || vertices > 2147483647 || triangles > 2147483647 ||
+       (vertices < 3 && triangles != 0) { return 0; }
+    var header: [320]u8
+    let n = plyHeader(vertices,triangles,header[..])
+    let total = (n as u64)+48u64*(vertices as u64)+13u64*(triangles as u64)
+    if n == 0 || ((total as usize) as u64) != total { return 0; }
+    return total as usize
+}
+
+func plyVector(w: &mut wire.ByteWriter, v: Vec3) -> bool {
+    return wire.WriteF64LE(w,v.x) && wire.WriteF64LE(w,v.y) && wire.WriteF64LE(w,v.z)
+}
+
+func plyTriangle(n: usize, a: usize, b: usize, c: usize) -> bool {
+    return a < n && b < n && c < n && a != b && a != c && b != c
+}
+
+// Pack caller coordinates, normals and triangle winding verbatim in
+// binary little-endian PLY 1.0. Units and the up axis stay with the
+// caller. Invalid input and short buffers return zero before writing.
+func EncodePly(points: []Vec3, normals: []Vec3, indices: []u32, mut dst: []mut u8) -> usize {
+    if normals.len != points.len || indices.len%3 != 0 { return 0; }
+    let triangles = indices.len/3
+    let size = PlySize(points.len,triangles)
+    if size == 0 || dst.len < size { return 0; }
+    for i in 0..points.len {
+        if !vecFinite(points[i]) || !vecFinite(normals[i]) { return 0; }
+    }
+    for t in 0..triangles {
+        let a = indices[3*t] as usize
+        let b = indices[3*t+1] as usize
+        let c = indices[3*t+2] as usize
+        if !plyTriangle(points.len,a,b,c) { return 0; }
+    }
+    let start = plyHeader(points.len,triangles,dst)
+    if start == 0 { return 0; }
+    var w = wire.NewByteWriter(dst[start..size])
+    for i in 0..points.len {
+        if !plyVector(&mut w,points[i]) || !plyVector(&mut w,normals[i]) { return 0; }
+    }
+    for t in 0..triangles {
+        if !wire.WriteU8(&mut w,3) { return 0; }
+        for j in 0..3 {
+            if !wire.WriteI32LE(&mut w,indices[3*t+j] as i32) { return 0; }
+        }
+    }
+    return start+w.pos
+}
+
+struct PlyCounts {
+    vertices: usize,
+    triangles: usize,
+}
+
+func readPlyVector(r: &mut wire.ByteReader) -> Vec3 {
+    let x = wire.ReadF64LE(r)
+    let y = wire.ReadF64LE(r)
+    let z = wire.ReadF64LE(r)
+    return Vec3.{ x: x, y: y, z: z }
+}
+
+// Recognize the exact double-precision profile emitted by EncodePly.
+// Validate the entire payload before returning counts for allocation.
+func PlyLayout(data: []u8) -> PlyCounts {
+    if data.len < plyVertices.len+plyFaces.len+plyEnd.len+2 { return PlyCounts.{}; }
+    let v = text.ScanU64(data[plyVertices.len..(plyVertices.len+11)],2147483647)
+    if !v.ok || v.consumed > 10 { return PlyCounts.{}; }
+    let at = plyVertices.len+v.consumed+plyFaces.len
+    let t = text.ScanU64(data[at..(at+11)],2147483647)
+    if !t.ok || t.consumed > 10 { return PlyCounts.{}; }
+    let n = v.val as usize
+    let faces = t.val as usize
+    if PlySize(n,faces) != data.len { return PlyCounts.{}; }
+    var header: [320]u8
+    let start = plyHeader(n,faces,header[..])
+    for i in 0..start { if header[i] != data[i] { return PlyCounts.{}; } }
+    var r = wire.NewByteReader(data[start..])
+    for i in 0..n {
+        if !vecFinite(readPlyVector(&mut r)) || !vecFinite(readPlyVector(&mut r)) { return PlyCounts.{}; }
+    }
+    for i in 0..faces {
+        if wire.ReadU8(&mut r) != 3 { return PlyCounts.{}; }
+        let a = wire.ReadU32LE(&mut r) as usize
+        let b = wire.ReadU32LE(&mut r) as usize
+        let c = wire.ReadU32LE(&mut r) as usize
+        if !plyTriangle(n,a,b,c) { return PlyCounts.{}; }
+    }
+    if start+r.pos != data.len { return PlyCounts.{}; }
+    return PlyCounts.{ vertices: n, triangles: faces }
+}
+
+// Decode to caller-owned storage. Only the prefixes reported by
+// PlyLayout are updated. On failure all destination buffers stay intact.
+func DecodePly(data: []u8, mut points: []mut Vec3, mut normals: []mut Vec3, mut indices: []mut u32) -> bool {
+    let info = PlyLayout(data)
+    if info.vertices == 0 || info.vertices > points.len || info.vertices > normals.len ||
+       info.triangles > indices.len/3 { return false; }
+    let start = data.len-info.vertices*48-info.triangles*13
+    var r = wire.NewByteReader(data[start..])
+    for i in 0..info.vertices {
+        points[i] = readPlyVector(&mut r)
+        normals[i] = readPlyVector(&mut r)
+    }
+    for t in 0..info.triangles {
+        r.pos += 1
+        for i in 0..3 { indices[3*t+i] = wire.ReadU32LE(&mut r); }
+    }
+    return true
+}
+
+test "PLY doubles preserve the last bit, signed zero and triangle order" {
+    let header = "ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty double x\nproperty double y\nproperty double z\nproperty double nx\nproperty double ny\nproperty double nz\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
+    let p = [Vec3.{ x: math.f64_from_bits(0x3ff0000000000001), y: -2.0 },Vec3.{ y: 1.0 },Vec3.{ z: 1.0 }]
+    let n = [Vec3.{ z: math.f64_from_bits(0x8000000000000000) },Vec3.{ z: 0.5 },Vec3.{ x: 0.75 }]
+    let indices = [2u32,0,1]
+    let size = PlySize(3,1)
+    var bytes: [512]u8
+    bytes[size] = 77
+    assert(size == header.len+3*48+13)
+    assert(EncodePly(p[..],n[..],indices[..],bytes[..]) == size && bytes[size] == 77)
+    assert(str.from_bytes(bytes[..header.len].as_bytes()) == header)
+    let x = [1u8,0,0,0,0,0,240,63]
+    for i in 0..8 { assert(bytes[header.len+i] == x[i]); }
+    var r = wire.NewByteReader(bytes[header.len..(size-13)].as_bytes())
+    for i in 0..3 {
+        let lanes = [p[i].x,p[i].y,p[i].z,n[i].x,n[i].y,n[i].z]
+        for lane in lanes { assert(wire.ReadU64LE(&mut r) == math.f64_bits(lane)); }
+    }
+    let face = [3u8,2,0,0,0,0,0,0,0,1,0,0,0]
+    for i in 0..13 { assert(bytes[size-13+i] == face[i]); }
+    assert(PlySize(10,10) == PlySize(9,9)+48+13+2)
+    assert(EncodePly(p[..1],n[..1],indices[..0],bytes[..]) == PlySize(1,0))
+}
+
+test "PLY rejects nonfinite data, malformed faces, overflow and short storage atomically" {
+    var p = [Vec3.{},Vec3.{ x: 1.0 },Vec3.{ y: 1.0 }]
+    var n = [Vec3.{ z: 1.0 },Vec3.{ z: 1.0 },Vec3.{ z: 1.0 }]
+    var indices = [0u32,1,2]
+    var bytes: [512]u8
+    for i in 0..bytes.len { bytes[i] = 91; }
+    assert(PlySize(0,0) == 0 && PlySize(2,1) == 0)
+    assert(PlySize(2147483648,1) == 0 && PlySize(3,2147483648) == 0)
+    assert(EncodePly(p[..],n[..],indices[..],bytes[..(PlySize(3,1)-1)]) == 0)
+    assert(EncodePly(p[..],n[..2],indices[..],bytes[..]) == 0)
+    assert(EncodePly(p[..],n[..],indices[..2],bytes[..]) == 0)
+    indices[2] = 0xffffffff
+    assert(EncodePly(p[..],n[..],indices[..],bytes[..]) == 0)
+    indices[2] = 1
+    assert(EncodePly(p[..],n[..],indices[..],bytes[..]) == 0)
+    indices[2] = 2
+    p[2].x = math.f64_from_bits(0x7ff8000000000000)
+    assert(EncodePly(p[..],n[..],indices[..],bytes[..]) == 0)
+    p[2].x = 0.0
+    n[2].z = math.f64_from_bits(0x7ff0000000000000)
+    assert(EncodePly(p[..],n[..],indices[..],bytes[..]) == 0)
+    for i in 0..bytes.len { assert(bytes[i] == 91); }
+}
+
+test "PLY mesh and point cloud round-trip without rounding or changing winding" {
+    var p: [12]Vec3
+    var n: [12]Vec3
+    var indices: [30]u32
+    for i in 0..12 {
+        p[i] = Vec3.{ x: 0.13*(i as f64), y: math.f64_from_bits(0x3ff0000000000001), z: -0.75 }
+        n[i] = Vec3.{ x: math.f64_from_bits(0x8000000000000000), y: 1.0 }
+    }
+    for i in 0..10 {
+        indices[3*i] = 0
+        indices[3*i+1] = (i+2) as u32
+        indices[3*i+2] = (i+1) as u32
+    }
+    var bytes: [1024]u8
+    var out: [1024]u8
+    var xyz: [13]Vec3
+    var normals: [13]Vec3
+    var faces: [31]u32
+    faces[30] = 123
+    xyz[12].x = 456.0
+    for k in 0..2 {
+        let size = EncodePly(p[..],n[..],indices[..(30*k)],bytes[..])
+        let data = bytes[..size].as_bytes()
+        let info = PlyLayout(data)
+        assert(info.vertices == 12 && info.triangles == 10*k)
+        assert(DecodePly(data,xyz[..],normals[..],faces[..]))
+        assert(faces[30] == 123 && xyz[12].x == 456.0)
+        assert(EncodePly(xyz[..12],normals[..12],faces[..(30*k)],out[..]) == size)
+        for i in 0..size { assert(out[i] == bytes[i]); }
+    }
+}
+
+test "PLY rejects short reads, malformed records and unknown properties before writing" {
+    var p = [Vec3.{},Vec3.{ x: 1.0 },Vec3.{ y: 1.0 }]
+    var n = [Vec3.{ z: 1.0 },Vec3.{ z: 1.0 },Vec3.{ z: 1.0 }]
+    var indices = [0u32,1,2]
+    var bytes: [512]u8
+    let size = EncodePly(p[..],n[..],indices[..],bytes[..])
+    assert(size == PlySize(3,1))
+    p[0].x = 12.0
+    n[0].y = 34.0
+    indices[0] = 56
+    for i in 0..size { assert(PlyLayout(bytes[..i].as_bytes()).vertices == 0); }
+    assert(PlyLayout(bytes[..(size+1)].as_bytes()).vertices == 0)
+    assert(!DecodePly(bytes[..size].as_bytes(),p[..],n[..],indices[..2]))
+    bytes[size-1] = 128
+    assert(!DecodePly(bytes[..size].as_bytes(),p[..],n[..],indices[..]))
+    bytes[size-1] = 0
+    bytes[size-13] = 4
+    assert(PlyLayout(bytes[..size].as_bytes()).vertices == 0)
+    bytes[size-13] = 3
+    let header = size-3*48-13
+    bytes[header-2] ^= 1
+    assert(PlyLayout(bytes[..size].as_bytes()).vertices == 0)
+    bytes[header-2] ^= 1
+    bytes[header+6] = 240
+    bytes[header+7] = 127
+    assert(!DecodePly(bytes[..size].as_bytes(),p[..],n[..],indices[..]))
+    assert(p[0].x == 12.0 && n[0].y == 34.0 && indices[0] == 56)
+}

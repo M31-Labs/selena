@@ -1,0 +1,285 @@
+pkg geometry
+
+import (
+    std.math as numeric
+    std.text
+)
+
+// No allocation or hidden scene. The caller supplies one scalar and
+// three scratch vectors per vertex. Positions and normals are live.
+// Pass an empty byte slice to turn off the JSON log.
+struct Sculptor {
+    points: []mut Vec3,
+    normals: []mut Vec3,
+    indices: []u32,
+    mask: []mut f64,
+    scratch: []mut Vec3,
+    view: SculptView,
+    mirror: bool,
+    valid: bool,
+    closed: bool,
+    problem: str,
+    dabs: usize,
+    probes: usize,
+    fits: usize,
+    maxError: f64,
+    logging: bool,
+    report: text.StringBuilder,
+}
+
+func BeginSculpt(mut points: []mut Vec3, mut normals: []mut Vec3, indices: []u32,
+                 mut mask: []mut f64, mut scratch: []mut Vec3, mut log: []mut u8) -> Sculptor {
+    let n = points.len
+    let bad = Sculptor.{ problem: "invalid mesh or workspace" }
+    if n == 0 || normals.len != n || mask.len < n || scratch.len/3 < n || indices.len%3 != 0 { return bad; }
+    for i in 0..n {
+        if !vecFinite(points[i]) || !vecFinite(normals[i]) || pinSize(normals[i]) == 0.0 { return bad; }
+    }
+    for i in 0..indices.len { if (indices[i] as usize) >= n { return bad; } }
+    var logbook = text.NewStringBuilder(log)
+    if log.len > 0 && (!logbook.Append("{\"vertices\":") || !logbook.AppendU64(n as u64) ||
+       !logbook.Append(",\"triangles\":") || !logbook.AppendU64((indices.len/3) as u64) ||
+       !logbook.Append(",\"events\":[")) { return Sculptor.{ problem: "report capacity" }; }
+    for i in 0..n { mask[i] = 1.0; }
+    return Sculptor.{ points: points, normals: normals, indices: indices, mask: mask[..n],
+        scratch: scratch, view: FrontView(), valid: true, logging: log.len > 0, report: logbook }
+}
+
+func jsonVector(b: &mut text.StringBuilder, v: Vec3) -> bool {
+    return b.Append("[") && b.AppendF64(v.x,12) && b.Append(",") &&
+           b.AppendF64(v.y,12) && b.Append(",") && b.AppendF64(v.z,12) && b.Append("]")
+}
+
+func sampleReport(b: &mut text.StringBuilder, step: usize, hit: SurfaceSample) -> bool {
+    if !b.Append("{\"step\":") || !b.AppendU64(step as u64) { return false; }
+    if !hit.valid { return b.Append(",\"hit\":false}"); }
+    return b.Append(",\"hit\":true,\"face\":") && b.AppendU64(hit.face as u64) &&
+           b.Append(",\"depth\":") && b.AppendF64(hit.depth,12) &&
+           b.Append(",\"position\":") && jsonVector(b,hit.position) &&
+           b.Append(",\"normal\":") && jsonVector(b,hit.normal) &&
+           b.Append(",\"barycentric\":") && jsonVector(b,hit.weights) && b.Append("}")
+}
+
+func dabReport(b: &mut text.StringBuilder, step: usize, verb: str, brush: Brush, before: []Vec3, after: []Vec3) -> bool {
+    var moved: usize
+    var peak: f64
+    for i in 0..before.len {
+        let d = vecLength2(vecAdd(after[i],before[i],-1.0))
+        if d > 0.0 { moved += 1; peak = math.max(peak,d); }
+    }
+    return b.Append("{\"step\":") && b.AppendU64(step as u64) &&
+           b.Append(",\"brush\":\"") && b.Append(verb) && b.Append("\",\"center\":") &&
+           jsonVector(b,brush.center) && b.Append(",\"moved\":") && b.AppendU64(moved as u64) &&
+           b.Append(",\"maxMove\":") && b.AppendF64(math.sqrt(peak),12) && b.Append("}")
+}
+
+func paintMask(points: []Vec3, brush: Brush, mut mask: []mut f64) {
+    var reflected = brush.center
+    reflected.x = -reflected.x
+    for i in 0..points.len {
+        var w = FieldWeight(vecAdd(points[i],brush.center,-1.0),brush.radii).value
+        if brush.mirror {
+            w = math.max(w,FieldWeight(vecAdd(points[i],reflected,-1.0),brush.radii).value)
+        }
+        let target = if brush.strength > 0.0 { 0.0 } else { 1.0 }
+        mask[i] += (target-mask[i])*math.abs(brush.strength)*w
+    }
+}
+
+func (s: &mut Sculptor) reject(problem: str) -> bool {
+    if s.valid { s.problem = problem; s.valid = false; }
+    return false
+}
+
+func (s: &mut Sculptor) Probe(x: f64, y: f64) -> SurfaceSample {
+    if !s.valid || s.closed { return SurfaceSample.{}; }
+    let hit = PickSurface(s.view,x,y,s.points,s.normals,s.indices)
+    let i = s.dabs+s.probes
+    if s.logging && ((i > 0 && !s.report.Append(",")) || !sampleReport(&mut s.report,i,hit)) {
+        s.reject("report capacity")
+        return SurfaceSample.{}
+    }
+    s.probes += 1
+    return hit
+}
+
+func (s: &mut Sculptor) ClearMask() {
+    for i in 0..s.mask.len { s.mask[i] = 1.0; }
+}
+
+func (s: &mut Sculptor) record(name: str, brush: Brush, before: []Vec3) -> bool {
+    let i = s.dabs+s.probes
+    if s.logging && ((i > 0 && !s.report.Append(",")) ||
+       !dabReport(&mut s.report,i,name,brush,before,s.points)) { return s.reject("report capacity"); }
+    s.dabs += 1
+    return true
+}
+
+func (s: &mut Sculptor) acceptStroke(name: str, dab: Brush) -> bool {
+    let n = s.points.len
+    if !TransportNormals(s.scratch[..n],s.points,s.normals,s.indices,s.scratch[n..]) {
+        for i in 0..n { s.points[i] = s.scratch[i]; }
+        return s.reject("stroke collapsed or inverted a face")
+    }
+    return s.record(name,dab,s.scratch[..n])
+}
+
+// Apply a Kuda-computed vector at every vertex. Offsets must be separate
+// from the working arrays. Mirror symmetry is up to the field author.
+func (s: &mut Sculptor) Displace(offsets: []Vec3) -> bool {
+    if !s.valid || s.closed { return false; }
+    let n = s.points.len
+    if offsets.len != n { return s.reject("expected one offset per vertex"); }
+    for i in 0..n {
+        let weight = s.mask[i]
+        if !(weight >= 0.0 && weight <= 1.0) || !vecFinite(vecAdd(s.points[i],offsets[i],weight)) {
+            return s.reject("invalid offset or mask")
+        }
+    }
+    for i in 0..n {
+        let p = s.points[i]
+        s.points[i] = vecAdd(p,offsets[i],s.mask[i])
+        s.scratch[i] = p
+    }
+    return s.acceptStroke("displace",Brush.{})
+}
+
+// Apply an ellipsoidal brush in object coordinates. Normals and positions
+// commit together after checking the changed triangle fans.
+func (s: &mut Sculptor) Stamp(brush: Brush) -> bool {
+    if !s.valid || s.closed { return false; }
+    let n = s.points.len
+    var dab = brush
+    dab.mirror = dab.mirror || s.mirror
+    if !vecFinite(dab.center) || !vecFinite(dab.radii) || dab.radii.x <= 0.0 || dab.radii.y <= 0.0 ||
+       dab.radii.z <= 0.0 || !numeric.IsFiniteF64(dab.strength) ||
+       (dab.mode != 0 && math.abs(dab.strength) > 1.0) { return s.reject("invalid brush"); }
+    if dab.mode == 5 {
+        paintMask(s.points,dab,s.mask)
+        return true
+    }
+    let names = ["inflate","flatten","pinch","crease","smooth"]
+    for i in 0..n { s.scratch[i] = s.points[i]; }
+    if !Sculpt(s.points,s.normals,s.indices,s.mask,dab,s.scratch[n..]) { return s.reject("invalid brush or mesh"); }
+    return s.acceptStroke(names[dab.mode],dab)
+}
+
+// Coordinates, radius and signed inflation are in the 1024-square view.
+// Each dab picks the currently visible surface, including prior edits.
+func (s: &mut Sculptor) stampPixel(mode: usize, x: f64, y: f64, radius: f64, strength: f64) -> bool {
+    if !s.valid || s.closed { return false; }
+    let hit = PickSurface(s.view,x,y,s.points,s.normals,s.indices)
+    if !hit.valid { return s.reject("brush missed the surface"); }
+    let r = radius*s.view.span/1024.0
+    let pressure = if mode == 0 { strength*s.view.span/1024.0 } else { strength }
+    return s.Stamp(Brush.{ mode: mode, center: hit.position, normal: hit.normal,
+                            radii: Vec3.{ x: r, y: r, z: r }, strength: pressure })
+}
+
+func (s: &mut Sculptor) Inflate(x: f64, y: f64, radius: f64, strength: f64) -> bool {
+    return s.stampPixel(0,x,y,radius,strength)
+}
+
+func (s: &mut Sculptor) Flatten(x: f64, y: f64, radius: f64, strength: f64) -> bool {
+    return s.stampPixel(1,x,y,radius,strength)
+}
+
+func (s: &mut Sculptor) Pinch(x: f64, y: f64, radius: f64, strength: f64) -> bool {
+    return s.stampPixel(2,x,y,radius,strength)
+}
+
+func (s: &mut Sculptor) Crease(x: f64, y: f64, radius: f64, strength: f64) -> bool {
+    return s.stampPixel(3,x,y,radius,strength)
+}
+
+func (s: &mut Sculptor) Smooth(x: f64, y: f64, radius: f64, strength: f64) -> bool {
+    return s.stampPixel(4,x,y,radius,strength)
+}
+
+func (s: &mut Sculptor) Mask(x: f64, y: f64, radius: f64, strength: f64) -> bool {
+    return s.stampPixel(5,x,y,radius,strength)
+}
+
+// Specify both sides explicitly for an asymmetric or mirrored fit.
+// Re-sample the edited surface so the report measures visible geometry.
+func (s: &mut Sculptor) Fit(targets: []DepthTarget, tolerance: f64) -> bool {
+    if !s.valid || s.closed { return false; }
+    if targets.len == 0 || !FitDepth(s.view,targets,s.points,s.normals,s.indices,s.mask,tolerance,s.scratch) {
+        return s.reject("depth fit missed its visible surface, tolerance or mesh checks")
+    }
+    for t in targets {
+        let hit = s.Probe(t.x,t.y)
+        if !hit.valid { return s.reject("lost a depth target"); }
+        s.maxError = math.max(s.maxError,math.abs(hit.depth-t.depth))
+    }
+    s.fits += 1
+    return true
+}
+
+func (s: &mut Sculptor) Finish() -> bool {
+    if !s.valid || s.closed { return false; }
+    if s.logging && (!s.report.Append("],\"dabs\":") || !s.report.AppendU64(s.dabs as u64) ||
+       !s.report.Append(",\"probes\":") || !s.report.AppendU64(s.probes as u64) ||
+       !s.report.Append(",\"fits\":") || !s.report.AppendU64(s.fits as u64) ||
+       !s.report.Append(",\"maxDepthError\":") || !s.report.AppendF64(s.maxError,15) ||
+       !s.report.Append("}")) { return s.reject("report capacity"); }
+    s.closed = true
+    return true
+}
+
+test "a Kuda program can mask, edit, measure and fit the live mesh" {
+    var p = [Vec3.{},Vec3.{ x: 1.0 },Vec3.{ y: 1.0 }]
+    let axis = Vec3.{ z: 1.0 }
+    var n = [axis,axis,axis]
+    let tri = [0u32,1,2]
+    var scratch: [9]Vec3
+    var mask: [3]f64
+    var log: [4096]u8
+    var s = BeginSculpt(p[..],n[..],tri[..],mask[..],scratch[..],log[..])
+    s.view.origin = Vec3.{ z: 2.0 }
+    s.view.span = 2.0
+    assert(s.valid && !s.Probe(2,2).valid)
+    assert(s.Mask(512,512,128,1) && mask[0] == 0.0)
+    assert(s.Inflate(512,512,128,64) && p[0].z == 0.0)
+    s.ClearMask()
+    assert(s.Inflate(512,512,128,64) && p[0].z == 0.125)
+    let sampled = s.Probe(512,512)
+    assert(sampled.valid && sampled.depth == 1.875)
+    let goals = [DepthTarget.{ x: 512, y: 512, radius: 100, depth: 1.95 }]
+    assert(s.Fit(goals[..],1.0e-10) && math.abs(p[0].z-0.05) < 1.0e-10)
+    assert(s.Finish() && s.probes == 3 && s.fits == 1 && s.dabs == 2)
+    assert(str.contains(s.report.String(),"\"brush\":\"inflate\""))
+    assert(!s.Finish() && !s.Inflate(512,512,10,1))
+}
+
+test "off-mesh strokes and invalid workspaces fail before publishing" {
+    var p = [Vec3.{},Vec3.{ x: 1.0 },Vec3.{ y: 1.0 }]
+    let axis = Vec3.{ z: 1.0 }
+    var n = [axis,axis,axis]
+    let tri = [0u32,1,2]
+    var scratch: [9]Vec3
+    var mask: [3]f64
+    var buf: [2]u8
+    assert(!BeginSculpt(p[..],n[..],tri[..],mask[..],scratch[..8],buf[..0]).valid)
+    assert(!BeginSculpt(p[..],n[..],tri[..],mask[..],scratch[..],buf[..]).valid)
+    var s = BeginSculpt(p[..],n[..],tri[..],mask[..],scratch[..],buf[..0])
+    assert(s.valid && !s.Inflate(0,0,12,1))
+    assert(!s.valid && !s.Finish() && p[0].z == 0.0)
+}
+
+test "agent displacement vectors honor per-vertex masks and roll back a fold" {
+    var p = [Vec3.{},Vec3.{ x: 1.0 },Vec3.{ y: 1.0 }]
+    let axis = Vec3.{ z: 1.0 }
+    var n = [axis,axis,axis]
+    let tri = [0u32,1,2]
+    var scratch: [9]Vec3
+    var mask: [3]f64
+    var buf: [1]u8
+    var s = BeginSculpt(p[..],n[..],tri[..],mask[..],scratch[..],buf[..0])
+    s.mask[0] = 0.0
+    s.mask[1] = 0.5
+    let shifts = [axis,axis,axis]
+    assert(s.Displace(shifts[..]) && p[0].z == 0.0 && p[1].z == 0.5 && p[2].z == 1.0)
+    let bad = [axis,Vec3.{ x: -4.0, z: -2.0 },Vec3.{}]
+    assert(!s.Displace(bad[..]) && p[1].x == 1.0 && p[1].z == 0.5 && !s.valid)
+}
