@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {createDevicePipeline} from "./runtime.mjs";
-import {renderDescriptor, requiredFeatures, requiredLimits} from "./device.mjs";
+import {createStream, renderDescriptor, requiredFeatures, requiredLimits} from "./device.mjs";
 
 // A recording WebGPU device isolates command order and resource identity.
 // Actual WGSL compilation and rendering are covered by the GPU integration.
@@ -346,4 +346,79 @@ test("screen alpha applies only to targets with a source alpha", () => {
   const {targets} = renderDescriptor(device,render,{}).fragment;
   assert.equal(targets[0].blend.color.srcFactor, "src-alpha");
   assert.deepEqual(targets[1], {format:"rg16float"});
+});
+
+test("three feedback maps can finish out of order without stalling WebGPU draws", async t => {
+  // The real Wasm producer checks the queue and serials in gpucheck.
+  // Here the stub records which raw packets made it through the bridge.
+  const memory = new WebAssembly.Memory({initial:1});
+  const plan = new TextEncoder().encode(JSON.stringify({
+    schema:"selena.kuda.v1", compute:{kernels:[{name:"test"}]},
+  }));
+  new Uint8Array(memory.buffer).set(plan);
+  const events = [], buffers = [], maps = [];
+  let draws = 0;
+  const exports = {
+    memory, plan:() => BigInt(plan.length) << 32n,
+    scene_frame() { return 96; },
+    scene_feedback(state,packet) {
+      events.push(new Uint8Array(memory.buffer)[Number(packet & 0xffffffffn)]);
+      return 1;
+    },
+  };
+  t.mock.method(WebAssembly,"instantiate",async () => ({instance:{exports}}));
+  for (const [name,flags] of Object.entries({
+    GPUBufferUsage:{STORAGE:128,COPY_SRC:4,COPY_DST:8,MAP_READ:1}, GPUMapMode:{READ:1},
+  })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis,name);
+    Object.defineProperty(globalThis,name,{value:flags, configurable:true});
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis,name,previous);
+      else delete globalThis[name];
+    });
+  }
+  const device = {
+    createBuffer({size,usage}) {
+      assert.equal(size,64);
+      assert.equal(usage,9);
+      const buffer = {
+        bytes:new Uint8Array(size),
+        mapAsync:() => new Promise(resolve => maps.push(resolve)),
+        getMappedRange() { return this.bytes.buffer; },
+        unmap() { this.bytes.fill(0); },
+        destroy() { this.destroyed = true; },
+      };
+      buffers.push(buffer);
+      return buffer;
+    },
+    createCommandEncoder() {
+      return {
+        copyBufferToBuffer(src,a,dst,b,n) { assert.equal(n,64); dst.bytes[0] = draws; },
+        finish() { return {}; },
+      };
+    },
+    queue:{submit() {}},
+  };
+  const stream = await createStream(config => {
+    config.onGPUBuffer(1,{size:64,usage:132});
+    return {replay() { draws++; return 96; }, close() {}};
+  }, device,"rgba8unorm",new Uint8Array());
+  for (let i = 0; i < 4; i++) stream.draw({});
+  assert.equal(draws,4);
+  assert.equal(buffers.length,3);
+  assert.equal(maps.length,3);
+  maps[2]();
+  assert.equal((await stream.readFeedback())[0],3);
+  stream.draw({});
+  assert.equal(buffers.length,3);
+  assert.equal(maps.length,4);
+  maps[0]();
+  maps[3]();
+  assert.equal((await stream.readFeedback())[0],5);
+  assert.deepEqual(events,[3,1,5]);
+  stream.destroy();
+  maps[1]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(buffers.every(b => b.destroyed),true);
+  assert.deepEqual(events,[3,1,5]);
 });

@@ -230,9 +230,10 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
   // retry resource creation, and a failed update must not flip buffers.
   const committed = new Uint8Array(32);
   const slice = (p,n) => BigInt(p) | (BigInt(n) << 32n);
-  let currentView, failure, mailbox, staging, pending, closed = false;
-  // Kuda owns the 64-byte record format. Transfer at most one outstanding
-  // sample, without serializing the draw loop on mapAsync.
+  let currentView, failure, mailbox, pending, closed = false;
+  const readbacks = [];
+  // The host only transports bytes. Kuda validates serials and ignores
+  // stale replies, including maps that finish out of submission order.
   function feedback(bytes) {
     if (!scene_feedback || bytes.byteLength !== 64 || closed) throw new Error("Invalid KGPU feedback");
     new Uint8Array(memory.buffer,state,32).set(committed);
@@ -241,8 +242,15 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
     committed.set(new Uint8Array(memory.buffer,state,32));
   }
   function sample() {
-    if (!mailbox || pending) return;
-    staging ??= device.createBuffer({size:64,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    if (!mailbox) return;
+    let slot = readbacks.find(s => !s.busy);
+    if (!slot) {
+      if (readbacks.length === 3) return;
+      const buffer = device.createBuffer({size:64,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      readbacks.push(slot = {buffer, busy:false});
+    }
+    slot.busy = true;
+    const staging = slot.buffer;
     const copy = device.createCommandEncoder();
     copy.copyBufferToBuffer(mailbox,0,staging,0,64);
     device.queue.submit([copy.finish()]);
@@ -254,7 +262,7 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
       return bytes;
     }).catch(error => {
       if (!closed) failure = error;
-    }).finally(() => { pending = undefined; });
+    }).finally(() => { slot.busy = false; });
   }
   const player = createGPUPlayer({
     gpuDevice: device, gpuFormat: format,
@@ -288,7 +296,7 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
   }
   function destroy() {
     closed = true;
-    staging?.destroy();
+    for (const {buffer} of readbacks) buffer.destroy();
     player.close();
   }
   return {draw, destroy, feedback:scene_feedback ? feedback : undefined,
