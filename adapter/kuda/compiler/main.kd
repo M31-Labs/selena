@@ -352,7 +352,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo, /proc:exe
         return NativeCommand()
     }
     if os.argc() == 2 && os.argv(1) == "--self-test" {
-        if !selfTest() || !uniformChecks() || !discoveryChecks() || !levelChecks() || !simplifyChecks() || !meshletChecks() || !bindingChecks() || !graphChecks() || !scheduleChecks() || !graphShaderChecks() {
+        if !selfTest() || !memoryChecks() || !uniformChecks() || !discoveryChecks() || !levelChecks() || !simplifyChecks() || !meshletChecks() || !bindingChecks() || !graphChecks() || !scheduleChecks() || !graphShaderChecks() {
             return 1
         }
         return 0

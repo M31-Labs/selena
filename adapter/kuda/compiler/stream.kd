@@ -316,9 +316,10 @@ func feedbackCapture(file: str) -> bool uses /fs:rw, /io/stderr:wo {
 }
 
 // Use the project's own producer functions on the host.
-func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, capacity: usize, request: &LevelSource) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, initial: usize, request: &LevelSource) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
     var pathBuf: [4096]u8
     var buf: [512]u8
+    var capacity = initial
     var manifest = Code.{ data: buf[..], n: 0 }
     put(&mut manifest, "[package]\nname = \"")
     put(&mut manifest, pkgName)
@@ -326,7 +327,7 @@ func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, c
     if !emit(app, "kuda.toml", buf[0..manifest.n]) || !asset(app, "capture.kd", joined(pathBuf[..], assets, "capture.kd")) {
         return false
     }
-    if !kgpu.Edit(joined(pathBuf[..], app, "capture.kd"), "pkg capture", kgpu.Cat(buf[..], "pkg ", pkgName)) || !streamRuntime(root, app, "") || !shaderImports(root, app, pkgName, false, capacity) {
+    if !kgpu.Edit(joined(pathBuf[..], app, "capture.kd"), "pkg capture", kgpu.Cat(buf[..], "pkg ", pkgName)) || !streamRuntime(root, app, "") || !shaderImports(root, app, pkgName, false, &mut capacity) {
         return false
     }
     if request.bank.count != 0 || request.feedback {
@@ -357,6 +358,166 @@ func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, c
     return true
 }
 
+// A stream can split procedural data and algorithms into same-package
+// source files. Keep imports explicit so neighboring tools, tests and old
+// generated producers cannot become part of a build by accident.
+func sourceName(file: str) -> bool {
+    if file.len <= 3 || file.len > 128 || str.slice(file, file.len - 3, file.len) != ".kd" || file == "main.kd" {
+        return false
+    }
+    for i in 0..(file.len - 3) {
+        if !letter(file[i]) && !digit(file[i]) && file[i] != 45 { return false; }
+    }
+    return true
+}
+
+func stageSources(app: str, src: str, pkgName: str, original: str, mut buf: []mut u8) -> usize uses /fs:rw, /io/stderr:wo {
+    var out = Code.{ data: buf }
+    var scan = ShaderCursor.{ src: original }
+    var copied: usize
+    var deps: [32]str
+    var count: usize
+    while scan.at < original.len {
+        shaderToken(&mut scan)
+        if scan.token != "import" { continue; }
+        let start = scan.start
+        shaderToken(&mut scan)
+        if scan.token != "source" { continue; }
+        shaderToken(&mut scan)
+        let file = shaderLiteral(scan.token)
+        if count >= deps.len || !sourceName(file) || src.len + file.len + 1 >= 4096 {
+            eprintln("import source expects at most 32 sibling .kd files")
+            return 0
+        }
+        for i in 0..count {
+            if file == deps[i] {
+                eprintln("duplicate source import {}", file)
+                return 0
+            }
+        }
+        var pathBuf: [4096]u8
+        let data = fs.mmap_ro(joined(pathBuf[..], src, file))
+        if data.err != 0 {
+            eprintln("cannot read Kuda source {}", file)
+            return 0
+        }
+        var p = ShaderCursor.{ src: str.from_bytes(data.val) }
+        shaderToken(&mut p)
+        let prefix = p.token == "pkg"
+        shaderToken(&mut p)
+        // Own the staged names so sources can never replace generated files.
+        var nameBuf: [32]u8
+        var name = Code.{ data: nameBuf[..] }
+        graphNumber(&mut name, "source_", count, ".kd")
+        let ok = prefix && p.token == pkgName && emit(app, str.from_bytes(nameBuf[0..name.n]), data.val)
+        fs.munmap(data.val)
+        if !ok {
+            eprintln("expected pkg {} in {}", pkgName, file)
+            return 0
+        }
+        deps[count] = file
+        count += 1
+        put(&mut out, str.slice(original, copied, start))
+        copied = scan.at
+        if copied < original.len && original[copied] == 59 { copied += 1; }
+    }
+    put(&mut out, str.slice(original, copied, original.len))
+    if out.n >= buf.len {
+        eprintln("stream main.kd exceeds the 128 KiB source limit")
+        return 0
+    }
+    return out.n
+}
+
+// Kuda 0.12 caps WASM at 64 pages or exactly the size of static data
+// for larger modules. The player grows memory once for the state, input
+// and output. Set the ceiling from the linked frame budget without
+// inflating the initial allocation or touching any code/data sections.
+struct MemoryLimit {
+    start: usize,
+    end: usize,
+    pages: u64,
+    ceiling: u64,
+}
+
+func memoryLimit(data: []u8, capacity: usize) -> MemoryLimit {
+    var invalid: MemoryLimit
+    var r = wire.NewByteReader(data)
+    if capacity == 0 || capacity > 67108864 || wire.ReadU32LE(&mut r) != 0x6d736100 || wire.ReadU32LE(&mut r) != 1 { return invalid; }
+    while r.pos < data.len {
+        let start = r.pos
+        let tag = wire.ReadU8(&mut r)
+        let size = wire.ReadUvarint(&mut r)
+        if r.err != wire.CursorError.Ok || size > (data.len - r.pos) as u64 { return invalid; }
+        let end = r.pos + (size as usize)
+        if tag != 5 { r.pos = end; continue; }
+        if wire.ReadUvarint(&mut r) != 1 || wire.ReadUvarint(&mut r) != 1 { return invalid; }
+        let pages = wire.ReadUvarint(&mut r)
+        let prior = wire.ReadUvarint(&mut r)
+        let needed = pages + ((capacity + 64 + 65535) / 65536) as u64
+        if r.err != wire.CursorError.Ok || r.pos != end || pages > prior || prior > 65536 || needed > 65536 { return invalid; }
+        var ceiling = prior
+        if ceiling < needed { ceiling = needed; }
+        return MemoryLimit.{ start: start, end: end, pages: pages, ceiling: ceiling }
+    }
+    return invalid
+}
+
+func memorySection(m: MemoryLimit, mut buf: []mut u8) -> usize {
+    var w = wire.NewByteWriter(buf)
+    let len = 2 + wire.UvarintLen(m.pages) + wire.UvarintLen(m.ceiling)
+    if !wire.WriteU8(&mut w, 5) || !wire.WriteUvarint(&mut w, len as u64) ||
+       !wire.WriteU8(&mut w, 1) || !wire.WriteU8(&mut w, 1) ||
+       !wire.WriteUvarint(&mut w, m.pages) || !wire.WriteUvarint(&mut w, m.ceiling) { return 0; }
+    return w.pos
+}
+
+func wasmPart(fd: i32, at: usize, bytes: []u8) -> bool uses /fs:rw {
+    var pos: usize
+    while pos < bytes.len {
+        let n = fs.pwrite(fd, (at + pos) as u64, bytes[pos..])
+        if n.err != 0 || n.val == 0 || n.val > bytes.len - pos { return false; }
+        pos += n.val
+    }
+    return true
+}
+
+func streamModule(web: str, wasm: str, capacity: usize) -> bool uses /fs:rw, /io/stderr:wo {
+    let data = fs.mmap_ro(wasm)
+    if data.err != 0 { return false; }
+    defer fs.munmap(data.val)
+    let m = memoryLimit(data.val, capacity)
+    if m.start == 0 {
+        eprintln("expected a bounded wasm32 producer memory and a KGPU frame of at most 64 MiB")
+        return false
+    }
+    var buf: [32]u8
+    let n = memorySection(m, buf[..])
+    var pathBuf: [4096]u8
+    let name = joined(pathBuf[..], web, "producer.wasm")
+    if n == 0 || fs.exists(name) { return false; }
+    let file = fs.open_rw(name)
+    if file.err != 0 { return false; }
+    defer fs.close(file.val)
+    return wasmPart(file.val, 0, data.val[0..m.start]) &&
+        wasmPart(file.val, m.start, buf[0..n]) &&
+        wasmPart(file.val, m.start + n, data.val[m.end..])
+}
+
+func memoryChecks() -> bool {
+    // 83 pages of static data, a 5 MiB upload and 64 bytes of state
+    // require a two-byte limit. Exercise custom sections and truncation.
+    let sample = b"\x00asm\x01\x00\x00\x00\x00\x01\x00\x05\x04\x01\x01\x53\x53"
+    let m = memoryLimit(sample, 5242880)
+    var check: [16]u8
+    let n = memorySection(m, check[8..])
+    for i in 0..8 { check[i] = sample[i]; }
+    let again = memoryLimit(check[0..(8 + n)].as_bytes(), 64)
+    return m.start == 11 && m.end == 17 && m.pages == 83 && m.ceiling == 164 &&
+        n == 7 && again.pages == 83 && again.ceiling == 164 &&
+        memoryLimit(sample[0..16], 64).start == 0 && memoryLimit(sample, 67108865).start == 0
+}
+
 func stageStream(root: str, src: str, output: str, assets: str, native: bool) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
     var a: [4096]u8
     var b: [4096]u8
@@ -382,6 +543,10 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     if pkgName == "" || pkgName.len > 128 {
         return false
     }
+    var code: [131072]u8
+    let n = stageSources(app, src, pkgName, lexer.src, code[..])
+    if n == 0 { return false; }
+    lexer.src = str.from_bytes(code[0..n])
     var request: LevelSource
     if !levelSource(lexer.src, &mut request) {
         eprintln("use @mesh_bank(assets,coarse,middle,page,heap(vertices),budget) or one @mesh_lod(2..16) or embed authored levels.bin, and at most one @meshlets(...), @spatial_meshlets(...) or @paged_meshlets(...) with one positive count per level and at most 64 total")
@@ -405,12 +570,18 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     }
     if output == "" {
         let check = [os.env("KUDA").unwrap_or("kuda"), "check", app]
-        return streamRuntime(root, app, "") && shaderImports(root, app, pkgName, true, capacity) && runBuild(check[..])
+        return streamRuntime(root, app, "") && shaderImports(root, app, pkgName, true, &mut capacity) && runBuild(check[..])
     }
     if !copyInput(web, "app.mjs", joined(c[..], src, "app.mjs")) || !copyInput(web, "index.html", joined(c[..], src, "index.html")) {
         return false
     }
-    if !streamRuntime(root, app, joined(c[..], web, "kgpu.mjs")) || !shaderImports(root, app, pkgName, false, capacity) {
+    // Offer the source GLB only when the project's page links to it.
+    let page = fs.mmap_ro(joined(c[..], web, "index.html"))
+    if page.err != 0 { return false; }
+    let download = str.contains(str.from_bytes(page.val), "href=\"./scene.glb\"")
+    fs.munmap(page.val)
+    if download && !copyInput(web, "scene.glb", joined(c[..], src, "scene.glb")) { return false; }
+    if !streamRuntime(root, app, joined(c[..], web, "kgpu.mjs")) || !shaderImports(root, app, pkgName, false, &mut capacity) {
         return false
     }
     if !asset(web, "device.mjs", joined(c[..], assets, "device.mjs")) {
@@ -418,7 +589,7 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     }
     // Build outside the distribution so SDK receipts stay private.
     let wasm = joined(c[..], root, "producer.wasm")
-    if !buildModule(app, wasm) || !copyInput(web, "producer.wasm", wasm) {
+    if !buildModule(app, wasm) || !streamModule(web, wasm, capacity) {
         return false
     }
     let parent = str.from_bytes(path.Dirname(output.bytes()))

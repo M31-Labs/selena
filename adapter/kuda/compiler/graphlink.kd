@@ -547,6 +547,17 @@ func linkGraph(app: str, pkgName: str, imports: []ShaderImport, mut formats: []m
         return false
     }
     *capacity += graphFrameBytes(&g)
+    // A procedural mesh has no source file whose length can reserve
+    // its index upload. All passes bind the same u32 index buffer.
+    var indexBytes: usize
+    for i in 0..g.passCount {
+        let stream = g.passes[i].vertexSource
+        if stream != 0 {
+            let n = (g.buffers[stream - 1].count / 2) * 4
+            if n > indexBytes { indexBytes = n; }
+        }
+    }
+    *capacity += bindingRound(indexBytes, 16)
     if check {
         graphSummary(&g)
     }

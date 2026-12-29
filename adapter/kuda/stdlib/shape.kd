@@ -18,11 +18,11 @@ const TurnCurveLimit: u32 = 8
 
 struct TurnLayout {
     status: u32,
+    reversed: bool,
     segments: usize,
     vertices: usize,
     triangles: usize,
     chordBoundUm: f64,
-    reversed: bool,
 }
 
 func turnInRange(p: TurnPoint) -> bool {

@@ -84,6 +84,7 @@ func studyAsset(path: []u8, mode: str) -> str {
         return "index.html"
     }
     if streamPreview(mode) {
+        if text.Equal(path, b"/scene.glb") { return "scene.glb"; }
         if text.Equal(path, b"/kgpu.mjs") {
             return "kgpu.mjs"
         }
@@ -219,6 +220,7 @@ func contentType(name: str) -> []u8 {
     if web.Ends(name.bytes(), b".mjs") {
         return b"text/javascript"
     }
+    if name == "scene.glb" { return b"model/gltf-binary"; }
     return web.Mime(name.bytes())
 }
 
@@ -256,6 +258,20 @@ func sendFile(client: i32, root: str, name: str, head: bool) uses /fs:ro, /net/t
     }
 }
 
+func assetName(mode: str, path: []u8) -> str {
+    if mode == "cull" { return cullAsset(path); }
+    if mode == "pulse" { return pulseAsset(path); }
+    if mode == "opal" || streamPreview(mode) { return studyAsset(path, mode); }
+    return sceneAsset(path)
+}
+
+func assetRoot(root: str, mode: str, name: str) -> str {
+    if mode == "opal" && (name == "index.html" || name == "app.mjs") {
+        return "examples/kuda/opal"
+    }
+    return root
+}
+
 func handle(client: i32, root: str, mode: str) uses /fs:ro, /net/tcp:rw {
     var buf: [8192]u8
     var used: usize = 0
@@ -280,30 +296,46 @@ func handle(client: i32, root: str, mode: str) uses /fs:ro, /net/tcp:rw {
         }
         let url = request[msg.path..msg.end]
         let path = url[0..web.Find(url, 0, 63)]
-        var name = ""
-        if mode == "cull" {
-            name = cullAsset(path)
-        } else if mode == "pulse" {
-            name = pulseAsset(path)
-        } else if mode == "opal" || streamPreview(mode) {
-            name = studyAsset(path, mode)
-            if mode == "opal" && (name == "index.html" || name == "app.mjs") {
-                sendFile(client, "examples/kuda/opal", name, msg.method == 5)
-                return
-            }
-        } else {
-            name = sceneAsset(path)
-        }
-        sendFile(client, root, name, msg.method == 5)
+        let name = assetName(mode, path)
+        sendFile(client, assetRoot(root, mode, name), name, msg.method == 5)
         return
     }
     header(client, 431, b"text/plain", 0)
 }
 
-// Exercise the same listener, parser and asset paths as the browser on a
-// temporary loopback port. Allow for Meridian's embedded model, shaders,
-// plans and the HTTP headers. Only the built-in checks buffer a full reply.
+func validPrefix(data: []u8, mime: []u8) -> bool {
+    if text.Equal(mime, b"application/wasm") {
+        return data.len >= 8 && text.Equal(data[0..8], b"\x00asm\x01\x00\x00\x00")
+    }
+    if text.Equal(mime, b"model/gltf-binary") {
+        return data.len >= 8 && text.Equal(data[0..8], b"glTF\x02\x00\x00\x00")
+    }
+    return data.len != 0
+}
+
+// The probe runs both ends of one loopback connection on a single thread.
+// A large GET would block inside handle before the client can start reading.
+// Use HEAD above 32 KiB, verify Content-Length and read the prefix on disk.
 func probe(root: str, mode: str, listener: i32, addr: str, path: str, code: usize, mime: []u8) -> bool uses /net/tcp:rw, /fs:ro {
+    var expected: u64 = 0
+    var verb: []u8 = b"GET"
+    let limit: usize = 32768
+    if code == 200 {
+        let url = path.bytes()
+        let name = assetName(mode, url[0..web.Find(url, 0, 63)])
+        let file = openAsset(assetRoot(root, mode, name), name)
+        if file < 0 { return false; }
+        defer fs.close(file)
+        let size = fs.fsize(file)
+        if size.err != 0 || size.val == 0 { return false; }
+        expected = size.val
+        if expected > (limit as u64) {
+            verb = b"HEAD"
+            var prefix: [8]u8
+            let r = fs.pread(file, 0, prefix[..])
+            if r.err != 0 || r.val != prefix.len || !validPrefix(prefix[..], mime) { return false; }
+        }
+    }
     let client = net.dial_timeout(addr, 2000)
     if client.err != 0 {
         return false
@@ -315,7 +347,7 @@ func probe(root: str, mode: str, listener: i32, addr: str, path: str, code: usiz
     }
     defer net.close(peer.val)
     var req: [512]u8
-    let n = web.Request(req[..], b"GET", path.bytes(), addr.bytes(), b"")
+    let n = web.Request(req[..], verb, path.bytes(), addr.bytes(), b"")
     if n > req.len {
         return false
     }
@@ -324,8 +356,9 @@ func probe(root: str, mode: str, listener: i32, addr: str, path: str, code: usiz
         return false
     }
     handle(peer.val, root, mode)
-    var reply: [2097152]u8
+    var reply: [33280]u8
     var used: usize = 0
+    let head = expected > (limit as u64)
     while used < reply.len {
         let read = net.read_timeout(client.val, reply[used..reply.len], 2000)
         if read.err != 0 || read.val == 0 {
@@ -333,7 +366,7 @@ func probe(root: str, mode: str, listener: i32, addr: str, path: str, code: usiz
         }
         used += read.val
         let data = reply[0..used].as_bytes()
-        let msg = web.Parse(data, false)
+        let msg = web.Parse(data, head)
         if msg.state == 0 {
             continue
         }
@@ -343,13 +376,8 @@ func probe(root: str, mode: str, listener: i32, addr: str, path: str, code: usiz
         if !text.Equal(web.Header(data, msg.headers, b"Content-Type"), mime) {
             return false
         }
-        if code != 200 {
-            return msg.length == 0
-        }
-        if text.Equal(mime, b"application/wasm") {
-            return msg.length > 4 && text.Equal(data[msg.body..(msg.body + 4)], b"\x00asm")
-        }
-        return msg.length != 0
+        if (msg.length as u64) != expected { return false; }
+        return code != 200 || head || validPrefix(data[msg.body..used], mime)
     }
     return false
 }
@@ -383,6 +411,9 @@ func verify(root: str, mode: str) -> bool uses /net/tcp:rw, /fs:ro {
         modules[1] = "/kgpu.mjs"
         wasm = "/producer.wasm"
         if !probe(root, mode, server.val, addr, "/plan.json", 404, b"text/plain") {
+            return false
+        }
+        if available(root, "scene.glb") && !probe(root, mode, server.val, addr, "/scene.glb", 200, b"model/gltf-binary") {
             return false
         }
     } else if mode == "opal" {

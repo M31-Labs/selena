@@ -165,7 +165,7 @@ func shaderPackage(app: str, item: &ShaderImport, id: usize, computeId: usize, s
     return out.n < buf.len && emit(dir, "bindings.kd", buf[0..out.n])
 }
 
-func shaderImports(root: str, app: str, pkgName: str, check: bool, initial: usize) -> bool uses /fs:rw, /io/stderr:wo {
+func shaderImports(root: str, app: str, pkgName: str, check: bool, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
     var pathBuf: [4096]u8
     let data = fs.mmap_ro(joined(pathBuf[..], app, "main.kd"))
     if data.err != 0 {
@@ -210,16 +210,15 @@ func shaderImports(root: str, app: str, pkgName: str, check: bool, initial: usiz
         put(&mut deps, str.slice(item.file, 0, item.file.len - 4))
         put(&mut deps, "\" }\n")
     }
-    var capacity = initial
     var formats: [64]u8
-    if fs.exists(joined(pathBuf[..], app, "scene.graph")) && !linkGraph(app, pkgName, imports[0..count], formats[..], stock, check, &mut capacity) {
+    if fs.exists(joined(pathBuf[..], app, "scene.graph")) && !linkGraph(app, pkgName, imports[0..count], formats[..], stock, check, capacity) {
         return false
     }
-    if capacity > 67108864 {
+    if *capacity > 67108864 {
         eprintln("KGPU frame capacity exceeds 64 MiB")
         return false
     }
-    if !frameBudget(app, pkgName, capacity) {
+    if !frameBudget(app, pkgName, *capacity) {
         return false
     }
     if count == 0 {

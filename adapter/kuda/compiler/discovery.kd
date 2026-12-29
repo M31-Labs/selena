@@ -326,6 +326,8 @@ func discoveryChecks() -> bool {
     if plan.file != "water" || plan.alias != "" || nextDependency(embedded, plan.end).file != "" {
         return false
     }
+    if !sourceName("rig_2.kd") || sourceName("main.kd") || sourceName("../tools.kd") ||
+        sourceName("lib/other.kd") || sourceName(".kd") || sourceName("figure.sel") { return false; }
     let malformed = ["import shader \"a.sel\"", "import shader \"a.sel\" as x target", "import shader \"a.sel\" as 3", "import shader \"a.sel\"\nas x", "import shader \"a.sel\" as x extra", "func f() {}\nimport shader \"a.sel\" as x"]
     for i in 0..malformed.len {
         let item = nextShaderImport(malformed[i], 0)

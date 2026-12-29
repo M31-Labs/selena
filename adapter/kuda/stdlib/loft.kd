@@ -16,10 +16,10 @@ const LoftShortBuffer: u32 = 6
 
 struct LoftLayout {
     status: u32,
+    reversed: bool,
     sides: usize,
     vertices: usize,
     triangles: usize,
-    reversed: bool,
 }
 
 // Signed radial projection of the edge's right normal at p. Bound every
