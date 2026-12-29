@@ -18,7 +18,7 @@ func shift(phase: usize, time: usize) -> f32 {
     return ((wave(phase + time) as f32) - (wave(phase) as f32)) / 8388608.0f32
 }
 
-// Only the four leaders establish cache priority. All are in flight
+// Only the six leaders establish cache priority. All are in flight
 // zero, with their pivot at the origin and unit model radius.
 func sizeAt(scale: f32, id: usize, tick: usize) -> f32 {
     let pulse = wave(73 * id + 57 + 5 * tick)
@@ -36,10 +36,10 @@ func sizeAt(scale: f32, id: usize, tick: usize) -> f32 {
     return (q as f32) / 4096.0f32
 }
 
-// Check the GPU mask independently against the four animated leaders,
+// Check the GPU mask independently against the six animated leaders,
 // including the edge falloff and 2.5% preference for retained demand.
-// The larger two scores win, ties by ID.
-func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tick: usize, side: u32, prior: u32, demand: u32) -> bool {
+// Spend the heap in descending score order, breaking ties by model ID.
+func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tick: usize, side: u32, prior: u32, c: &Cache, bank: &Bank) -> bool {
     var m: [16]f32
     for k in 0..16 {
         m[k] = scalar(b, view + k * 4)
@@ -51,8 +51,8 @@ func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tic
     if lens <= 0 || !math.IsFiniteF32(lens) {
         return false
     }
-    var scores: [4]f32
-    for id in 0..4 {
+    var scores: [models]f32
+    for id in 0..models {
         let p = seeds + 16 * id
         let x = scalar(b, p) + shift(173 + (id * 37) % 64, 2 * tick) * 0.02734375f32
         let y = scalar(b, p + 4) + shift(43 + (id * 29) % 64, tick) * 0.015625f32
@@ -75,16 +75,27 @@ func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tic
         }
     }
     var expected: u32
-    for id in 0..4 {
-        var ahead: usize
-        for j in 0..4 {
-            if scores[j] > scores[id] || (scores[j] == scores[id] && j < id) {
-                ahead += 1
+    var hint: u32
+    var available = heapVertices
+    for rank in 0..models {
+        var best: usize
+        var score: f32
+        for i in 0..models {
+            if scores[i] > score {
+                best = i
+                score = scores[i]
             }
         }
-        if scores[id] > 0 && ahead < 2 {
-            expected |= 1u32 << (id as u32)
+        if score == 0 { break; }
+        scores[best] = 0
+        let size = aligned(bank.cuts[2 * models + best] >> 16)
+        if size > available { continue; }
+        available -= size
+        let flag = 1u32 << (best as u32)
+        expected |= flag
+        if hint == 0 && (c.live & flag) == 0 {
+            hint = (best as u32) + 1
         }
     }
-    return demand == expected
+    return c.demand == expected && c.hint == hint
 }

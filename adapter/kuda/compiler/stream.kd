@@ -274,35 +274,33 @@ func frameBudget(app: str, pkgName: str, capacity: usize) -> bool uses /fs:rw, /
     return emit(app, "budget.kd", source[0..code.n])
 }
 
-// Replay a GPU feedback stream through the same callback as WebGPU.
-// A first pass without the sidecar produces demand from pinned geometry.
+// A live producer writes the frame to the append-only capture, then
+// signals the validator on fd 4. Only validated bytes reach Vulkan.
+// Consume every response, including the final one, before closing the pipe.
+// --feedback takes the same records from stdin for deterministic playback.
 func feedbackCapture(file: str) -> bool uses /fs:rw, /io/stderr:wo {
-    let init = """
-        var state: [32]u8
-            var events: [16384]u8
-            let source = fs.open_ro("requests.bin")
-            if source.err != 0 && source.err != 2 { return false; }
-            let requested = source.err == 0
-            if requested {
-                defer fs.close(source.val)
-                let n = packets.len / 12 * 64
-                let bytes = fs.fsize(source.val)
-                if bytes.err != 0 || bytes.val != (n as u64) { return false; }
-                let loaded = fs.pread(source.val, 0, events[0..n])
-                if loaded.err != 0 || loaded.val != n { return false; }
-            }
+    let modes = """
+        liveCapture = os.argc() == 3 && (os.argv(2) == "--live" || os.argv(2) == "--live-sync")
+            captureReplies = liveCapture || (os.argc() == 3 && os.argv(2) == "--feedback")
         """
     let receive = """
-        if requested && i != 0 {
-                    let offset = (i - 1) * 64
-                    if SceneFeedback(state[..], events[offset..(offset + 64)].as_bytes()) != 1 {
-                        eprintln("Kuda rejected GPU feedback before frame {}", i + 1)
-                        return false
+        if captureReplies {
+                    if liveCapture {
+                        let sent = fs.write_file("/proc/self/fd/4", b".")
+                        if sent.err != 0 || sent.val != 1 { return false; }
+                    }
+                    arena reply(64B) {
+                        let event: []u8 = io.read_stdin(reply)
+                        if event.len != 64 || SceneFeedback(state[..], event) != 1 {
+                            eprintln("Missing or invalid GPU feedback for frame {}", i + 1)
+                            return false
+                        }
                     }
                 }
-                let n = SceneFrame(
         """
-    return kgpu.Edit(file, "var state: [32]u8", init) && kgpu.Edit(file, "let n = SceneFrame(", receive)
+    return kgpu.Edit(file, "// Enable only the input modes supported by this producer.", modes) &&
+           kgpu.Edit(file, "// Receive the submitted frame's feedback here.", receive) &&
+           kgpu.Edit(file, "usage: producer inputs.bin > frames.bin", "usage: producer inputs.bin [--feedback < feedback.bin] > frames.bin")
 }
 
 // Use the project's own producer functions on the host.
@@ -318,6 +316,11 @@ func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, c
     }
     if !kgpu.Edit(joined(pathBuf[..], app, "capture.kd"), "pkg capture", kgpu.Cat(buf[..], "pkg ", pkgName)) || !streamRuntime(root, app, "") || !shaderImports(root, app, pkgName, false, capacity) {
         return false
+    }
+    if request.bank.count != 0 || request.feedback {
+        let capture = joined(pathBuf[..], app, "capture.kd")
+        if !kgpu.Edit(capture, "/io/stderr:wo, /io/stdout:wo {", "/io/stderr:wo, /io/stdout:wo, /io/stdin:ro {") ||
+           !kgpu.Edit(capture, "/io/stdout:wo, /env:ro {", "/io/stdout:wo, /io/stdin:ro, /env:ro {") { return false; }
     }
     if request.bank.count != 0 && !bankCapture(app) { return false; }
     if request.feedback && !feedbackCapture(joined(pathBuf[..], app, "capture.kd")) { return false; }

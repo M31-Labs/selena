@@ -85,27 +85,7 @@ func copyFile(src: str, dest: str) -> bool uses /fs:rw {
     return written.err == 0 && written.val == data.val.len
 }
 
-// Native replay validates a whole recording before GPU submission. Run
-// the same GPU graph over pinned geometry in a private directory first.
-// Kuda consumes record i only before frame i+1 in the delivery pass.
-func planRequests(work: str, trace: str, windows: bool, device: str) -> bool uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
-    var dir: [4096]u8
-    var a: [4096]u8
-    var b: [4096]u8
-    let plan = join(dir[..], work, "demand")
-    if fs.mkdir_all(plan).err != 0 ||
-        !copyFile(join(a[..], trace, "inputs.bin"), join(b[..], plan, "inputs.bin")) { return false; }
-    let producer = join(a[..], trace, "producer")
-    let capture = ["-C", plan, "sh", "-C", "-c", "exec \"$1\" inputs.bin > frames.bin", "plan", producer]
-    if !run(capture[..]) || !replay(work, plan, windows, device, false) { return false; }
-    if !copyFile(join(a[..], plan, "feedback.bin"), join(b[..], trace, "requests.bin")) {
-        eprintln("expected a feedback(u32, 16) buffer for scene_feedback")
-        return false
-    }
-    return true
-}
-
-func record(work: str, kuda: str, project: str, trace: str, input: str, windows: bool, device: str) -> bool uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+func record(work: str, kuda: str, project: str, trace: str, input: str) -> bool uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo {
     var a: [4096]u8
     var b: [4096]u8
     var compiler = os.env("SELENA").unwrap_or("")
@@ -127,7 +107,9 @@ func record(work: str, kuda: str, project: str, trace: str, input: str, windows:
     }
     let file = join(b[..], trace, "inputs.bin")
     if input == "" || str.starts_with(input, "--") {
-        if !defaultInputs(file, input) {
+        var flag: [4096]u8
+        let bank = fs.exists(join(flag[..], trace, "async.pages"))
+        if !defaultInputs(file, input, bank) {
             eprintln("expected --orbit, --revisit, --sweep[=N], --size=N (N from 1 to 2048) or a readable packet file")
             return false
         }
@@ -135,9 +117,8 @@ func record(work: str, kuda: str, project: str, trace: str, input: str, windows:
         eprintln("cannot read packets from {}", input)
         return false
     }
-    if fs.exists(join(b[..], trace, "feedback.size")) && !planRequests(work, trace, windows, device) {
-        return false
-    }
+    // Feedback producers run together with the player in replay().
+    if fs.exists(join(b[..], trace, "feedback.size")) { return true; }
     // Keep data out of proc.run's bounded diagnostic buffer. No paths
     // or user input are interpolated into the redirection.
     if fs.exists(join(b[..], trace, "async.pages")) {
@@ -212,8 +193,8 @@ func module(trace: str, id: u32, source: []u8) -> bool uses /fs:rw, /proc:exec, 
     return run(compile[..]) && run(check[..])
 }
 
-// The Kuda validator checks all record boundaries and resource lifetimes
-// before the first compiler or driver call.
+// Called only on complete, validated frames. Live mode compiles each new
+// artifact before forwarding its frame to the persistent player.
 func modules(trace: str, frames: []u8, count: usize) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
     var base: usize = 0
     for tick in 0..count {
@@ -260,7 +241,42 @@ func windowsPlayer(work: str, output: str) -> bool uses /fs:rw, /proc:exec, /io/
     return run(headers[..]) && run(compile[..])
 }
 
-func replay(work: str, trace: str, windows: bool, device: str, timing: bool) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo, /env:ro {
+func checkTrace(trace: str, side: u32, count: usize) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo {
+    var b: [4096]u8
+    var c: [4096]u8
+    let table = fs.mmap_ro(join(c[..], trace, "pipelines.bin"))
+    if table.err != 0 {
+        return false
+    }
+    defer fs.munmap(table.val)
+    let frames = fs.mmap_ro(join(b[..], trace, "frames.bin"))
+    if frames.err != 0 {
+        return false
+    }
+    defer fs.munmap(frames.val)
+    if (validate.Check(frames.val, table.val, side) as usize) != count || !modules(trace, frames.val, count) {
+        eprintln("shader compilation failed or input count differs from trace")
+        return false
+    }
+    return true
+}
+
+func runTrace(trace: str, player: str, size: str, device: str, windows: bool, timing: bool) -> bool uses /proc:exec, /io/stderr:wo {
+    var selected = device
+    if timing && selected == "" {
+        selected = "auto"
+    }
+    let execute = ["-C", trace, player, size, selected, "timestamps.bin"]
+    var nargs: usize = 4
+    if timing {
+        nargs = 6
+    } else if device != "" {
+        nargs = 5
+    }
+    return invoke(execute[0..nargs], true, windows)
+}
+
+func replay(work: str, trace: str, windows: bool, device: str, timing: bool, syncPages: bool) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo, /env:ro {
     var a: [4096]u8
     var b: [4096]u8
     var c: [4096]u8
@@ -277,21 +293,13 @@ func replay(work: str, trace: str, windows: bool, device: str, timing: bool) -> 
         return false
     }
     let size = fileName(width[..], side, "")
-    let table = fs.mmap_ro(join(c[..], trace, "pipelines.bin"))
-    if table.err != 0 {
-        return false
-    }
-    defer fs.munmap(table.val)
-    let frames = fs.mmap_ro(join(b[..], trace, "frames.bin"))
-    if frames.err != 0 {
-        return false
-    }
-    defer fs.munmap(frames.val)
     let count = inputs.val.len / 12
-    if (validate.Check(frames.val, table.val, side) as usize) != count || !modules(trace, frames.val, count) {
-        eprintln("shader compilation failed or input count differs from trace")
+    let live = fs.exists(join(c[..], trace, "feedback.size"))
+    if syncPages && (!live || !fs.exists(join(c[..], trace, "async.pages"))) {
+        eprintln("--sync-pages requires a live mesh bank")
         return false
     }
+    if !live && !checkTrace(trace, side, count) { return false; }
     var name = "player"
     if windows {
         name = "player.exe"
@@ -311,20 +319,14 @@ func replay(work: str, trace: str, windows: bool, device: str, timing: bool) -> 
             }
         }
     }
-    var selected = device
-    if timing && selected == "" {
-        selected = "auto"
-    }
-    let execute = ["-C", trace, player, size, selected, "timestamps.bin"]
-    var nargs: usize = 4
-    if timing {
-        nargs = 6
-    } else if device != "" {
-        nargs = 5
-    }
-    if !invoke(execute[0..nargs], true, windows) {
+    if live {
+        if !runLive(trace, player, size, device, timing, syncPages, count) { return false; }
+    } else if !runTrace(trace, player, size, device, windows, timing) {
         return false
     }
+    let frames = fs.mmap_ro(join(b[..], trace, "frames.bin"))
+    if frames.err != 0 { return false; }
+    defer fs.munmap(frames.val)
     if timing && !reportTiming(trace, frames.val, count) {
         return false
     }
@@ -378,7 +380,11 @@ func generateFleet(kuda: str, name: str, project: str) -> bool uses /proc:exec, 
     return run(args[0..n])
 }
 
-func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo, /io/stdin:ro {
+    if os.argc() == 2 && os.argv(1) == "--live-gate" {
+        if liveGate() { return 0; }
+        return 1
+    }
     if os.argc() == 2 && os.argv(1) == "--self-test" {
         timingChecks()
         assert(bridgeTimeout("<3>WSL (42 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110\n"))
@@ -399,6 +405,7 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
     var start: usize = 1
     var windows = false
     var timing = false
+    var syncPages = false
     var tune = false
     var recorded = false
     var device = ""
@@ -407,6 +414,10 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
         start += 1
         if option == "--tune" && !tune {
             tune = true
+            continue
+        }
+        if option == "--sync-pages" && !syncPages {
+            syncPages = true
             continue
         }
         if option == "--timing" && !timing {
@@ -437,8 +448,8 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
         }
     }
     let argc = os.argc() - start
-    if argc < 2 || argc > 3 || (recorded && argc != 2) || (tune && (recorded || tuneChecker(os.argv(start)) == "")) {
-        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] [--timing] ([--tune] (PRESET|PROJECT) NEW-DIR [--orbit|--revisit|--sweep[=N]|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR)")
+    if argc < 2 || argc > 3 || (recorded && argc != 2) || (syncPages && (recorded || tune)) || (tune && (recorded || tuneChecker(os.argv(start)) == "")) {
+        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] [--timing] ([--sync-pages] [--tune] (PRESET|PROJECT) NEW-DIR [--orbit|--revisit|--sweep[=N]|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR)")
         eprintln("Replay tide, lantern, solstice, convoy or a project. Replay or tune meridian, fleet, spatial, motion or million. Append -auto to any fleet preset for generated detail levels.")
         return 2
     }
@@ -490,10 +501,10 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
         if !importTrace(source, trace) {
             return 1
         }
-    } else if !record(work, kuda, project, trace, input, windows, device) {
+    } else if !record(work, kuda, project, trace, input) {
         return 1
     }
-    if !tune && !replay(work, trace, windows, device, timing) {
+    if !tune && !replay(work, trace, windows, device, timing, syncPages) {
         return 1
     }
     let parent = str.from_bytes(path.Dirname(output.bytes()))

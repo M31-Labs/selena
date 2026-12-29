@@ -21,7 +21,7 @@ func setMode(mut frames: []mut u8, control: &Control, mode: u32) {
     var start: usize
     for tick in 0..ticks {
         let at = control.flags[tick]
-        let mask = word(frames.as_bytes(), at) & 15
+        let mask = word(frames.as_bytes(), at) & maskAll
         var flags = wire.NewByteWriter(frames[at..(at + 4)])
         wire.WriteU32LE(&mut flags, mode | mask)
         let end = start + (word(frames.as_bytes(), start + 8) as usize)
@@ -71,7 +71,7 @@ func same(dir: str, name: str, data: []u8) -> bool uses /fs:ro {
 }
 
 func compare(dir: str, base: str, mode: u32, counts: []u8, feedback: []u8, side: u32) -> bool uses /fs:ro, /io/stderr:wo, /io/stdout:wo {
-    var enabled: [6996]u8
+    var enabled: [drawBytes]u8
     var requests: [2112]u8
     if read(base, "indirect.bin", enabled[..]) != counts.len || read(base, "feedback.bin", requests[..]) != feedback.len {
         return false
@@ -80,7 +80,7 @@ func compare(dir: str, base: str, mode: u32, counts: []u8, feedback: []u8, side:
     var changed: u32
     for tick in 0..ticks {
         let at = tick * 64
-        if !text.Equal(requests[at..(at + 44)], feedback[at..(at + 44)]) {
+        if !text.Equal(requests[at..(at + 64)], feedback[at..(at + 64)]) {
             eprintln("Control changed streaming feedback on tick {}", tick)
             return false
         }
@@ -89,9 +89,9 @@ func compare(dir: str, base: str, mode: u32, counts: []u8, feedback: []u8, side:
             let p = (tick * draws + draw) * 4
             let after = word(enabled[..], p)
             let before = word(counts, p)
-            // Four leaders, 24 shadow draws and the distant silhouettes
+            // Six leaders, 36 shadow draws and the distant silhouettes
             // are unchanged. Only camera suffixes can lose a cone.
-            if after > before || (draw < 29 && before != after) || (mode == noCones && draw < 41 && before != after) {
+            if after > before || (draw < cameraStart && before != after) || (mode == noCones && draw < cameraStart + parts && before != after) {
                 eprintln("Unexpected control count on tick {} draw {}", tick, draw)
                 return false
             }

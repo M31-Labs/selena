@@ -1,0 +1,134 @@
+pkg convoycheck
+
+func firstVertex(c: &Cache, part: usize) -> u32 {
+    let id = part % models
+    if part < models { return (id * 96) as u32; }
+    if part < 2 * models { return (models * 96 + id * 384) as u32; }
+    return c.offsets[id]
+}
+
+// Depth uses a single solid tier. A partial transition contributes
+// nothing. Coarse and middle leaders can include zero padding.
+func depthRange(c: &Cache, bank: &Bank, id: usize, instances: u32, first: u32, length: u32) -> bool {
+    if instances == 0 { return first == 0 && length == 0; }
+    if instances != 1 { return false; }
+    if first == firstVertex(c, id) { return length == 96; }
+    if first == firstVertex(c, models + id) { return length == 384; }
+    return c.offsets[id] != 0 && first == c.offsets[id] && length == (bank.lengths[id] / 32) as u32
+}
+
+// Compare every Vulkan tuple against an address derived from the
+// uploaded data. Allocation padding and old page tails are never drawn.
+func argumentsFit(c: &Cache, bank: &Bank, counts: []u8, args: []u8) -> bool {
+    for i in 0..draws {
+        let at = i * 20
+        let length = word(args, at)
+        let instances = word(args, at + 4)
+        let first = word(args, at + 8)
+        if instances != word(counts, i * 4) || word(args, at + 12) != 0 || word(args, at + 16) != 0 {
+            return false
+        }
+        if i < models {
+            if !depthRange(c, bank, i, instances, first, length) { return false; }
+        } else if i == silhouettes {
+            if first != 0 || length != 6 { return false; }
+        } else {
+            var batch = i - models
+            if i >= cameraStart { batch = i - cameraStart; }
+            let part = batch % parts
+            var offset = firstVertex(c, part)
+            var size: u32
+            if part < models * 2 || offset != 0 {
+                let cone = bank.cuts[part] & 65535
+                size = (bank.cuts[part] >> 16) - cone
+                if batch >= parts {
+                    offset += size
+                    size = cone
+                }
+            }
+            if first != offset || length != size || (size == 0 && instances != 0) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Depth contributors, shadow draws, the distant batch, then camera draws.
+// Each view has a mixed and a cone draw per model per level.
+func drawsFit(c: &mut Cache, bank: &Bank, counts: []u8, args: []u8, visible: []bool, ready: u32, mode: u32) -> bool {
+    if !argumentsFit(c, bank, counts, args) { return false; }
+    let distant = word(counts, silhouettes * 4)
+    if distant == 0 || distant > 948224 {
+        return false
+    }
+    for i in 0..models {
+        let count = word(counts, i * 4)
+        if count > 1 {
+            return false
+        }
+        c.leaders += count
+    }
+    var fine: u32
+    let live = c.live
+    for view in 0..2 {
+        let base = (models + view * (batches + 1)) * 4
+        var submitted: u32
+        for batch in 0..parts {
+            let at = base + batch * 4
+            let mixed = word(counts, at)
+            let cone = word(counts, at + parts * 4)
+            if mixed > batchSize || cone > mixed {
+                return false
+            }
+            if (bank.cuts[batch] & 65535) == 0 {
+                if cone != 0 {
+                    return false
+                }
+            } else if view == 0 || mode == noCones {
+                if cone != mixed {
+                    return false
+                }
+            } else {
+                c.coneCulls += mixed - cone
+            }
+            submitted += mixed
+        }
+        for id in 0..models {
+            let at = base + 4 * id
+            let coarse = word(counts, at)
+            let mid = word(counts, at + models * 4)
+            let high = word(counts, at + models * 8)
+            if coarse + high > batchSize {
+                return false
+            }
+            let bit = 1u32 << (id as u32)
+            if high > 0 && view == 1 {
+                fine |= bit
+            }
+            if view == 1 {
+                let hit = (live & bit) != 0
+                if coarse + mid + high == 0 || (visible[id] && ((hit && high == 0) || (!hit && mid == 0))) {
+                    return false
+                }
+                if (c.demand & bit) != 0 && !hit && mid != 0 {
+                    c.fallback += 1
+                }
+            }
+        }
+        if submitted == 0 || submitted > 2 * 104448 {
+            return false
+        }
+    }
+    if (fine & live) != fine {
+        return false
+    }
+    c.seen |= fine
+    let concurrent = bits(fine)
+    if concurrent > c.peakDrawn { c.peakDrawn = concurrent; }
+    if ready == 0 {
+        c.stable += bits(c.previous & fine)
+    }
+    c.previous = fine
+    return true
+}

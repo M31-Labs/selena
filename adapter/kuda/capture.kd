@@ -176,6 +176,8 @@ func descriptorRow(mut row: []mut u8, id: u32, data: []u8) -> bool {
 // The native backend reserves this in zero-initialized storage. Large mesh
 // uploads must not consume the thread's call stack.
 var frame: [FrameBudget]u8
+var liveCapture: bool
+var captureReplies: bool
 
 func recordFrames(packets: []u8) -> bool uses /fs:rw, /gpu:rw, /io/stderr:wo, /io/stdout:wo {
     if packets.len == 0 || packets.len % 12 != 0 || packets.len > 256 * 12 {
@@ -213,12 +215,14 @@ func recordFrames(packets: []u8) -> bool uses /fs:rw, /gpu:rw, /io/stderr:wo, /i
             return false
         }
         print(str.from_bytes(frame[0..n].as_bytes()))
+        // Receive the submitted frame's feedback here.
     }
     return true
 }
 
 func main() -> i32 uses /fs:rw, /gpu:rw, /io/stderr:wo, /io/stdout:wo, /env:ro {
-    if os.argc() != 2 {
+    // Enable only the input modes supported by this producer.
+    if os.argc() != 2 && !captureReplies {
         eprintln("usage: producer inputs.bin > frames.bin")
         return 2
     }

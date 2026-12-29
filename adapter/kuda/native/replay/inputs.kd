@@ -3,8 +3,8 @@ pkg replay
 import std.wire
 
 // Browser and native checks share these packets. The default issues one
-// press at tick 1. --orbit and --sweep move the pointer for all 33 frames.
-func defaultInputs(file: str, option: str) -> bool uses /fs:rw {
+// press at tick 1. --orbit and --sweep supply a pointer for all 33 frames.
+func defaultInputs(file: str, option: str, convoy: bool) -> bool uses /fs:rw {
     var side: u32 = 256
     let orbit = option == "--orbit"
     let revisit = option == "--revisit"
@@ -35,7 +35,19 @@ func defaultInputs(file: str, option: str) -> bool uses /fs:rw {
     for tick in 0..33 {
         var x = -1.0f32
         var y = 0.5f32
-        if sweep {
+        if sweep && convoy {
+            // Tilt up on the return and hold the last view. This keeps
+            // each new priority stable for at least six frames, so the
+            // live worker has time to deliver larger meshes.
+            if tick <= 12 {
+                x = 0.50f32 + 0.14f32 * ((tick as f32) / 12.0f32)
+                y = 0.57f32
+            } else {
+                let step = (tick - 12) as f32
+                x = math.max(0.50f32, 0.64f32 - 0.01f32 * step)
+                y = math.max(0.42f32, 0.57f32 - 0.05f32 * step)
+            }
+        } else if sweep {
             // Cross the occlusion threshold, then retrace exactly.
             var step = tick
             if step > 16 {
@@ -43,11 +55,22 @@ func defaultInputs(file: str, option: str) -> bool uses /fs:rw {
             }
             x = 0.5f32 + 0.14f32 * ((step as f32) / 16.0f32)
         } else if revisit {
-            // Return to earlier viewpoints with different aircraft poses.
-            // Hold each stop long enough for a request and a page arrival.
-            let stops = [0.50f32, 0.64f32, 0.50f32, 0.605f32, 0.50f32]
-            x = 0.64f32
-            if tick < 28 { x = stops[tick / 6]; }
+            // Populate the heap, turn away and revisit the starting
+            // camera with the seaplane evicted. Hold each later stop
+            // for five frames to allow up to four ticks per arrival.
+            if tick < 13 || (tick >= 23 && tick < 28) {
+                x = 0.54f32
+                y = 0.45f32
+            } else if tick < 18 {
+                x = 0.64f32
+                y = 0.60f32
+            } else if tick < 23 {
+                x = 0.62f32
+                y = 0.44f32
+            } else {
+                x = 0.50f32
+                y = 0.43f32
+            }
         } else if orbit {
             // Drag across the fleet, then return more slowly. These
             // regular pointer packets also drive the WebAssembly player.

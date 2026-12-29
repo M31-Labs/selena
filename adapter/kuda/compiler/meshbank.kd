@@ -207,14 +207,14 @@ func bankCapture(app: str) -> bool uses /fs:rw, /io/stderr:wo {
     let hook = """
         if os.argc() == 2 && os.argv(1) == "--page-worker" { return PageWorker(); }
             defer PageClose()
-            if os.argc() == 3 && os.argv(2) == "--async" {
+            if (liveCapture && os.argv(2) == "--live") || (os.argc() == 3 && os.argv(2) == "--async") {
                 if !PageAsync() { return 1; }
-            } else if os.argc() != 2 {
+            } else if os.argc() != 2 && !captureReplies {
         """
     // The offline recorder consumes one simulated vsync per warm tick.
     // A frame never waits for page I/O, even if the worker is stalled.
     let clock = """
-        if pageChannel.enabled && i != 0 {
+        if pageChannel.enabled && !liveCapture && i != 0 {
                     arena pulse(1B) {
                         let signal: []u8 = io.read_stdin(pulse)
                         if signal.len != 1 { return false; }
@@ -223,9 +223,7 @@ func bankCapture(app: str) -> bool uses /fs:rw, /io/stderr:wo {
                 let n = SceneFrame(
         """
     return pageProgram(app, true) && kgpu.Edit(file, "let n = SceneFrame(", clock) &&
-        kgpu.Edit(file, "/io/stderr:wo, /io/stdout:wo {", "/io/stderr:wo, /io/stdout:wo, /io/stdin:ro {") &&
-        kgpu.Edit(file, "/io/stdout:wo, /env:ro {", "/io/stdout:wo, /io/stdin:ro, /env:ro {") &&
-        kgpu.Edit(file, "if os.argc() != 2 {", hook)
+        kgpu.Edit(file, "if os.argc() != 2 && !captureReplies {", hook)
 }
 
 func bankChecks() -> bool {

@@ -18,6 +18,7 @@ struct Resources {
     queue: u32,
     cuts: u32,
     cutsData: usize,
+    moves: u32,
     pyramid: u32,
     indices: u32,
 }
@@ -73,8 +74,12 @@ func buffer(r: &mut Resources, id: u32, size: u32, usage: u32) -> bool {
         r.seeds = id
     } else if usage == 136 && size == 32 {
         r.bounds = id
-    } else if usage == 136 && size == 48 {
+    } else if usage == 136 && size == (parts * 4) as u32 {
+        if r.cuts != 0 { return false; }
         r.cuts = id
+    } else if usage == 128 && size == (models * 4) as u32 {
+        if r.moves != 0 { return false; }
+        r.moves = id
     } else if usage == 128 && size == 348161 * 4 {
         r.pyramid = id
     } else if usage == 132 && size == 64 {
@@ -119,7 +124,7 @@ func upload(f: &mut Frame, r: &mut Resources, b: []u8, p: usize, cold: bool) -> 
     } else if !cold {
         return false
     } else if id == r.cuts {
-        if r.cutsData != 0 || offset != 0 || n != 48 {
+        if r.cutsData != 0 || offset != 0 || n != (parts * 4) as u32 {
             return false
         }
         r.cutsData = at
@@ -141,7 +146,7 @@ func upload(f: &mut Frame, r: &mut Resources, b: []u8, p: usize, cold: bool) -> 
 // must consume the same queue, pyramid, physical cache and sector cuts.
 func dispatch(f: &mut Frame, r: &mut Resources, b: []u8, group: usize, x: u32, y: u32, side: u32) -> bool {
     let tiles = (side + 31) / 32
-    let widths = [14816u32, 29, 232, 1, 232, 1632, 4, 1, 20, 1, 1632, 1, tiles, 1, 1632, 24, 24]
+    let widths = [14816u32, 29, 232, 1, 232, 1632, 4, 1, 1, 1, 1632, 1, tiles, 1, 1632, 36, 36]
     let stage = f.dispatches
     let n = r.entries[group] as usize
     if stage >= widths.len || widths[stage] != x || r.groups[group] == 0 || n > 8 {
@@ -198,21 +203,21 @@ func dispatch(f: &mut Frame, r: &mut Resources, b: []u8, group: usize, x: u32, y
         return n == 7 && id[1] == r.seeds && id[2] == r.bounds && id[3] == r.clock && r.sizes[slot(id[4])] == 104448 * 16
     }
     if stage == 7 {
-        return n == 4 && writable == 8 && id[1] == f.fleet && id[2] == r.clock && id[3] == r.queue
+        return n == 6 && writable == 40 && id[1] == f.fleet && id[2] == r.clock && id[3] == r.queue && id[4] == r.cuts && id[5] == r.moves
     }
     if stage == 8 {
-        return n == 4 && writable == 8 && id[1] == r.window && id[2] == r.queue && id[3] == r.cache
+        return n == 5 && writable == 8 && id[1] == r.window && id[2] == r.queue && id[3] == r.cache && id[4] == r.moves
     }
     if stage == 9 || stage == 13 {
         f.pages[view] = id[3]
-        return n == 6 && writable == 8 && id[4] == r.clock && id[5] == r.queue
+        return n == 6 && writable == 8 && id[4] == r.clock && id[5] == r.queue && r.sizes[slot(id[3])] == 3274 * 4
     }
     if stage == 10 || stage == 14 {
         f.visibility[view] = id[4]
         return n == 5 && writable == 16 && id[1] == f.fleet && id[2] == r.bounds && id[3] == f.pages[view]
     }
     if stage == 12 {
-        return f.commands == 4 && n == 3 && writable == 4 && id[1] == f.occlusion && id[2] == r.pyramid
+        return f.commands == models && n == 3 && writable == 4 && id[1] == f.occlusion && id[2] == r.pyramid
     }
     if stage == 11 || stage == 15 || stage == 16 {
         if f.args != 0 || writable != 48 || id[1] != f.fleet || id[2] != f.visibility[view] {
@@ -220,20 +225,28 @@ func dispatch(f: &mut Frame, r: &mut Resources, b: []u8, group: usize, x: u32, y
         }
         f.poses = id[4]
         f.args = id[5]
-        f.batches = 24
-        f.stride = 29184 * 16
+        f.batches = batches as u32
+        f.stride = batchSize * 16
         if stage == 11 {
             if n != 6 || f.commands != 0 || id[3] != r.queue {
                 return false
             }
-            f.batches = 4
+            f.batches = models as u32
             f.stride = 16
-        } else if (stage == 15 && f.commands != 4) || (stage == 16 && f.commands != 28) || n != 8 || id[3] != r.cuts || id[6] != f.pages[view] || id[7] != r.pyramid {
+        } else if (stage == 15 && f.commands != models) || (stage == 16 && f.commands != silhouettes) || n != 8 || id[3] != r.cuts || id[6] != f.pages[view] || id[7] != r.pyramid {
             return false
         }
         return r.sizes[slot(id[4])] == f.batches * f.stride && r.sizes[slot(id[5])] == f.batches * 20
     }
     return true
+}
+
+// Count geometry allocations once, including the six mappings appended
+// to each traversal table. The tables' ordinary visibility entries are
+// independent of the geometry heap.
+func geometryBytes(r: &Resources) -> u32 {
+    return r.sizes[slot(r.cache)] + r.sizes[slot(r.indices)] + r.sizes[slot(r.window)] +
+        r.sizes[slot(r.queue)] + r.sizes[slot(r.moves)] + r.sizes[slot(r.cuts)] + (2 * models * 4) as u32
 }
 
 func scan(r: &mut Resources, f: &mut Frame, b: []u8, start: usize, cold: bool, side: u32) -> bool {
@@ -299,12 +312,12 @@ func scan(r: &mut Resources, f: &mut Frame, b: []u8, start: usize, cold: bool, s
         } else if op == 42 {
             return false
         } else if op == 43 {
-            if f.commands != 28 || !distant || a != f.farArgs || word(frame, p + 12) != 0 {
+            if f.commands != silhouettes || !distant || a != f.farArgs || word(frame, p + 12) != 0 {
                 return false
             }
             f.commands += 1
         } else if op == 44 {
-            if !mesh || !indexed || !pose || a != f.args || word(frame, p + 12) != batch * 20 || f.commands == 28 {
+            if !mesh || !indexed || !pose || a != f.args || word(frame, p + 12) != batch * 20 || f.commands == silhouettes {
                 return false
             }
             f.commands += 1
@@ -317,5 +330,6 @@ func scan(r: &mut Resources, f: &mut Frame, b: []u8, start: usize, cold: bool, s
         }
         p += word(frame, p + 4) as usize
     }
-    return f.dispatches == 17 && f.commands == draws && f.clock != 0 && f.view != 0 && r.seedData != 0 && r.bodyData != 0 && r.cutsData != 0 && (!cold || (f.page != 0 && f.indices != 0))
+    return f.dispatches == 17 && f.commands == draws && f.clock != 0 && f.view != 0 && r.seedData != 0 &&
+        r.bodyData != 0 && r.cutsData != 0 && (!cold || (f.page != 0 && f.indices != 0 && geometryBytes(r) <= 409600))
 }

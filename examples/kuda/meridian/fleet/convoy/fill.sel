@@ -1,5 +1,7 @@
-// Only a complete, admitted arrival overwrites a slot. The graph puts
-// the transfer before either indexed view can consume its new owner.
+// Every allocation starts on a 48-vertex (96 vec4) boundary. Each lane
+// exclusively owns words congruent to its ID mod 96, for reads and writes.
+// Copy survivors in ascending source order, always toward lower addresses.
+// The incoming page can then reuse their old space without a scratch heap.
 compute {
     struct Frame {
         mvp: mat4;
@@ -9,18 +11,34 @@ compute {
         eye: vec4;
     }
     @group(0) @binding(0) uniform frame: Frame;
-    @group(0) @binding(1) storage read window: [5120]vec4;
+    @group(0) @binding(1) storage read window: [5760]vec4;
     @group(0) @binding(2) storage read queue: [16]u32;
-    @group(0) @binding(3) storage read_write cache: [14080]vec4;
+    @group(0) @binding(3) storage read_write cache: [17280]vec4;
+    @group(0) @binding(4) storage read moves: [6]u32;
 
-    @workgroup(256) kernel fill(gid: global_invocation_id) {
-        let i = gid.x;
+    @workgroup(96) kernel fill(gid: global_invocation_id) {
         let transfer = queue[2];
         if transfer == 0u { return; }
-        if transfer == 3u {
-            if i < 3840u { cache[i] = window[i]; }
-        } else if i < queue[8u + transfer] * 2u {
-            cache[3840u + (transfer - 1u) * 5118u + i] = window[i];
+        var count = 5760u;
+        var offset = 0u;
+        if transfer != 7u {
+            for (var j: u32 = 0u; j < 6u; j = j + 1u) {
+                let relocation = moves[j];
+                if relocation == 0u { continue; }
+                let mapping = queue[9u + (relocation & 65535u)];
+                let src = (relocation >> 16u) * 2u;
+                let dst = (mapping & 65535u) * 2u;
+                let n = (mapping >> 16u) * 2u;
+                for (var k: u32 = gid.x; k < n; k = k + 96u) {
+                    cache[dst + k] = cache[src + k];
+                }
+            }
+            let incoming = queue[8u + transfer];
+            offset = (incoming & 65535u) * 2u;
+            count = (incoming >> 16u) * 2u;
+        }
+        for (var i: u32 = gid.x; i < count; i = i + 96u) {
+            cache[offset + i] = window[i];
         }
     }
 }

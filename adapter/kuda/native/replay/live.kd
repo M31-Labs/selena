@@ -1,0 +1,81 @@
+pkg replay
+
+import validate
+
+// Append-only history lets Kuda check the complete lifetime of resources
+// (including streamed indices) while validating just the new frame.
+func submit(stream: &mut validate.Stream, side: u32, first: bool) -> bool uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo {
+    if first {
+        let table = fs.mmap_ro("pipelines.bin")
+        if table.err != 0 { return false; }
+        let ok = validate.Begin(stream, table.val, side)
+        fs.munmap(table.val)
+        if !ok { return false; }
+    }
+    let base = stream.frameBase
+    let frames = fs.mmap_ro("frames.bin")
+    if frames.err != 0 { return false; }
+    defer fs.munmap(frames.val)
+    if !validate.Accept(stream, frames.val) { return false; }
+    let next = frames.val[base..]
+    if !modules(".", next, 1) { return false; }
+    print(str.from_bytes(next))
+    return true
+}
+
+// fd 4 carries one notification after each complete append. The producer
+// cannot append again until Vulkan returns this frame's feedback.
+func liveGate() -> bool uses /fs:rw, /proc:exec, /io/stderr:wo, /io/stdout:wo, /io/stdin:ro {
+    let inputs = fs.mmap_ro("inputs.bin")
+    if inputs.err != 0 { return false; }
+    defer fs.munmap(inputs.val)
+    let side = inputSide(inputs.val)
+    if side == 0 { return false; }
+    var stream: validate.Stream
+    for i in 0..(inputs.val.len / 12) {
+        arena pulse(1B) {
+            let signal: []u8 = io.read_stdin(pulse)
+            if signal.len != 1 || signal[0] != 46 || !submit(&mut stream, side, i == 0) {
+                eprintln("Live KGPU validation or shader compilation failed at frame {}", i + 1)
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// One persistent producer, validator and Vulkan device. The optional page
+// worker owns fd 3. Nothing in the shell reads or interprets GPU records.
+// Put the return pipe outside the capture so it cannot be published.
+func runLive(trace: str, player: str, size: str, device: str, timing: bool, syncPages: bool, count: usize) -> bool uses /fs:ro, /env:ro, /proc:exec, /io/stderr:wo {
+    let launch = """
+        gate=$(realpath -- "$1") || exit 1
+        cd -- "$2" || exit 1
+        mode=$3
+        shift 3
+        mkfifo ../feedback || exit 1
+        {
+          if test -f async.pages && test "$mode" = --live; then
+            ./producer inputs.bin --live <../feedback 3>&1 >frames.bin | ./producer --page-worker 4>&- >&2
+          else
+            ./producer inputs.bin "$mode" <../feedback >frames.bin
+          fi
+        } 4>&1 | "$gate" --live-gate | "$@" >../feedback
+        """
+    var selected = device
+    if selected == "" { selected = "auto"; }
+    // For exact WebGPU comparisons, deliver verified pages on the same
+    // tick as the bundled producer regardless of file-worker scheduling.
+    var mode = "--live"
+    if syncPages { mode = "--live-sync"; }
+    let args = ["bash", "-o", "pipefail", "-C", "-c", launch, "live", os.argv(0), trace, mode, player, "--live", size, selected, "timestamps.bin"]
+    var n = args.len
+    if !timing { n -= 1; }
+    // An interrupted live run cannot be retried inside a partial trace.
+    if !invoke(args[0..n], true, false) { return false; }
+    var buf: [4096]u8
+    let replies = fs.mmap_ro(join(buf[..], trace, "feedback.bin"))
+    if replies.err != 0 { return false; }
+    defer fs.munmap(replies.val)
+    return replies.val.len == count * 64
+}

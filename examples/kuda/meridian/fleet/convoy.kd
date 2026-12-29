@@ -57,18 +57,19 @@ func convoyStorage() -> str {
             let wanted = wire.ReadU32LE(&mut packet)
             var tag = wire.NewByteReader(event[32..])
             let serial = wire.ReadU32LE(&mut tag)
-            if serial == 0 || serial > tick || wanted > 15 { return 0; }
+            var priority = wire.NewByteReader(event[60..])
+            let missing = wire.ReadU32LE(&mut priority)
+            if serial == 0 || serial > tick || wanted > 63 || missing > 6 { return 0; }
             if serial <= last { return 1; }
+            var heap = wire.NewByteReader(event)
+            let resident = wire.ReadU32LE(&mut heap)
+            let needed = wanted & (63u32 ^ resident)
+            if resident > 63 || (missing == 0) != (needed == 0) { return 0; }
+            if missing != 0 && (needed & (1u32 << (missing - 1))) == 0 { return 0; }
             var output = wire.NewByteWriter(state[20..])
-            if !wire.WriteU32LE(&mut output, serial) || !wire.WriteU32LE(&mut output, wanted) { return 0; }
+            if !wire.WriteU32LE(&mut output, serial) || !wire.WriteU32LE(&mut output, wanted) ||
+               !wire.WriteU32LE(&mut output, missing) { return 0; }
             return 1
-        }
-
-        func firstOffer(mask: u32) -> u32 {
-            for i in 0..4 {
-                if (mask & (1u32 << (i as u32))) != 0 { return (i as u32) + 1; }
-            }
-            return 0
         }
 
         """
@@ -76,22 +77,24 @@ func convoyStorage() -> str {
 
 func convoySubmit() -> str {
     return """
-        let pinned = @mesh_bank(4, 96, 384, 2560, 2, 409600)
-            if BankBytes > 409600 || BankVertices != 7040 || BankIndices != 7038 || pinned.len != 61440 { return 0; }
-            let mesh = gpu.Mesh.{ vertexCount: BankVertices, indexCount: BankIndices, partCount: 4, radius: 1.0f32 }
+        // Pool the space for two maximum-size pages into one heap.
+            let pinned = @mesh_bank(6, 96, 384, 2880, 2, 409600)
+            // Include the cone table, six moves and both traversal maps.
+            if BankBytes + 144 > 409600 || BankVertices != 8640 || BankIndices != 8640 || pinned.len != 92160 { return 0; }
+            let mesh = gpu.Mesh.{ vertexCount: BankVertices, indexCount: BankIndices, partCount: 6, radius: 1.0f32 }
             let dir = direction(tick, x, y)
-            let oldMask = wire.ReadU32LE(&mut current)
-            var offered = wire.ReadU32LE(&mut current)
             let prior = wire.ReadU32LE(&mut current)
-            var latest = wire.NewByteReader(state[24..].as_bytes())
+            var lastDelivery = wire.ReadU32LE(&mut current)
+            var latest = wire.NewByteReader(state[20..].as_bytes())
+            let serial = wire.ReadU32LE(&mut latest)
             let wanted = wire.ReadU32LE(&mut latest)
-            // Only request additions to the GPU's working set. Leave a
-            // retained owner in its slot across changes to the other one.
-            offered = offered & wanted & oldMask
-            let request = firstOffer(wanted & (15u32 ^ offered))
+            var request = wire.ReadU32LE(&mut latest)
+            // The GPU picks the most important missing model. A browser
+            // may still be waiting for feedback from our last delivery.
+            if serial < lastDelivery { request = 0; }
             let ready = MeshBankPoll(request, prior, landing[..])
             if ready != 0 && ready != request { return 0; }
-            if ready > 0 { offered = offered | (1u32 << (ready - 1)); }
+            if ready > 0 { lastDelivery = tick + 1; }
             let bytes = MeshBankBytes(ready)
             if ready != 0 && (bytes == 0 || bytes % 96 != 0 || bytes > landing.len) { return 0; }
             var uploads = gpu.RenderBudget.{ writes: 3 }
@@ -123,11 +126,10 @@ func convoySubmit() -> str {
                 var next = wire.NewByteWriter(state)
                 wire.WriteU32LE(&mut next, tick + 1)
                 wire.WriteU32LE(&mut next, side)
-                wire.WriteU32LE(&mut next, wanted)
-                wire.WriteU32LE(&mut next, offered)
                 var pending = request
                 if ready != 0 { pending = 0; }
                 wire.WriteU32LE(&mut next, pending)
+                wire.WriteU32LE(&mut next, lastDelivery)
             }
 
         """
@@ -135,11 +137,16 @@ func convoySubmit() -> str {
 
 func convoyProducer(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     let app = "main.kd"
-    let fourth = "if !place(&mut fleet, mesh, 3, -0.48f32, -0.61f32, 0.40f32, 0.46f32) { return false; }\n    if !flights(&mut fleet, mesh) {"
+    let escorts = """
+        if !place(&mut fleet, mesh, 3, -0.48f32, -0.61f32, 0.40f32, 0.46f32) ||
+               !place(&mut fleet, mesh, 4, 0.73f32, -0.62f32, 0.55f32, 0.41f32) ||
+               !place(&mut fleet, mesh, 5, -0.15f32, 0.70f32, 1.80f32, 0.55f32) { return false; }
+            if !flights(&mut fleet, mesh) {
+        """
     return section(dir, app, "// A device profile", "// Orient the convoy", convoyStorage()) &&
         swap(dir, app, ", side: u32, data: []u8, extra: []u8) -> bool", ", side: u32) -> bool") &&
         swap(dir, app, " || gpu.MeshLODCount(data, extra, 3, 0) != 13512", "") &&
-        swap(dir, app, "if !flights(&mut fleet, mesh) {", fourth) &&
+        swap(dir, app, "if !flights(&mut fleet, mesh) {", escorts) &&
         section(dir, app, "// The static light", "func direction(", "return true\n}\n\n") &&
         section(dir, app, "// Estimate coverage", "func camera(", "") &&
         swap(dir, app, "hull.MaterialsOffset", "hull.UniformBytes") &&
@@ -162,8 +169,8 @@ func convoy(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     if !convoyModels(dir) || !convoyProducer(dir) || !convoyShaders(dir) || !convoyCulling(dir) { return false; }
     return swap(dir, "index.html", "<title>Meridian · Selena", "<title>Meridian · The convoy · Selena") &&
         swap(dir, "index.html", "Watch the fleet cross the sunset behind its brass and enamel hull.", "Watch the escorts trade detail as they cross the setting sun.") &&
-        swap(dir, "index.html", "A teal and vermilion airship on a navy plinth with distant airships against the setting sun", "A teal airship and three escorts above the mountains at sunset") &&
+        swap(dir, "index.html", "A teal and vermilion airship on a navy plinth with distant airships against the setting sun", "A teal airship and five escorts above the mountains at sunset") &&
         swap(dir, "index.html", "Study 09 &nbsp; / &nbsp; High tide", "Study 10 &nbsp; / &nbsp; The convoy") &&
-        swap(dir, "index.html", "494–4,504 triangles", "4 aircraft &nbsp; / &nbsp; 2 detail slots") &&
+        swap(dir, "index.html", "494–4,504 triangles", "6 aircraft &nbsp; / &nbsp; 180 KiB detail heap") &&
         swap(dir, "index.html", "1,048,576 ships &nbsp; / &nbsp; Virtual geometry", "1,048,576 ships &nbsp; / &nbsp; Shared cache")
 }

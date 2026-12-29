@@ -402,18 +402,29 @@ jobs:
             fi
             grep -Fx "Kuda rejected frame 5" error.log
           )
-          # Four airframes compete for two slots. Validate live worker
-          # arrivals separately from the deterministic browser timeline.
+          # Six aircraft share one fine-detail heap. The live file worker
+          # can take more than one tick to deliver a requested page.
           project="$RUNNER_TEMP/project-convoy"
           convoy="$RUNNER_TEMP/ships-convoy"
           kuda run examples/kuda/meridian/fleet -- "$project" --convoy
           kuda build "$project/scene.sel" -o "$RUNNER_TEMP/gpu/convoy"
           kuda build --target=native -o "$RUNNER_TEMP/convoycheck" adapter/kuda/native/convoycheck
           kuda run adapter/kuda/native/replay -- convoy "$convoy" --sweep
-          test "$(wc -c < "$convoy/requests.bin")" -eq 2112
+          test ! -e "$convoy/requests.bin"
+          test "$(wc -c < "$convoy/feedback.bin")" -eq 2112
+          test "$(wc -c < "$convoy/arguments.bin")" -eq 52140
           test "$(wc -c < "$convoy/page.reply")" -gt 16
-          test "$(wc -c < "$convoy/page.reply")" -lt 81936
+          test "$(wc -c < "$convoy/page.reply")" -le 92176
           "$RUNNER_TEMP/convoycheck" "$convoy"
+          kuda run adapter/kuda/native/replay -- --trace "$convoy" "$convoy-copy"
+          kuda run adapter/kuda/native/compare -- "$convoy" "$convoy-copy"
+          # Reject an invalid base vertex even if every instance count agrees.
+          printf '\001' | dd of="$convoy-copy/arguments.bin" bs=1 seek=12 conv=notrunc status=none
+          if kuda run adapter/kuda/native/compare -- "$convoy" "$convoy-copy" 2> "$convoy-copy/log"; then
+            echo "Comparison accepted a changed draw range."
+            exit 1
+          fi
+          grep -Fx "missing or mismatched arguments.bin" "$convoy-copy/log"
           kuda run adapter/kuda/native/replay -- convoy "$convoy-lite" --sweep=80
           test "$(wc -c < "$convoy-lite/page.reply")" -eq 0
           "$RUNNER_TEMP/convoycheck" "$convoy-lite" --fallback
@@ -427,15 +438,25 @@ jobs:
             kuda run adapter/kuda/native/replay -- --trace "$convoy-$mode-trace" "$convoy-$mode"
             "$RUNNER_TEMP/convoycheck" "$convoy-$mode" --compare "$convoy"
           done
+          # Keep GPU feedback live but use the browser's delivery schedule.
+          kuda run adapter/kuda/native/replay -- --sync-pages convoy "$convoy-sync" --sweep
+          test ! -e "$convoy-sync/page.reply"
+          "$RUNNER_TEMP/convoycheck" "$convoy-sync"
+          node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/convoy" "$convoy-sync"
           mkdir "$convoy-direct"
           (
             cd "$convoy-direct"
-            cp "$convoy/inputs.bin" "$convoy/scene.pages" "$convoy/requests.bin" .
-            "$convoy/producer" inputs.bin > frames.bin
+            cp "$convoy-sync/inputs.bin" "$convoy-sync/scene.pages" .
+            "$convoy-sync/producer" inputs.bin --feedback < "$convoy-sync/feedback.bin" > frames.bin
+            cmp frames.bin "$convoy-sync/frames.bin"
+            mv pipelines.bin pipelines-ok.bin
+            head -c 2111 "$convoy-sync/feedback.bin" > short.bin
+            if "$convoy-sync/producer" inputs.bin --feedback < short.bin > short-frames.bin 2>error.log; then
+              echo "Producer accepted a partial final GPU reply."
+              exit 1
+            fi
+            grep -Fx "Missing or invalid GPU feedback for frame 33" error.log
           )
-          kuda run adapter/kuda/native/replay -- --trace "$convoy-direct" "$convoy-bundled"
-          "$RUNNER_TEMP/convoycheck" "$convoy-bundled"
-          node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/convoy" "$convoy-bundled"
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

@@ -1,6 +1,5 @@
 // Two batches per model per level. The indirect first index comes from
-// the GPU slot map, never from the CPU. A physical slot and both views
-// agree on ownership for the entire frame.
+// the GPU heap directory shared between both views.
 compute {
     struct Frame {
         mvp: mat4;
@@ -12,10 +11,10 @@ compute {
     @group(0) @binding(0) uniform frame: Frame;
     @group(0) @binding(1) storage read fleet: [104448]vec4;
     @group(0) @binding(2) storage read history: [104448]u32;
-    @group(0) @binding(3) storage read cuts: [12]u32;
-    @group(0) @binding(4) storage read_write instances: [700416]vec4;
-    @group(0) @binding(5) storage read_write args: [120]u32;
-    @group(0) @binding(6) storage read pages: [3268]u32;
+    @group(0) @binding(3) storage read cuts: [18]u32;
+    @group(0) @binding(4) storage read_write instances: [755712]vec4;
+    @group(0) @binding(5) storage read_write args: [180]u32;
+    @group(0) @binding(6) storage read pages: [3274]u32;
     @group(0) @binding(7) storage read pyramid: [348161]float;
 
     @workgroup(256) kernel cullClusters(gid: global_invocation_id) {
@@ -26,26 +25,22 @@ compute {
         let batch = gid.x >> 8u;
         // Each model and tier has a mixed batch and a -Z cone suffix.
         // The light retains back faces. Both views use the same ranges.
-        let part = batch % 12u;
-        let model = part & 3u;
-        let tier = 2u - (part >> 2u);
+        let part = batch % 18u;
+        let model = part % 6u;
+        let tier = 2u - (part / 6u);
         let descriptor = cuts[part];
         let total = descriptor >> 16u;
         let cone = descriptor & 65535u;
         var offset = model * 96u;
         var valid = true;
-        if tier == 1u { offset = 384u + model * 384u; }
+        if tier == 1u { offset = 576u + model * 384u; }
         if tier == 0u {
-            if pages[2] == model + 1u {
-                offset = 1920u;
-            } else if pages[3] == model + 1u {
-                offset = 4479u;
-            } else {
-                valid = false;
-            }
+            let mapping = pages[3268u + model];
+            offset = mapping & 65535u;
+            valid = (mapping >> 16u) == total;
         }
         var indices = total - cone;
-        if batch >= 12u {
+        if batch >= 18u {
             offset = offset + indices;
             indices = cone;
         }
@@ -58,7 +53,7 @@ compute {
         let camera = dot(rows[3].xyz, rows[3].xyz) > 0.0;
         let side = float(u32(pyramid[0]) & 4095u);
         let depthReady = camera && (pages[1] & 2147483648u) == 0u && side > 0.0 && side <= 2048.0;
-        let useCone = camera && batch >= 12u && (pages[1] & 1073741824u) == 0u;
+        let useCone = camera && batch >= 18u && (pages[1] & 1073741824u) == 0u;
         let n = rows[2];
 
         // The live page list stays sorted by source ID. Give each lane a
@@ -78,16 +73,18 @@ compute {
                 let state = history[i];
                 let phase = state >> 2u;
                 if state == 0u || tier < (phase >> 3u) || tier > ((phase + 7u) >> 3u) { continue; }
-                var asset = i & 3u;
-                // Promotions preserve their original model in the two
+                var asset = i % 6u;
+                // Promotions preserve their original model in the three
                 // low scale bits, unused by the quantized distant poses.
-                if i >= 100352u { asset = u32(fleet[i].w) & 3u; }
+                if i >= 100352u { asset = u32(fleet[i].w) & 7u; }
                 if asset != model { continue; }
                 var hidden = false;
                 if useCone || depthReady {
                     let pose = fleet[i];
                     let word = u32(pose.w);
-                    let radius = float(word & 8191u) / 4096.0 + 0.00001;
+                    var units = word & 8191u;
+                    if i >= 100352u { units = units & 8184u; }
+                    let radius = float(units) / 4096.0 + 0.00001;
                     let center = vec4f(pose.xyz, 1.0);
                     // The Kuda splitter bounds sin(half-angle) by 0.6.
                     // Include the whole unit sphere for perspective. Round
@@ -108,7 +105,7 @@ compute {
                     // Keep two pixels beyond pixel-center rounding. Tiny
                     // moving silhouettes can otherwise cross a depth tile
                     // boundary on just one rasterizer. Skip self-occlusion.
-                    if depthReady && i >= 4u {
+                    if depthReady && i >= 6u {
                         let clip = frame.mvp * center;
                         let front = clip.w - radius * length(rows[3].xyz);
                         if front > 0.0001 && clip.z > radius * length(n.xyz) {
@@ -189,6 +186,9 @@ compute {
                 let phase = history[i] >> 2u;
                 let amount = phase & 7u;
                 var pose = fleet[i];
+                // Remove the model tag before the vertex shader decodes
+                // scale. The promoted mesh keeps the exact impostor radius.
+                if i >= 100352u { pose.w = float(u32(pose.w) & 16777208u); }
                 if amount != 0u {
                     // Preserve the exact 21 motion bits on both sides
                     // of a fade. The negative copy uses the finer mesh.
@@ -197,7 +197,9 @@ compute {
                 }
                 // A promoted ship has a solid tier and carries its
                 // impostor coverage in the original pose's upper bits.
-                instances[batch * 29184u + rank] = pose;
+                // At most ceil(100352/6) regular instances per model,
+                // plus all 4,096 promotions even in the worst distribution.
+                instances[batch * 20992u + rank] = pose;
                 rank = rank + 1u;
             }
         }

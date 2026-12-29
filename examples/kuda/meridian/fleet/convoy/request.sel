@@ -1,5 +1,5 @@
-// Publish demand independently of residency. Both live WebGPU and the
-// native planning pass use the same animated leaders and camera matrix.
+// The first 2,880 vertices are pinned. Suballocate the following 5,760
+// vertices in 48-vertex quanta, keeping all six ranges in GPU feedback.
 compute {
     struct Frame {
         mvp: mat4;
@@ -12,102 +12,124 @@ compute {
     @group(0) @binding(1) storage read poses: [104448]vec4;
     @group(0) @binding(2) storage read clock: [4]u32;
     @group(0) @binding(3) storage read_write queue: [16]u32;
+    @group(0) @binding(4) storage read cuts: [18]u32;
+    @group(0) @binding(5) storage read_write moves: [6]u32;
 
     @workgroup(1) kernel request(gid: global_invocation_id) {
         let tick = clock[0];
         let offer = clock[1] & 255u;
         let vertices = clock[1] >> 8u;
+        if tick == 0u {
+            for (var j: u32 = 0u; j < 16u; j = j + 1u) { queue[j] = 0u; }
+        }
+        let live = queue[0];
+        let previous = queue[3];
         let rows = transpose(frame.mvp);
         let lens = length(rows[1].xyz);
-        // Rank the two most prominent visible models. Reduce priority
-        // toward the left and right edges of the orbiting camera.
-        // Retain a previous request through small changes of priority,
-        // including the time before its data reaches a physical slot.
-        var previous = 0u;
-        if tick != 0u { previous = queue[3]; }
-        var best = 0.0;
-        var next = 0.0;
-        var first = 0u;
-        var second = 0u;
+        var free = 5760u;
+        var need = 0u;
+        var requestID = 0u;
+        var arrival = 0u;
+        if tick != 0u && offer > 0u && offer <= 6u {
+            if vertices == (cuts[11u + offer] >> 16u) && vertices > 0u && vertices <= 2880u && (vertices % 3u) == 0u {
+                arrival = offer;
+            }
+        }
+        // Rank visible leaders by projected radius with a small preference
+        // for the previous choices. Fill any remaining space with smaller
+        // models and ask Kuda for the highest-priority missing model.
         if clock[3] >= 128u {
-            for (var id: u32 = 0u; id < 4u; id = id + 1u) {
-                let leader = poses[id];
-                let clip = frame.mvp * vec4f(leader.xyz, 1.0);
-                let radius = lens * float(u32(leader.w) & 8191u) / 4096.0;
-                if clip.w > 0.0 && max(abs(clip.x),abs(clip.y)) < clip.w + radius {
-                    let size = radius / max(clip.w,0.001);
-                    var score = size * (1.0 - 0.30 * abs(clip.x) / clip.w);
-                    if (previous & (1u << id)) != 0u { score = score * 1.025; }
-                    if score > best {
-                        next = best;
-                        second = first;
-                        best = score;
-                        first = 1u << id;
-                    } else if score > next {
-                        next = score;
-                        second = 1u << id;
+            for (var rank: u32 = 0u; rank < 6u; rank = rank + 1u) {
+                var best = 0.0;
+                var chosen = 0u;
+                var size = 0u;
+                for (var id: u32 = 0u; id < 6u; id = id + 1u) {
+                    let bit = 1u << id;
+                    let count = cuts[12u + id] >> 16u;
+                    let space = ((count + 47u) / 48u) * 48u;
+                    if (need & bit) != 0u || space > free { continue; }
+                    let leader = poses[id];
+                    let clip = frame.mvp * vec4f(leader.xyz, 1.0);
+                    let radius = lens * float(u32(leader.w) & 8191u) / 4096.0;
+                    if clip.w > 0.0 && max(abs(clip.x),abs(clip.y)) < clip.w + radius {
+                        var score = radius / max(clip.w,0.001) * (1.0 - 0.30 * abs(clip.x) / clip.w);
+                        if (previous & bit) != 0u { score = score * 1.025; }
+                        if score > best {
+                            best = score;
+                            chosen = id;
+                            size = space;
+                        }
                     }
+                }
+                if size == 0u { break; }
+                let bit = 1u << chosen;
+                need = need | bit;
+                free = free - size;
+                if requestID == 0u && (live & bit) == 0u && arrival != chosen + 1u {
+                    requestID = chosen + 1u;
                 }
             }
         }
-        let need = first | second;
+        queue[2] = 0u;
         queue[3] = need;
         queue[8] = tick + 1u;
-        queue[2] = 0u;
+        queue[15] = requestID;
         if tick == 0u {
-            queue[0] = 0u;
-            queue[1] = 0u;
-            queue[4] = 0u;
-            queue[5] = 0u;
-            queue[6] = 0u;
-            queue[7] = 0u;
-            queue[9] = 0u;
-            queue[10] = 0u;
-            queue[2] = 3u;
+            queue[2] = 7u;
             return;
         }
-        var victim = 0u;
-        var lowest = 10000.0;
-        var oldest = tick;
-        var occupied = false;
-        var incoming = 0.0;
-        for (var slot: u32 = 0u; slot < 3u; slot = slot + 1u) {
-            var asset = offer;
-            if slot < 2u { asset = queue[slot]; }
-            var score = -1.0;
-            if asset > 0u && asset <= 4u {
-                let leader = poses[asset - 1u];
-                let scale = float(u32(leader.w) & 8191u) / 4096.0;
-                let clip = frame.mvp * vec4f(leader.xyz, 1.0);
-                let size = lens * scale;
-                score = 0.0;
-                if (need & (1u << (asset - 1u))) != 0u {
-                    score = 0.015;
-                    if clip.w > 0.0 && max(abs(clip.x),abs(clip.y)) < clip.w + size {
-                        score = score + size / max(clip.w,0.001);
-                        if slot < 2u { queue[4u + slot] = tick; }
-                    }
+        if arrival == 0u { return; }
+        let incoming = 1u << (arrival - 1u);
+        if (need & incoming) == 0u || (live & incoming) != 0u { return; }
+
+        // Walk allocations in physical order. Evict the oldest unwanted
+        // pages only until the arrival fits. Survivors slide left with
+        // no reordering. Their old offsets drive an in-place GPU copy.
+        let allocation = ((vertices + 47u) / 48u) * 48u;
+        var required = queue[1] + allocation;
+        var cursor = 2880u;
+        var processed = 0u;
+        var kept = 0u;
+        var moved = 0u;
+        for (var j: u32 = 0u; j < 6u; j = j + 1u) {
+            var offset = 8640u;
+            var model = 0u;
+            for (var id: u32 = 0u; id < 6u; id = id + 1u) {
+                let bit = 1u << id;
+                let start = queue[9u + id] & 65535u;
+                if (live & bit) != 0u && (processed & bit) == 0u && start < offset {
+                    offset = start;
+                    model = id;
                 }
             }
-            if slot < 2u {
-                if asset == offer { occupied = true; }
-                let stamp = queue[4u + slot];
-                if score < lowest || (score == lowest && stamp < oldest) {
-                    lowest = score;
-                    oldest = stamp;
-                    victim = slot;
-                }
+            moves[j] = 0u;
+            if offset == 8640u { continue; }
+            let bit = 1u << model;
+            processed = processed | bit;
+            let count = queue[9u + model] >> 16u;
+            let span = ((count + 47u) / 48u) * 48u;
+            if required > 5760u && (need & bit) == 0u {
+                required = required - span;
+                queue[9u + model] = 0u;
+                queue[6] = queue[6] + 1u;
             } else {
-                incoming = score;
+                if cursor < offset {
+                    moves[j] = (offset << 16u) | model;
+                    moved = moved + count;
+                }
+                kept = kept | bit;
+                queue[9u + model] = (count << 16u) | cursor;
+                cursor = cursor + span;
             }
         }
-        if occupied || offer == 0u || incoming <= 0.0 || vertices == 0u || vertices > 2559u || (vertices % 3u) != 0u { return; }
-        if lowest > 0.0 && incoming <= lowest * 1.05 { return; }
-        if queue[victim] != 0u { queue[6] = queue[6] + 1u; }
-        queue[victim] = offer;
-        queue[9u + victim] = vertices;
-        queue[2] = victim + 1u;
-        queue[4u + victim] = tick;
+        if moved > 0u {
+            queue[4] = queue[4] + moved;
+            queue[5] = queue[5] + 1u;
+        }
+        queue[0] = kept | incoming;
+        queue[1] = required;
+        queue[2] = arrival;
         queue[7] = queue[7] + 1u;
+        queue[8u + arrival] = (vertices << 16u) | cursor;
     }
 }

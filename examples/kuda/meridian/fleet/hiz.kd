@@ -81,6 +81,6 @@ func convoyCulling(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     if !swap(dir, "main.kd", anchor, both) {
         return false
     }
-    // Move the hierarchy control off the four demand bits.
+    // Move the hierarchy control off the six demand bits.
     return swap(dir, "traverse.sel", "mode == 3u", "(mode & 536870912u) != 0u")
 }

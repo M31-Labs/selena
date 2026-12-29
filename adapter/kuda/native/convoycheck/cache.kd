@@ -1,8 +1,18 @@
 pkg convoycheck
 
 struct Cache {
-    owner: [2]u32,
-    lastSeen: [2]u32,
+    // Insertion order doubles as address order because the GPU closes
+    // every hole before appending the incoming allocation.
+    order: [models]usize,
+    count: usize,
+    offsets: [models]u32,
+    live: u32,
+    used: u32,
+    peakCount: usize,
+    peakDrawn: u32,
+    peakUsed: u32,
+    moved: u32,
+    compactions: u32,
     seen: u32,
     fallback: u32,
     stable: u32,
@@ -12,7 +22,7 @@ struct Cache {
     admissions: u32,
     admitted: u32,
     reloaded: u32,
-    offered: u32,
+    hint: u32,
     pending: u32,
     demand: u32,
     leaders: u32,
@@ -20,210 +30,129 @@ struct Cache {
 }
 
 func bits(mask: u32) -> u32 {
-    return (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1) + ((mask >> 3) & 1)
+    var count: u32
+    for i in 0..models {
+        count += (mask >> (i as u32)) & 1
+    }
+    return count
 }
 
-// A completion must agree with both the previous pending ticket and
-// the demand from the last GPU dispatch. Allow arbitrarily late reads.
+// A completion must match both the outstanding ticket and the GPU's
+// highest-priority missing model. Page reads may take multiple frames.
 func requested(c: &mut Cache, wanted: u32, ready: u32) -> bool {
-    if ready > 4 || wanted != c.demand {
+    if wanted != c.demand || ready > models as u32 {
         return false
-    }
-    c.offered &= wanted
-    let prior = c.pending
-    c.pending = 0
-    for id in 0..4 {
-        if (wanted & (15 ^ c.offered) & (1u32 << (id as u32))) != 0 {
-            c.pending = (id as u32) + 1
-            break
-        }
     }
     if ready == 0 {
+        c.pending = c.hint
         return true
     }
-    if ready != prior || ready != c.pending {
+    if ready != c.pending || ready != c.hint {
         return false
     }
     c.pending = 0
-    c.offered |= 1u32 << (ready - 1)
     c.uploads += 1
     return true
 }
 
-func residents(c: &Cache) -> u32 {
-    var mask: u32
-    for i in 0..2 {
-        if c.owner[i] != 0 {
-            mask |= 1u32 << (c.owner[i] - 1)
-        }
-    }
-    return mask
+func aligned(vertices: u32) -> u32 {
+    return ((vertices + 47) / 48) * 48
 }
 
-// Read back actual ownership. A reassignment must follow one complete
-// upload, and may only affect the slot chosen by the GPU this frame.
-func update(c: &mut Cache, bank: &Bank, q: []u8, tick: u32, ready: u32, side: u32) -> bool {
-    let transfer = word(q, 8)
-    let demand = word(q, 12)
-    if word(q, 32) != tick + 1 || demand > 15 || (side < 128 && demand != 0) || bits(demand) > 2 {
+// Simulate the allocator from verified uploads. Never use GPU offsets
+// to derive the expected addresses or to index into host memory.
+func admit(c: &mut Cache, bank: &Bank, id: usize) -> bool {
+    let incoming = aligned((bank.lengths[id] / 32) as u32)
+    var total = c.used + incoming
+    var cursor: u32
+    var keep: usize
+    var moved: u32
+    for position in 0..c.count {
+        let owner = c.order[position]
+        let flag = 1u32 << (owner as u32)
+        let size = (bank.lengths[owner] / 32) as u32
+        if total > heapVertices && (c.demand & flag) == 0 {
+            c.evictions += 1
+            c.offsets[owner] = 0
+            c.live ^= flag
+            total -= aligned(size)
+            continue
+        }
+        let start = pinnedVertices + cursor
+        if c.offsets[owner] != start { moved += size; }
+        c.offsets[owner] = start
+        c.order[keep] = owner
+        keep += 1
+        cursor += aligned(size)
+    }
+    if incoming == 0 || keep >= models || total > heapVertices || total != cursor + incoming {
         return false
     }
-    if (tick == 0 && transfer != 3) || (tick > 0 && transfer > 2) {
+    if moved != 0 {
+        c.moved += moved
+        c.compactions += 1
+    }
+    let bit = 1u32 << (id as u32)
+    if (c.admitted & bit) != 0 { c.reloaded += 1; }
+    c.order[keep] = id
+    c.count = keep + 1
+    c.offsets[id] = pinnedVertices + cursor
+    c.live |= bit
+    c.used = total
+    c.admitted |= bit
+    c.admissions += 1
+    if c.count > c.peakCount { c.peakCount = c.count; }
+    if c.used > c.peakUsed { c.peakUsed = c.used; }
+    return true
+}
+
+func update(c: &mut Cache, bank: &Bank, q: []u8, tick: u32, ready: u32) -> bool {
+    c.demand = word(q, 12)
+    c.hint = word(q, 60)
+    var transfer: u32
+    if tick == 0 {
+        transfer = (models as u32) + 1
+    } else if ready != 0 {
+        let flag = 1u32 << (ready - 1)
+        if (c.demand & flag) != 0 && (c.live & flag) == 0 {
+            transfer = ready
+            if !admit(c, bank, (ready - 1) as usize) { return false; }
+        }
+    }
+    if word(q, 0) != c.live || word(q, 4) != c.used || word(q, 8) != transfer ||
+        word(q, 16) != c.moved || word(q, 20) != c.compactions ||
+        word(q, 24) != c.evictions || word(q, 28) != c.admissions || word(q, 32) != tick + 1 {
         return false
     }
-    let live = residents(c)
-    // Up to two winners. A new winner always has a free slot or
-    // an unwanted owner to replace. Never evict a retained winner.
-    var needsSlot = false
-    if ready != 0 {
-        let bit = 1u32 << (ready - 1)
-        needsSlot = (demand & bit) != 0 && (live & bit) == 0
+    for i in 0..models {
+        var descriptor: u32
+        if c.offsets[i] != 0 {
+            let vertices = (bank.lengths[i] / 32) as u32
+            descriptor = (vertices << 16) | c.offsets[i]
+        }
+        if word(q, 36 + i * 4) != descriptor { return false; }
     }
-    if needsSlot != (transfer == 1 || transfer == 2) {
-        return false
-    }
-    for i in 0..2 {
-        let id = word(q, i * 4)
-        let stamp = word(q, 16 + i * 4)
-        let count = word(q, 36 + i * 4)
-        if id > 4 {
-            return false
-        }
-        if id == 0 {
-            if count != 0 || stamp != 0 {
-                return false
-            }
-        } else {
-            if count == 0 || count != (bank.lengths[(id - 1) as usize] / 32) as u32 {
-                return false
-            }
-        }
-        if transfer == (i as u32) + 1 {
-            if id == 0 || id != ready || stamp != tick {
-                return false
-            }
-            let bit = 1u32 << (id - 1)
-            if (live & bit) != 0 {
-                return false
-            }
-            if c.owner[i] != 0 {
-                if (demand & (1u32 << (c.owner[i] - 1))) != 0 || bits(live) != 2 {
-                    return false
-                }
-                c.evictions += 1
-            }
-            if (c.admitted & bit) != 0 {
-                c.reloaded += 1
-            }
-            c.admitted |= bit
-            c.admissions += 1
-            c.owner[i] = id
-        } else if id != c.owner[i] {
-            return false
-        }
-        if id != 0 && (demand & (1u32 << (id - 1))) != 0 {
-            c.lastSeen[i] = tick
-        }
-        if stamp != c.lastSeen[i] {
-            return false
-        }
-    }
-    c.demand = demand
-    return word(q, 24) == c.evictions && word(q, 28) == c.admissions
+    return true
 }
 
 func cacheChecks() -> bool {
     var c: Cache
     c.demand = 3
-    if !requested(&mut c, 3, 0) || !requested(&mut c, 3, 1) || !requested(&mut c, 3, 0) {
-        return false
-    }
-    // Asset 2 became obsolete while pending. A late reply may not
-    // satisfy the new request for asset 3.
+    c.hint = 1
+    if !requested(&mut c, 3, 0) || !requested(&mut c, 3, 1) { return false; }
+    c.hint = 2
+    if !requested(&mut c, 3, 0) { return false; }
+    // Model 2 became obsolete while pending. A late reply cannot
+    // satisfy the replacement request for model 3.
     c.demand = 5
-    if requested(&mut c, 3, 0) || requested(&mut c, 5, 2) {
+    c.hint = 3
+    if requested(&mut c, 3, 0) || requested(&mut c, 5, 2) || requested(&mut c, 5, 3) {
         return false
     }
-    return requested(&mut c, 5, 0) && requested(&mut c, 5, 3) && c.offered == 5
+    return requested(&mut c, 5, 0) && requested(&mut c, 5, 3)
 }
 
-// Layout is 4 depth contributors, 24 shadow draws, the distant batch,
-// then 24 camera draws. Each view uses 12 mixed and 12 cone batches.
-func drawsFit(c: &mut Cache, bank: &Bank, counts: []u8, visible: []bool, ready: u32, mode: u32) -> bool {
-    let distant = word(counts, 28 * 4)
-    if distant == 0 || distant > 948224 {
-        return false
-    }
-    for i in 0..4 {
-        let count = word(counts, i * 4)
-        if count > 1 {
-            return false
-        }
-        c.leaders += count
-    }
-    var fine: u32
-    let live = residents(c)
-    for view in 0..2 {
-        let base = (4 + view * 25) * 4
-        var submitted: u32
-        for batch in 0..12 {
-            let at = base + batch * 4
-            let mixed = word(counts, at)
-            let cone = word(counts, at + 48)
-            if mixed > 29184 || cone > mixed {
-                return false
-            }
-            if (bank.cuts[batch] & 65535) == 0 {
-                if cone != 0 {
-                    return false
-                }
-            } else if view == 0 || mode == noCones {
-                if cone != mixed {
-                    return false
-                }
-            } else {
-                c.coneCulls += mixed - cone
-            }
-            submitted += mixed
-        }
-        for id in 0..4 {
-            let at = base + 4 * id
-            let coarse = word(counts, at)
-            let mid = word(counts, at + 16)
-            let high = word(counts, at + 32)
-            if coarse + high > 29184 {
-                return false
-            }
-            let bit = 1u32 << (id as u32)
-            if high > 0 {
-                fine |= bit
-            }
-            if view == 1 {
-                let hit = (live & bit) != 0
-                if coarse + mid + high == 0 || (visible[id] && ((hit && high == 0) || (!hit && mid == 0))) {
-                    return false
-                }
-                if (c.demand & bit) != 0 && !hit && mid != 0 {
-                    c.fallback += 1
-                }
-            }
-        }
-        if submitted == 0 || submitted > 2 * 104448 {
-            return false
-        }
-    }
-    if (fine & live) != fine {
-        return false
-    }
-    c.seen |= fine
-    if ready == 0 {
-        c.stable += bits(c.previous & fine)
-    }
-    c.previous = fine
-    return true
-}
-
-func check(b: []u8, indirect: []u8, feedback: []u8, pages: []u8, side: u32, fallback: bool, revisit: bool, control: &mut Control) -> bool uses /io/stderr:wo, /io/stdout:wo {
+func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, side: u32, fallback: bool, revisit: bool, control: &mut Control) -> bool uses /io/stderr:wo, /io/stdout:wo {
     var r: Resources
     var c: Cache
     var bank: Bank
@@ -238,7 +167,7 @@ func check(b: []u8, indirect: []u8, feedback: []u8, pages: []u8, side: u32, fall
         let ticket = word(b, at + 4)
         let ready = ticket & 255
         let flags = word(b, at + 8)
-        let wanted = flags & 15
+        let wanted = flags & maskAll
         control.flags[tick] = at + 8
         if tick == 0 {
             control.mode = flags & (noDepth | noCones)
@@ -248,11 +177,11 @@ func check(b: []u8, indirect: []u8, feedback: []u8, pages: []u8, side: u32, fall
             return false
         }
         if tick == 0 {
-            for i in 0..12 {
+            for i in 0..parts {
                 bank.cuts[i] = word(b, r.cutsData + i * 4)
             }
             if pages.len != 0 && !directory(&mut bank, pages) {
-                eprintln("Expected four packed triangle lists in KMB2 scene.pages")
+                eprintln("Expected six packed triangle lists in KMB2 scene.pages")
                 return false
             }
             if ticket != 0 || word(b, r.bodyData) != 0 || word(b, r.bodyData + 4) != 0 || word(b, r.bodyData + 8) != 0 || scalar(b, r.bodyData + 12) != 1 || !pinned(b[f.page..(f.page + pinnedBytes)], b[f.indices..(f.indices + (indexBytes as usize))], bank.cuts[..]) {
@@ -269,16 +198,16 @@ func check(b: []u8, indirect: []u8, feedback: []u8, pages: []u8, side: u32, fall
                 return false
             }
         }
-        if !update(&mut c, &bank, feedback[(tick * 64)..], tick as u32, ready, side) {
-            eprintln("Invalid GPU feedback or slot transfer on tick {}", tick)
+        if !update(&mut c, &bank, feedback[(tick * 64)..], tick as u32, ready) {
+            eprintln("Invalid GPU feedback or heap allocation on tick {}", tick)
             return false
         }
-        var visible: [4]bool
-        if !priorities(visible[..], b, r.seedData, start + f.view, tick, side, wanted, c.demand) {
+        var visible: [models]bool
+        if !priorities(visible[..], b, r.seedData, start + f.view, tick, side, wanted, &c, &bank) {
             eprintln("Unexpected GPU demand {} on tick {}", c.demand, tick)
             return false
         }
-        if !drawsFit(&mut c, &bank, indirect[(tick * draws * 4)..], visible[..], ready, control.mode) {
+        if !drawsFit(&mut c, &bank, indirect[(tick * draws * 4)..], args[(tick * draws * 20)..], visible[..], ready, control.mode) {
             eprintln("Impossible draw counts or residency on tick {} (ready {}, wanted {})", tick, ready, wanted)
             return false
         }
@@ -288,27 +217,35 @@ func check(b: []u8, indirect: []u8, feedback: []u8, pages: []u8, side: u32, fall
         eprintln("Expected solid depth contributors and camera cone rejection")
         return false
     }
+    println("Checked {} draw arguments and {} of 409600 geometry bytes", ticks * draws, geometryBytes(&r))
     if fallback {
         if side >= 128 || c.uploads != 0 || c.seen != 0 {
             eprintln("Fallback replay must use only the pinned geometry")
             return false
         }
-        println("Verified all four assets on pinned geometry for 33 frames without fine uploads")
+        println("Verified all six assets on pinned geometry for 33 frames without fine uploads")
         return true
     }
-    if c.seen != 15 || c.stable == 0 || c.fallback == 0 || c.evictions < 2 {
-        eprintln("Expected all four assets to reach fine detail, persist between uploads and use pinned fallback")
+    if c.seen != maskAll || c.stable == 0 || c.fallback == 0 || c.evictions < 2 {
+        eprintln("Expected all six models in camera fine draws, persistent residency and pinned fallback. Saw mask {}", c.seen)
         return false
     }
     if revisit && c.reloaded == 0 {
         eprintln("Expected the GPU to readmit at least one previously evicted model")
         return false
     }
-    if bank.lengths[0] == bank.lengths[1] && bank.lengths[1] == bank.lengths[2] && bank.lengths[2] == bank.lengths[3] {
-        eprintln("Expected different payload sizes in the shared page window")
+    var shortest = bank.lengths[0]
+    var longest = shortest
+    for id in 1..models {
+        if bank.lengths[id] < shortest { shortest = bank.lengths[id]; }
+        if bank.lengths[id] > longest { longest = bank.lengths[id]; }
+    }
+    if c.peakDrawn <= 2 || c.moved == 0 || shortest == longest {
+        eprintln("Expected different upload lengths, three simultaneous camera models and GPU compaction")
         return false
     }
-    println("Checked {} indirect draws with {} fine uploads of {} bytes", ticks * draws, c.uploads, bank.transferred)
+    println("Peak of {} resident fine meshes and {} of {} heap bytes. Moved {} vertices in {} compactions", c.peakCount, c.peakUsed * 32, heapVertices * 32, c.moved, c.compactions)
+    println("Verified {} fine uploads of {} bytes. Page sizes ranged from {} to {} bytes", c.uploads, bank.transferred, shortest, longest)
     println("GPU feedback confirmed {} admissions and {} evictions. Reload count = {}", c.admissions, c.evictions, c.reloaded)
     println("Confirmed {} reuses, {} camera fallbacks, {} solid depth contributors and {} culled cone instances", c.stable, c.fallback, c.leaders, c.coneCulls)
     if pages.len != 0 {
