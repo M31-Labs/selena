@@ -128,7 +128,7 @@ func record(work: str, kuda: str, project: str, trace: str, input: str, windows:
     let file = join(b[..], trace, "inputs.bin")
     if input == "" || str.starts_with(input, "--") {
         if !defaultInputs(file, input) {
-            eprintln("expected --orbit, --sweep[=N], --size=N (N from 1 to 2048) or a readable packet file")
+            eprintln("expected --orbit, --revisit, --sweep[=N], --size=N (N from 1 to 2048) or a readable packet file")
             return false
         }
     } else if !copyFile(input, file) {
@@ -438,7 +438,7 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
     }
     let argc = os.argc() - start
     if argc < 2 || argc > 3 || (recorded && argc != 2) || (tune && (recorded || tuneChecker(os.argv(start)) == "")) {
-        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] [--timing] ([--tune] (PRESET|PROJECT) NEW-DIR [--orbit|--sweep[=N]|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR)")
+        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] [--timing] ([--tune] (PRESET|PROJECT) NEW-DIR [--orbit|--revisit|--sweep[=N]|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR)")
         eprintln("Replay tide, lantern, solstice, convoy or a project. Replay or tune meridian, fleet, spatial, motion or million. Append -auto to any fleet preset for generated detail levels.")
         return 2
     }

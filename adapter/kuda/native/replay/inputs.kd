@@ -7,8 +7,9 @@ import std.wire
 func defaultInputs(file: str, option: str) -> bool uses /fs:rw {
     var side: u32 = 256
     let orbit = option == "--orbit"
+    let revisit = option == "--revisit"
     let sweep = option == "--sweep" || str.starts_with(option, "--sweep=")
-    if option != "" && !orbit && option != "--sweep" {
+    if option != "" && !orbit && !revisit && option != "--sweep" {
         var prefix: usize = 7
         if sweep {
             prefix = 8
@@ -41,6 +42,12 @@ func defaultInputs(file: str, option: str) -> bool uses /fs:rw {
                 step = 32 - step
             }
             x = 0.5f32 + 0.14f32 * ((step as f32) / 16.0f32)
+        } else if revisit {
+            // Return to earlier viewpoints with different aircraft poses.
+            // Hold each stop long enough for a request and a page arrival.
+            let stops = [0.50f32, 0.64f32, 0.50f32, 0.605f32, 0.50f32]
+            x = 0.64f32
+            if tick < 28 { x = stops[tick / 6]; }
         } else if orbit {
             // Drag across the fleet, then return more slowly. These
             // regular pointer packets also drive the WebAssembly player.

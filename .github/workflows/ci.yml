@@ -418,6 +418,8 @@ jobs:
           test "$(wc -c < "$convoy-lite/page.reply")" -eq 0
           "$RUNNER_TEMP/convoycheck" "$convoy-lite" --fallback
           node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/convoy" "$convoy-lite"
+          kuda run adapter/kuda/native/replay -- convoy "$convoy-return" --revisit
+          "$RUNNER_TEMP/convoycheck" "$convoy-return" --revisit
           # Reuse the same page arrivals. Change exactly one rejection test.
           for mode in no-hiz no-cones; do
             mkdir "$convoy-$mode-trace"

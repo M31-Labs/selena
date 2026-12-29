@@ -223,7 +223,7 @@ func drawsFit(c: &mut Cache, bank: &Bank, counts: []u8, visible: []bool, ready: 
     return true
 }
 
-func check(b: []u8, indirect: []u8, feedback: []u8, pages: []u8, side: u32, fallback: bool, control: &mut Control) -> bool uses /io/stderr:wo, /io/stdout:wo {
+func check(b: []u8, indirect: []u8, feedback: []u8, pages: []u8, side: u32, fallback: bool, revisit: bool, control: &mut Control) -> bool uses /io/stderr:wo, /io/stdout:wo {
     var r: Resources
     var c: Cache
     var bank: Bank
@@ -300,12 +300,16 @@ func check(b: []u8, indirect: []u8, feedback: []u8, pages: []u8, side: u32, fall
         eprintln("Expected all four assets to reach fine detail, persist between uploads and use pinned fallback")
         return false
     }
+    if revisit && c.reloaded == 0 {
+        eprintln("Expected the GPU to readmit at least one previously evicted model")
+        return false
+    }
     if bank.lengths[0] == bank.lengths[1] && bank.lengths[1] == bank.lengths[2] && bank.lengths[2] == bank.lengths[3] {
         eprintln("Expected different payload sizes in the shared page window")
         return false
     }
     println("Checked {} indirect draws with {} fine uploads of {} bytes", ticks * draws, c.uploads, bank.transferred)
-    println("GPU feedback confirmed {} admissions, {} evictions and {} reloads", c.admissions, c.evictions, c.reloaded)
+    println("GPU feedback confirmed {} admissions and {} evictions. Reload count = {}", c.admissions, c.evictions, c.reloaded)
     println("Confirmed {} reuses, {} camera fallbacks, {} solid depth contributors and {} culled cone instances", c.stable, c.fallback, c.leaders, c.coneCulls)
     if pages.len != 0 {
         println("All fine uploads match scene.pages")

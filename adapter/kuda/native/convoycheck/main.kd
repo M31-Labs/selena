@@ -141,7 +141,7 @@ func plan(dir: str, feedback: []u8) -> bool uses /fs:ro {
     return true
 }
 
-func verify(dir: str, fallback: bool, mode: u32, paired: bool, other: str) -> bool uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
+func verify(dir: str, fallback: bool, revisit: bool, mode: u32, paired: bool, other: str) -> bool uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
     var inputs: [396]u8
     var counts: [6996]u8
     var feedback: [2112]u8
@@ -183,7 +183,7 @@ func verify(dir: str, fallback: bool, mode: u32, paired: bool, other: str) -> bo
     }
     var control: Control
     let pinnedOnly = fallback || ((mode != 0 || paired) && side < 128)
-    if !check(recording[0..n], counts[..], feedback[..], archive[0..size], side, pinnedOnly, &mut control) {
+    if !check(recording[0..n], counts[..], feedback[..], archive[0..size], side, pinnedOnly, revisit, &mut control) {
         return false
     }
     if paired != (control.mode != 0) {
@@ -209,6 +209,7 @@ func verify(dir: str, fallback: bool, mode: u32, paired: bool, other: str) -> bo
 
 func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     let fallback = os.argc() == 3 && os.argv(2) == "--fallback"
+    let revisit = os.argc() == 3 && os.argv(2) == "--revisit"
     let paired = os.argc() == 4 && os.argv(2) == "--compare"
     var mode: u32
     var other = ""
@@ -220,11 +221,11 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
             mode = noCones
         }
     }
-    if (os.argc() != 2 && !fallback && !paired && mode == 0) || os.argv(1).len == 0 || os.argv(1).len > 4000 || (os.argc() == 4 && (other.len == 0 || other.len > 4000)) {
-        eprintln("usage: convoycheck DIR [--fallback | --no-hiz EMPTY-DIR | --no-cones EMPTY-DIR | --compare BASE]")
+    if (os.argc() != 2 && !fallback && !revisit && !paired && mode == 0) || os.argv(1).len == 0 || os.argv(1).len > 4000 || (os.argc() == 4 && (other.len == 0 || other.len > 4000)) {
+        eprintln("usage: convoycheck DIR [--fallback | --revisit | --no-hiz EMPTY-DIR | --no-cones EMPTY-DIR | --compare BASE]")
         return 2
     }
-    if !cacheChecks() || !verify(os.argv(1), fallback, mode, paired, other) {
+    if !cacheChecks() || !verify(os.argv(1), fallback, revisit, mode, paired, other) {
         eprintln("Invalid 33-frame convoy capture in {}", os.argv(1))
         return 1
     }
