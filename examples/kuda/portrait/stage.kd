@@ -152,9 +152,63 @@ func sourceFolder(file: str) -> str {
     return "examples/kuda/visage"
 }
 
+// The camera source is also a standalone material. Copy the shared blocks
+// into the shadow pass so that a new vertex edit moves both silhouettes.
+func casterSource(src: []u8, b: &mut text.StringBuilder) -> bool {
+    let tags = ["// @pass color helpers","// @pass shared material","// @pass color inputs",
+                "// @pass shared varyings","// @pass color outputs","// @pass shared vertex",
+                "// @pass color projection"]
+    var start: usize
+    for i in 0..tags.len {
+        let pos = text.Find(src[start..], b"// @pass ") ?? src.len
+        if pos == src.len { return false; }
+        let at = start+pos
+        let span = text.Find(src[at..], b"\n") ?? src.len
+        if span == src.len || str.from_bytes(text.TrimAscii(src[at..at+span])) != tags[i] { return false; }
+        var line = at
+        while line > start && (src[line-1] == 32 || src[line-1] == 9) { line -= 1; }
+        if line == start || src[line-1] != 10 { return false; }
+        if i%2 == 0 && !b.Append(str.from_bytes(src[start..line])) { return false; }
+        if i == 4 && !b.Append("    depth z : float\n\n") { return false; }
+        start = at+span+1
+    }
+    return start < src.len && !str.contains(str.from_bytes(src[start..]),"// @pass ") &&
+           b.Append("        return lightSpace * vec4f(posed,1.0)\n    }\n\n    surface(geo) -> Fragment {\n        return Fragment(geo.keyClip.z)\n    }\n}\n")
+}
+
+test "caster copies arbitrary vertex edits and rejects missing or repeated pass boundaries" {
+    let first = "fn shape()\n// @pass color helpers\nfn pigment()\n// @pass shared material\nmaterial P {\n// @pass color inputs\nparam map\n// @pass shared varyings\nvarying keyClip\n// @pass color outputs\noutput p\n"
+    let last = "  // @pass shared vertex\r\nvertex(geo) {\n  posed += offset\n  // @pass color projection\nreturn camera\n"
+    var input: [512]u8
+    var out: [512]u8
+    var src = text.NewStringBuilder(input[..])
+    var b = text.NewStringBuilder(out[..])
+    assert(src.Append(first) && !casterSource(src.Bytes(), &mut b))
+    b = text.NewStringBuilder(out[..])
+    assert(src.Append(last) && casterSource(src.Bytes(), &mut b))
+    assert(str.contains(b.String(),"posed += offset") && str.contains(b.String(),"depth z"))
+    assert(!str.contains(b.String(),"pigment") && !str.contains(b.String(),"param map"))
+    b = text.NewStringBuilder(out[..])
+    assert(src.Append(last) && !casterSource(src.Bytes(), &mut b))
+}
+
+func writeCaster(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var file: [4096]u8
+    let source = fs.mmap_ro(stageFilePath(file[..],dir,"portrait.sel"))
+    if source.err != 0 { return false; }
+    defer fs.munmap(source.val)
+    var buf: [32768]u8
+    var b = text.NewStringBuilder(buf[..])
+    if !casterSource(source.val, &mut b) {
+        eprintln("Check portrait.sel @pass markers and the 32 KiB limit for the shadow shader.")
+        return false
+    }
+    return saveStageFile(dir,"caster.sel",b.Bytes())
+}
+
 func compileMaterials(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
-    let names = ["portrait","resolve","backdrop"]
-    let files = ["portrait.sel","resolve.sel","backdrop.sel"]
+    let names = ["portrait","resolve","backdrop","caster"]
+    let files = ["portrait.sel","resolve.sel","backdrop.sel","caster.sel"]
     var root: [4096]u8
     let shaders = stageFilePath(root[..],dir,"shaders")
     for i in 0..files.len {
@@ -202,6 +256,6 @@ func portraitStage(dir: str, options: PortraitOptions) -> Expression uses /fs:rw
         defer fs.munmap(input.val)
         if !saveStageFile(dir, files[i], input.val) { return Expression.{}; }
     }
-    if !compileMaterials(dir) { return Expression.{}; }
+    if !writeCaster(dir) || !compileMaterials(dir) { return Expression.{}; }
     return pose
 }
