@@ -97,7 +97,19 @@ try {
   stream.draw({}, packet);
   assert.equal(frame.getUint32(4, true) & 255, 32);
   assert.equal((frame.getUint32(4, true) >>> 20) & 511, 0);
+  reply(4, path, path, 0, 0);
+  assert.equal(await stream.redraw(0), true);
+  assert.equal(await stream.redraw(15), true); // The last page still needs to fade in.
+  for (let serial = 5; serial <= 19; serial++) {
+    stream.draw({}, packet);
+    reply(serial, path, path, 0, 0);
+    assert.equal((frame.getUint32(4, true) >>> 20) & 511, 0);
+  }
+  assert.equal(await stream.redraw(18), false);
+  stream.draw({}, packet);
+  assert.equal(await stream.redraw(19), true); // No reply yet.
+  assert.equal(await stream.redraw(48), false);
 } finally {
   stream.destroy();
 }
-console.log("Paused Kuda producer verified parent order, stale replies and page 32");
+console.log("Paused Kuda producer verified parent order, stale replies, page 32 and bounded redraws");

@@ -44,6 +44,22 @@ func convoyStorage() -> str {
     return """
         var landing: [AssetBytes]u8
 
+        // A paused camera can still have page reads and pending fades.
+        // Two adjacent LOD transitions take at most 16 draws. Bound
+        // retries even if a device never returns the latest feedback.
+        @export("scene_redraw")
+        func SceneRedraw(state: []u8, extra: u32) -> u32 {
+            if state.len != 32 || extra >= 48 { return 0; }
+            if extra < 15 || state[23] != 0 { return 1; }
+            var frame = wire.NewByteReader(state)
+            var reads = wire.NewByteReader(state[8..])
+            var reply = wire.NewByteReader(state[24..])
+            let serial = wire.ReadU32LE(&mut reply)
+            if serial != wire.ReadU32LE(&mut frame) || wire.ReadU32LE(&mut reads) != 0 ||
+               wire.ReadU32LE(&mut reply) != 0 { return 1; }
+            return 0
+        }
+
         // The 32-byte state carries render and simulation time, the
         // worker mask, four recent uploads and the feedback frontier.
         @export("scene_feedback")
@@ -117,7 +133,7 @@ func convoySubmit() -> str {
                 let advance = sim.AdvanceSimulation(previousSide >> 12, dt, 60, 4)
                 if !advance.valid { return 0; }
                 // 115200 steps is a whole number of both animation cycles.
-                motion = (wire.ReadU32LE(&mut sample) + advance.steps) % 115200
+                motion = ((wire.ReadU32LE(&mut sample) & 0xffffff) + advance.steps) % 115200
                 fraction = advance.remainder
                 phase = 2147483648u32 | ((motion & 511) << 20)
             }
@@ -158,6 +174,12 @@ func convoySubmit() -> str {
             let ticket = MeshTreeStream(order[0..count].as_bytes(), prior, landing[..])
             let ready = (ticket & 255) as u32
             let pending = (ticket >> 8) as u32
+            // Motion wraps at 115200, leaving its top byte for fades.
+            var remaining: u8
+            if packet.len == 16 {
+                if ready != 0 { remaining = 15; }
+                else if state[23] > 0 { remaining = state[23] - 1; }
+            }
             if ready > AssetCount { return 0; }
             if ready != 0 {
                 if used == recent.len { return 0; }
@@ -210,6 +232,7 @@ func convoySubmit() -> str {
                 for i in 0..recent.len { state[12 + i] = recent[i]; }
                 var stepTime = wire.NewByteWriter(state[20..])
                 wire.WriteU32LE(&mut stepTime, motion)
+                if packet.len == 16 { state[23] = remaining; }
             }
 
         """

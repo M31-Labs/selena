@@ -219,7 +219,7 @@ function streamDescriptors({memory, plan, gpu_plan, gpu_format}, surface) {
 // The host supplies a surface view and resolves descriptor IDs from the plan.
 export async function createStream(createGPUPlayer, device, format, wasm, onGPUBuffer) {
   const {instance} = await WebAssembly.instantiate(wasm, {});
-  const {memory, scene_frame, scene_feedback} = instance.exports;
+  const {memory, scene_frame, scene_feedback, scene_redraw} = instance.exports;
   const descriptors = streamDescriptors(instance.exports, format);
   const capacity = instance.exports.gpu_frame_capacity?.() ?? 65536;
   if (!Number.isInteger(capacity) || capacity < 96 || capacity > 64*1024*1024)
@@ -299,13 +299,21 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
     for (const {buffer} of readbacks) buffer.destroy();
     player.close();
   }
-  return {draw, destroy, feedback:scene_feedback ? feedback : undefined,
-    async readFeedback() {
-      const bytes = await pending;
-      if (failure) throw failure;
-      return bytes;
-    }};
-
+  async function readFeedback() {
+    const bytes = await pending;
+    if (failure) throw failure;
+    return bytes;
+  }
+  // Only the paused preview waits for a reply. Kuda decides whether
+  // the static view needs another draw after that reply arrives.
+  async function redraw(extra) {
+    await readFeedback();
+    if (closed) return false;
+    new Uint8Array(memory.buffer,state,32).set(committed);
+    return scene_redraw(slice(state,32),extra) === 1;
+  }
+  return {draw, destroy, readFeedback, feedback:scene_feedback ? feedback : undefined,
+    redraw:scene_redraw ? redraw : undefined};
 }
 
 // A timed preview appends elapsed microseconds. Passing no time keeps
@@ -329,6 +337,7 @@ export async function createPointerStream(player, device, format, size, url, tim
       input.setUint32(12,elapsedMicros,true);
       return stream.draw(view,packet);
     },
+    redraw:timed ? stream.redraw : undefined,
     close:stream.destroy,
   };
 }
@@ -344,22 +353,24 @@ export async function previewPointerScene(createScene, canvas, pause, orbit, rep
   const format = navigator.gpu.getPreferredCanvasFormat();
   context.configure({device,format});
   const model = await createScene(device,format,canvas.width);
-  let previousMicros;
+  let previousMicros, revision = 0;
   let position, request, stopped = matchMedia("(prefers-reduced-motion: reduce)").matches;
   function stop(error) {
+    revision++;
     cancelAnimationFrame(request);
     pause.disabled = orbit.disabled = true;
     canvas.onpointerdown = canvas.onpointermove = canvas.onkeydown = null;
     report(error);
   }
   function update() {
-    cancelAnimationFrame(request);
     previousMicros = undefined;
     pause.textContent = stopped ? "Play" : "Pause";
     orbit.disabled = !position;
     draw();
   }
-  function draw(timestamp) {
+  async function draw(timestamp, extra = 0) {
+    const current = ++revision;
+    cancelAnimationFrame(request);
     try {
       // Difference consecutive rounded timestamps to avoid cumulative
       // rate error. Input while paused never advances the simulation.
@@ -369,7 +380,10 @@ export async function previewPointerScene(createScene, canvas, pause, orbit, rep
       previousMicros = now;
       model.draw(context.getCurrentTexture().createView(),position?.[0],position?.[1],elapsed);
       if (!stopped) request = requestAnimationFrame(draw);
-    } catch (error) { stop(error); }
+      else if (model.redraw && await model.redraw(extra) && current === revision) {
+        request = requestAnimationFrame(() => draw(undefined, extra + 1));
+      }
+    } catch (error) { if (current === revision) stop(error); }
   }
   const unit = n => Math.min(1, Math.max(0, n));
   function move(x,y) {
@@ -403,7 +417,7 @@ export async function previewPointerScene(createScene, canvas, pause, orbit, rep
     if (info.reason !== "destroyed") stop(new Error("WebGPU device lost. Reload the page to reconnect."));
   });
   window.addEventListener("pagehide", e => {
-    if (!e.persisted) { cancelAnimationFrame(request); model.close(); device.destroy(); }
+    if (!e.persisted) { revision++; cancelAnimationFrame(request); model.close(); device.destroy(); }
   });
   pause.disabled = false;
   update();
