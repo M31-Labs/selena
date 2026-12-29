@@ -218,6 +218,7 @@ func shapeFunctions(p: &mut Parser, w: &mut Code, m: &mut Code) -> bool {
         "ggxDielectric(nh: float, nl: float, nv: float, fresnel: float, slope: float) -> float { if nl <= 0.0 || nv <= 0.0 { return 0.0 } let a2 = clamp(slope*slope,0.0001,1.0) let x = saturate(nh) let d = (1.0-x*x)+a2*x*x let masking = nl*sqrt(nv*nv*(1.0-a2)+a2) let shadowing = nv*sqrt(nl*nl*(1.0-a2)+a2) return saturate(fresnel)*a2/(6.28318531*d*d*max(0.000001,masking+shadowing)) }",
         "fresnelSchlick(incident: float, transmitted: float, cosine: float) -> float { let r = (incident-transmitted)/max(0.000001,incident+transmitted) return mix(r*r,1.0,pow(1.0-saturate(cosine),5.0)) }",
         "transmittance(absorption: vec3, distance: float) -> vec3 { return exp(-absorption*distance) }",
+        "diffusionTail(radius: float, distance: vec3) -> vec3 { let a = exp(vec3(-max(0.0,radius))/(3.0*max(distance,vec3(0.000000001)))) return 0.25*a*a*a+0.75*a }",
         "diffuseWrap(cosine: float, wrap: vec3) -> vec3 { let scale = vec3(1.0)+wrap return max(vec3(0.0),vec3(cosine)+wrap)/(3.14159265*scale*scale) }"
     ]
     if defs.len > 32 { return diagnose(p, "at most 32 intrinsic functions"); }

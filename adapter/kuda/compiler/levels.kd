@@ -265,7 +265,6 @@ func levelChecks() -> bool {
     var authored: LevelSource
     var generated: LevelSource
     var withFeedback: LevelSource
-    var plain: LevelSource
     if !levelSource("@export(\"scene_feedback\") func SceneFeedback()", &mut withFeedback) || !withFeedback.feedback ||
         !levelSource("// @export(\"scene_feedback\")\n@export(\"scene_frame\")", &mut plain) || plain.feedback { return false; }
     let example = "let levels = @mesh_lod ( 3 ) // @mesh_lod(12)"

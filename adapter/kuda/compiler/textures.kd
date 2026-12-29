@@ -24,7 +24,7 @@ func location(s: &Shader, i: usize) -> usize {
 }
 
 func textureCall(t: str) -> bool {
-    return t == "sampleEnvironment" || t == "sampleIrradiance" || t == "sample" || t == "sampleCube" || t == "sampleLevel" || t == "load" || t == "size" || t == "sampleDepth" || t == "sampleShadow" || t == "stateAt" || t == "sceneColor" || t == "sceneColorLevel" || t == "sceneSize" || t == "screenSize"
+    return t == "sampleEnvironment" || t == "sampleIrradiance" || t == "sample" || t == "sampleCube" || t == "sampleLevel" || t == "load" || t == "size" || t == "sampleDepth" || t == "sampleShadow" || t == "sampleSoftShadow" || t == "stateAt" || t == "sceneColor" || t == "sceneColorLevel" || t == "sceneSize" || t == "screenSize"
 }
 
 func filterableArg(p: &Parser, arg: usize) -> bool {
@@ -73,6 +73,9 @@ func textureResult(p: &Parser, e: &Expr, args: []str) -> str {
     }
     if t == "size" && n == 1 {
         return "vec2"
+    }
+    if t == "sampleSoftShadow" && (n == 4 || (n == 5 && args[4] == "vec2")) && args[0] == "textureDepth2d" && args[1] == "vec2" && args[2] == "float" && args[3] == "float" {
+        return "float"
     }
     if t == "sampleShadow" && n >= 3 && args[1] == "vec2" && args[2] == "float" {
         if (args[0] == "textureDepth2d" && n == 3) || (args[0] == "textureDepth2dArray" && n == 4 && args[3] == "i32") {
@@ -213,6 +216,89 @@ func shadowHead(w: &mut Code, m: &mut Code, layered: bool) {
     put(m, " 0));\n  }\n}\nreturn lit / 9.0f;\n}\n")
 }
 
+// Orthographic PCSS. Twelve blocker probes spiral out from the center,
+// concentrating near contact. Sixteen equal-area disk taps then filter
+// comparisons at a radius proportional to the mean blocker separation.
+// The optional dz/duv corrects the receiver at the actual texel center.
+func softShadowHead(w: &mut Code, m: &mut Code) {
+    put(w, """
+        fn selSoftShadow(tex: texture_depth_2d, uv: vec2f, z: f32, width: f32, slope: vec2f) -> f32 {
+          if (any(uv < vec2f(0)) || any(uv > vec2f(1)) || z < 0.0 || z > 1.0) { return 1.0; }
+          let size = vec2f(textureDimensions(tex, 0));
+          let angle = 6.2831853 * fract(dot(floor(uv * size), vec2f(0.75487767, 0.56984029)));
+          var dir = vec2f(cos(angle), sin(angle));
+          var radius = max(0.0, z * width);
+          var gap = 0.0;
+          var hits = 0.0;
+          var lit = 0.0;
+          for (var i = 0; i < 28; i++) {
+            let f = f32(i) / 11.0;
+            var r = f * f;
+            if (i >= 12) {
+              if (i == 12) {
+                if (hits == 0.0) { return 1.0; }
+                radius = width * gap / hits;
+              }
+              r = sqrt((f32(i) - 11.5) / 16.0);
+            }
+            let q = uv + dir * (radius * r);
+            dir = -0.73736888 * dir + 0.67549029 * vec2f(-dir.y, dir.x);
+            var d = 0.0;
+            if (all(q >= vec2f(0)) && all(q <= vec2f(1))) {
+              let p = min(vec2i(q * size), vec2i(size) - vec2i(1));
+              let delta = (vec2f(p) + vec2f(0.5)) / size - uv;
+              d = min(1.0, z + dot(slope, delta)) - textureLoad(tex, p, 0);
+            }
+            if (width <= 0.0) { return step(d, 0.0); }
+            if (i >= 12) {
+              lit += step(d, 0.0);
+            } else if (d > 0.0) {
+              gap += d;
+              hits += 1.0;
+            }
+          }
+          return lit / 16.0;
+        }
+        """)
+    put(m, """
+        inline float selSoftShadow(depth2d<float> tex, float2 uv, float z, float width, float2 slope) {
+          if (any(uv < float2(0)) || any(uv > float2(1)) || z < 0.0f || z > 1.0f) return 1.0f;
+          float2 size = float2(tex.get_width(), tex.get_height());
+          float angle = 6.2831853f * fract(dot(floor(uv * size), float2(0.75487767f, 0.56984029f)));
+          float2 dir = float2(cos(angle), sin(angle));
+          float radius = max(0.0f, z * width);
+          float gap = 0.0f, hits = 0.0f, lit = 0.0f;
+          for (int i = 0; i < 28; ++i) {
+            float f = float(i) / 11.0f;
+            float r = f * f;
+            if (i >= 12) {
+              if (i == 12) {
+                if (hits == 0.0f) return 1.0f;
+                radius = width * gap / hits;
+              }
+              r = sqrt((float(i) - 11.5f) / 16.0f);
+            }
+            float2 q = uv + dir * (radius * r);
+            dir = -0.73736888f * dir + 0.67549029f * float2(-dir.y, dir.x);
+            float d = 0.0f;
+            if (all(q >= float2(0)) && all(q <= float2(1))) {
+              uint2 p = min(uint2(q * size), uint2(size) - uint2(1));
+              float2 delta = (float2(p) + float2(0.5f)) / size - uv;
+              d = min(1.0f, z + dot(slope, delta)) - tex.read(p, 0);
+            }
+            if (width <= 0.0f) return step(d, 0.0f);
+            if (i >= 12) {
+              lit += step(d, 0.0f);
+            } else if (d > 0.0f) {
+              gap += d;
+              hits += 1.0f;
+            }
+          }
+          return lit / 16.0f;
+        }
+        """)
+}
+
 // Five specular bands (roughness 0..1) and one irradiance band.
 // Keep vertical filtering inside a band, even with a repeat sampler.
 func environmentHead(w: &mut Code, m: &mut Code) {
@@ -276,8 +362,10 @@ func writeTexture(p: &Parser, out: &mut Code, e: &Expr, metal: bool) {
         }
         return
     }
-    if t == "sampleShadow" {
-        if e.count == 4 {
+    if t == "sampleShadow" || t == "sampleSoftShadow" {
+        if t == "sampleSoftShadow" {
+            put(out, "selSoftShadow(")
+        } else if e.count == 4 {
             put(out, "selShadowArray(")
         } else {
             put(out, "selShadow(")
@@ -286,6 +374,11 @@ func writeTexture(p: &Parser, out: &mut Code, e: &Expr, metal: bool) {
         for i in 1..e.count {
             put(out, ", ")
             writeExpr(p, out, e.args[i], metal)
+        }
+        if t == "sampleSoftShadow" && e.count == 4 {
+            put(out, ", ")
+            put(out, typeName("vec2", metal))
+            put(out, "(0)")
         }
         put(out, ")")
         return

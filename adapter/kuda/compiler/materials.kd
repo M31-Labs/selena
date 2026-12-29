@@ -631,6 +631,9 @@ func materialBlock(p: &mut Parser, w: &mut Code, m: &mut Code, compute: &mut Cod
             }
         }
     }
+    if str.contains(p.src, "sampleSoftShadow") {
+        softShadowHead(w, m)
+    }
     if str.contains(p.src, "sampleShadow") {
         var single = false
         var layered = false

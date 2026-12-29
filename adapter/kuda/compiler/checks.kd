@@ -305,15 +305,19 @@ func fieldChecks() -> bool {
                 let n = deformNormal(d.xyz,pull*w.x,pull*w.y,pull*w.z)
                 let f = fresnelSchlick(1.0,1.50,0.9)
                 let s = ggxDielectric(0.8,0.5,0.6,f,0.3)
-                let albedo = transmittance(vec3(0.4),w.w)
+                let albedo = transmittance(vec3(0.4),w.w)*diffusionTail(0.35,vec3(0.6,0.25,0.1))
                 return diffuseWrap(n.y,vec3(0.2))*albedo+vec3(s+d.w)
             }
         }
         """
     let invalid = "material A { surface(geo) -> color { return fieldWeight(geo.uv,vec3(1.0)).xyz } }"
+    let badProfile = "material A { surface(geo) -> color { return diffusionTail(0.5,1.0) } }"
     let own = "fn fieldSphere(x: float) -> float { return x } material A { surface(geo) -> color { return vec3(fieldSphere(1.0)) } }"
     return sample(scene, false, 12288, "fn deformNormal(", "sdRevolve") &&
            sample(scene, true, 12288, "float4 fieldWeight(", "selGGX") &&
+           sample(scene, false, 12288, "fn diffusionTail(", "selSoftShadow") &&
+           sample(scene, true, 12288, "float3 diffusionTail(", "selSoftShadow") &&
+           sample(badProfile, false, 4096, "", "") &&
            sample(own, false, 4096, "fn fieldSphere(v_x", "fieldWeight") &&
            sample(invalid, false, 4096, "", "")
 }
@@ -346,7 +350,28 @@ func shapeChecks() -> bool {
         sample(invalid, false, 4096, "", "")
 }
 
+func softShadowChecks() -> bool {
+    let basic = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,0.24)) } }"
+    let slope = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,0.24,geo.uv)) } }"
+    let color = "material Sun { param atlas : texture2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,0.24)) } }"
+    let array = "material Sun { param atlas : textureDepth2dArray surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,0.24)) } }"
+    let missing = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5)) } }"
+    let badWidth = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,1i)) } }"
+    let badSlope = "material Sun { param atlas : textureDepth2d surface(geo) -> color { return vec3(sampleSoftShadow(atlas,geo.uv,0.5,0.24,geo.worldNormal)) } }"
+    return sample(basic, false, 4096, "0.24, vec2f(0))", "selShadow(") &&
+        sample(basic, true, 4096, "float2(0)))", "selShadow(") &&
+        sample(slope, false, 4096, "dot(slope, delta)) - textureLoad(tex, p, 0)", "sampler") &&
+        sample(slope, true, 4096, "dot(slope, delta)) - tex.read(p, 0)", "sampler") &&
+        sample(color, false, 4096, "", "") && sample(array, true, 4096, "", "") &&
+        sample(missing, false, 4096, "", "") && sample(badWidth, true, 4096, "", "") &&
+        sample(badSlope, false, 4096, "", "")
+}
+
 func selfTest() -> bool uses /io/stderr:wo {
+    if !softShadowChecks() {
+        eprintln("soft shadows require a 2D depth map, UV, depth, width and optional depth gradient")
+        return false
+    }
     if !fieldChecks() || !shapeChecks() {
         eprintln("shape function checks failed")
         return false
