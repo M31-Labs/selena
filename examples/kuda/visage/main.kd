@@ -3,6 +3,7 @@ pkg portrait
 import source "stage.kd"
 import source "motion.kd"
 import shader "portrait.sel" as paint
+import shader "caster.sel" as caster
 import shader "backdrop.sel" as backdrop
 import shader "resolve.sel" as resolve
 
@@ -22,12 +23,9 @@ func pose(mut out: []mut u8, face: u32, phase: u32, x: f32, y: f32) -> bool {
         if !trig.IsFiniteF32(e[i]) || e[i] < 0 || e[i] > 1 { return false; }
         if !trig.IsFiniteF32(performance[i]) || performance[i] < 0 || performance[i] > 1 { return false; }
     }
-    let t = phase as f32
-    let cycle = t * (6.28318530718f32 / (actionTicks as f32))
-    let breath = trig.SinCosF32(cycle * 3.0f32)
-    let turn = trig.SinCosF32(cycle * 2.0f32)
-    var yaw = -0.092f32 + 0.16f32 * turn.sin
-    var pitch = 0.034f32 + 0.025f32 * breath.sin
+    let offset = shotOffset(phase)
+    var yaw = -0.265f32 + offset[0]
+    var pitch = 0.056f32 + offset[1]
     if Frontal() { yaw = 0.0f32; pitch = 0.0f32; }
     if x >= 0 {
         yaw = (x - 0.5f32) * 0.86f32
@@ -50,6 +48,9 @@ func pose(mut out: []mut u8, face: u32, phase: u32, x: f32, y: f32) -> bool {
     view.performance = performance
     view.dermis = Dermis()
     view.tissue = Tissue()
+    // RGB diffusion distances in mm, then the projected emitter width
+    // in shadow UV units per unit of light-space depth.
+    view.transport = [0.61f32, 0.246f32, 0.117f32, 0.167f32]
     view.fibers = Fibers()
     view.irisTint = Iris()
     view.handleCount = FieldCount()
@@ -57,6 +58,8 @@ func pose(mut out: []mut u8, face: u32, phase: u32, x: f32, y: f32) -> bool {
     view.eye = [a.sin*b.cos, b.sin, a.cos*b.cos, 0.0f32]
     view.normalMatrix = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
     let target = [0.0f32, -0.118f32, 0.25f32]
+    let key = [-2.352f32, 2.254f32, 2.754f32]
+    if !gpu.OrthographicMatrix(view.lightSpace[..], key[..], target[..], 3.64f32, 3.64f32, 0.2f32, 7.0f32) { return false; }
     let eye = [4.0f32*view.eye[0], target[1]+4.0f32*view.eye[1], target[2]+4.0f32*view.eye[2]]
     if !gpu.OrthographicMatrix(view.mvp[..], eye[..], target[..], 3.18f32, 3.18f32, 0.2f32, 7.0f32) { return false; }
     var block: paint.UniformBlock

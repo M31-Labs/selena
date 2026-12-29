@@ -1,10 +1,13 @@
-@budget(vram = 80MiB, commands = 4096, maxSide = 2048)
+@budget(vram = 128MiB, commands = 4096, maxSide = 2048)
 graph Visage(size: uvec2) {
     uniform face: paint
     // Four coverage samples per output pixel at the 1024 px preview size.
     resource depth: textureDepth2d(2048, 2048)
     resource color: texture2d(rgba16float, 2048, 2048)
-    pass studio = render backdrop(face) -> color(color)
-    pass model = render paint(face) -> load(color), depth(depth)
-    pass finish = post resolve(face, selScene: color) -> color(swapchain)
+    resource sheen: texture2d(rgba16float, 2048, 2048)
+    resource atlas: textureDepth2d(2048, 2048)
+    pass key = render caster(face) -> depth(atlas)
+    pass studio = render backdrop(face) -> color(color, sheen)
+    pass model = render paint(face, atlas: atlas) -> load(color, sheen), depth(depth)
+    pass finish = post resolve(face, selScene: color, gloss: sheen) -> color(swapchain)
 }
