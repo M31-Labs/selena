@@ -1,0 +1,177 @@
+pkg shape
+
+import std.selena
+
+func point(r: i32, z: i32) -> selena.TurnPoint {
+    return selena.TurnPoint.{ radiusUm: r, zUm: z }
+}
+
+func nextIndex(i: usize) -> usize {
+    if i % 3 == 2 { return i - 2; }
+    return i + 1
+}
+
+// Each directed edge must occur exactly once and have a unique twin.
+// Use a separate quadratic check on the small fixtures, including poles.
+func manifold(indices: []u32, vertices: usize) {
+    for i in 0..indices.len {
+        let a = indices[i]
+        let b = indices[nextIndex(i)]
+        assert(a != b && (a as usize) < vertices)
+        var twins: usize
+        for j in 0..indices.len {
+            let c = indices[j]
+            let d = indices[nextIndex(j)]
+            assert(i == j || a != c || b != d)
+            if a == d && b == c { twins += 1; }
+        }
+        assert(twins == 1)
+    }
+}
+
+// A regular octagonal prism has area 2 * sqrt(2) * radius^2.
+// Integrate the signed volume from the mesh and check every face normal.
+func prism(profile: []selena.TurnPoint, bore: bool, reverse: bool) {
+    var xyz: [96]f64
+    var indices: [192]u32
+    var normals: [192]f64
+    let p = selena.TurnMesh(profile, 500, xyz[..], indices[..], normals[..])
+    assert(p.status == 0 && p.segments == 8 && p.reversed == reverse)
+    var area: f64 = 9.0
+    if bore {
+        assert(p.vertices == 32 && p.triangles == 64)
+        area = 8.0
+    } else {
+        assert(p.vertices == 18 && p.triangles == 32)
+    }
+    manifold(indices[0..(3 * p.triangles)], p.vertices)
+    var volume: f64
+    for i in 0..p.triangles {
+        let at = i * 3
+        let a = 3 * (indices[at] as usize)
+        let b = 3 * (indices[at + 1] as usize)
+        let c = 3 * (indices[at + 2] as usize)
+        let nx = normals[at]
+        let ny = normals[at + 1]
+        let nz = normals[at + 2]
+        assert(math.abs(nx * nx + ny * ny + nz * nz - 1.0) < 0.000000000001)
+        let dot = xyz[a] * nx + xyz[a + 1] * ny
+        if nz > 0.5 {
+            assert(xyz[a + 2] == 3.0)
+        } else if nz < -0.5 {
+            assert(xyz[a + 2] == -2.0)
+        } else {
+            let rr = xyz[a] * xyz[a] + xyz[a + 1] * xyz[a + 1]
+            if rr < 4.0 { assert(bore && dot < 0.0); }
+            if rr >= 4.0 { assert(dot > 0.0); }
+        }
+        volume += xyz[a] * (xyz[b + 1] * xyz[c + 2] - xyz[b + 2] * xyz[c + 1]) +
+                  xyz[a + 1] * (xyz[b + 2] * xyz[c] - xyz[b] * xyz[c + 2]) +
+                  xyz[a + 2] * (xyz[b] * xyz[c + 1] - xyz[b + 1] * xyz[c])
+    }
+    assert(math.abs(volume / 6.0 - 2.0 * math.sqrt(2.0) * area * 5.0) < 0.0000000001)
+}
+
+func tolerance() {
+    let ring = [point(1000, -2000), point(3000, -2000), point(3000, 3000), point(1000, 3000)]
+    let flipped = [ring[3], ring[2], ring[1], ring[0]]
+    let solid = [point(0, -2000), ring[1], ring[2], point(0, 3000)]
+    prism(ring[..], true, false)
+    prism(flipped[..], true, true)
+    prism(solid[..], false, false)
+    var xyz: [1536]f64
+    var indices: [3072]u32
+    var normals: [3072]f64
+    let p = selena.TurnMesh(ring[..], 1, xyz[..], indices[..], normals[..])
+    assert(p.status == 0 && p.segments == 124 && p.chordBoundUm <= 1.0)
+    let n = p.segments
+    assert(xyz[3 * n] == 3.0 && xyz[3 * (n + n / 4) + 1] == 3.0)
+    assert(xyz[3 * (n + n / 2)] == -3.0 && xyz[3 * (n + 3 * n / 4) + 1] == -3.0)
+    for i in 0..n {
+        let a = 3 * (n + i)
+        let b = 3 * (n + (i + 1) % n)
+        let x = (xyz[a] + xyz[b]) * 0.5
+        let y = (xyz[a + 1] + xyz[b + 1]) * 0.5
+        let error = (3.0 - math.sqrt(x*x + y*y)) * 1000.0
+        assert(error > 0.0 && error <= p.chordBoundUm)
+    }
+    let huge = [point(0, -100000000), point(100000000, -100000000),
+                point(100000000, 100000000), point(0, 100000000)]
+    let high = selena.TurnPlan(huge[..], 1)
+    assert(high.status == 0 && high.segments > 22000 && high.chordBoundUm <= 1.0)
+    assert(selena.TurnPlan(huge[..], 0xffffffff).segments == 8)
+}
+
+func invalid() {
+    var ring = [point(1000, 0), point(3000, 0), point(3000, 5000), point(1000, 5000)]
+    var xyz: [96]f64
+    var indices: [192]u32
+    var normals: [192]f64
+    xyz[0] = 41.0
+    normals[0] = 42.0
+    indices[0] = 43
+    assert(selena.TurnMesh(ring[..], 500, xyz[..], indices[..], normals[0..191]).status == selena.TurnShortBuffer)
+    assert(selena.TurnMesh(ring[..], 500, xyz[..], indices[0..191], normals[..]).status == selena.TurnShortBuffer)
+    assert(selena.TurnMesh(ring[..], 500, xyz[0..95], indices[..], normals[..]).status == selena.TurnShortBuffer)
+    assert(selena.TurnPlan(ring[..], 0).status == selena.TurnBadTolerance)
+    assert(selena.TurnPlan(ring[0..2], 1).status == selena.TurnBadCount)
+    ring[0] = point(-1, 0)
+    assert(selena.TurnPlan(ring[..], 1).status == selena.TurnBadCoordinate)
+    ring[0] = point(1000, 100000001)
+    assert(selena.TurnPlan(ring[..], 1).status == selena.TurnBadCoordinate)
+    ring[0] = point(0, 0)
+    assert(selena.TurnPlan(ring[..], 1).status == selena.TurnBadAxis)
+    ring[0] = ring[1]
+    assert(selena.TurnPlan(ring[..], 1).status == selena.TurnDegenerate)
+    ring[0] = point(3000, 1000)
+    assert(selena.TurnPlan(ring[..], 1).status == selena.TurnDegenerate)
+    ring[0] = point(1000, 6000)
+    assert(selena.TurnMesh(ring[..], 500, xyz[..], indices[..], normals[..]).status == selena.TurnIntersection)
+    assert(xyz[0] == 41.0 && normals[0] == 42.0 && indices[0] == 43)
+}
+
+func curve() {
+    let knots = [point(1000, -2000), point(3000, -2000), point(3000, 2000), point(1000, 2000)]
+    var dst: [256]selena.TurnPoint
+    let coarse = selena.TurnBezier(knots[..], 100, dst[..])
+    let fine = selena.TurnBezier(knots[..], 2, dst[..])
+    assert(coarse.status == 0 && fine.status == 0 && coarse.points < fine.points)
+    assert(dst[0].zUm == -2000 && dst[fine.points - 1].zUm == 2000)
+    assert(selena.TurnPlan(dst[0..fine.points], 2).status == 0)
+    // Independently sample the analytic cubic at non-knot parameters.
+    for i in 0..258 {
+        let t = (i as f64) / 257.0
+        let x = 1000.0 + 6000.0 * t * (1.0 - t)
+        let y = -2000.0 + 4000.0 * t * t * (3.0 - 2.0 * t)
+        var found = false
+        for j in 1..fine.points {
+            let u = (dst[j].radiusUm - dst[j - 1].radiusUm) as f64
+            let v = (dst[j].zUm - dst[j - 1].zUm) as f64
+            let dx = x - (dst[j - 1].radiusUm as f64)
+            let dy = y - (dst[j - 1].zUm as f64)
+            let l2 = u*u + v*v
+            assert(l2 > 0.0)
+            let along = u*dx + v*dy
+            let cross = u*dy - v*dx
+            if dx*dx + dy*dy <= 4.0 || (dx-u)*(dx-u) + (dy-v)*(dy-v) <= 4.0 ||
+               (along >= 0.0 && along <= l2 && cross*cross <= 4.0 * l2) { found = true; }
+        }
+        assert(found)
+    }
+    dst[0] = point(123, 456)
+    let small = selena.TurnBezier(knots[..], 2, dst[0..2])
+    assert(small.status == selena.TurnShortBuffer && small.points == fine.points)
+    assert(selena.TurnBezier(knots[..], 0, dst[..]).status == selena.TurnBadTolerance)
+    let giant = [point(0, -100000000), point(100000000, -100000000),
+                 point(100000000, 100000000), point(0, 100000000)]
+    assert(selena.TurnBezier(giant[..], 1, dst[..]).status == selena.TurnCurveLimit)
+    assert(dst[0].radiusUm == 123 && dst[0].zUm == 456)
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    tolerance()
+    invalid()
+    curve()
+    println("Turned solids passed manifold, winding, volume, micrometre chord, cubic fit and rejection checks")
+    return 0
+}

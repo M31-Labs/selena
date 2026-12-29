@@ -1,0 +1,337 @@
+pkg std.selena
+
+// A closed section in the radius / Z plane. The final point joins the
+// first automatically. Use a positive minimum radius for a through bore.
+struct TurnPoint {
+    radiusUm: i32,
+    zUm: i32,
+}
+
+const TurnBadCount: u32 = 1
+const TurnBadCoordinate: u32 = 2
+const TurnBadTolerance: u32 = 3
+const TurnDegenerate: u32 = 4
+const TurnIntersection: u32 = 5
+const TurnBadAxis: u32 = 6
+const TurnShortBuffer: u32 = 7
+const TurnCurveLimit: u32 = 8
+
+struct TurnLayout {
+    status: u32,
+    segments: usize,
+    vertices: usize,
+    triangles: usize,
+    chordBoundUm: f64,
+    reversed: bool,
+}
+
+func turnInRange(p: TurnPoint) -> bool {
+    return p.radiusUm >= 0 && p.radiusUm <= 100000000 && p.zUm >= -100000000 && p.zUm <= 100000000
+}
+
+struct TurnCurve {
+    status: u32,
+    points: usize,
+}
+
+struct turnKnot {
+    r: f64,
+    z: f64,
+}
+
+struct turnCubic {
+    a: turnKnot,
+    b: turnKnot,
+    c: turnKnot,
+    d: turnKnot,
+}
+
+func turnExact(p: TurnPoint) -> turnKnot {
+    return turnKnot.{ r: p.radiusUm as f64, z: p.zUm as f64 }
+}
+
+func turnHalf(a: turnKnot, b: turnKnot) -> turnKnot {
+    return turnKnot.{ r: (a.r + b.r) * 0.5, z: (a.z + b.z) * 0.5 }
+}
+
+func turnRounded(p: turnKnot) -> TurnPoint {
+    var z = p.z + 0.5
+    if p.z < 0.0 { z = p.z - 0.5; }
+    return TurnPoint.{ radiusUm: (p.r + 0.5) as i32, zUm: z as i32 }
+}
+
+// Test against the finite, rounded chord. Using its infinite line would
+// miss a control point that overshoots an endpoint along the same line.
+func turnWithin(p: turnKnot, a: turnKnot, b: turnKnot, limit2: f64) -> bool {
+    let x = b.r - a.r
+    let y = b.z - a.z
+    let length2 = x * x + y * y
+    var t: f64
+    if length2 > 0.0 {
+        t = ((p.r - a.r) * x + (p.z - a.z) * y) / length2
+        if t < 0.0 { t = 0.0; }
+        if t > 1.0 { t = 1.0; }
+    }
+    let dr = p.r - (a.r + t * x)
+    let dz = p.z - (a.z + t * y)
+    return dr * dr + dz * dz <= limit2
+}
+
+// Approximate a cubic profile edge in integer micrometres. Both endpoints
+// are included. The radius-fit capsule around a rounded chord is convex,
+// so containing the control hull bounds the entire curve. Endpoints round
+// within sqrt(0.5) µm. Reserve 0.001 µm for f64 arithmetic at the limits.
+func TurnBezier(control: []TurnPoint, fitUm: u32, mut dst: []mut TurnPoint) -> TurnCurve {
+    if control.len != 4 { return TurnCurve.{ status: TurnBadCount }; }
+    if fitUm == 0 { return TurnCurve.{ status: TurnBadTolerance }; }
+    for i in 0..4 {
+        if !turnInRange(control[i]) { return TurnCurve.{ status: TurnBadCoordinate }; }
+    }
+    let limit = (fitUm as f64) - 0.001
+    var points: [256]TurnPoint
+    points[0] = control[0]
+    var count: usize = 1
+    var stack: [32]turnCubic
+    stack[0] = turnCubic.{ a: turnExact(control[0]), b: turnExact(control[1]),
+                          c: turnExact(control[2]), d: turnExact(control[3]) }
+    var pending: usize = 1
+    while pending != 0 {
+        pending -= 1
+        let piece = stack[pending]
+        let start = turnExact(points[count - 1])
+        let end = turnRounded(piece.d)
+        let finish = turnExact(end)
+        if turnWithin(piece.b, start, finish, limit * limit) && turnWithin(piece.c, start, finish, limit * limit) {
+            if start.r != finish.r || start.z != finish.z {
+                if count == points.len { return TurnCurve.{ status: TurnCurveLimit }; }
+                points[count] = end
+                count += 1
+            }
+        } else {
+            // Depth-first de Casteljau subdivision. Push the right half
+            // first to keep the output in increasing parameter order.
+            if pending + 2 > stack.len { return TurnCurve.{ status: TurnCurveLimit }; }
+            let ab = turnHalf(piece.a, piece.b)
+            let bc = turnHalf(piece.b, piece.c)
+            let cd = turnHalf(piece.c, piece.d)
+            let left = turnHalf(ab, bc)
+            let right = turnHalf(bc, cd)
+            let mid = turnHalf(left, right)
+            stack[pending] = turnCubic.{ a: mid, b: right, c: cd, d: piece.d }
+            stack[pending + 1] = turnCubic.{ a: piece.a, b: ab, c: left, d: mid }
+            pending += 2
+        }
+    }
+    if count == 1 { return TurnCurve.{ status: TurnDegenerate }; }
+    if count > dst.len { return TurnCurve.{ status: TurnShortBuffer, points: count }; }
+    for i in 0..count { dst[i] = points[i]; }
+    return TurnCurve.{ points: count }
+}
+
+// At most 256 points within 100 m of the origin on each axis. Even the
+// sum of 256 absolute shoelace terms fits in a signed 64-bit integer.
+func turnOrient(a: TurnPoint, b: TurnPoint, p: TurnPoint) -> i64 {
+    let x = (b.radiusUm - a.radiusUm) as i64
+    let y = (b.zUm - a.zUm) as i64
+    return x * ((p.zUm - a.zUm) as i64) - y * ((p.radiusUm - a.radiusUm) as i64)
+}
+
+// Given collinearity, the dot product is nonpositive on the segment.
+func turnBetween(a: TurnPoint, b: TurnPoint, p: TurnPoint) -> bool {
+    let x = (a.radiusUm - p.radiusUm) as i64
+    let y = (a.zUm - p.zUm) as i64
+    return x * ((b.radiusUm - p.radiusUm) as i64) + y * ((b.zUm - p.zUm) as i64) <= 0
+}
+
+func turnCrosses(a: TurnPoint, b: TurnPoint, c: TurnPoint, d: TurnPoint) -> bool {
+    let ac = turnOrient(a, b, c)
+    let ad = turnOrient(a, b, d)
+    let ca = turnOrient(c, d, a)
+    let cb = turnOrient(c, d, b)
+    if ac == 0 || ad == 0 || ca == 0 || cb == 0 {
+        return (ac == 0 && turnBetween(a, b, c)) || (ad == 0 && turnBetween(a, b, d)) ||
+               (ca == 0 && turnBetween(c, d, a)) || (cb == 0 && turnBetween(c, d, b))
+    }
+    return (ac < 0) != (ad < 0) && (ca < 0) != (cb < 0)
+}
+
+// Validate the section and size the caller's buffers without allocating.
+// For N angular spans the maximum radial error is R * (1 - cos(pi/N)).
+// Use 1 - cos(x) <= x*x/2 and pi*pi/2 < 4.935. Round the numerator up
+// before comparison so the requested tolerance cannot be rounded away.
+func TurnPlan(profile: []TurnPoint, toleranceUm: u32) -> TurnLayout {
+    let count = profile.len
+    if count < 3 || count > 256 { return TurnLayout.{ status: TurnBadCount }; }
+    if toleranceUm == 0 { return TurnLayout.{ status: TurnBadTolerance }; }
+    var radius: i32
+    var rings: usize
+    for i in 0..count {
+        let p = profile[i]
+        if !turnInRange(p) {
+            return TurnLayout.{ status: TurnBadCoordinate }
+        }
+        if p.radiusUm > radius { radius = p.radiusUm; }
+        if p.radiusUm > 0 { rings += 1; }
+    }
+    var area: i64
+    for i in 0..count {
+        let next = (i + 1) % count
+        let a = profile[i]
+        let b = profile[next]
+        let prev = profile[(i + count - 1) % count]
+        if (a.radiusUm == b.radiusUm && a.zUm == b.zUm) ||
+           (turnOrient(prev, a, b) == 0 && !turnBetween(prev, b, a)) {
+            return TurnLayout.{ status: TurnDegenerate }
+        }
+        // Each pole must end exactly one segment on the axis. An isolated
+        // pole pinches the solid. A redundant pole would have no faces.
+        if a.radiusUm == 0 && (prev.radiusUm == 0) == (b.radiusUm == 0) {
+            return TurnLayout.{ status: TurnBadAxis }
+        }
+        for j in (i + 2)..count {
+            let k = (j + 1) % count
+            if k != i && turnCrosses(a, b, profile[j], profile[k]) {
+                return TurnLayout.{ status: TurnIntersection }
+            }
+        }
+        area += (a.radiusUm as i64) * (b.zUm as i64) - (a.zUm as i64) * (b.radiusUm as i64)
+    }
+    if area == 0 { return TurnLayout.{ status: TurnDegenerate }; }
+    // A multiple of four hits every cardinal extreme exactly. 32768 spans
+    // suffice for a 100 m radius with the finest supported (1 µm) bound.
+    let numerator = ((radius as u64) * 4935 + 999) / 1000
+    var low: usize = 2
+    var high: usize = 8192
+    while low < high {
+        let mid = (low + high) / 2
+        if (toleranceUm as u64) * ((mid * mid * 16) as u64) >= numerator {
+            high = mid
+        } else {
+            low = mid + 1
+        }
+    }
+    let n = 4 * low
+    return TurnLayout.{
+        segments: n,
+        vertices: rings * n + (count - rings),
+        triangles: 2 * rings * n,
+        chordBoundUm: (numerator as f64) / ((n * n) as f64),
+        reversed: area < 0,
+    }
+}
+
+// Reflect one octant into all eight. The sine series on [0, pi/4]
+// truncates after x^17, with a first omitted term below 1e-18. Direct
+// evaluation avoids accumulating rotation error around a long ring.
+func turnDirection(step: usize, count: usize) -> [2]f64 {
+    let quarter = count / 4
+    let quadrant = step / quarter
+    let k = step % quarter
+    var phase = k
+    if k > quarter - k { phase = quarter - k; }
+    let t = 1.5707963267948966 * (phase as f64) / (quarter as f64)
+    var y = t
+    var term = t
+    for i in 1..9 {
+        let j = i * 2
+        term = -term * (t * t) / ((j * (j + 1)) as f64)
+        y += term
+    }
+    var x = math.sqrt(1.0 - y * y)
+    if phase != k {
+        let tmp = x
+        x = y
+        y = tmp
+    }
+    if quadrant == 1 { return [-y, x]; }
+    if quadrant == 2 { return [-x, -y]; }
+    if quadrant == 3 { return [y, -x]; }
+    return [x, y]
+}
+
+func turnFace(xyz: []f64, mut indices: []mut u32, mut normals: []mut f64, at: usize,
+              a: usize, b: usize, c: usize, reverse: bool) {
+    var j = b
+    var k = c
+    if reverse { j = c; k = b; }
+    indices[at] = a as u32
+    indices[at + 1] = j as u32
+    indices[at + 2] = k as u32
+    let ux = xyz[j * 3] - xyz[a * 3]
+    let uy = xyz[j * 3 + 1] - xyz[a * 3 + 1]
+    let uz = xyz[j * 3 + 2] - xyz[a * 3 + 2]
+    let vx = xyz[k * 3] - xyz[a * 3]
+    let vy = xyz[k * 3 + 1] - xyz[a * 3 + 1]
+    let vz = xyz[k * 3 + 2] - xyz[a * 3 + 2]
+    let x = uy * vz - uz * vy
+    let y = uz * vx - ux * vz
+    let z = ux * vy - uy * vx
+    let length = math.sqrt(x * x + y * y + z * z)
+    normals[at] = x / length
+    normals[at + 1] = y / length
+    normals[at + 2] = z / length
+}
+
+// Revolve the section around +Z. XYZ values are millimetres. Supply
+// 3 * vertices scalars, 3 * triangles indices and 3 * triangles normal
+// components. Triangle indices and one outward unit normal per face
+// follow profile edge order. Failure leaves all three buffers untouched.
+func TurnMesh(profile: []TurnPoint, toleranceUm: u32, mut xyz: []mut f64,
+              mut indices: []mut u32, mut normals: []mut f64) -> TurnLayout {
+    var plan = TurnPlan(profile, toleranceUm)
+    if plan.status != 0 { return plan; }
+    if xyz.len < plan.vertices * 3 || indices.len < plan.triangles * 3 || normals.len < plan.triangles * 3 {
+        plan.status = TurnShortBuffer
+        return plan
+    }
+    let n = plan.segments
+    var starts: [256]usize
+    var cursor: usize
+    for i in 0..profile.len {
+        starts[i] = cursor
+        if profile[i].radiusUm == 0 {
+            xyz[cursor * 3] = 0.0
+            xyz[cursor * 3 + 1] = 0.0
+            xyz[cursor * 3 + 2] = (profile[i].zUm as f64) / 1000.0
+            cursor += 1
+        } else {
+            cursor += n
+        }
+    }
+    for j in 0..n {
+        let direction = turnDirection(j, n)
+        for i in 0..profile.len {
+            let p = profile[i]
+            if p.radiusUm != 0 {
+                let at = (starts[i] + j) * 3
+                let r = (p.radiusUm as f64) / 1000.0
+                xyz[at] = r * direction[0]
+                xyz[at + 1] = r * direction[1]
+                xyz[at + 2] = (p.zUm as f64) / 1000.0
+            }
+        }
+    }
+    var at: usize
+    for i in 0..profile.len {
+        let next = (i + 1) % profile.len
+        let ringA = profile[i].radiusUm > 0
+        let ringB = profile[next].radiusUm > 0
+        if !ringA && !ringB { continue; }
+        for j in 0..n {
+            let k = (j + 1) % n
+            var b = starts[i]
+            var c = starts[next]
+            if ringA { b += k; }
+            if ringB { c += j; }
+            if ringA {
+                turnFace(xyz, indices, normals, at, starts[i] + j, b, c, plan.reversed)
+                at += 3
+            }
+            if ringB {
+                turnFace(xyz, indices, normals, at, b, starts[next] + k, c, plan.reversed)
+                at += 3
+            }
+        }
+    }
+    return plan
+}

@@ -1,0 +1,137 @@
+pkg std.selena
+
+// XY coordinates in integer micrometres, grouped by section. Omit the
+// duplicate closing point and keep corresponding corners at the same index.
+struct LoftPoint {
+    xUm: i32,
+    yUm: i32,
+}
+
+const LoftBadCount: u32 = 1
+const LoftBadCoordinate: u32 = 2
+const LoftBadHeight: u32 = 3
+const LoftBadSection: u32 = 4
+const LoftFold: u32 = 5
+const LoftShortBuffer: u32 = 6
+
+struct LoftLayout {
+    status: u32,
+    sides: usize,
+    vertices: usize,
+    triangles: usize,
+    reversed: bool,
+}
+
+// Signed radial projection of the edge's right normal at p. Bound every
+// input before subtracting. The largest absolute determinant is 4e16.
+func loftProjection(a: LoftPoint, b: LoftPoint, p: LoftPoint) -> i64 {
+    return (p.xUm as i64) * ((b.yUm - a.yUm) as i64) -
+           (p.yUm as i64) * ((b.xUm - a.xUm) as i64)
+}
+
+func loftFacesOut(a: LoftPoint, b: LoftPoint, p: LoftPoint, reverse: bool) -> bool {
+    let d = loftProjection(a, b, p)
+    if reverse { return d < 0; }
+    return d > 0
+}
+
+// A section must wind once around the Z axis with each angular step
+// strictly between 0 and 180 degrees. This permits concave flutes, flats
+// and asymmetry. Each triangular side must also face outward along its
+// full height, including at the apex on the neighboring section.
+func LoftPlan(zUm: []i32, rings: []LoftPoint) -> LoftLayout {
+    if zUm.len < 2 || zUm.len > 4096 || rings.len > 1048576 || rings.len % zUm.len != 0 {
+        return LoftLayout.{ status: LoftBadCount }
+    }
+    let width = rings.len / zUm.len
+    if width < 3 || width > 4096 { return LoftLayout.{ status: LoftBadCount }; }
+    for i in 0..zUm.len {
+        if zUm[i] < -100000000 || zUm[i] > 100000000 {
+            return LoftLayout.{ status: LoftBadCoordinate }
+        }
+        if i > 0 && zUm[i] <= zUm[i - 1] { return LoftLayout.{ status: LoftBadHeight }; }
+    }
+    for i in 0..rings.len {
+        let p = rings[i]
+        if p.xUm < -100000000 || p.xUm > 100000000 || p.yUm < -100000000 || p.yUm > 100000000 {
+            return LoftLayout.{ status: LoftBadCoordinate }
+        }
+    }
+    let reverse = loftProjection(rings[0], rings[1], rings[0]) < 0
+    for i in 0..zUm.len {
+        let base = i * width
+        var crossings: usize
+        for j in 0..width {
+            let a = rings[base + j]
+            let b = rings[base + (j + 1) % width]
+            if !loftFacesOut(a, b, a, reverse) { return LoftLayout.{ status: LoftBadSection }; }
+            // All edges sweep in one direction. Each upward crossing of
+            // Y = 0 counts one revolution, including a corner on the ray.
+            if a.yUm <= 0 && b.yUm > 0 { crossings += 1; }
+        }
+        if crossings != 1 { return LoftLayout.{ status: LoftBadSection }; }
+    }
+    for i in 1..zUm.len {
+        let base = (i - 1) * width
+        for j in 0..width {
+            let a = base + j
+            let b = base + (j + 1) % width
+            // The two vertices on a section share the same projection.
+            // Positivity at the third bounds the entire face by linearity.
+            // Hence every horizontal slice stays in angular order, even
+            // if the end sections rotate relative to one another.
+            if !loftFacesOut(rings[a], rings[b], rings[a + width], reverse) ||
+               !loftFacesOut(rings[a + width], rings[b + width], rings[b], reverse) {
+                return LoftLayout.{ status: LoftFold }
+            }
+        }
+    }
+    return LoftLayout.{ sides: width, vertices: rings.len + 2, triangles: rings.len * 2, reversed: reverse }
+}
+
+// The first vertices follow the input rings in millimetres, followed by
+// the two cap centers. Sides precede alternating bottom and top triangles.
+// Each triangle occupies three u32 indices and one XYZ unit face normal.
+// All validation and capacity checks precede the first write.
+func LoftMesh(zUm: []i32, rings: []LoftPoint, mut xyz: []mut f64,
+              mut indices: []mut u32, mut normals: []mut f64) -> LoftLayout {
+    var plan = LoftPlan(zUm, rings)
+    if plan.status != 0 { return plan; }
+    if xyz.len < plan.vertices * 3 || indices.len < plan.triangles * 3 || normals.len < plan.triangles * 3 {
+        plan.status = LoftShortBuffer
+        return plan
+    }
+    let width = plan.sides
+    for i in 0..rings.len {
+        xyz[3 * i] = (rings[i].xUm as f64) / 1000.0
+        xyz[3 * i + 1] = (rings[i].yUm as f64) / 1000.0
+        xyz[3 * i + 2] = (zUm[i / width] as f64) / 1000.0
+    }
+    let bottom = rings.len
+    let top = bottom + 1
+    xyz[bottom * 3] = 0.0
+    xyz[bottom * 3 + 1] = 0.0
+    xyz[bottom * 3 + 2] = (zUm[0] as f64) / 1000.0
+    xyz[top * 3] = 0.0
+    xyz[top * 3 + 1] = 0.0
+    xyz[top * 3 + 2] = (zUm[zUm.len - 1] as f64) / 1000.0
+    var at: usize
+    for i in 1..zUm.len {
+        let base = (i - 1) * width
+        for j in 0..width {
+            let a = base + j
+            let b = base + (j + 1) % width
+            turnFace(xyz, indices, normals, at, a, b, a + width, plan.reversed)
+            turnFace(xyz, indices, normals, at + 3, b, b + width, a + width, plan.reversed)
+            at += 6
+        }
+    }
+    let last = rings.len - width
+    for j in 0..width {
+        let k = (j + 1) % width
+        turnFace(xyz, indices, normals, at, bottom, k, j, plan.reversed)
+        turnFace(xyz, indices, normals, at + 3, top, last + j, last + k, plan.reversed)
+        at += 6
+    }
+    return plan
+}

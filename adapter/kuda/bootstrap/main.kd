@@ -120,6 +120,36 @@ func stageFile(src: str, dest: str) -> bool uses /fs:rw, /io/stderr:wo {
     return true
 }
 
+// Kuda embeds one module per stdlib file. Join only the declared Selena
+// sources so geometry tests and example exporters stay out of the SDK.
+func stageSelena(dest: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let modules = [source, "adapter/kuda/stdlib/shape.kd", "adapter/kuda/stdlib/loft.kd"]
+    var buf: [131072]u8
+    var n: usize
+    if dest == "" || fs.exists(dest) { return false; }
+    for i in 0..modules.len {
+        let data = fs.mmap_ro(modules[i])
+        if data.err != 0 { return false; }
+        let header = b"pkg std.selena\n"
+        var at: usize
+        if i != 0 {
+            at = header.len
+            if data.val.len <= at || !text.Equal(data.val[0..at], header) {
+                fs.munmap(data.val)
+                return false
+            }
+        }
+        n = text.Put(buf[..], n, data.val[at..])
+        fs.munmap(data.val)
+        if n >= buf.len {
+            eprintln("std.selena exceeds 128 KiB of source")
+            return false
+        }
+    }
+    let saved = fs.write_file(dest, buf[0..n].as_bytes())
+    return saved.err == 0 && saved.val == n
+}
+
 func stageSources(state: &mut crypto.Sha256State, dir: str, files: []str) -> bool uses /fs:rw, /io/stderr:wo {
     var buf: [4096]u8
     for i in 0..files.len {
@@ -235,7 +265,7 @@ func stage(root: str, project: str, dest: str, state: &mut crypto.Sha256State) -
     let extensions = ["adapter/kuda/compiler/kgpu/kuda.toml", "adapter/kuda/compiler/kgpu/extend.kd", "adapter/kuda/compiler/kgpu/geometry.kd", "adapter/kuda/compiler/kgpu/budget.kd"]
     let assets = ["adapter/kuda/capture.kd", "adapter/kuda/scene.kd", "adapter/kuda/scene.mjs", "adapter/kuda/device.mjs", "adapter/kuda/runtime.mjs"]
     let producer = ["examples/kuda/scene/batch.kd", "examples/kuda/scene/main.kd", "examples/kuda/scene/kuda.toml", "examples/kuda/scene/index.html"]
-    if runtime.len == 0 || scene.len == 0 || fs.exists(runtime) || !stageFile(source, dest) || !stageFile("serve.kd", server) {
+    if runtime.len == 0 || scene.len == 0 || fs.exists(runtime) || !stageSelena(dest) || !stageFile("serve.kd", server) {
         return false
     }
     if fs.mkdir_all(scene).err != 0 || fs.mkdir_all(gpuDir).err != 0 || fs.mkdir_all(gltfDir).err != 0 || fs.mkdir_all(worker).err != 0 {

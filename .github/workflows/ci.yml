@@ -139,6 +139,8 @@ jobs:
           test ! -e "$automatic/levels.bin"
           kuda run --target=native adapter/kuda/testdata/geometry
           kuda run --target=native adapter/kuda/stdlib/testdata/clock
+          kuda run --target=native adapter/kuda/stdlib/testdata/shape
+          kuda run --target=native adapter/kuda/stdlib/testdata/loft
           mkdir "$RUNNER_TEMP/pagecheck"
           (
             fixture="$PWD/adapter/kuda/testdata/pagecheck"

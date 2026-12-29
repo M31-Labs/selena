@@ -1,0 +1,127 @@
+pkg loft
+
+import std.selena
+
+func corner(x: i32, y: i32) -> selena.LoftPoint {
+    return selena.LoftPoint.{ xUm: x, yUm: y }
+}
+
+func verify(z: []i32, outline: []selena.LoftPoint, reversed: bool) -> f64 {
+    var xyz: [60]f64
+    var indices: [108]u32
+    var normals: [108]f64
+    let m = selena.LoftMesh(z, outline, xyz[..], indices[..], normals[..])
+    assert(m.status == 0 && m.reversed == reversed)
+    assert(m.vertices == outline.len + 2 && m.triangles == 2 * outline.len)
+    for i in 0..outline.len {
+        assert(xyz[3 * i] == (outline[i].xUm as f64) / 1000.0)
+        assert(xyz[3 * i + 1] == (outline[i].yUm as f64) / 1000.0)
+        assert(xyz[3 * i + 2] == (z[i / m.sides] as f64) / 1000.0)
+    }
+    // A closed shell has exactly one directed edge in either direction
+    // and V - E + F = 2. Include the center vertices in both checks.
+    var adjacency: [400]u32
+    var volume: f64
+    for i in 0..m.triangles {
+        let at = i * 3
+        for k in 0..3 {
+            let a = indices[at + k] as usize
+            let b = indices[at + (k + 1) % 3] as usize
+            assert(a < m.vertices && b < m.vertices && a != b)
+            adjacency[a * 20 + b] += 1
+        }
+        let a = 3 * (indices[at] as usize)
+        let b = 3 * (indices[at + 1] as usize)
+        let c = 3 * (indices[at + 2] as usize)
+        let nx = normals[at]
+        let ny = normals[at + 1]
+        let nz = normals[at + 2]
+        assert(math.abs(nx*nx + ny*ny + nz*nz - 1.0) < 0.000000000001)
+        if i < m.triangles - m.sides * 2 {
+            assert(xyz[a] * nx + xyz[a + 1] * ny > 0.0)
+            assert(xyz[b] * nx + xyz[b + 1] * ny > 0.0)
+            assert(xyz[c] * nx + xyz[c + 1] * ny > 0.0)
+        } else if i % 2 == 0 {
+            assert(nz == -1.0 && xyz[a + 2] == xyz[2])
+        } else {
+            assert(nz == 1.0 && xyz[a + 2] == xyz[3 * (outline.len - 1) + 2])
+        }
+        volume += xyz[a] * (xyz[b + 1] * xyz[c + 2] - xyz[b + 2] * xyz[c + 1]) +
+                  xyz[a + 1] * (xyz[b + 2] * xyz[c] - xyz[b] * xyz[c + 2]) +
+                  xyz[a + 2] * (xyz[b] * xyz[c + 1] - xyz[b + 1] * xyz[c])
+    }
+    var edges: usize
+    for i in 0..m.vertices {
+        for j in (i + 1)..m.vertices {
+            let count = adjacency[i * 20 + j]
+            assert(count <= 1 && count == adjacency[j * 20 + i])
+            edges += count as usize
+        }
+    }
+    assert(m.vertices + m.triangles == edges + 2)
+    return volume / 6.0
+}
+
+func shapes() {
+    // Two rectangular frustums. Areas 8, 2 and 8 mm^2. Together they
+    // enclose (8 + 2 + sqrt(8 * 2)) * 5 / 3 cubic millimetres.
+    let z = [-2000i32, 0, 3000]
+    let square = [corner(1000, -2000), corner(1000, 2000), corner(-1000, 2000), corner(-1000, -2000)]
+    var tapered: [12]selena.LoftPoint
+    for i in 0..4 {
+        tapered[i] = square[i]
+        tapered[i + 4] = corner(square[i].xUm / 2, square[i].yUm / 2)
+        tapered[i + 8] = square[i]
+    }
+    let expected = 70.0 / 3.0
+    assert(math.abs(verify(z[..], tapered[..], false) - expected) < 0.0000000001)
+    var reverse: [12]selena.LoftPoint
+    for i in 0..12 { reverse[i] = tapered[11 - i]; }
+    assert(math.abs(verify(z[..], reverse[..], true) - expected) < 0.0000000001)
+    // A concave section with eight corners and a small twist.
+    let star = [corner(8000, 0), corner(2000, 2000), corner(0, 8000), corner(-2000, 2000),
+                corner(-8000, 0), corner(-2000, -2000), corner(0, -8000), corner(2000, -2000)]
+    var flutes: [16]selena.LoftPoint
+    for i in 0..8 {
+        let p = star[i]
+        flutes[i] = p
+        flutes[i + 8] = corner(p.xUm - p.yUm / 16, p.yUm + p.xUm / 16)
+    }
+    assert(verify(z[0..2], flutes[..], false) > 0.0)
+}
+
+func rejection() {
+    var heights = [0i32, 2000]
+    let ring = [corner(1000, 0), corner(0, 1000), corner(-1000, 0), corner(0, -1000)]
+    var rows: [16]selena.LoftPoint
+    for i in 0..16 { rows[i] = ring[i % 4]; }
+    assert(selena.LoftPlan(heights[0..0], rows[..]).status == selena.LoftBadCount)
+    assert(selena.LoftPlan(heights[..], rows[0..7]).status == selena.LoftBadCount)
+    assert(selena.LoftPlan(heights[..], rows[..]).status == selena.LoftBadSection)
+    heights[1] = 0
+    assert(selena.LoftPlan(heights[..], rows[0..8]).status == selena.LoftBadHeight)
+    heights[1] = 2000
+    var xyz: [30]f64
+    var indices: [48]u32
+    var normals: [48]f64
+    xyz[0] = 7.0
+    indices[0] = 8
+    normals[0] = 9.0
+    assert(selena.LoftMesh(heights[..], rows[0..8], xyz[..], indices[..], normals[0..47]).status == selena.LoftShortBuffer)
+    rows[5] = corner(0, -100000001)
+    assert(selena.LoftPlan(heights[..], rows[0..8]).status == selena.LoftBadCoordinate)
+    rows[5] = corner(0, 0)
+    assert(selena.LoftPlan(heights[..], rows[0..8]).status == selena.LoftBadSection)
+    // Individually valid sections connected through a half-turn would
+    // collapse through the axis halfway between the two planes.
+    for i in 0..4 { rows[4 + i] = ring[(i + 2) % 4]; }
+    assert(selena.LoftMesh(heights[..], rows[0..8], xyz[..], indices[..], normals[..]).status == selena.LoftFold)
+    assert(xyz[0] == 7.0 && indices[0] == 8 && normals[0] == 9.0)
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    shapes()
+    rejection()
+    println("Lofts passed tapered volume, concave twist, paired edges, outward normals, end caps and fold rejection")
+    return 0
+}
