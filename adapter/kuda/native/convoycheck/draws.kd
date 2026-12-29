@@ -3,18 +3,22 @@ pkg convoycheck
 func firstVertex(c: &Cache, part: usize) -> u32 {
     let id = part % models
     if part < models { return (id * coarseVertices) as u32; }
-    if part < 2 * models { return (models * coarseVertices + id * middleVertices) as u32; }
-    return c.offsets[id]
+    return c.offsets[part - models]
 }
 
 // Depth uses a single solid tier. A partial transition contributes
-// nothing. Coarse and middle leaders can include zero padding.
+// nothing. Only coarse leaders can include zero padding.
 func depthRange(c: &Cache, bank: &Bank, id: usize, instances: u32, first: u32, length: u32) -> bool {
     if instances == 0 { return first == 0 && length == 0; }
     if instances != 1 { return false; }
     if first == firstVertex(c, id) { return length == coarseVertices as u32; }
-    if first == firstVertex(c, models + id) { return length == middleVertices as u32; }
-    return c.offsets[id] != 0 && first == c.offsets[id] && length == (bank.lengths[id] / 32) as u32
+    for tier in 0..2 {
+        let page = id + tier * models
+        if c.offsets[page] != 0 && first == c.offsets[page] {
+            return length == (bank.lengths[page] / 32) as u32
+        }
+    }
+    return false
 }
 
 // Compare every Vulkan tuple against an address derived from the
@@ -38,7 +42,7 @@ func argumentsFit(c: &Cache, bank: &Bank, counts: []u8, args: []u8) -> bool {
             let part = batch % parts
             var offset = firstVertex(c, part)
             var size: u32
-            if part < models * 2 || offset != 0 {
+            if part < models || offset != 0 {
                 let cone = bank.cuts[part] & 65535
                 size = (bank.cuts[part] >> 16) - cone
                 if batch >= parts {
@@ -70,6 +74,7 @@ func drawsFit(c: &mut Cache, bank: &Bank, counts: []u8, args: []u8, visible: []b
         c.leaders += count
     }
     var fine: u32
+    var middle: u32
     let live = c.live
     for view in 0..2 {
         let base = (models + view * (batches + 1)) * 4
@@ -103,16 +108,19 @@ func drawsFit(c: &mut Cache, bank: &Bank, counts: []u8, args: []u8, visible: []b
                 return false
             }
             let bit = 1u32 << (id as u32)
-            if high > 0 && view == 1 {
-                fine |= bit
-            }
             if view == 1 {
-                let hit = (live & bit) != 0
-                if coarse + mid + high == 0 || (visible[id] && ((hit && high == 0) || (!hit && mid == 0))) {
+                if high > 0 { fine |= bit; }
+                if mid > 0 { middle |= bit; }
+                // Even a visible leader can still be transitioning from
+                // coarse to middle when the fine page arrives.
+                let parent = (live & bit) != 0
+                let child = (live & (bit << 16)) != 0
+                if coarse + mid + high == 0 || (visible[id] && parent && mid + high == 0) {
                     return false
                 }
-                if (c.demand & bit) != 0 && !hit && mid != 0 {
-                    c.fallback += 1
+                if (c.demand & bit) != 0 && !child {
+                    if !parent && coarse != 0 { c.coarseFallback += 1; }
+                    if parent && mid != 0 { c.middleFallback += 1; }
                 }
             }
         }
@@ -120,10 +128,11 @@ func drawsFit(c: &mut Cache, bank: &Bank, counts: []u8, args: []u8, visible: []b
             return false
         }
     }
-    if (fine & live) != fine {
+    if (fine & (live >> 16)) != fine || (middle & live) != middle {
         return false
     }
     c.seen |= fine
+    c.seenMiddle |= middle
     let concurrent = bits(fine)
     if concurrent > c.peakDrawn { c.peakDrawn = concurrent; }
     if ready == 0 {

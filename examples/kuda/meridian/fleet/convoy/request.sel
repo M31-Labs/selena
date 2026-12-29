@@ -1,5 +1,6 @@
-// The first 2,880 vertices are pinned. Suballocate the following 5,760
-// vertices in 48-vertex quanta, keeping all eight ranges in GPU feedback.
+// Each pinned silhouette has a pageable parent mesh and a fine child.
+// Keep the directory on the device. Only a ranked frontier crosses back
+// to Kuda, independent of the number of draw batches in either view.
 compute {
     struct Frame {
         mvp: mat4;
@@ -12,130 +13,186 @@ compute {
     @group(0) @binding(1) storage read poses: [104448]vec4;
     @group(0) @binding(2) storage read clock: [4]u32;
     @group(0) @binding(3) storage read_write queue: [16]u32;
-    @group(0) @binding(4) storage read cuts: [24]u32;
-    @group(0) @binding(5) storage read_write moves: [8]u32;
+    @group(0) @binding(4) storage read cuts: [48]u32;
+    @group(0) @binding(5) storage read_write moves: [32]u32;
+    @group(0) @binding(6) storage read_write directory: [32]u32;
+    @group(0) @binding(7) storage read_write trend: [16]float;
 
     @workgroup(1) kernel request(gid: global_invocation_id) {
+        shared scores: [16]float;
+        shared forecast: [16]float;
+        shared ranks: [5]u32;
         let tick = clock[0];
         let offer = clock[1] & 255u;
-        let vertices = clock[1] >> 8u;
+        let vertices = (clock[1] >> 8u) & 4095u;
         if tick == 0u {
-            for (var j: u32 = 0u; j < 16u; j = j + 1u) { queue[j] = 0u; }
+            for (var j: u32 = 0u; j < 16u; j = j + 1u) {
+                queue[j] = 0u;
+                trend[j] = 0.0;
+                directory[j] = 0u;
+                directory[j + 16u] = 0u;
+            }
         }
-        let live = queue[0];
+        var live = queue[0];
         let previous = queue[3];
         let rows = transpose(frame.mvp);
         let lens = length(rows[1].xyz);
+        let predict = tick > 0u && (clock[2] & 268435456u) == 0u;
+        // Estimate near-future coverage from projected motion. The actual
+        // demand path never uses these estimates or future input packets.
+        for (var id: u32 = 0u; id < 16u; id = id + 1u) {
+            let leader = poses[id];
+            let clip = frame.mvp * vec4f(leader.xyz, 1.0);
+            let radius = lens * float(u32(leader.w) & 8191u) / 4096.0;
+            let edge = max(abs(clip.x), abs(clip.y));
+            var raw = 0.0;
+            if clock[3] >= 128u && clip.w > 0.0 && edge < clip.w + radius {
+                raw = max(0.0, radius / max(clip.w, 0.001) * (1.0 - 0.55 * edge / clip.w));
+            }
+            let old = trend[id];
+            trend[id] = raw;
+            forecast[id] = 0.0;
+            // Avoid spending bandwidth on a distant rise or the first
+            // sample after a hard cut. Require two observations.
+            let estimate = raw + (raw - old) * 6.0;
+            if predict && old > 0.0 && raw > old + 0.0001 && estimate >= 0.35 {
+                forecast[id] = estimate;
+            }
+            scores[id] = raw;
+            if (previous & (1u << id)) != 0u { scores[id] = raw * 1.025; }
+        }
+
+        // Reserve the entire path to a visible child. Only spare blocks
+        // can hold predictions. A parent is enough to bridge a future miss.
         var free = 5760u;
         var need = 0u;
-        var pending = 0u;
-        var shift = 0u;
-        var arrival = 0u;
-        if tick != 0u && offer > 0u && offer <= 8u {
-            if vertices == (cuts[15u + offer] >> 16u) && vertices > 0u && vertices <= 2880u && (vertices % 3u) == 0u {
-                arrival = offer;
-            }
-        }
-        // Rank visible leaders by projected radius with a small preference
-        // for the previous choices. Fill any remaining space with smaller
-        // models. Enqueue every missing model as a one-based nibble,
-        // highest priority first. Each tick supersedes stale requests.
-        if clock[3] >= 128u {
-            for (var rank: u32 = 0u; rank < 8u; rank = rank + 1u) {
-                var best = 0.0;
-                var chosen = 0u;
-                var size = 0u;
-                for (var id: u32 = 0u; id < 8u; id = id + 1u) {
-                    let bit = 1u << id;
-                    let count = cuts[16u + id] >> 16u;
-                    let space = ((count + 47u) / 48u) * 48u;
-                    if (need & bit) != 0u || space > free { continue; }
-                    let leader = poses[id];
-                    let clip = frame.mvp * vec4f(leader.xyz, 1.0);
-                    let radius = lens * float(u32(leader.w) & 8191u) / 4096.0;
-                    if clip.w > 0.0 && max(abs(clip.x),abs(clip.y)) < clip.w + radius {
-                        var score = radius / max(clip.w,0.001) * (1.0 - 0.30 * abs(clip.x) / clip.w);
-                        if (previous & bit) != 0u { score = score * 1.025; }
-                        if score > best {
-                            best = score;
-                            chosen = id;
-                            size = space;
-                        }
-                    }
+        var ahead = 0u;
+        var count = 0u;
+        for (var rank: u32 = 0u; rank < 5u; rank = rank + 1u) {
+            var best = 0.0;
+            var chosen = 0u;
+            var size = 0u;
+            for (var id: u32 = 0u; id < 16u; id = id + 1u) {
+                let bit = 1u << id;
+                if ((need | ahead) & bit) != 0u { continue; }
+                var score = forecast[id];
+                var blocks = ((cuts[16u + id] >> 16u) + 47u) / 48u;
+                if rank < 3u {
+                    score = scores[id];
+                    blocks = blocks + ((cuts[32u + id] >> 16u) + 47u) / 48u;
                 }
-                if size == 0u { break; }
-                let bit = 1u << chosen;
-                need = need | bit;
-                free = free - size;
-                if (live & bit) == 0u && arrival != chosen + 1u {
-                    pending = pending | ((chosen + 1u) << shift);
-                    shift = shift + 4u;
+                if score > best && blocks * 48u <= free {
+                    best = score;
+                    chosen = id;
+                    size = blocks * 48u;
                 }
             }
+            if size == 0u { continue; }
+            free = free - size;
+            let bit = 1u << chosen;
+            if rank < 3u {
+                need = need | bit | (bit << 16u);
+            } else {
+                ahead = ahead | bit;
+            }
+            ranks[count] = chosen;
+            count = count + 1u;
         }
         queue[2] = 0u;
         queue[3] = need;
+        queue[6] = ahead;
         queue[14] = tick + 1u;
+        if tick == 0u { queue[2] = 33u; }
+        let wanted = need | ahead;
+        var accept = false;
+        if tick > 0u && offer > 0u && offer <= 32u {
+            let bit = 1u << (offer - 1u);
+            let rooted = offer <= 16u || (live & (bit >> 16u)) != 0u;
+            accept = rooted && (wanted & bit) != 0u && (live & bit) == 0u &&
+                vertices == (cuts[15u + offer] >> 16u) && vertices > 0u &&
+                vertices <= 2880u && (vertices % 3u) == 0u;
+        }
+        if accept {
+            let allocation = ((vertices + 47u) / 48u) * 48u;
+            var required = queue[1] + allocation;
+            var cursor = 1536u;
+            var processed = 0u;
+            var moved = 0u;
+            var evicted = (queue[5] >> 10u) & 1023u;
+            var compactions = (queue[5] >> 20u) & 1023u;
+            // Physical order is insertion order. An evicted parent takes
+            // its child with it, even if the first page alone would fit.
+            for (var j: u32 = 0u; j < 32u; j = j + 1u) {
+                moves[j] = 0u;
+                if processed == live { continue; }
+                var offset = 7296u;
+                var page = 0u;
+                for (var id: u32 = 0u; id < 32u; id = id + 1u) {
+                    let bit = 1u << id;
+                    let start = directory[id] & 65535u;
+                    if (live & bit) != 0u && (processed & bit) == 0u && start < offset {
+                        offset = start;
+                        page = id;
+                    }
+                }
+                let bit = 1u << page;
+                let length = directory[page] >> 16u;
+                let span = ((length + 47u) / 48u) * 48u;
+                if required > 5760u && (wanted & bit) == 0u {
+                    if page < 16u && (live & (bit << 16u)) != 0u {
+                        let child = directory[page + 16u] >> 16u;
+                        required = required - ((child + 47u) / 48u) * 48u;
+                        directory[page + 16u] = 0u;
+                        live = live ^ (bit << 16u);
+                        evicted = (evicted + 1u) & 1023u;
+                    }
+                    required = required - span;
+                    live = live ^ bit;
+                    directory[page] = 0u;
+                    evicted = (evicted + 1u) & 1023u;
+                } else {
+                    if cursor < offset {
+                        moves[j] = (offset << 16u) | page;
+                        moved = moved + length;
+                    }
+                    processed = processed | bit;
+                    directory[page] = (length << 16u) | cursor;
+                    cursor = cursor + span;
+                }
+            }
+            if moved > 0u {
+                queue[4] = queue[4] + moved;
+                compactions = (compactions + 1u) & 1023u;
+            }
+            live = live | (1u << (offer - 1u));
+            queue[0] = live;
+            queue[1] = required;
+            queue[2] = offer;
+            queue[5] = ((queue[5] + 1u) & 1023u) | (evicted << 10u) | (compactions << 20u);
+            directory[offer - 1u] = (vertices << 16u) | cursor;
+        }
+        // One eligible request per path, with demand before speculation.
+        var pending = 0u;
+        var shift = 0u;
+        for (var j: u32 = 0u; j < count; j = j + 1u) {
+            let id = ranks[j];
+            let bit = 1u << id;
+            var next = 0u;
+            if (live & bit) == 0u {
+                next = id + 1u;
+            } else if (need & bit) != 0u && (live & (bit << 16u)) == 0u {
+                next = id + 17u;
+            }
+            if next > 0u {
+                pending = pending | (next << shift);
+                shift = shift + 6u;
+            }
+        }
+        var check = 0u;
+        for (var i: u32 = 0u; i < 32u; i = i + 1u) {
+            check = check + directory[i] * (2u * i + 1u);
+        }
+        queue[7] = check;
         queue[15] = pending;
-        if tick == 0u {
-            queue[2] = 9u;
-            return;
-        }
-        if arrival == 0u { return; }
-        let incoming = 1u << (arrival - 1u);
-        if (need & incoming) == 0u || (live & incoming) != 0u { return; }
-
-        // Walk allocations in physical order. Evict the oldest unwanted
-        // pages only until the arrival fits. Survivors slide left with
-        // no reordering. Their old offsets drive an in-place GPU copy.
-        let allocation = ((vertices + 47u) / 48u) * 48u;
-        var required = queue[1] + allocation;
-        var cursor = 2880u;
-        var processed = 0u;
-        var kept = 0u;
-        var moved = 0u;
-        // Three wrapping 10-bit counters fit in one feedback word.
-        var evicted = (queue[5] >> 10u) & 1023u;
-        var compactions = (queue[5] >> 20u) & 1023u;
-        for (var j: u32 = 0u; j < 8u; j = j + 1u) {
-            var offset = 8640u;
-            var model = 0u;
-            for (var id: u32 = 0u; id < 8u; id = id + 1u) {
-                let bit = 1u << id;
-                let start = queue[6u + id] & 65535u;
-                if (live & bit) != 0u && (processed & bit) == 0u && start < offset {
-                    offset = start;
-                    model = id;
-                }
-            }
-            moves[j] = 0u;
-            if offset == 8640u { continue; }
-            let bit = 1u << model;
-            processed = processed | bit;
-            let count = queue[6u + model] >> 16u;
-            let span = ((count + 47u) / 48u) * 48u;
-            if required > 5760u && (need & bit) == 0u {
-                required = required - span;
-                queue[6u + model] = 0u;
-                evicted = (evicted + 1u) & 1023u;
-            } else {
-                if cursor < offset {
-                    moves[j] = (offset << 16u) | model;
-                    moved = moved + count;
-                }
-                kept = kept | bit;
-                queue[6u + model] = (count << 16u) | cursor;
-                cursor = cursor + span;
-            }
-        }
-        if moved > 0u {
-            queue[4] = queue[4] + moved;
-            compactions = (compactions + 1u) & 1023u;
-        }
-        queue[0] = kept | incoming;
-        queue[1] = required;
-        queue[2] = arrival;
-        queue[5] = ((queue[5] + 1u) & 1023u) | (evicted << 10u) | (compactions << 20u);
-        queue[5u + arrival] = (vertices << 16u) | cursor;
     }
 }

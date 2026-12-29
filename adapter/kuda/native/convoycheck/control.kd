@@ -9,10 +9,44 @@ import (
 const noDepth: u32 = 0x80000000
 
 const noCones: u32 = 0x40000000
+const noPrefetch: u32 = 0x10000000
 
 struct Control {
     mode: u32,
+    prediction: u32,
     flags: [ticks]usize,
+    measuring: bool,
+    fingerprint: crypto.Sha256State,
+    delay: usize,
+    middle: u32,
+    fine: u32,
+    hits: u32,
+}
+
+// A prefetch trial can change page transfers, heap addresses and images.
+// Match the inputs, pipeline table, archive, pins, seeds, cuts, camera and
+// independently verified demand sequence before comparing residency.
+func comparePrefetch(before: &mut Control, after: &mut Control) -> bool uses /io/stdout:wo, /io/stderr:wo {
+    if before.delay != 1 || after.delay != 1 || before.prediction != noPrefetch || after.prediction != 0 {
+        eprintln("Expected --sync-pages captures with prefetch disabled first and enabled second")
+        return false
+    }
+    var a: crypto.Sha256Digest
+    var b: crypto.Sha256Digest
+    crypto.Sha256Final(&mut before.fingerprint, &mut a)
+    crypto.Sha256Final(&mut after.fingerprint, &mut b)
+    if !text.Equal(a.bytes[..], b.bytes[..]) {
+        eprintln("Prefetch comparison changed the scene, inputs, pipeline table or required page sequence")
+        return false
+    }
+    let middle = (before.middle as i32) - (after.middle as i32)
+    let fine = (before.fine as i32) - (after.fine as i32)
+    if after.hits == 0 || middle + fine <= 0 {
+        eprintln("Expected useful prefetches and fewer missing page-frames")
+        return false
+    }
+    println("Prefetch saved {} missing page-frames on identical demand, middle = {}, fine = {}", middle + fine, middle, fine)
+    return true
 }
 
 // Change only the control bits. The request mask and the recorded

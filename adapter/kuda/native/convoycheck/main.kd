@@ -1,17 +1,20 @@
 pkg convoycheck
 
 import (
+    std.crypto
     std.path
     std.text
     std.wire
     validate
 )
 
-const ticks: usize = 64
+const ticks: usize = 192
 
-const models: usize = 8
-const maskAll: u32 = 255
-const boundaries: usize = models + 1
+const models: usize = 16
+const pageCount: usize = models * 2
+const maskAll: u32 = 0xffffffff
+const modelMask: u32 = 0xffff
+const boundaries: usize = pageCount + 1
 const coarseVertices: usize = 96
 const middleVertices: usize = 264
 const parts: usize = 3 * models
@@ -23,18 +26,18 @@ const drawBytes: usize = ticks * draws * 4
 const argumentBytes: usize = draws * ticks * 20
 const feedbackBytes: usize = ticks * 64
 const inputBytes: usize = ticks * 12
-const batchSize: u32 = 16640
+const batchSize: u32 = 10368
 
 // Check the backing allocations, including the upload window, feedback
-// record, sequential indices and both pinned tiers, against 400 KiB.
-const pinnedVertices: u32 = 2880
+// record, sequential indices and pinned coarse meshes, against 400 KiB.
+const pinnedVertices: u32 = 1536
 const heapVertices: u32 = 5760
 const fineBytes: usize = 2880 * 32
-const pinnedBytes: usize = 2880 * 32
+const pinnedBytes: usize = models * coarseVertices * 32
 const vertexBytes: u32 = (pinnedVertices + heapVertices) * 32
 const indexBytes: u32 = (pinnedVertices + heapVertices) * 4
-const headerBytes: usize = 12 + models * 4
-const archiveBytes: usize = headerBytes + models * fineBytes
+const headerBytes: usize = 12 + pageCount * 4
+const archiveBytes: usize = headerBytes + models * (middleVertices * 32 + fineBytes)
 
 func word(b: []u8, at: usize) -> u32 {
     var r = wire.NewByteReader(b[at..])
@@ -48,7 +51,9 @@ func file(mut buf: []mut u8, dir: str, name: str) -> str {
 
 // The largest capture has room for a 90 KiB response on every warm
 // frame. Keep bulk bytes outside the native stack on both SDKs.
-var recording: [8388608]u8
+var recording: [25165824]u8
+var counts: [drawBytes]u8
+var args: [argumentBytes]u8
 
 var archive: [archiveBytes]u8
 
@@ -133,10 +138,8 @@ func images(dir: str, base: str, firstName: str, lastName: str, side: u32, ident
     return colors == 7 || (identical && colors == 6)
 }
 
-func verify(dir: str, fallback: bool, revisit: bool, mode: u32, paired: bool, other: str) -> bool uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
+func verify(dir: str, fallback: bool, revisit: bool, mode: u32, paired: bool, other: str, control: &mut Control) -> bool uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
     var inputs: [inputBytes]u8
-    var counts: [drawBytes]u8
-    var args: [argumentBytes]u8
     var feedback: [feedbackBytes]u8
     var table: [6144]u8
     var buf: [4096]u8
@@ -175,9 +178,14 @@ func verify(dir: str, fallback: bool, revisit: bool, mode: u32, paired: bool, ot
         eprintln("Expected live feedback and a mesh bank, without a precomputed request stream")
         return false
     }
-    var control: Control
+    if control.measuring {
+        crypto.Sha256Init(&mut control.fingerprint)
+        crypto.Sha256Update(&mut control.fingerprint, inputs[..])
+        crypto.Sha256Update(&mut control.fingerprint, table[0..t])
+        crypto.Sha256Update(&mut control.fingerprint, archive[0..size])
+    }
     let pinnedOnly = fallback || ((mode != 0 || paired) && side < 128)
-    if !check(recording[0..n], counts[..], args[..], feedback[..], archive[0..size], side, pinnedOnly, revisit, &mut control) {
+    if !check(recording[0..n], counts[..], args[..], feedback[..], archive[0..size], side, pinnedOnly, revisit, control) {
         return false
     }
     if paired != (control.mode != 0) {
@@ -185,7 +193,7 @@ func verify(dir: str, fallback: bool, revisit: bool, mode: u32, paired: bool, ot
         return false
     }
     if paired || mode != 0 {
-        setMode(recording[0..n], &control, mode)
+        setMode(recording[0..n], control, mode)
     }
     if paired {
         if !same(other, "inputs.bin", inputs[..]) || !same(other, "pipelines.bin", table[0..t]) || !same(other, "frames.bin", recording[0..n]) {
@@ -205,11 +213,14 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     if os.argc() == 2 && os.argv(1) == "--self-test" {
         if !cacheChecks() { return 1; }
         println("GPU queue delay, priority, cancellation and out-of-order delivery checks passed")
+        if !hierarchyChecks() { return 1; }
+        println("Parent residency, child eviction, directory checksum and prefetch accounting checks passed")
         return 0
     }
     let fallback = os.argc() == 3 && os.argv(2) == "--fallback"
     let revisit = os.argc() == 3 && os.argv(2) == "--revisit"
     let paired = os.argc() == 4 && os.argv(2) == "--compare"
+    let comparePages = os.argc() == 4 && os.argv(2) == "--compare-prefetch"
     var mode: u32
     var other = ""
     if os.argc() == 4 {
@@ -220,13 +231,22 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
             mode = noCones
         }
     }
-    if (os.argc() != 2 && !fallback && !revisit && !paired && mode == 0) || os.argv(1).len == 0 || os.argv(1).len > 4000 || (os.argc() == 4 && (other.len == 0 || other.len > 4000)) {
-        eprintln("usage: convoycheck --self-test | DIR [--fallback | --revisit | --no-hiz EMPTY-DIR | --no-cones EMPTY-DIR | --compare BASE]")
+    if (os.argc() != 2 && !fallback && !revisit && !paired && !comparePages && mode == 0) || os.argv(1).len == 0 || os.argv(1).len > 4000 || (os.argc() == 4 && (other.len == 0 || other.len > 4000)) {
+        eprintln("usage: convoycheck --self-test | DIR [--fallback | --revisit | --no-hiz EMPTY-DIR | --no-cones EMPTY-DIR | --compare BASE | --compare-prefetch PREFETCHED-DIR]")
         return 2
     }
-    if !cacheChecks() || !verify(os.argv(1), fallback, revisit, mode, paired, other) {
+    var control: Control
+    control.measuring = comparePages
+    if !cacheChecks() || !verify(os.argv(1), fallback, revisit, mode, paired, other, &mut control) {
         eprintln("Invalid {}-frame convoy capture in {}", ticks, os.argv(1))
         return 1
+    }
+    if comparePages {
+        var trial: Control
+        trial.measuring = true
+        if !verify(other, false, false, 0, false, "", &mut trial) || !comparePrefetch(&mut control, &mut trial) {
+            return 1
+        }
     }
     return 0
 }

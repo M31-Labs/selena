@@ -13,19 +13,20 @@ compute {
     @group(0) @binding(0) uniform frame: Frame;
     @group(0) @binding(1) storage read window: [5760]vec4;
     @group(0) @binding(2) storage read queue: [16]u32;
-    @group(0) @binding(3) storage read_write cache: [17280]vec4;
-    @group(0) @binding(4) storage read moves: [8]u32;
+    @group(0) @binding(3) storage read_write cache: [14592]vec4;
+    @group(0) @binding(4) storage read moves: [32]u32;
+    @group(0) @binding(5) storage read directory: [32]u32;
 
     @workgroup(96) kernel fill(gid: global_invocation_id) {
         let transfer = queue[2];
         if transfer == 0u { return; }
-        var count = 5760u;
+        var count = 3072u;
         var offset = 0u;
-        if transfer != 9u {
-            for (var j: u32 = 0u; j < 8u; j = j + 1u) {
+        if transfer != 33u {
+            for (var j: u32 = 0u; j < 32u; j = j + 1u) {
                 let relocation = moves[j];
                 if relocation == 0u { continue; }
-                let mapping = queue[6u + (relocation & 65535u)];
+                let mapping = directory[relocation & 65535u];
                 let src = (relocation >> 16u) * 2u;
                 let dst = (mapping & 65535u) * 2u;
                 let n = (mapping >> 16u) * 2u;
@@ -33,7 +34,7 @@ compute {
                     cache[dst + k] = cache[src + k];
                 }
             }
-            let incoming = queue[5u + transfer];
+            let incoming = directory[transfer - 1u];
             offset = (incoming & 65535u) * 2u;
             count = (incoming >> 16u) * 2u;
         }

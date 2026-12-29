@@ -1,11 +1,13 @@
 pkg convoycheck
 
+import std.crypto
+
 struct Cache {
     // Insertion order doubles as address order because the GPU closes
     // every hole before appending the incoming allocation.
-    order: [models]usize,
+    order: [pageCount]usize,
     count: usize,
-    offsets: [models]u32,
+    offsets: [pageCount]u32,
     live: u32,
     used: u32,
     peakCount: usize,
@@ -14,7 +16,9 @@ struct Cache {
     moved: u32,
     compactions: u32,
     seen: u32,
-    fallback: u32,
+    seenMiddle: u32,
+    coarseFallback: u32,
+    middleFallback: u32,
     stable: u32,
     previous: u32,
     uploads: u32,
@@ -25,14 +29,24 @@ struct Cache {
     queue: u32,
     peakQueue: u32,
     demand: u32,
+    speculative: u32,
+    predicted: u32,
+    prefetchAdmissions: u32,
+    useful: u32,
+    missingMiddle: u32,
+    missingFine: u32,
+    cascades: u32,
+    trend: [models]f32,
     leaders: u32,
     coneCulls: u32,
 }
 
 func bits(mask: u32) -> u32 {
     var count: u32
-    for i in 0..models {
-        count += (mask >> (i as u32)) & 1
+    var remaining = mask
+    while remaining != 0 {
+        remaining &= remaining - 1
+        count += 1
     }
     return count
 }
@@ -44,8 +58,29 @@ func aligned(vertices: u32) -> u32 {
 // Simulate the allocator from verified uploads. Never use GPU offsets
 // to derive the expected addresses or to index into host memory.
 func admit(c: &mut Cache, bank: &Bank, id: usize) -> bool {
+    let bit = 1u32 << (id as u32)
+    if (c.live & bit) != 0 || (id >= models && (c.live & (bit >> 16)) == 0) { return false; }
     let incoming = aligned((bank.lengths[id] / 32) as u32)
     var total = c.used + incoming
+    // Select victims before relocating survivors. A parent is always
+    // older than its child, and retiring it frees both ranges together.
+    var victims: u32
+    for position in 0..c.count {
+        if total <= heapVertices { break; }
+        let owner = c.order[position]
+        let flag = 1u32 << (owner as u32)
+        if ((victims | c.demand | c.speculative) & flag) != 0 { continue; }
+        victims |= flag
+        total -= aligned((bank.lengths[owner] / 32) as u32)
+        if owner < models && (c.live & (flag << 16)) != 0 {
+            victims |= flag << 16
+            total -= aligned((bank.lengths[owner + models] / 32) as u32)
+            c.cascades += 1
+        }
+    }
+    c.live ^= victims
+    c.evictions += bits(victims)
+    c.predicted &= c.live
     var cursor: u32
     var keep: usize
     var moved: u32
@@ -53,11 +88,8 @@ func admit(c: &mut Cache, bank: &Bank, id: usize) -> bool {
         let owner = c.order[position]
         let flag = 1u32 << (owner as u32)
         let size = (bank.lengths[owner] / 32) as u32
-        if total > heapVertices && (c.demand & flag) == 0 {
-            c.evictions += 1
+        if (victims & flag) != 0 {
             c.offsets[owner] = 0
-            c.live ^= flag
-            total -= aligned(size)
             continue
         }
         let start = pinnedVertices + cursor
@@ -67,15 +99,18 @@ func admit(c: &mut Cache, bank: &Bank, id: usize) -> bool {
         keep += 1
         cursor += aligned(size)
     }
-    if incoming == 0 || keep >= models || total > heapVertices || total != cursor + incoming {
+    if incoming == 0 || keep >= pageCount || total > heapVertices || total != cursor + incoming {
         return false
     }
     if moved != 0 {
         c.moved += moved
         c.compactions += 1
     }
-    let bit = 1u32 << (id as u32)
     if (c.admitted & bit) != 0 { c.reloaded += 1; }
+    if (c.speculative & bit) != 0 {
+        c.predicted |= bit
+        c.prefetchAdmissions += 1
+    }
     c.order[keep] = id
     c.count = keep + 1
     c.offsets[id] = pinnedVertices + cursor
@@ -88,34 +123,53 @@ func admit(c: &mut Cache, bank: &Bank, id: usize) -> bool {
     return true
 }
 
+// Include all 32 ranges in the same wrapping sum as the compact reply.
+// Each individual range is checked again through the indirect arguments.
+func directorySum(c: &Cache, bank: &Bank) -> u32 {
+    var sum: u64
+    for i in 0..pageCount {
+        if c.offsets[i] != 0 {
+            let descriptor = (((bank.lengths[i] / 32) as u32) << 16) | c.offsets[i]
+            sum += (descriptor as u64) * ((2 * i + 1) as u64)
+        }
+    }
+    return (sum & 0xffffffff) as u32
+}
+
 func update(c: &mut Cache, bank: &Bank, q: []u8, tick: u32, ready: u32) -> bool {
     c.demand = word(q, 12)
+    c.speculative = word(q, 24)
     c.queue = word(q, 60)
+    if (c.demand >> 16) != (c.demand & modelMask) || c.speculative > modelMask ||
+        (c.demand & c.speculative) != 0 || ready > pageCount as u32 { return false; }
+    // Count a speculative admission once, on the first frame that
+    // actually needs the page, only while that allocation still lives.
+    let used = c.predicted & c.demand
+    c.useful += bits(used)
+    c.predicted ^= used
     var transfer: u32
     if tick == 0 {
-        transfer = (models as u32) + 1
+        transfer = (pageCount as u32) + 1
     } else if ready != 0 {
         c.uploads += 1
         let flag = 1u32 << (ready - 1)
-        if (c.demand & flag) != 0 && (c.live & flag) == 0 {
+        let rooted = ready <= models as u32 || (c.live & (flag >> 16)) != 0
+        if ((c.demand | c.speculative) & flag) != 0 && (c.live & flag) == 0 && rooted {
             transfer = ready
             if !admit(c, bank, (ready - 1) as usize) { return false; }
         }
     }
-    let queued = bits(c.demand & (maskAll ^ c.live))
-    if queued > c.peakQueue { c.peakQueue = queued; }
+    if ((c.live >> 16) & c.live) != c.live >> 16 { return false; }
+    let missing = c.demand & (maskAll ^ c.live)
+    c.missingMiddle += bits(missing & modelMask)
+    c.missingFine += bits(missing >> 16)
     let counters = c.admissions | (c.evictions << 10) | (c.compactions << 20)
     if word(q, 0) != c.live || word(q, 4) != c.used || word(q, 8) != transfer ||
-        word(q, 16) != c.moved || word(q, 20) != counters || word(q, 56) != tick + 1 {
+        word(q, 16) != c.moved || word(q, 20) != counters || word(q, 28) != directorySum(c, bank) || word(q, 56) != tick + 1 {
         return false
     }
-    for i in 0..models {
-        var descriptor: u32
-        if c.offsets[i] != 0 {
-            let vertices = (bank.lengths[i] / 32) as u32
-            descriptor = (vertices << 16) | c.offsets[i]
-        }
-        if word(q, 24 + i * 4) != descriptor { return false; }
+    for i in 8..14 {
+        if word(q, i * 4) != 0 { return false; }
     }
     return true
 }
@@ -139,9 +193,10 @@ func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, sid
         control.flags[tick] = at + 8
         if tick == 0 {
             control.mode = flags & (noDepth | noCones)
+            control.prediction = flags & noPrefetch
         }
         if word(b, at) != tick as u32 || control.mode == (noDepth | noCones) || word(b, at + 12) != side ||
-            !requested(&mut stream, tick, feedback, flags ^ control.mode, ready) {
+            !requested(&mut stream, tick, feedback, flags ^ control.mode ^ control.prediction, ready) {
             eprintln("Unexpected clock or request on tick {} (flags {}, ready {})", tick, flags, ready)
             return false
         }
@@ -150,12 +205,17 @@ func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, sid
                 bank.cuts[i] = word(b, r.cutsData + i * 4)
             }
             if pages.len != 0 && !directory(&mut bank, pages) {
-                eprintln("Expected eight packed triangle lists in KMB2 scene.pages")
+                eprintln("Expected 16 middle and 16 fine triangle lists in KMB2 scene.pages")
                 return false
             }
             if ticket != 0 || word(b, r.bodyData) != 0 || word(b, r.bodyData + 4) != 0 || word(b, r.bodyData + 8) != 0 || scalar(b, r.bodyData + 12) != 1 || !pinned(b[f.page..(f.page + pinnedBytes)], b[f.indices..(f.indices + (indexBytes as usize))], bank.cuts[..]) {
                 eprintln("Invalid pinned geometry, cone partition or sequential indices")
                 return false
+            }
+            if control.measuring {
+                crypto.Sha256Update(&mut control.fingerprint, b[f.page..(f.page + pinnedBytes)])
+                crypto.Sha256Update(&mut control.fingerprint, b[r.seedData..(r.seedData + 100352 * 16)])
+                crypto.Sha256Update(&mut control.fingerprint, b[r.cutsData..(r.cutsData + parts * 4)])
             }
         } else {
             var offset: usize
@@ -163,7 +223,7 @@ func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, sid
                 offset = start + f.page
             }
             if (ticket >> 8) != (f.pageBytes / 32) as u32 || !arrival(&mut bank, b, pages, offset, f.pageBytes, ready) {
-                eprintln("Unexpected fine upload on tick {} for asset {}", tick, ready)
+                eprintln("Unexpected geometry upload on tick {} for page {}", tick, ready)
                 return false
             }
         }
@@ -173,9 +233,14 @@ func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, sid
             return false
         }
         var visible: [models]bool
-        if !priorities(visible[..], b, r.seedData, start + f.view, tick, side, priorDemand, &c, &bank) {
-            eprintln("Unexpected GPU demand {} or ranked queue {} on tick {}", c.demand, c.queue, tick)
+        if !priorities(visible[..], b, r.seedData, start + f.view, tick, side, priorDemand, control.prediction == 0, &mut c, &bank) {
+            eprintln("Unexpected GPU demand {}, speculative mask {} or ranked queue {} on tick {}", c.demand, c.speculative, c.queue, tick)
             return false
+        }
+        if control.measuring {
+            let camera = start + f.view
+            crypto.Sha256Update(&mut control.fingerprint, b[camera..(camera + 64)])
+            crypto.Sha256Update(&mut control.fingerprint, feedback[(tick * 64 + 12)..(tick * 64 + 16)])
         }
         if !drawsFit(&mut c, &bank, indirect[(tick * draws * 4)..], args[(tick * draws * 20)..], visible[..], ready, control.mode) {
             eprintln("Impossible draw counts or residency on tick {} (ready {}, wanted {})", tick, ready, c.demand)
@@ -189,20 +254,26 @@ func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, sid
     }
     println("Checked {} draw arguments and {} of 409600 geometry bytes", ticks * draws, geometryBytes(&r))
     println("Feedback delay (frames) = {}, peak queue = {}, peak pending = {}, frames with two pending = {}", stream.delay, c.peakQueue, stream.peakPending, stream.concurrentFrames)
+    control.delay = stream.delay
+    control.middle = c.missingMiddle
+    control.fine = c.missingFine
+    control.hits = c.useful
     if fallback {
-        if side >= 128 || c.uploads != 0 || c.seen != 0 {
+        if side >= 128 || c.uploads != 0 || c.seen != 0 || c.seenMiddle != 0 {
             eprintln("Fallback replay must use only the pinned geometry")
             return false
         }
-        println("Verified all eight assets on pinned geometry for {} frames without fine uploads", ticks)
+        println("Verified all 16 assets on pinned geometry for {} frames without page uploads", ticks)
         return true
     }
     if c.peakQueue < 2 || stream.peakPending != 2 {
         eprintln("Expected two requests in flight from the GPU queue")
         return false
     }
-    if c.seen != maskAll || c.stable == 0 || c.fallback == 0 || c.evictions < 2 {
-        eprintln("Expected all eight models in camera fine draws, persistent residency and pinned fallback. Saw mask {}", c.seen)
+    println("Prefetch admissions = {}, useful = {}, rejected late uploads = {}", c.prefetchAdmissions, c.useful, c.uploads - c.admissions)
+    println("Missing page-frames in demand, middle = {}, fine = {}", c.missingMiddle, c.missingFine)
+    if c.seen != modelMask || c.stable == 0 || c.coarseFallback == 0 || c.middleFallback == 0 || c.evictions < 2 {
+        eprintln("Expected all 16 models in camera fine draws, reuse and both fallback tiers. Saw fine mask {} and middle mask {}", c.seen, c.seenMiddle)
         return false
     }
     if revisit && c.reloaded == 0 {
@@ -211,7 +282,7 @@ func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, sid
     }
     var shortest = bank.lengths[0]
     var longest = shortest
-    for id in 1..models {
+    for id in 1..pageCount {
         if bank.lengths[id] < shortest { shortest = bank.lengths[id]; }
         if bank.lengths[id] > longest { longest = bank.lengths[id]; }
     }
@@ -219,12 +290,12 @@ func check(b: []u8, indirect: []u8, args: []u8, feedback: []u8, pages: []u8, sid
         eprintln("Expected different upload lengths, three simultaneous camera models and GPU compaction")
         return false
     }
-    println("Peak of {} resident fine meshes and {} of {} heap bytes. Moved {} vertices in {} compactions", c.peakCount, c.peakUsed * 32, heapVertices * 32, c.moved, c.compactions)
-    println("Verified {} fine uploads of {} bytes. Page sizes ranged from {} to {} bytes", c.uploads, bank.transferred, shortest, longest)
-    println("GPU feedback confirmed {} admissions and {} evictions. Reload count = {}", c.admissions, c.evictions, c.reloaded)
-    println("Confirmed {} reuses, {} camera fallbacks, {} solid depth contributors and {} culled cone instances", c.stable, c.fallback, c.leaders, c.coneCulls)
+    println("Peak of {} resident pages, {} fine models drawn and {} of {} heap bytes. Moved {} vertices in {} compactions", c.peakCount, c.peakDrawn, c.peakUsed * 32, heapVertices * 32, c.moved, c.compactions)
+    println("Verified {} uploads of {} bytes. Page sizes ranged from {} to {} bytes", c.uploads, bank.transferred, shortest, longest)
+    println("GPU feedback confirmed {} admissions and {} evictions, including {} children evicted with their parents. Reload count = {}", c.admissions, c.evictions, c.cascades, c.reloaded)
+    println("Confirmed {} reuses, {} coarse and {} middle camera fallbacks, {} solid depth contributors and {} culled cone instances", c.stable, c.coarseFallback, c.middleFallback, c.leaders, c.coneCulls)
     if pages.len != 0 {
-        println("All fine uploads match scene.pages")
+        println("All page uploads match scene.pages")
     }
     return true
 }

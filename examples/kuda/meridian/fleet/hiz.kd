@@ -40,7 +40,7 @@ func splitCone(mut data: []mut u8, count: usize) -> u32 {
             split = at / 32
         }
     }
-    if at != count * 32 || split == 0 {
+    if at != count * 32 || split == 0 || split == count {
         return 0
     }
     for i in 0..at {
@@ -81,6 +81,6 @@ func convoyCulling(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     if !swap(dir, "main.kd", anchor, both) {
         return false
     }
-    // Move the hierarchy control off the eight demand bits.
+    // Keep the hierarchy override above the packed streaming state.
     return swap(dir, "traverse.sel", "mode == 3u", "(mode & 536870912u) != 0u")
 }

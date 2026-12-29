@@ -5,19 +5,36 @@ struct Stream {
     pending: u32,
     peakPending: u32,
     concurrentFrames: usize,
-    delivered: [models]usize,
-    // A bit mask identifies canceled IDs that still occupy workers.
-    // Replies do not report their retirement, so several masks can fit.
-    canceled: [256]bool,
+    delivered: [pageCount]usize,
+    canceled: Retirements,
 }
 
-// priorities() has already verified every nibble of a historical queue.
+// A canceled page can still occupy a worker without appearing in the
+// pending mask. Two workers allow 32 singletons and 496 unordered pairs.
+// The empty set is always possible and does not need an entry.
+struct Retirements {
+    masks: [528]u32,
+    n: usize,
+}
+
+func remember(r: &mut Retirements, mask: u32) -> bool {
+    if mask == 0 { return true; }
+    for i in 0..r.n {
+        if r.masks[i] == mask { return true; }
+    }
+    if r.n == r.masks.len { return false; }
+    r.masks[r.n] = mask
+    r.n += 1
+    return true
+}
+
+// priorities() has already verified every six-bit ID of the historical queue.
 // Walk in rank order, keeping IDs one-based on the wire only.
 func ranked(queue: u32, skip: u32, limit: u32) -> u32 {
     var mask: u32
     var count: u32
-    for i in 0..models {
-        let id = (queue >> ((i as u32) * 4)) & 15
+    for i in 0..5 {
+        let id = (queue >> ((i as u32) * 6)) & 63
         if id == 0 || count == limit { break; }
         let flag = 1u32 << (id - 1)
         if (skip & flag) == 0 {
@@ -32,20 +49,21 @@ func ranked(queue: u32, skip: u32, limit: u32) -> u32 {
 // worker then takes the next eligible ID. Track exactly which IDs could
 // still be blocked, so a busy slot cannot justify skipping any other ID.
 func refill(s: &mut Stream, queue: u32, allowed: u32, retained: u32, dropped: u32, pending: u32) -> bool {
-    var next: [256]bool
+    var next: Retirements
     var found = false
     let room = 2u32 - bits(retained)
-    for i in 0..next.len {
+    for i in 0..(s.canceled.n + 1) {
         // All earlier cancellations may already have completed.
-        if i != 0 && !s.canceled[i] { continue; }
-        let obsolete = (i as u32) | dropped
+        var obsolete = dropped
+        if i != 0 { obsolete |= s.canceled.masks[i - 1]; }
+        if bits(obsolete) > room { return false; }
         var busy = obsolete
         // At most two workers, so at most four retirement outcomes.
         while true {
             let candidates = allowed & (maskAll ^ (retained | busy))
             let issued = ranked(queue, maskAll ^ candidates, room - bits(busy))
             if (retained | issued) == pending {
-                next[busy as usize] = true
+                if !remember(&mut next, busy) { return false; }
                 found = true
             }
             if busy == 0 { break; }
@@ -60,9 +78,9 @@ func refill(s: &mut Stream, queue: u32, allowed: u32, retained: u32, dropped: u3
 // finish out of order, while bundled pages always return in priority order.
 // Refill after delivery, even if the next GPU reply still requests the page.
 func poll(s: &mut Stream, tick: usize, serial: usize, queue: u32, pending: u32, ready: u32) -> bool {
-    if ready > models as u32 { return false; }
+    if ready > pageCount as u32 { return false; }
     var skip: u32
-    for i in 0..models {
+    for i in 0..pageCount {
         if s.delivered[i] > serial { skip |= 1u32 << (i as u32); }
     }
     let eligible = ranked(queue, skip, 2)
@@ -99,7 +117,7 @@ func poll(s: &mut Stream, tick: usize, serial: usize, queue: u32, pending: u32, 
 // Selection hysteresis uses the GPU's own history, independent of this lag.
 func requested(s: &mut Stream, tick: usize, feedback: []u8, flags: u32, ready: u32) -> bool {
     if tick == 0 { return flags == 0 && ready == 0; }
-    let serial = (flags >> 16) as usize
+    let serial = (flags >> 12) as usize
     if tick == 1 {
         s.delay = 3
         if serial == 1 { s.delay = 1; }
@@ -107,49 +125,65 @@ func requested(s: &mut Stream, tick: usize, feedback: []u8, flags: u32, ready: u
     if tick < s.delay { return flags == 0 && ready == 0; }
     if serial != tick + 1 - s.delay { return false; }
     let at = (serial - 1) * 64
-    if (flags & maskAll) != word(feedback, at + 12) { return false; }
-    return poll(s, tick, serial, word(feedback, at + 60), (flags >> 8) & maskAll, ready)
+    let low = flags & 63
+    let high = (flags >> 6) & 63
+    if low > 32 || high > 32 || (high != 0 && (low == 0 || low >= high)) { return false; }
+    var pending: u32
+    if low != 0 { pending |= 1u32 << (low - 1); }
+    if high != 0 { pending |= 1u32 << (high - 1); }
+    return poll(s, tick, serial, word(feedback, at + 60), pending, ready)
+}
+
+func order(first: u32, second: u32, third: u32) -> u32 {
+    return first | (second << 6) | (third << 12)
 }
 
 func cacheChecks() -> bool {
+    let rankedThree = order(1, 2, 3)
+    let allFive = order(32, 31, 17) | (9u32 << 18) | (6u32 << 24)
+    if ranked(allFive, 0, 2) != 0xc0000000 || ranked(allFive, 0xc0010000, 2) != 0x120 { return false; }
     var packets: [128]u8
     for i in 0..2 {
-        packets[64 * i + 12] = 7
-        packets[64 * i + 60] = 0x21
-        packets[64 * i + 61] = 0x03
+        packets[64 * i + 60] = (rankedThree & 255) as u8
+        packets[64 * i + 61] = (rankedThree >> 8) as u8
     }
     var delayed: Stream
     if !requested(&mut delayed, 1, packets[..], 0, 0) ||
-        requested(&mut delayed, 2, packets[..], 0x10307, 0) ||
-        requested(&mut delayed, 3, packets[..], 0x10303, 0) ||
-        !requested(&mut delayed, 3, packets[..], 0x10307, 0) ||
-        requested(&mut delayed, 4, packets[..], 0x10307, 0) ||
-        !requested(&mut delayed, 4, packets[..], 0x20507, 2) { return false; }
+        requested(&mut delayed, 2, packets[..], order(1, 2, 1), 0) ||
+        requested(&mut delayed, 3, packets[..], order(2, 1, 1), 0) ||
+        requested(&mut delayed, 3, packets[..], order(1, 1, 1), 0) ||
+        requested(&mut delayed, 3, packets[..], order(1, 33, 1), 0) ||
+        !requested(&mut delayed, 3, packets[..], order(1, 2, 1), 0) ||
+        requested(&mut delayed, 4, packets[..], order(1, 2, 1), 0) ||
+        !requested(&mut delayed, 4, packets[..], order(1, 3, 2), 2) { return false; }
     var sync: Stream
     sync.delay = 1
-    if !poll(&mut sync, 1, 1, 0x321, 3, 0) ||
-        poll(&mut sync, 2, 2, 0x321, 5, 2) || poll(&mut sync, 2, 2, 0x321, 2, 1) ||
-        !poll(&mut sync, 2, 2, 0x321, 6, 1) { return false; }
+    if !poll(&mut sync, 1, 1, rankedThree, 3, 0) ||
+        poll(&mut sync, 2, 2, rankedThree, 5, 2) || poll(&mut sync, 2, 2, rankedThree, 2, 1) ||
+        !poll(&mut sync, 2, 2, rankedThree, 6, 1) { return false; }
     var blocked: Stream
     blocked.delay = 3
     // Page one was canceled when page three arrived. Only page one
     // can still be blocked, so a new page four can pass one but not two.
-    if !poll(&mut blocked, 3, 1, 0x31, 5, 0) || !poll(&mut blocked, 4, 2, 3, 0, 3) ||
-        poll(&mut blocked, 5, 3, 0x42, 8, 0) || !poll(&mut blocked, 5, 3, 0x41, 8, 0) ||
-        poll(&mut blocked, 6, 4, 0x41, 8, 1) || !poll(&mut blocked, 6, 4, 0x41, 9, 0) {
+    let returned = order(1, 4, 0)
+    if !poll(&mut blocked, 3, 1, order(1, 3, 0), 5, 0) || !poll(&mut blocked, 4, 2, 3, 0, 3) ||
+        poll(&mut blocked, 5, 3, order(2, 4, 0), 8, 0) || !poll(&mut blocked, 5, 3, returned, 8, 0) ||
+        poll(&mut blocked, 6, 4, returned, 8, 1) || !poll(&mut blocked, 6, 4, returned, 9, 0) {
         return false
     }
     var live: Stream
     live.delay = 3
     // A later job may finish first. A stale reply cannot request that
     // delivery again, drop a retained job, or complete an unissued one.
-    if poll(&mut live, 3, 1, 0x321, 5, 0) || !poll(&mut live, 3, 1, 0x321, 3, 0) ||
-        !poll(&mut live, 4, 2, 0x321, 5, 2) || poll(&mut live, 5, 3, 0x321, 3, 0) ||
-        poll(&mut live, 5, 3, 0x321, 1, 0) || poll(&mut live, 5, 3, 0x321, 5, 2) { return false; }
+    if poll(&mut live, 3, 1, rankedThree, 5, 0) || !poll(&mut live, 3, 1, rankedThree, 3, 0) ||
+        !poll(&mut live, 4, 2, rankedThree, 5, 2) || poll(&mut live, 5, 3, rankedThree, 3, 0) ||
+        poll(&mut live, 5, 3, rankedThree, 1, 0) || poll(&mut live, 5, 3, rankedThree, 5, 2) { return false; }
     // Two canceled reads can delay both replacements, but cannot supply
     // the bytes of a new ticket. Neither worker can issue a third job.
-    if poll(&mut live, 5, 3, 0x87, 128, 1) || !poll(&mut live, 5, 3, 0x87, 0, 0) ||
-        poll(&mut live, 6, 4, 0x87, 64, 8) || poll(&mut live, 6, 4, 0x87, 128, 0) ||
-        !poll(&mut live, 6, 4, 0x87, 192, 0) { return false; }
-    return !poll(&mut live, 7, 5, 0x187, 193, 0) && poll(&mut live, 7, 5, 0x187, 65, 8)
+    let pair = order(7, 8, 0)
+    if poll(&mut live, 5, 3, pair, 128, 1) || !poll(&mut live, 5, 3, pair, 0, 0) ||
+        poll(&mut live, 6, 4, pair, 64, 8) || poll(&mut live, 6, 4, pair, 128, 0) ||
+        !poll(&mut live, 6, 4, pair, 192, 0) { return false; }
+    let refillOrder = order(7, 8, 1)
+    return !poll(&mut live, 7, 5, refillOrder, 193, 0) && poll(&mut live, 7, 5, refillOrder, 65, 8)
 }

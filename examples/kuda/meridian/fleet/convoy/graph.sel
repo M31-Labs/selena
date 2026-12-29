@@ -1,5 +1,5 @@
-// Eight models share one compacting heap of fine vertices.
-@budget(vram = 128MiB, commands = 12288, maxSide = 2048)
+// Sixteen models share one heap of parent and child pages.
+@budget(vram = 128MiB, commands = 24576, maxSide = 2048)
 graph Meridian(size: uvec2) {
     uniform light: shadow
     uniform camera: hull
@@ -9,23 +9,25 @@ graph Meridian(size: uvec2) {
     buffer clock: upload(u32, 4)
     buffer window: mapped(vec4, 5760)
     buffer requests: feedback(u32, 16)
-    buffer moves: storage(u32, 8)
-    buffer resident: history(vec4, 17280)
+    buffer moves: storage(u32, 32)
+    buffer directory: history(u32, 32)
+    buffer trend: history(float, 16)
+    buffer resident: history(vec4, 14592)
     buffer poses: storage(vec4, 104448)
     buffer leaves: storage(vec4, 1632)
     buffer branches: storage(vec4, 204)
-    buffer cuts: upload(u32, 24)
-    buffer leaders: storage(vec4, 8)
-    buffer leadDraw: storage(u32, 40)
+    buffer cuts: upload(u32, 48)
+    buffer leaders: storage(vec4, 16)
+    buffer leadDraw: storage(u32, 80)
     buffer pyramid: storage(float, 348161)
-    buffer sunPages: storage(u32, 3276)
+    buffer sunPages: storage(u32, 3300)
     buffer lightHistory: history(u32, 104448)
-    buffer casters: storage(vec4, 798720)
-    buffer shadowDraw: storage(u32, 240)
-    buffer viewPages: storage(u32, 3276)
+    buffer casters: storage(vec4, 995328)
+    buffer shadowDraw: storage(u32, 480)
+    buffer viewPages: storage(u32, 3300)
     buffer viewHistory: history(u32, 104448)
-    buffer pieces: storage(vec4, 798720)
-    buffer clusterDraw: storage(u32, 240)
+    buffer pieces: storage(vec4, 995328)
+    buffer clusterDraw: storage(u32, 480)
 
     buffer farPoses: storage(vec4, 948224)
     buffer farLeaves: storage(vec4, 14816)
@@ -60,35 +62,35 @@ graph Meridian(size: uvec2) {
         branches: branches) dispatch(4, 1, 1)
 
     pass planPages = compute request.request(frame: camera, poses: poses,
-        clock: clock, queue: requests, cuts: cuts, moves: moves) dispatch(1, 1, 1)
+        clock: clock, queue: requests, cuts: cuts, moves: moves, directory: directory, trend: trend) dispatch(1, 1, 1)
     pass fillPages = compute fill.fill(frame: camera, window: window,
-        queue: requests, cache: resident, moves: moves) dispatch(1, 1, 1)
+        queue: requests, cache: resident, moves: moves, directory: directory) dispatch(1, 1, 1)
     pass viewTree = compute traverse.traverse(frame: camera, branches: branches, leaves: leaves,
-        pages: viewPages, clock: clock, queue: requests) dispatch(1, 1, 1)
+        pages: viewPages, clock: clock, directory: directory) dispatch(1, 1, 1)
     pass cullView = compute visibility.classify(frame: camera, fleet: poses,
         bounds: bounds, pages: viewPages, history: viewHistory) dispatch(1632, 1, 1)
 
     // Use the active heap ranges and visibility state. Leaders
     // crossing a detail boundary cannot contribute until fully solid.
     pass chooseDepth = compute depthdraw.selectDepth(frame: camera, poses: poses,
-        history: viewHistory, queue: requests, leaders: leaders, args: leadDraw) dispatch(1, 1, 1)
-    pass silhouette = render occluder(camera) indirect(leaders, leadDraw, 8) vertices(resident) -> depth(occlusion)
+        history: viewHistory, directory: directory, leaders: leaders, args: leadDraw) dispatch(1, 1, 1)
+    pass silhouette = render occluder(camera) indirect(leaders, leadDraw, 16) vertices(resident) -> depth(occlusion)
     pass buildDepth = compute occluder.reduce(frame: camera, occlusionMap: occlusion,
         pyramid: pyramid) dispatch(tiles(32), tiles(32), 1)
     pass lightTree = compute traverse.traverse(frame: light, branches: branches, leaves: leaves,
-        pages: sunPages, clock: clock, queue: requests) dispatch(1, 1, 1)
+        pages: sunPages, clock: clock, directory: directory) dispatch(1, 1, 1)
     pass cullLight = compute visibility.classify(frame: light, fleet: poses,
         bounds: bounds, pages: sunPages, history: lightHistory) dispatch(1632, 1, 1)
     pass cullCasters = compute meshlets.cullClusters(frame: light, fleet: poses,
         history: lightHistory, cuts: cuts, instances: casters, args: shadowDraw,
-        pages: sunPages, pyramid: pyramid) dispatch(48, 1, 1)
-    pass sun = render shadow(light) indirect(casters, shadowDraw, 48) vertices(resident) -> depth(atlas)
+        pages: sunPages, pyramid: pyramid) dispatch(96, 1, 1)
+    pass sun = render shadow(light) indirect(casters, shadowDraw, 96) vertices(resident) -> depth(atlas)
     pass cullPieces = compute meshlets.cullClusters(frame: camera, fleet: poses,
         history: viewHistory, cuts: cuts, instances: pieces, args: clusterDraw,
-        pages: viewPages, pyramid: pyramid) dispatch(48, 1, 1)
+        pages: viewPages, pyramid: pyramid) dispatch(96, 1, 1)
     pass dusk = render sky(camera) -> color(color)
     pass horizon = render impostor(camera) indirect(farInstances, farDraw, 1) -> load(color)
     pass ship = render hull(camera, atlas: atlas, skyMap: probe)
-        indirect(pieces, clusterDraw, 48) vertices(resident) -> load(color), depth(depth)
+        indirect(pieces, clusterDraw, 96) vertices(resident) -> load(color), depth(depth)
     pass edges = post resolve(light, selScene: color) -> color(swapchain)
 }

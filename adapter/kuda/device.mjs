@@ -308,19 +308,25 @@ export async function createStream(createGPUPlayer, device, format, wasm, onGPUB
 
 }
 
-// Shared 12-byte input packet for square previews and native recordings.
-export async function createPointerStream(player, device, format, size, url) {
+// A timed preview appends elapsed microseconds. Passing no time keeps
+// the original 12-byte input for recordings and direct callers.
+export async function createPointerStream(player, device, format, size, url, timed = false) {
   if (!Number.isInteger(size) || size < 1 || size > 8192) throw new Error("Invalid canvas size");
   const response = await fetch(url);
   if (!response.ok) throw new Error("Could not load the Kuda frame producer");
   const stream = await createStream(player,device,format,await response.arrayBuffer());
-  const packet = new Uint8Array(12);
+  const packet = new Uint8Array(timed ? 16 : 12);
+  const pointer = packet.subarray(0,12);
   const input = new DataView(packet.buffer);
   input.setUint32(0,size,true);
   return {
-    draw(view,x=-1,y=-1) {
+    draw(view,x=-1,y=-1,elapsedMicros) {
       input.setFloat32(4,x,true);
       input.setFloat32(8,y,true);
+      if (!timed || elapsedMicros === undefined) return stream.draw(view,pointer);
+      if (!Number.isInteger(elapsedMicros) || elapsedMicros < 0 || elapsedMicros > 0xffffffff)
+        throw new Error("Invalid elapsed microseconds");
+      input.setUint32(12,elapsedMicros,true);
       return stream.draw(view,packet);
     },
     close:stream.destroy,
@@ -328,7 +334,7 @@ export async function createPointerStream(player, device, format, size, url) {
 }
 
 // The browser forwards input to the Kuda producer. Rendering, animation
-// and camera state live on the other side of the 12-byte packet.
+// and camera state live in Kuda. The browser supplies display timestamps.
 export async function previewPointerScene(createScene, canvas, pause, orbit, report) {
   const adapter = await navigator.gpu?.requestAdapter();
   if (!adapter) throw new Error("This scene needs a browser with WebGPU enabled.");
@@ -338,6 +344,7 @@ export async function previewPointerScene(createScene, canvas, pause, orbit, rep
   const format = navigator.gpu.getPreferredCanvasFormat();
   context.configure({device,format});
   const model = await createScene(device,format,canvas.width);
+  let previousMicros;
   let position, request, stopped = matchMedia("(prefers-reduced-motion: reduce)").matches;
   function stop(error) {
     cancelAnimationFrame(request);
@@ -347,13 +354,20 @@ export async function previewPointerScene(createScene, canvas, pause, orbit, rep
   }
   function update() {
     cancelAnimationFrame(request);
+    previousMicros = undefined;
     pause.textContent = stopped ? "Play" : "Pause";
     orbit.disabled = !position;
     draw();
   }
-  function draw() {
+  function draw(timestamp) {
     try {
-      model.draw(context.getCurrentTexture().createView(), ...position ?? []);
+      // Difference consecutive rounded timestamps to avoid cumulative
+      // rate error. Input while paused never advances the simulation.
+      const now = timestamp === undefined ? undefined : Math.round(timestamp * 1000);
+      const elapsed = now === undefined || previousMicros === undefined
+        ? 0 : Math.min(0xffffffff, Math.max(0, now - previousMicros));
+      previousMicros = now;
+      model.draw(context.getCurrentTexture().createView(),position?.[0],position?.[1],elapsed);
       if (!stopped) request = requestAnimationFrame(draw);
     } catch (error) { stop(error); }
   }

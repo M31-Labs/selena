@@ -11,11 +11,11 @@ compute {
     @group(0) @binding(0) uniform frame: Frame;
     @group(0) @binding(1) storage read poses: [104448]vec4;
     @group(0) @binding(2) storage read history: [104448]u32;
-    @group(0) @binding(3) storage read queue: [16]u32;
-    @group(0) @binding(4) storage read_write leaders: [8]vec4;
-    @group(0) @binding(5) storage read_write args: [40]u32;
+    @group(0) @binding(3) storage read directory: [32]u32;
+    @group(0) @binding(4) storage read_write leaders: [16]vec4;
+    @group(0) @binding(5) storage read_write args: [80]u32;
 
-    @workgroup(8) kernel selectDepth(gid: global_invocation_id) {
+    @workgroup(16) kernel selectDepth(gid: global_invocation_id) {
         let model = gid.x;
         let state = history[model];
         let phase = state >> 2u;
@@ -24,12 +24,13 @@ compute {
         var offset = 0u;
         if state != 0u {
             if phase == 0u {
-                let mapping = queue[6u + model];
+                let mapping = directory[16u + model];
                 count = mapping >> 16u;
                 offset = mapping & 65535u;
             } else if phase == 8u {
-                count = 264u;
-                offset = 768u + model * 264u;
+                let mapping = directory[model];
+                count = mapping >> 16u;
+                offset = mapping & 65535u;
             } else if phase == 16u {
                 count = 96u;
                 offset = model * 96u;

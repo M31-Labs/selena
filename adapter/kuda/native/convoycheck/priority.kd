@@ -36,10 +36,9 @@ func sizeAt(scale: f32, id: usize, tick: usize) -> f32 {
     return (q as f32) / 4096.0f32
 }
 
-// Check both the GPU mask and every queued ID against the animated leaders,
-// including the edge falloff and 2.5% preference for retained demand.
-// Spend the heap in descending score order, breaking ties by model ID.
-func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tick: usize, side: u32, prior: u32, c: &Cache, bank: &Bank) -> bool {
+// Score all visible leaders from the recorded seed data and transform.
+// Forecast from raw growth, before the 2.5% preference for current demand.
+func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tick: usize, side: u32, prior: u32, predict: bool, c: &mut Cache, bank: &Bank) -> bool {
     var m: [16]f32
     for k in 0..16 {
         m[k] = scalar(b, view + k * 4)
@@ -52,6 +51,7 @@ func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tic
         return false
     }
     var scores: [models]f32
+    var forecast: [models]f32
     for id in 0..models {
         let p = seeds + 16 * id
         let x = scalar(b, p) + shift(173 + (id * 37) % 64, 2 * tick) * 0.02734375f32
@@ -67,37 +67,68 @@ func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tic
         let v = m[1] * x + m[5] * y + m[9] * z + m[13]
         let depth = m[2] * x + m[6] * y + m[10] * z + m[14]
         visible[id] = math.abs(u) < w && math.abs(v) < w && depth > 0 && depth < w
-        if side >= 128 && w > 0 && math.abs(u) < w + radius && math.abs(v) < w + radius {
-            scores[id] = radius / math.max(w, 0.001f32) * (1.0f32 - 0.30f32 * math.abs(u) / w)
-            if (prior & (1u32 << (id as u32))) != 0 {
-                scores[id] *= 1.025f32
-            }
+        let edge = math.max(math.abs(u), math.abs(v))
+        var raw: f32
+        if side >= 128 && w > 0 && edge < w + radius {
+            raw = math.max(0.0f32, radius / math.max(w, 0.001f32) * (1.0f32 - 0.55f32 * edge / w))
         }
+        let previous = c.trend[id]
+        let estimate = raw + (raw - previous) * 6.0f32
+        if predict && tick != 0 && previous > 0 && raw > previous + 0.0001f32 && estimate >= 0.35f32 {
+            forecast[id] = estimate
+        }
+        c.trend[id] = raw
+        scores[id] = raw
+        if (prior & (1u32 << (id as u32))) != 0 { scores[id] *= 1.025f32; }
     }
-    var expected: u32
+    return selection(c, bank, scores[..], forecast[..])
+}
+
+// Sort by score, breaking ties by model ID. Spend space on up to three
+// whole paths, then on at most two forecast parents. Only the first
+// missing page of a selected path may enter the GPU queue.
+func selection(c: &mut Cache, bank: &Bank, mut scores: []mut f32, mut forecast: []mut f32) -> bool {
+    var required: u32
+    var extra: u32
     var queue: u32
-    var shiftBy: u32
+    var count: u32
     var available = heapVertices
-    for rank in 0..models {
-        var best: usize
-        var score: f32
-        for i in 0..models {
-            if scores[i] > score {
-                best = i
-                score = scores[i]
+    for pass in 0..2 {
+        var limit: usize = 3 - pass
+        for rank in 0..models {
+            var best: usize
+            var score: f32
+            for i in 0..models {
+                var candidate = scores[i]
+                if pass == 1 { candidate = forecast[i]; }
+                if candidate > score {
+                    best = i
+                    score = candidate
+                }
             }
-        }
-        if score == 0 { break; }
-        scores[best] = 0
-        let size = aligned(bank.cuts[2 * models + best] >> 16)
-        if size > available { continue; }
-        available -= size
-        let flag = 1u32 << (best as u32)
-        expected |= flag
-        if (c.live & flag) == 0 {
-            queue |= ((best as u32) + 1) << shiftBy
-            shiftBy += 4
+            if score == 0 || limit == 0 { break; }
+            if pass == 0 { scores[best] = 0; } else { forecast[best] = 0; }
+            var size = aligned(bank.cuts[models + best] >> 16)
+            if pass == 0 { size += aligned(bank.cuts[2 * models + best] >> 16); }
+            if size > available { continue; }
+            available -= size
+            limit -= 1
+            let flag = 1u32 << (best as u32)
+            if pass == 0 {
+                required |= flag | (flag << 16)
+                forecast[best] = 0
+            } else {
+                extra |= flag
+            }
+            var id = best + 1
+            if (c.live & flag) != 0 {
+                if pass == 1 || (c.live & (flag << 16)) != 0 { continue; }
+                id += models
+            }
+            queue |= (id as u32) << (6 * count)
+            count += 1
         }
     }
-    return c.demand == expected && c.queue == queue
+    if count > c.peakQueue { c.peakQueue = count; }
+    return c.demand == required && c.speculative == extra && c.queue == queue
 }

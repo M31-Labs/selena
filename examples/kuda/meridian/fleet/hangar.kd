@@ -1,0 +1,392 @@
+pkg fleet
+
+// A horizontal rotor has narrow roots and a swept, striped outer section.
+// The coarse silhouette uses one bar at the height of the blade tips.
+func rotor(m: &mut Airframe, hub: AirVec, span: f32, blades: usize, color: u8) {
+    if m.detail == 0 {
+        let edge = xyz(span, 0, 0)
+        let chord = xyz(0, 0, 0.048)
+        sheet(m, sub(sub(hub, edge), chord), sub(add(hub, edge), chord),
+            add(add(hub, edge), chord), add(sub(hub, edge), chord), color)
+        return
+    }
+    for j in 0..blades {
+        let angle = circle(j, blades)
+        let along = xyz(angle.y * span, 0, angle.z * span)
+        let across = xyz(-angle.z * span, 0.037f32 * span, angle.y * span)
+        let tip = add(hub, along)
+        let a = sub(hub, mul(across, 0.036))
+        let b = add(hub, mul(across, 0.036))
+        if m.detail == 1 {
+            sheet(m, a, b, add(tip, mul(across, 0.045)), sub(tip, mul(across, 0.085)), color)
+            continue
+        }
+        let shoulder = between(hub, tip, 0.74)
+        let stripe = between(hub, tip, 0.89)
+        let c = add(shoulder, mul(across, 0.075))
+        let d = sub(shoulder, mul(across, 0.076))
+        let e = add(stripe, mul(across, 0.064))
+        let f = sub(stripe, mul(across, 0.086))
+        sheet(m, a, b, c, d, color)
+        sheet(m, d, c, e, f, ivory)
+        sheet(m, f, e, add(tip, mul(across, 0.014)), sub(tip, mul(across, 0.104)), lacquer)
+    }
+    if m.detail == 2 {
+        shell(m, hub, xyz(0.071, 0.053, 0.071), 4, 6, 0, brass)
+    }
+}
+
+// A little observation gyroplane with a glazed nose and a pusher screw.
+func autogyro(m: &mut Airframe) {
+    let rings = [3usize, 5, 9]
+    let sides = [4usize, 5, 9]
+    shell(m, xyz(0.178, -0.018, 0), xyz(0.423, 0.211, 0.184), rings[m.detail], sides[m.detail], 0.37, lacquer)
+    let hub = xyz(0.048, 0.543, 0)
+    let foot = xyz(0.012, 0.067, 0)
+    let tip = xyz(-0.776, 0.012, 0)
+    if m.detail == 0 {
+        sheet(m, foot, add(foot, xyz(0.06, 0, 0)), add(hub, xyz(0.026, 0, 0)), hub, brass)
+        sheet(m, foot, tip, add(tip, xyz(0, -0.09, 0)), sub(foot, xyz(0, 0.17, 0)), midnight)
+    } else {
+        spar(m, foot, hub, 0.033, brass)
+        shell(m, xyz(-0.377, -0.063, 0), xyz(0.482, 0.061, 0.052), 3, 4, 0.48, midnight)
+    }
+    fin(m, tip, xyz(-0.804, 0.248, 0), 0.129, 0.066, lacquer)
+    rotor(m, hub, 0.873, 3, steel)
+    if m.detail == 0 { return; }
+    for j in 0..2 {
+        let s = 1.0f32 - 2.0f32 * (j as f32)
+        let a = xyz(-0.156, -0.314, s * 0.178f32)
+        let b = xyz(0.558, -0.314, a.z)
+        if m.detail == 1 {
+            let top = xyz(0.22, -0.099, a.z * 0.36f32)
+            pennant(m, a, b, top, midnight)
+        } else {
+            spar(m, a, b, 0.018, steel)
+            spar(m, b, add(b, xyz(0.070, 0.066, 0)), 0.018, brass)
+            spar(m, a, xyz(0.075, -0.106, a.z * 0.5f32), 0.022, bronze)
+            spar(m, b, xyz(0.317, -0.080, a.z * 0.5f32), 0.022, bronze)
+            fin(m, tip, add(tip, xyz(0.01, 0, 0.267f32 * s)), 0.127, 0.064, ivory)
+        }
+    }
+    if m.detail == 2 {
+        shell(m, xyz(0.352, 0.078, 0), xyz(0.257, 0.189, 0.144), 6, 6, 0.18, glass)
+        shell(m, xyz(-0.134, 0.156, 0), xyz(0.17, 0.085, 0.089), 4, 6, -0.11, steel)
+        propeller(m, xyz(-0.305, 0.159, 0), 0.176, 3)
+    }
+}
+
+// The flying boat lands on its deep keel. High gull wings carry the
+// engines clear of spray and fold down toward the wingtip pontoons.
+func flyingBoat(m: &mut Airframe) {
+    let rings = [3usize, 4, 11]
+    let sides = [4usize, 5, 9]
+    shell(m, xyz(-0.019, -0.104, 0), xyz(0.878, 0.181, 0.154), rings[m.detail], sides[m.detail], 0.49, ivory)
+    fin(m, xyz(-0.698, -0.071, 0), xyz(-0.814, 0.314, 0), 0.181, 0.075, enamel)
+    let root = rib(0.291, -0.128, 0.028, 0, 0.079)
+    let rise = rib(0.279, -0.112, 0.207, 0.326, 0.062)
+    let shoulder = rib(0.221, -0.110, 0.208, 0.519, 0.050)
+    let fold = rib(0.156, -0.094, 0.134, 0.887, 0.042)
+    let tip = rib(0.107, -0.062, 0.116, 0.984, 0.028)
+    for k in 0..2 {
+        let s = 1.0f32 - 2.0f32 * (k as f32)
+        let engine = xyz(0.199, 0.215, s * 0.328f32)
+        if m.detail == 0 {
+            wing(m, root, tip, s, enamel, true, false)
+            pennant(m, add(engine, xyz(0.157, -0.051, 0)), sub(engine, xyz(0.18, 0.051, 0)),
+                add(engine, xyz(0.036, 0.101, 0)), lacquer)
+        } else if m.detail == 1 {
+            wing(m, root, rise, s, ivory, true, false)
+            wing(m, rise, tip, s, enamel, true, false)
+            shell(m, engine, xyz(0.195, 0.091, 0.090), 2, 4, 0.13, lacquer)
+        } else {
+            wing(m, root, rise, s, ivory, false, false)
+            wing(m, rise, shoulder, s, enamel, false, false)
+            wing(m, shoulder, fold, s, ivory, false, false)
+            wing(m, fold, tip, s, lacquer, false, true)
+            shell(m, engine, xyz(0.195, 0.091, 0.090), 4, 6, 0.13, lacquer)
+            propeller(m, add(engine, xyz(0.191, 0, 0)), 0.189, 3)
+            let pod = xyz(0.061, -0.128, 0.874f32 * s)
+            shell(m, pod, xyz(0.192, 0.052, 0.044), 4, 5, 0.23, midnight)
+            for j in 0..2 {
+                let x = 0.131f32 - 0.192f32 * (j as f32)
+                spar(m, xyz(x, pod.y, pod.z), xyz(x, fold.y, fold.z * s), 0.009, bronze)
+            }
+            fin(m, xyz(-0.702, 0.121, 0), xyz(-0.766, 0.175, s * 0.396f32), 0.133, 0.067, lacquer)
+            for j in 0..7 {
+                let x = 0.473f32 - (j as f32) * 0.103f32
+                let a = xyz(x, -0.009, 0.125f32 * s)
+                let b = add(a, xyz(0.048, 0, 0))
+                let h = xyz(0, -0.054, 0.035f32 * s)
+                panel(m, a, b, add(b, h), add(a, h), xyz(0, 0, s), glass)
+            }
+        }
+    }
+    if m.detail != 0 {
+        let cabin = xyz(0.495, 0.021, 0)
+        let size = xyz(0.233, 0.120, 0.125)
+        if m.detail == 1 {
+            shell(m, cabin, size, 3, 4, 0.11, glass)
+        } else {
+            shell(m, cabin, size, 5, 8, 0.11, glass)
+        }
+    }
+}
+
+// A solar surveyor has a long rectangular array on each side. Brass
+// rails pick out the edges of each blue-black photovoltaic panel.
+func solarSurveyor(m: &mut Airframe) {
+    let rings = [3usize, 4, 6]
+    let sides = [4usize, 4, 6]
+    shell(m, xyz(0.008, 0.019, 0), xyz(0.447, 0.095, 0.073), rings[m.detail], sides[m.detail], 0.28, ivory)
+    let n = [1usize, 3, 8]
+    for j in 0..2 {
+        let s = 1.0f32 - 2.0f32 * (j as f32)
+        for k in 0..n[m.detail] {
+            let start = (k as f32) / (n[m.detail] as f32)
+            let end = ((k + 1) as f32) / (n[m.detail] as f32)
+            let a = xyz(0.175, 0.087f32 * start, s * start)
+            let b = xyz(0.175, 0.087f32 * end, s * end)
+            let chord = xyz(-0.247, 0, 0)
+            sheet(m, a, b, add(b, chord), add(a, chord), midnight)
+            if m.detail == 2 { spar(m, b, add(b, chord), 0.005, brass); }
+        }
+        let root = xyz(-0.32, 0.031, 0)
+        fin(m, root, xyz(-0.393, 0.241, 0.106f32 * s), 0.108, 0.057, enamel)
+        if m.detail != 0 {
+            let sensor = xyz(0.041, 0.087, s)
+            let size = xyz(0.206, 0.044, 0.032)
+            if m.detail == 1 {
+                shell(m, sensor, size, 2, 4, 0, bronze)
+            } else {
+                shell(m, sensor, size, 4, 4, 0, bronze)
+                shell(m, add(sensor, xyz(0.202, 0, 0)), xyz(0.027, 0.026, 0.022), 2, 4, 0, glass)
+            }
+        }
+    }
+    if m.detail != 0 {
+        shell(m, xyz(0.204, -0.073, 0), xyz(0.078, 0.083, 0.074), 3, 4, 0, glass)
+    }
+}
+
+// The heavy lift helicopter has two staggered rotors and a long cabin.
+func heavyLift(m: &mut Airframe) {
+    let rings = [3usize, 5, 10]
+    let sides = [4usize, 5, 10]
+    shell(m, xyz(-0.02, -0.117, 0), xyz(0.716, 0.207, 0.18), rings[m.detail], sides[m.detail], 0.11, enamel)
+    for k in 0..2 {
+        let s = 1.0f32 - 2.0f32 * (k as f32)
+        let hub = xyz(0.457f32 * s, 0.361f32 - 0.069f32 * s, 0)
+        let mount = xyz(hub.x * 0.91f32, -0.037, 0)
+        let w = xyz(0.056, 0, 0)
+        if m.detail == 0 {
+            sheet(m, sub(mount, w), add(mount, w), add(hub, w), sub(hub, w), bronze)
+        } else {
+            spar(m, mount, hub, 0.063, bronze)
+        }
+        if m.detail == 2 {
+            rotor(m, hub, 0.586, 4, steel)
+            shell(m, between(mount, hub, 0.33), xyz(0.185, 0.171, 0.112), 5, 6, 0, ivory)
+        } else {
+            rotor(m, hub, 0.586, 2, steel)
+        }
+        if m.detail == 0 { continue; }
+        let rail = xyz(0.398, -0.433, 0.182f32 * s)
+        let end = xyz(-0.412, rail.y, rail.z)
+        if m.detail == 1 {
+            let h = xyz(0, 0.053, 0)
+            sheet(m, rail, end, add(end, h), add(rail, h), midnight)
+        } else {
+            spar(m, rail, end, 0.025, bronze)
+            spar(m, rail, xyz(0.386, -0.158, 0.089f32 * s), 0.024, brass)
+            spar(m, end, xyz(-0.356, -0.158, 0.089f32 * s), 0.024, brass)
+            for j in 0..6 {
+                let x = -0.36f32 + 0.128f32 * (j as f32)
+                let a = xyz(x, -0.043, 0.184f32 * s)
+                let b = add(a, xyz(0.083, 0, 0))
+                let h = xyz(0, -0.082, 0)
+                panel(m, a, b, add(b, h), add(a, h), xyz(0, 0, s), glass)
+            }
+        }
+    }
+    let nose = xyz(0.521, -0.088, 0)
+    if m.detail == 1 { shell(m, nose, xyz(0.21, 0.154, 0.17), 2, 4, 0, glass); }
+    if m.detail == 2 { shell(m, nose, xyz(0.21, 0.154, 0.17), 5, 8, 0, glass); }
+}
+
+// A polished rocket with four radial fins and a flared brass nozzle.
+func rocketPlane(m: &mut Airframe) {
+    let rings = [4usize, 5, 12]
+    let sides = [4usize, 6, 12]
+    shell(m, xyz(0.096, 0, 0), xyz(0.898, 0.184, 0.184), rings[m.detail], sides[m.detail], -0.43, ivory)
+    for k in 0..4 {
+        let axis = circle(k, 4)
+        let root = add(xyz(-0.431, 0, 0), mul(axis, 0.101))
+        let tip = add(xyz(-0.779, 0, 0), mul(axis, 0.556))
+        if m.detail == 0 {
+            pennant(m, add(root, xyz(0.298, 0, 0)), sub(root, xyz(0.296, 0, 0)), tip, lacquer)
+        } else {
+            fin(m, root, tip, 0.296, 0.136, lacquer)
+        }
+        if m.detail == 2 {
+            let pod = add(xyz(-0.366, 0, 0), mul(axis, 0.208))
+            shell(m, pod, xyz(0.361, 0.065, 0.065), 5, 6, -0.49, midnight)
+            shell(m, sub(pod, xyz(0.356, 0, 0)), xyz(0.068, 0.058, 0.058), 3, 4, 0, glass)
+        }
+    }
+    if m.detail == 1 { shell(m, xyz(-0.741, 0, 0), xyz(0.196, 0.124, 0.124), 3, 4, 0, brass); }
+    if m.detail == 2 {
+        for i in 0..12 {
+            let a = circle(i, 12)
+            let b = circle(i + 1, 12)
+            let base = xyz(-0.639, 0, 0)
+            let lip = xyz(-0.903, 0, 0)
+            let x = add(lip, mul(a, 0.156))
+            let y = add(lip, mul(b, 0.156))
+            panel(m, add(base, mul(a, 0.082)), add(base, mul(b, 0.082)), y, x, a, brass)
+            facet(m, x, y, xyz(-0.857, 0, 0), xyz(-1, 0, 0), glass)
+        }
+        shell(m, xyz(0.293, 0.132, 0), xyz(0.205, 0.078, 0.1), 5, 6, 0.34, midnight)
+    }
+}
+
+// A short radial-engine triplane with three staggered wings.
+func triplane(m: &mut Airframe) {
+    let rings = [3usize, 3, 8]
+    let sides = [4usize, 5, 8]
+    shell(m, xyz(-0.066, -0.046, 0), xyz(0.67, 0.151, 0.15), rings[m.detail], sides[m.detail], 0.58, ivory)
+    fin(m, xyz(-0.593, 0.013, 0), xyz(-0.692, 0.29, 0), 0.154, 0.069, midnight)
+    let paints = [enamel, ivory, lacquer]
+    for k in 0..3 {
+        let layer = k as f32
+        let h = -0.147f32 + 0.233f32 * layer
+        let x = 0.31f32 + 0.051f32 * layer
+        let z = 0.682f32 + 0.073f32 * layer
+        let root = rib(x, x - 0.306f32, h, 0, 0.038)
+        let tip = rib(x - 0.032f32, x - 0.297f32, h + 0.017f32, z, 0.021)
+        if m.detail == 0 {
+            sheet(m, wingEdge(tip, 0, -1), wingEdge(tip, 0, 1), wingEdge(tip, 3, 1), wingEdge(tip, 3, -1), paints[k])
+            continue
+        }
+        for j in 0..2 {
+            let s = 1.0f32 - 2.0f32 * (j as f32)
+            if m.detail == 1 {
+                wing(m, root, tip, s, paints[k], true, false)
+            } else {
+                let band = rib(x, x - 0.306f32, h, z * 0.74f32, 0.032)
+                let seam = rib(x, x - 0.301f32, h + 0.009f32, z * 0.84f32, 0.028)
+                wing(m, root, band, s, paints[k], false, false)
+                wing(m, band, seam, s, midnight, false, false)
+                wing(m, seam, tip, s, paints[k], false, true)
+            }
+        }
+    }
+    if m.detail == 0 { return; }
+    fin(m, xyz(-0.584, 0, -0.312), xyz(-0.584, 0, 0.312), 0.117, 0.117, lacquer)
+    for j in 0..2 {
+        let s = 1.0f32 - 2.0f32 * (j as f32)
+        for k in 0..2 {
+            let x = 0.041f32 + 0.194f32 * (k as f32)
+            let a = xyz(x, -0.145, s * 0.476f32)
+            let b = xyz(x + 0.102f32, 0.324, s * 0.476f32)
+            if m.detail == 1 {
+                let w = xyz(0.032, 0, 0)
+                sheet(m, a, b, add(b, w), add(a, w), bronze)
+            } else {
+                spar(m, a, b, 0.019, brass)
+                spar(m, a, xyz(0.377f32 - x, b.y, b.z), 0.005, bronze)
+            }
+        }
+        if m.detail == 2 { undercarriage(m, s); }
+    }
+    let engine = xyz(0.481, -0.02, 0)
+    if m.detail == 1 {
+        shell(m, engine, xyz(0.142, 0.197, 0.197), 2, 4, 0.12, lacquer)
+    } else {
+        shell(m, engine, xyz(0.142, 0.197, 0.197), 4, 8, 0.12, lacquer)
+        propeller(m, add(engine, xyz(0.148, 0, 0)), 0.342, 2)
+        shell(m, xyz(-0.109, 0.056, 0), xyz(0.178, 0.125, 0.109), 4, 6, 0.32, glass)
+    }
+}
+
+// A broad lifting body with canted stabilizers and a three-bell engine.
+func shuttle(m: &mut Airframe) {
+    let rings = [3usize, 4, 8]
+    let sides = [4usize, 5, 10]
+    shell(m, xyz(0.078, 0, 0), xyz(0.842, 0.185, 0.293), rings[m.detail], sides[m.detail], -0.44, midnight)
+    let ribs = [rib(0.552, -0.627, -0.079, 0, 0.118), rib(0.337, -0.681, -0.07, 0.282, 0.097),
+        rib(0.038, -0.734, -0.058, 0.492, 0.064), rib(-0.13, -0.732, -0.044, 0.547, 0.059),
+        rib(-0.208, -0.723, -0.023, 0.649, 0.048), rib(-0.378, -0.715, 0.04, 0.742, 0.034)]
+    let paint = [ivory, enamel, lacquer, ivory, enamel]
+    for k in 0..2 {
+        let s = 1.0f32 - 2.0f32 * (k as f32)
+        fin(m, xyz(-0.52, 0.012, s * 0.226f32), xyz(-0.666, 0.403, s * 0.49f32), 0.224, 0.117, ivory)
+        if m.detail == 0 {
+            wing(m, ribs[0], ribs[5], s, enamel, true, false)
+        } else if m.detail == 1 {
+            wing(m, ribs[0], ribs[2], s, ivory, true, false)
+            wing(m, ribs[2], ribs[5], s, lacquer, true, false)
+        } else {
+            for j in 0..5 { wing(m, ribs[j], ribs[j + 1], s, paint[j], false, j == 4); }
+            shell(m, xyz(-0.397, 0.059, s * 0.243f32), xyz(0.356, 0.123, 0.109), 5, 6, -0.28, bronze)
+        }
+    }
+    if m.detail == 0 { return; }
+    let bridge = xyz(0.435, 0.109, 0)
+    if m.detail == 1 {
+        shell(m, bridge, xyz(0.223, 0.101, 0.144), 2, 4, 0.12, glass)
+    } else {
+        shell(m, bridge, xyz(0.223, 0.101, 0.144), 4, 7, 0.12, glass)
+    }
+    for j in 0..3 {
+        let p = add(xyz(-0.715, -0.022, 0), mul(circle(j, 3), 0.124))
+        if m.detail == 1 {
+            shell(m, p, xyz(0.164, 0.093, 0.093), 2, 3, -0.17, steel)
+        } else {
+            shell(m, p, xyz(0.164, 0.093, 0.093), 4, 8, -0.17, steel)
+            shell(m, sub(p, xyz(0.139, 0, 0)), xyz(0.077, 0.054, 0.054), 3, 5, 0, glass)
+        }
+    }
+}
+
+// A round gas envelope carries an open basket on four brass cables.
+func aerostat(m: &mut Airframe) {
+    let rings = [4usize, 5, 11]
+    let sides = [4usize, 7, 14]
+    shell(m, xyz(0, 0.248, 0), xyz(0.679, 0.712, 0.679), rings[m.detail], sides[m.detail], 0, lacquer)
+    let basket = xyz(0, -0.779, 0)
+    if m.detail == 0 {
+        sheet(m, xyz(-0.187, -0.617, 0), xyz(0.187, -0.617, 0), xyz(0.143, -0.903, 0), xyz(-0.143, -0.903, 0), bronze)
+    } else {
+        shell(m, basket, xyz(0.213, 0.163, 0.211), 3, 4, 0, bronze)
+    }
+    for j in 0..2 {
+        let s = 1.0f32 - 2.0f32 * (j as f32)
+        let foot = xyz(0.127f32 * s, -0.701, 0)
+        let top = xyz(0.296f32 * s, -0.287, 0)
+        if m.detail == 0 {
+            pennant(m, foot, top, add(top, xyz(0.048, 0, 0)), brass)
+        } else if m.detail == 1 {
+            spar(m, foot, top, 0.024, brass)
+        } else {
+            for k in 0..2 {
+                let t = 1.0f32 - 2.0f32 * (k as f32)
+                spar(m, add(foot, xyz(0, 0, t * 0.127f32)), add(top, xyz(0, 0, t * 0.291f32)), 0.011, brass)
+            }
+        }
+    }
+    if m.detail == 2 {
+        shell(m, xyz(0, -0.546, 0), xyz(0.091, 0.113, 0.094), 5, 6, 0, glass)
+        for j in 0..12 {
+            let p = circle(j, 12)
+            let q = circle(j + 1, 12)
+            let a = xyz(p.y * 0.226f32, -0.659, p.z * 0.226f32)
+            let b = xyz(q.y * 0.226f32, -0.659, q.z * 0.226f32)
+            let x = xyz(p.y * 0.166f32, -0.910, p.z * 0.166f32)
+            let y = xyz(q.y * 0.166f32, -0.910, q.z * 0.166f32)
+            panel(m, a, b, y, x, sub(a, basket), bronze)
+            spar(m, a, b, 0.013, brass)
+            spar(m, a, x, 0.006, ivory)
+        }
+    }
+}

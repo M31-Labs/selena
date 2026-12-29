@@ -4,6 +4,7 @@ pkg convoycheck
 // buffer ranges and checksums. Follow those handles through both views.
 struct Resources {
     sizes: [256]u32,
+    usages: [256]u32,
     entries: [256]u32,
     groups: [256]usize,
     seedData: usize,
@@ -19,6 +20,8 @@ struct Resources {
     cuts: u32,
     cutsData: usize,
     moves: u32,
+    directory: u32,
+    trend: u32,
     pyramid: u32,
     indices: u32,
 }
@@ -50,6 +53,7 @@ func slot(id: u32) -> usize {
 
 func buffer(r: &mut Resources, id: u32, size: u32, usage: u32) -> bool {
     r.sizes[slot(id)] = size
+    r.usages[slot(id)] = usage
     if usage == 24 {
         if r.indices != 0 || size != indexBytes {
             return false
@@ -78,8 +82,8 @@ func buffer(r: &mut Resources, id: u32, size: u32, usage: u32) -> bool {
         if r.cuts != 0 { return false; }
         r.cuts = id
     } else if usage == 128 && size == (models * 4) as u32 {
-        if r.moves != 0 { return false; }
-        r.moves = id
+        if r.trend != 0 { return false; }
+        r.trend = id
     } else if usage == 128 && size == 348161 * 4 {
         r.pyramid = id
     } else if usage == 132 && size == 64 {
@@ -203,14 +207,25 @@ func dispatch(f: &mut Frame, r: &mut Resources, b: []u8, group: usize, x: u32, y
         return n == 7 && id[1] == r.seeds && id[2] == r.bounds && id[3] == r.clock && r.sizes[slot(id[4])] == 104448 * 16
     }
     if stage == 7 {
-        return n == 6 && writable == 40 && id[1] == f.fleet && id[2] == r.clock && id[3] == r.queue && id[4] == r.cuts && id[5] == r.moves
+        // The directory and relocation table have equal sizes. Identify
+        // them by binding and keep both handles across frame boundaries.
+        if r.moves == 0 {
+            for binding in 5..7 {
+                let key = slot(id[binding])
+                if r.usages[key] != 128 || r.sizes[key] != (pageCount * 4) as u32 { return false; }
+            }
+            r.moves = id[5]
+            r.directory = id[6]
+        }
+        return n == 8 && writable == 232 && id[1] == f.fleet && id[2] == r.clock && id[3] == r.queue &&
+            id[4] == r.cuts && id[5] == r.moves && id[6] == r.directory && id[7] == r.trend && r.moves != r.directory
     }
     if stage == 8 {
-        return n == 5 && writable == 8 && id[1] == r.window && id[2] == r.queue && id[3] == r.cache && id[4] == r.moves
+        return n == 6 && writable == 8 && id[1] == r.window && id[2] == r.queue && id[3] == r.cache && id[4] == r.moves && id[5] == r.directory
     }
     if stage == 9 || stage == 13 {
         f.pages[view] = id[3]
-        return n == 6 && writable == 8 && id[4] == r.clock && id[5] == r.queue && r.sizes[slot(id[3])] == (3268 + models) as u32 * 4
+        return n == 6 && writable == 8 && id[4] == r.clock && id[5] == r.directory && r.sizes[slot(id[3])] == (3268 + pageCount) as u32 * 4
     }
     if stage == 10 || stage == 14 {
         f.visibility[view] = id[4]
@@ -228,7 +243,7 @@ func dispatch(f: &mut Frame, r: &mut Resources, b: []u8, group: usize, x: u32, y
         f.batches = batches as u32
         f.stride = batchSize * 16
         if stage == 11 {
-            if n != 6 || f.commands != 0 || id[3] != r.queue {
+            if n != 6 || f.commands != 0 || id[3] != r.directory {
                 return false
             }
             f.batches = models as u32
@@ -246,7 +261,8 @@ func dispatch(f: &mut Frame, r: &mut Resources, b: []u8, group: usize, x: u32, y
 // independent of the geometry heap.
 func geometryBytes(r: &Resources) -> u32 {
     return r.sizes[slot(r.cache)] + r.sizes[slot(r.indices)] + r.sizes[slot(r.window)] +
-        r.sizes[slot(r.queue)] + r.sizes[slot(r.moves)] + r.sizes[slot(r.cuts)] + (2 * models * 4) as u32
+        r.sizes[slot(r.queue)] + r.sizes[slot(r.moves)] + r.sizes[slot(r.cuts)] +
+        r.sizes[slot(r.directory)] + r.sizes[slot(r.trend)] + (2 * pageCount * 4) as u32
 }
 
 func scan(r: &mut Resources, f: &mut Frame, b: []u8, start: usize, cold: bool, side: u32) -> bool {

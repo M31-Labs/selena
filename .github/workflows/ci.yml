@@ -411,25 +411,26 @@ jobs:
             fi
             grep -Fx "Kuda rejected frame 5" error.log
           )
-          # Eight aircraft share one heap, two page readers and a
+          # Sixteen aircraft share one heap, two page readers and a
           # three-frame feedback window. Verify the observed schedule.
           project="$RUNNER_TEMP/project-convoy"
           convoy="$RUNNER_TEMP/ships-convoy"
           kuda run examples/kuda/meridian/fleet -- "$project" --convoy
           kuda build "$project/scene.sel" -o "$RUNNER_TEMP/gpu/convoy"
+          node adapter/kuda/testdata/gpucheck/clock.mjs "$RUNNER_TEMP/gpu/convoy"
           kuda build --target=native -o "$RUNNER_TEMP/convoycheck" adapter/kuda/native/convoycheck
           "$RUNNER_TEMP/convoycheck" --self-test
           kuda run adapter/kuda/native/replay -- convoy "$convoy" --sweep
           test ! -e "$convoy/requests.bin"
-          test "$(wc -c < "$convoy/feedback.bin")" -eq 4096
-          test "$(wc -c < "$convoy/arguments.bin")" -eq 134400
+          test "$(wc -c < "$convoy/feedback.bin")" -eq 12288
+          test "$(wc -c < "$convoy/arguments.bin")" -eq 802560
           for file in page.reply page2.reply; do
             test "$(wc -c < "$convoy/$file")" -gt 16
             test "$(wc -c < "$convoy/$file")" -le 92176
           done
           "$RUNNER_TEMP/convoycheck" "$convoy" > "$RUNNER_TEMP/queue-check"
           cat "$RUNNER_TEMP/queue-check"
-          grep -E '^Feedback delay \(frames\) = 3, peak queue = [2-8], peak pending = 2, frames with two pending = [1-9][0-9]*$' "$RUNNER_TEMP/queue-check"
+          grep -E '^Feedback delay \(frames\) = 3, peak queue = [2-5], peak pending = 2, frames with two pending = [1-9][0-9]*$' "$RUNNER_TEMP/queue-check"
           # The validator must close its pipe before these short captures
           # can fill the ring. Both still need a reply for every packet.
           for count in 1 2; do
@@ -470,6 +471,9 @@ jobs:
           cat "$RUNNER_TEMP/sync-check"
           grep -F 'Feedback delay (frames) = 1, peak queue =' "$RUNNER_TEMP/sync-check"
           node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/convoy" "$convoy-sync"
+          # Hold the delivery schedule and camera constant across both policies.
+          kuda run adapter/kuda/native/replay -- --sync-pages convoy-demand "$convoy-demand" --sweep
+          "$RUNNER_TEMP/convoycheck" "$convoy-demand" --compare-prefetch "$convoy-sync"
           mkdir "$convoy-direct"
           (
             cd "$convoy-direct"
@@ -477,16 +481,16 @@ jobs:
             "$convoy-sync/producer" inputs.bin --feedback < "$convoy-sync/feedback.bin" > frames.bin
             cmp frames.bin "$convoy-sync/frames.bin"
             mv pipelines.bin pipelines-ok.bin
-            head -c 4095 "$convoy-sync/feedback.bin" > short.bin
+            head -c 12287 "$convoy-sync/feedback.bin" > short.bin
             if "$convoy-sync/producer" inputs.bin --feedback < short.bin > short-frames.bin 2>error.log; then
               echo "Producer accepted a partial final GPU reply."
               exit 1
             fi
-            grep -Fx "Missing or invalid GPU feedback for frame 64" error.log
+            grep -Fx "Missing or invalid GPU feedback for frame 192" error.log
             # Duplicate the first ID in the GPU queue without changing demand.
             mv pipelines.bin pipelines-short.bin
             cp "$convoy-sync/feedback.bin" duplicate.bin
-            printf '\021' | dd of=duplicate.bin bs=1 seek=60 conv=notrunc status=none
+            printf '\101\000\000\000' | dd of=duplicate.bin bs=1 seek=60 conv=notrunc status=none
             if "$convoy-sync/producer" inputs.bin --feedback < duplicate.bin > duplicate-frames.bin 2>error.log; then
               echo "Producer accepted a duplicate GPU request."
               exit 1

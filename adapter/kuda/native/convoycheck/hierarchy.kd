@@ -1,0 +1,93 @@
+pkg convoycheck
+
+import std.wire
+
+// Fill the heap to within three blocks of capacity. The next parent
+// needs five blocks. Releasing one parent alone would be enough, but
+// its child must never survive without it.
+func evictionCheck(predict: bool) -> bool {
+    var bank: Bank
+    bank.lengths[0] = 240 * 32
+    bank.lengths[1] = 240 * 32
+    bank.lengths[2] = 240 * 32
+    bank.lengths[models] = 2400 * 32
+    bank.lengths[models + 1] = 2736 * 32
+    var c: Cache
+    if admit(&mut c, &bank, models) { return false; }
+    if !admit(&mut c, &bank, 0) || !admit(&mut c, &bank, models) ||
+        !admit(&mut c, &bank, 1) || !admit(&mut c, &bank, models + 1) { return false; }
+    if c.used != 5616 || c.live != 0x30003 { return false; }
+    c.demand = 0x60006
+    if predict { c.speculative = 1; }
+    if !admit(&mut c, &bank, 2) || c.moved != 2976 || c.compactions != 1 || c.offsets[models] != 0 {
+        return false
+    }
+    if predict {
+        // Forecasting the parent preserves it but may evict its child.
+        return c.live == 0x20007 && c.used == 3456 && c.evictions == 1 && c.cascades == 0 &&
+            c.offsets[0] == 1536 && c.offsets[2] == 4752
+    }
+    return c.live == 0x20006 && c.used == 3216 && c.evictions == 2 && c.cascades == 1 &&
+        c.offsets[1] == 1536 && c.offsets[models + 1] == 1776 && c.offsets[2] == 4512 &&
+        directorySum(&c, &bank) == 2106678512
+}
+
+// The smallest legal frontier has one missing parent. Its high-bit
+// child becomes eligible only after the parent enters the directory.
+func parentCheck() -> bool {
+    var bank: Bank
+    bank.cuts[31] = 240u32 << 16
+    bank.cuts[47] = 2880u32 << 16
+    var score: [models]f32
+    var forecast: [models]f32
+    var c: Cache
+    c.demand = 0x80008000
+    score[15] = 1
+    c.queue = 32
+    if selection(&mut c, &bank, score[..], forecast[..]) { return false; }
+    score[15] = 1
+    c.queue = 16
+    if !selection(&mut c, &bank, score[..], forecast[..]) { return false; }
+    score[15] = 1
+    c.live = 0x8000
+    c.queue = 32
+    return selection(&mut c, &bank, score[..], forecast[..])
+}
+
+// A forecast arrival should count once at first use. Sharing a page
+// between consecutive demanded frames must not inflate the hit count.
+func prefetchCheck() -> bool {
+    var bank: Bank
+    bank.lengths[1] = 240 * 32
+    var c: Cache
+    var reply: [64]u8
+    for frame in 1..4 {
+        var words: [16]u32
+        words[0] = 2
+        words[1] = 240
+        words[5] = 1
+        words[7] = 47190528
+        words[14] = (frame as u32) + 1
+        var ready = 0u32
+        if frame == 1 {
+            words[2] = 2
+            words[6] = 2
+            ready = 2
+        } else {
+            words[3] = 0x20002
+            words[15] = 18
+            if frame == 2 { ready = 1; }
+        }
+        var w = wire.NewByteWriter(reply[..])
+        for i in 0..words.len {
+            if !wire.WriteU32LE(&mut w, words[i]) { return false; }
+        }
+        if !update(&mut c, &bank, reply[..], frame as u32, ready) { return false; }
+    }
+    return c.prefetchAdmissions == 1 && c.useful == 1 && c.missingMiddle == 0 && c.missingFine == 2 &&
+        c.uploads == 2 && c.admissions == 1
+}
+
+func hierarchyChecks() -> bool {
+    return evictionCheck(false) && evictionCheck(true) && parentCheck() && prefetchCheck()
+}

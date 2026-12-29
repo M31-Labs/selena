@@ -2,29 +2,24 @@ pkg replay
 
 import std.wire
 
-// The first view needs three fine meshes. Allow three feedback frames
-// plus two waves of reads on the two page workers. Each later view needs
-// at most two new arrivals. Both routes return to the starting camera.
+// Orbit the full formation. Revisit reverses direction, so predictions
+// made just before the turn can be superseded by real demand.
 func convoyPosition(tick: usize, sweep: bool) -> [2]f32 {
-    let stops = [0usize, 16, 28, 40, 52, 64]
-    let x = [0.50f32, 0.565f32, 0.40f32, 0.265f32, 0.52f32]
-    let y = [0.57f32, 0.285f32, 0.29f32, 0.61f32, 0.45f32]
-    var leg: usize
-    while leg < 4 && tick >= stops[leg + 1] { leg += 1; }
+    // Start at rest so even a cold, demand-only run can resolve the
+    // leader split between the first and last views of the orbit.
+    var step: usize
+    if tick > 10 { step = tick - 10; }
+    var end = 181usize
     if !sweep {
-        // Hold the camera while the aircraft move. The biplane evicts
-        // the glider, then the interceptor's turn brings the glider back.
-        if leg == 4 { leg = 0; }
-        return [x[leg], y[leg]]
+        end = 165
+        if step > end { step = end + end - step; }
     }
-    let dx = [-0.035f32, 0.015f32, 0.04f32, 0.08f32, -0.02f32]
-    let dy = [0.15f32, 0.025f32, -0.08f32, -0.13f32, 0.12f32]
-    let step = ((tick - stops[leg]) as f32) / ((stops[leg + 1] - stops[leg] - 1) as f32)
-    return [x[leg] + dx[leg] * step, y[leg] + dy[leg] * step]
+    let x = (step as f32) / (end as f32)
+    return [x, 0.66f32]
 }
 
 // Browser and native checks share these packets. The default issues one
-// press at tick 1. Only the convoy's streaming routes use 64 frames.
+// press at tick 1. Only the convoy's streaming routes use 192 frames.
 func defaultInputs(file: str, option: str, convoy: bool) -> bool uses /fs:rw {
     var side: u32 = 256
     let orbit = option == "--orbit"
@@ -53,8 +48,8 @@ func defaultInputs(file: str, option: str, convoy: bool) -> bool uses /fs:rw {
     }
     let streaming = convoy && (sweep || revisit)
     var ticks: usize = 33
-    if streaming { ticks = 64; }
-    var data: [768]u8
+    if streaming { ticks = 192; }
+    var data: [2304]u8
     var writer = wire.NewByteWriter(data[..])
     for tick in 0..ticks {
         var x = -1.0f32

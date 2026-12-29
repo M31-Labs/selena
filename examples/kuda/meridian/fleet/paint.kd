@@ -98,6 +98,49 @@ func aircraftOutlines() -> str {
                     let cockpit = length(vec2((p.x-0.25)*2.4,p.y*4.0))
                     edge = min(boom,min(spar,cockpit))
                 }
+                if aircraft == 8.0 {
+                    let pod = length(vec2((p.x-0.18)*2.35,(p.y+0.25)*2.08))
+                    let blades = max(abs(p.x)*1.09,abs(p.y-0.73)*12.0)
+                    let tail = max(abs(p.x+0.36)*2.0,abs(p.y+0.31)*10.0)
+                    edge = min(min(pod,tail),min(blades,fin))
+                }
+                if aircraft == 9.0 {
+                    let keel = length(vec2(p.x*1.14,(p.y+0.29)*2.1))
+                    let nacelle = length(vec2((p.x-0.23)*4.5,(p.y-0.44)*3.6))
+                    edge = min(keel,min(fin,nacelle))
+                }
+                if aircraft == 10.0 {
+                    let sensor = length(vec2((p.x-0.11)*2.29,p.y*4.2))
+                    let arrayWing = max(abs(p.x-0.06)*6.2,abs(p.y)*1.02)
+                    edge = min(sensor,arrayWing)
+                }
+                if aircraft == 11.0 {
+                    let cabinEdge = length(vec2(p.x*1.48,(p.y+0.32)*1.93))
+                    let rotors = max(abs(abs(p.x)-0.46)*1.88,abs(p.y-0.66+p.x*0.33)*9.5)
+                    let mast = max(abs(abs(p.x)-0.46)*14.0,abs(p.y-0.22)*1.85)
+                    edge = min(cabinEdge,min(rotors,mast))
+                }
+                if aircraft == 12.0 {
+                    let tube = length(p*vec2(1.03,3.74))
+                    let tail = max(abs(p.x+0.59)*2.87,abs(p.y)*1.14+1.38*(p.x+0.78))
+                    edge = min(tube,tail)
+                }
+                if aircraft == 13.0 {
+                    let body = length(vec2(p.x*1.38,(p.y+0.22)*3.6))
+                    let wings = max(abs(p.x-0.22)*2.85,min(abs(p.y),abs(abs(p.y)-0.59))*9.7)
+                    edge = min(body,min(wings,fin))
+                }
+                if aircraft == 14.0 {
+                    let fuselage = length(vec2(p.x*1.19,(p.y+0.28)*2.08))
+                    let rudder = max(abs(p.x+0.56)*4.0,abs(p.y-0.31)*1.68+1.43*(p.x+0.66))
+                    edge = min(fuselage,rudder)
+                }
+                if aircraft == 15.0 {
+                    let balloon = length(vec2(p.x*1.39,(p.y-0.24)*1.33))
+                    let basket = max(abs(p.x)*4.92,abs(p.y+0.73)*5.7)
+                    let cable = max(abs(p.x)*12.0,abs(p.y+0.55)*5.0)
+                    edge = min(balloon,min(basket,cable))
+                }
         """
 }
 
@@ -110,13 +153,20 @@ func convoyShaders(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
         !section(dir, hull, "// Hardware decodes", "        // A fixed 4x4", aircraftLivery()) ||
         !swap(dir, hull, "geo.pigment.rgb * ink", "enamel") { return false; }
 
-    // Reserve three unused scale bits for the asset ID on promotions. The
-    // IDs originate before compaction and remain stable when a page moves.
-    // Exclude the tag from bounds and strip it before rendering.
-    if !swap(dir, "farscatter.sel", "var ship = poses[id];", "var ship = poses[id];\n                    ship.w = ship.w + float((id % 8u) << 20u);") ||
+    // Distant IDs use bits 20..23, above the four coverage bits. A promoted
+    // scale is at most 127 << 3, so its bits 0..2 and 12 can carry the ID
+    // without changing the radius, yaw or fade during the handoff.
+    let distantModel = """
+        var ship = poses[id];
+                            // Rotate by flight and group. Every 512th ship is
+                            // a flagship, so its low index bits alone are zero.
+                            let model = (id + (id >> 6u) + (id >> 9u)) & 15u;
+                            ship.w = ship.w + float(model << 20u);
+        """
+    if !swap(dir, "farscatter.sel", "var ship = poses[id];", distantModel) ||
         !swap(dir, "animate.sel", "let coverage = word >> 16u;", "let coverage = (word >> 16u) & 15u;") ||
         !swap(dir, "animate.sel", "var fade = 0u;", "var fade = 0u;\n        var model = 0u;") ||
-        !swap(dir, "animate.sel", "fade = coverage & 7u;", "fade = coverage & 7u;\n                model = (word >> 20u) & 7u;") ||
+        !swap(dir, "animate.sel", "fade = coverage & 7u;", "fade = coverage & 7u;\n                let kind = (word >> 20u) & 15u;\n                model = (kind & 7u) | ((kind & 8u) << 9u);") ||
         !swap(dir, "animate.sel", "| units));", "| units | model));") ||
         !swap(dir, "impostor.sel", "varying meshFade : float", "varying meshFade : float\n    varying kind : float") ||
         !swap(dir, "impostor.sel", "let phase = floor(pose.w / 65536.0)", "let shape = floor(pose.w / 1048576.0)\n        kind = shape\n        let record = pose.w - shape * 1048576.0\n        let phase = floor(record / 65536.0)") ||
@@ -136,29 +186,41 @@ func convoyShaders(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
         !swap(dir, "animate.sel", "if clock[2] == 4u { tick = 0u; }", "") ||
         !swap(dir, "distant.sel", "if clock[2] == 4u { tick = 0u; }", "") { return false; }
 
-    // Both traversals publish the same residency mask. Missing fine
-    // meshes clamp previous LOD history as well as the target.
+    // Avoid sampling an evicted parent during a fade in either view.
     let residency = """
-        var model = i % 8u;
-                    if i >= 100352u { model = word & 7u; }
-                    var minimum = 1u;
-                    if (pages[2] & (1u << model)) != 0u { minimum = 0u; }
+        var model = i % 16u;
+                    if i >= 100352u { model = (word & 7u) | ((word >> 9u) & 8u); }
+                    let middle = pages[3268u + model] != 0u;
+                    var minimum = 2u;
+                    if middle { minimum = 1u; }
+                    if pages[3284u + model] != 0u { minimum = 0u; }
                     tier = max(tier, minimum);
-        """
-    // Publish eight heap ranges after the packed page IDs. Reusing the
-    // traversal binding keeps both meshlet kernels within eight bindings.
-    let ranges = """
-        pages[3] = queue[1];
-                    for (var j: u32 = 0u; j < 8u; j = j + 1u) {
-                        pages[3268u + j] = queue[6u + j];
+                    if !middle {
+                        if tier == 1u { tier = 2u; }
+                        prior = 0u;
                     }
         """
-    return swap(dir, "traverse.sel", "queue: [8]u32", "queue: [16]u32") &&
-        swap(dir, "traverse.sel", "pages: [3268]u32", "pages: [3276]u32") &&
-        swap(dir, "traverse.sel", "pages[3] = clock[3];", ranges) &&
-        swap(dir, "visibility.sel", "pages: [3268]u32", "pages: [3276]u32") &&
-        swap(dir, "visibility.sel", "let scale = float(word & 8191u)", "var units = word & 8191u;\n        if i >= 100352u { units = units & 8184u; }\n        let scale = float(units)") &&
-        swap(dir, "visibility.sel", "i > 0u && i < 3u", "i < 8u") &&
+    // Publish 32 heap ranges after the packed page IDs. Reusing the
+    // traversal binding keeps both meshlet kernels within eight bindings.
+    let ranges = """
+        pages[2] = 0u;
+                    pages[3] = clock[3];
+                    for (var j: u32 = 0u; j < 32u; j = j + 1u) {
+                        pages[3268u + j] = directory[j];
+                    }
+        """
+    let upgrade = """
+        if phase > goal { phase = phase - 1u; }
+                        if i < 16u && phase > goal { phase = phase - 1u; }
+        """
+    return swap(dir, "traverse.sel", "queue: [8]u32", "directory: [32]u32") &&
+        swap(dir, "traverse.sel", "pages: [3268]u32", "pages: [3300]u32") &&
+        swap(dir, "traverse.sel", "pages[2] = queue[0];\n            pages[3] = clock[3];", ranges) &&
+        swap(dir, "visibility.sel", "pages: [3268]u32", "pages: [3300]u32") &&
+        swap(dir, "visibility.sel", "let scale = float(word & 8191u)", "var units = word & 8191u;\n        if i >= 100352u { units = units & 4088u; }\n        let scale = float(units)") &&
+        swap(dir, "visibility.sel", "i > 0u && i < 3u", "i < 16u") &&
         swap(dir, "visibility.sel", "tier = max(tier, pages[2]);", residency) &&
-        swap(dir, "visibility.sel", "pages[2] * 8u", "minimum * 8u")
+        swap(dir, "visibility.sel", "pages[2] * 8u", "minimum * 8u") &&
+        swap(dir, "visibility.sel", "Move one step even on reversal.", "Leaders upgrade one tier in four ticks.") &&
+        swap(dir, "visibility.sel", "if phase > goal { phase = phase - 1u; }", upgrade)
 }

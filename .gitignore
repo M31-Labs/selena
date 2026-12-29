@@ -23,6 +23,7 @@
 /examples/kuda/scene/.kuda/
 /examples/kuda/scene/*.kdreceipt.json
 /adapter/kuda/bootstrap/.kuda/
+/adapter/kuda/stdlib/testdata/clock/.kuda/
 /adapter/kuda/compiler/.kuda/
 /adapter/kuda/testdata/lighting/.kuda/
 /adapter/kuda/testdata/capacity/.kuda/

@@ -16,12 +16,12 @@ const midnight: u8 = 5
 const steel: u8 = 6
 const glass: u8 = 7
 
-// Match the pinned strides and the largest transfer in @mesh_bank.
+// Source files pad the first two tiers. Only coarse vertices stay pinned.
 const coarseVertices: usize = 96
-const pinnedStride: usize = coarseVertices + 264
+const fineStart: usize = coarseVertices + 264
 const pageVertices: usize = 2880
 const pageBytes: usize = pageVertices * 32
-const modelBytes: usize = pinnedStride * 32 + pageBytes
+const modelBytes: usize = fineStart * 32 + pageBytes
 
 struct AirVec {
     x: f32,
@@ -710,6 +710,14 @@ func flightModel(m: &mut Airframe, kind: usize, detail: usize, mut dst: []mut u8
     if kind == 5 { seaplane(m); }
     if kind == 6 { interceptor(m); }
     if kind == 7 { courier(m); }
+    if kind == 8 { autogyro(m); }
+    if kind == 9 { flyingBoat(m); }
+    if kind == 10 { solarSurveyor(m); }
+    if kind == 11 { heavyLift(m); }
+    if kind == 12 { rocketPlane(m); }
+    if kind == 13 { triplane(m); }
+    if kind == 14 { shuttle(m); }
+    if kind == 15 { aerostat(m); }
     if m.invalid || m.used == 0 || m.used * 32 > dst.len { return false; }
     var low = m.points[0].p
     var high = low
@@ -736,15 +744,16 @@ func flightModel(m: &mut Airframe, kind: usize, detail: usize, mut dst: []mut u8
             if !wire.WriteF32LE(&mut w, values[j]) { return false; }
         }
     }
-    // The two pinned ranges retain fixed offsets. A zero triangle has no area.
+    // Zero triangles delimit the padded source ranges for the compiler.
     for i in w.pos..dst.len { dst[i] = 0; }
     return true
 }
 
 func convoyModels(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
-    let names = ["mesh0.bin", "mesh1.bin", "mesh2.bin", "mesh3.bin", "mesh4.bin", "mesh5.bin", "mesh6.bin", "mesh7.bin"]
-    let cuts = [0usize, coarseVertices, pinnedStride, pinnedStride + pageVertices]
-    var descriptors: [24]u32
+    let names = ["mesh0.bin", "mesh1.bin", "mesh2.bin", "mesh3.bin", "mesh4.bin", "mesh5.bin", "mesh6.bin", "mesh7.bin",
+        "mesh8.bin", "mesh9.bin", "mesh10.bin", "mesh11.bin", "mesh12.bin", "mesh13.bin", "mesh14.bin", "mesh15.bin"]
+    let cuts = [0usize, coarseVertices, fineStart, fineStart + pageVertices]
+    var descriptors: [48]u32
     var m: Airframe
     var data: [modelBytes]u8
     for kind in 0..names.len {

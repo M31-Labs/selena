@@ -27,7 +27,7 @@ func shape(vertices: []u8, packed: u32, padded: bool) -> bool {
     if total == 0 || suffix >= total || suffix % 3 != 0 || total % 3 != 0 || total * 32 > vertices.len || (!padded && total * 32 != vertices.len) {
         return false
     }
-    // Only the pinned tiers keep their zero-filled capacity.
+    // Only the pinned coarse tier keeps its zero-filled capacity.
     for i in (total * 32)..vertices.len {
         if vertices[i] != 0 {
             return false
@@ -108,29 +108,34 @@ func pinned(b: []u8, indices: []u8, cuts: []u32) -> bool {
             return false
         }
     }
-    let start = models * coarseVertices * 32
-    return variants(b, coarseVertices * 32, cuts[0..models]) && variants(b[start..], middleVertices * 32, cuts[models..(2 * models)])
+    return variants(b, coarseVertices * 32, cuts[0..models])
 }
 
 struct Bank {
     cuts: [parts]u32,
     offsets: [boundaries]usize,
-    first: [models]usize,
-    lengths: [models]usize,
+    first: [pageCount]usize,
+    lengths: [pageCount]usize,
     transferred: usize,
+}
+
+// The first 16 page IDs are parents. Their children occupy IDs 17–32.
+func validPage(bank: &Bank, id: usize, data: []u8) -> bool {
+    if data.len > fineBytes || (id < models && data.len > middleVertices * 32) { return false; }
+    return shape(data, bank.cuts[models + id], false)
 }
 
 // The KMB2 boundaries are absolute file offsets. Check every
 // interval, including models that a thumbnail never requests.
 func directory(bank: &mut Bank, pages: []u8) -> bool {
-    if pages.len < headerBytes || !text.Equal(pages[0..4], b"KMB2") || word(pages, 4) != models as u32 || word(pages, 8) != headerBytes as u32 {
+    if pages.len < headerBytes || !text.Equal(pages[0..4], b"KMB2") || word(pages, 4) != pageCount as u32 || word(pages, 8) != headerBytes as u32 {
         return false
     }
     bank.offsets[0] = headerBytes
-    for i in 0..models {
+    for i in 0..pageCount {
         let p = bank.offsets[i]
         let end = word(pages, 12 + 4 * i) as usize
-        if end <= p || end > pages.len || end - p > fineBytes || !shape(pages[p..end], bank.cuts[2 * models + i], false) {
+        if end <= p || end > pages.len || !validPage(bank, i, pages[p..end]) {
             return false
         }
         for j in 0..i {
@@ -140,14 +145,14 @@ func directory(bank: &mut Bank, pages: []u8) -> bool {
         }
         bank.offsets[i + 1] = end
     }
-    return bank.offsets[models] == pages.len
+    return bank.offsets[pageCount] == pages.len
 }
 
 func arrival(bank: &mut Bank, frames: []u8, pages: []u8, p: usize, n: usize, ready: u32) -> bool {
     if ready == 0 {
         return p == 0 && n == 0
     }
-    if p == 0 || ready > models as u32 || n == 0 || n > fineBytes || n % 96 != 0 || p > frames.len || n > frames.len - p {
+    if p == 0 || ready > pageCount as u32 || n == 0 || n > fineBytes || n % 96 != 0 || p > frames.len || n > frames.len - p {
         return false
     }
     let asset = (ready - 1) as usize
@@ -160,10 +165,10 @@ func arrival(bank: &mut Bank, frames: []u8, pages: []u8, p: usize, n: usize, rea
     if prior != 0 {
         return bank.lengths[asset] == n && text.Equal(data, frames[prior..(prior + n)])
     }
-    if !shape(data, bank.cuts[2 * models + asset], false) {
+    if !validPage(bank, asset, data) {
         return false
     }
-    for i in 0..models {
+    for i in 0..pageCount {
         let q = bank.first[i]
         if q != 0 && samePositions(data, frames[q..(q + bank.lengths[i])]) {
             return false

@@ -44,41 +44,53 @@ func convoyStorage() -> str {
     return """
         var landing: [AssetBytes]u8
 
-        // Both players submit the last completed 64-byte record. A browser
-        // can skip ticks while mapping a buffer. Never roll back the mask.
+        // The 32-byte state carries render and simulation time, the
+        // worker mask, four recent uploads and the feedback frontier.
         @export("scene_feedback")
         func SceneFeedback(mut state: []mut u8, event: []u8) -> u32 {
             if state.len != 32 || event.len != 64 { return 0; }
             var frame = wire.NewByteReader(state.as_bytes())
             let tick = wire.ReadU32LE(&mut frame)
-            var prior = wire.NewByteReader(state[20..].as_bytes())
+            var prior = wire.NewByteReader(state[24..].as_bytes())
             let last = wire.ReadU32LE(&mut prior)
-            var packet = wire.NewByteReader(event[12..])
-            let wanted = wire.ReadU32LE(&mut packet)
             var tag = wire.NewByteReader(event[56..])
             let serial = wire.ReadU32LE(&mut tag)
             let missing = wire.ReadU32LE(&mut tag)
-            if serial == 0 || serial > tick || wanted > 255 { return 0; }
+            if serial == 0 || serial > tick { return 0; }
             if serial <= last { return 1; }
+
             var heap = wire.NewByteReader(event)
             let resident = wire.ReadU32LE(&mut heap)
-            if resident > 255 { return 0; }
-            // The packed queue must enumerate every missing asset exactly
-            // once. Zero nibbles are padding only after the final ID.
-            var needed = wanted & (255u32 ^ resident)
+            var packet = wire.NewByteReader(event[12..])
+            let wanted = wire.ReadU32LE(&mut packet)
+            var future = wire.NewByteReader(event[24..])
+            let ahead = wire.ReadU32LE(&mut future)
+            let parents = resident & 65535
+            let children = resident >> 16
+            // A fine mesh cannot survive eviction of its parent. Only
+            // middle meshes may be requested speculatively.
+            if (children & parents) != children || (wanted >> 16) != (wanted & 65535) ||
+               ahead > 65535 || (ahead & wanted) != 0 || (missing >> 30) != 0 { return 0; }
+            let absent = 65535u32 ^ parents
+            var urgent = (wanted & absent) | (((wanted & parents) & (65535u32 ^ children)) << 16)
+            var later = ahead & absent
             var entries = missing
             while entries != 0 {
-                let id = entries & 15
+                let id = entries & 63
                 if id == 0 || id > AssetCount { return 0; }
                 let bit = 1u32 << (id - 1)
-                if (needed & bit) == 0 { return 0; }
-                needed ^= bit
-                entries = entries >> 4
+                if urgent != 0 {
+                    if (urgent & bit) == 0 { return 0; }
+                    urgent ^= bit
+                } else {
+                    if (later & bit) == 0 { return 0; }
+                    later ^= bit
+                }
+                entries = entries >> 6
             }
-            if needed != 0 { return 0; }
-            var output = wire.NewByteWriter(state[20..])
-            if !wire.WriteU32LE(&mut output, serial) || !wire.WriteU32LE(&mut output, wanted) ||
-               !wire.WriteU32LE(&mut output, missing) { return 0; }
+            if (urgent | later) != 0 { return 0; }
+            var output = wire.NewByteWriter(state[24..])
+            if !wire.WriteU32LE(&mut output, serial) || !wire.WriteU32LE(&mut output, missing) { return 0; }
             return 1
         }
 
@@ -87,44 +99,71 @@ func convoyStorage() -> str {
 
 func convoySubmit() -> str {
     return """
-        let pinned = @mesh_bank(8, 96, 264, 2880, heap(5760), 409600)
-            // Include the cone table, eight moves and both traversal maps.
-            if BankBytes + 192 > 409600 || BankPinnedVertices != 2880 || BankHeapVertices != 5760 ||
-               BankIndices != BankVertices || pinned.len != 92160 { return 0; }
-            let mesh = gpu.Mesh.{ vertexCount: BankVertices, indexCount: BankIndices, partCount: 8, radius: 1.0f32 }
-            let dir = direction(tick, x, y)
+        let pinned = @mesh_bank(16, 96, 264, 2880, tree(5760), 409600)
+            // Cone ranges, heap directory, relocations, trend, and both
+            // traversal maps also count against the geometry budget.
+            if BankBytes + 768 > 409600 || BankPinnedVertices != 1536 || BankHeapVertices != 5760 ||
+               BankIndices != BankVertices || pinned.len != 49152 || AssetCount != 32 { return 0; }
+            let mesh = gpu.Mesh.{ vertexCount: BankVertices, indexCount: BankIndices, partCount: 16, radius: 1.0f32 }
+            // A replay packet advances exactly one simulation step. A
+            // display packet adds elapsed microseconds. Rendering and
+            // feedback continue even if physics takes no new step.
+            var motion = tick
+            var fraction: u32
+            var phase: u32
+            if packet.len == 16 {
+                var sample = wire.NewByteReader(state[20..].as_bytes())
+                let dt = wire.ReadU32LE(&mut input)
+                let advance = sim.AdvanceSimulation(previousSide >> 12, dt, 60, 4)
+                if !advance.valid { return 0; }
+                // 115200 steps is a whole number of both animation cycles.
+                motion = (wire.ReadU32LE(&mut sample) + advance.steps) % 115200
+                fraction = advance.remainder
+                phase = 2147483648u32 | ((motion & 511) << 20)
+            }
+            let dir = direction(motion, x, y)
             let prior = wire.ReadU32LE(&mut current)
-            var latest = wire.NewByteReader(state[20..].as_bytes())
+            var latest = wire.NewByteReader(state[24..].as_bytes())
             let serial = wire.ReadU32LE(&mut latest)
-            let wanted = wire.ReadU32LE(&mut latest)
             var requests = wire.ReadU32LE(&mut latest)
             if serial > tick { return 0; }
-            // Bytes 12..19 track the age of each unacknowledged upload.
-            // Keep issuing other requests while feedback is in flight.
-            var age: [8]u8
-            for i in 0..8 {
-                let old = state[12 + i]
-                if old != 0 && tick - serial >= (old as u32) {
-                    age[i] = old
-                    if old < 255 { age[i] += 1; }
+            // Do not read an offered page again until a GPU reply covers
+            // the upload. The browser may skip samples or deliver late.
+            var recent: [8]u8
+            var held: u32
+            var used: usize
+            for i in 0..4 {
+                let id = state[12 + 2 * i]
+                let age = state[13 + 2 * i]
+                if id > 32 { return 0; }
+                if id != 0 && tick - serial >= (age as u32) {
+                    held |= 1u32 << ((id as u32) - 1)
+                    recent[used] = id
+                    recent[used + 1] = age
+                    if age < 255 { recent[used + 1] += 1; }
+                    used += 2
                 }
             }
-            var order: [8]u8
+            var order: [5]u8
             var count: usize
-            while requests != 0 {
-                let id = requests & 15
-                if id == 0 || id > AssetCount { return 0; }
-                if age[(id - 1) as usize] == 0 {
+            while requests != 0 && used < recent.len {
+                let id = requests & 63
+                if id == 0 || id > AssetCount || count >= order.len { return 0; }
+                if (held & (1u32 << (id - 1))) == 0 {
                     order[count] = id as u8
                     count += 1
                 }
-                requests = requests >> 4
+                requests = requests >> 6
             }
-            let ticket = MeshBankStream(order[0..count].as_bytes(), prior, landing[..])
-            let ready = ticket & 255
-            let pending = ticket >> 8
+            let ticket = MeshTreeStream(order[0..count].as_bytes(), prior, landing[..])
+            let ready = (ticket & 255) as u32
+            let pending = (ticket >> 8) as u32
             if ready > AssetCount { return 0; }
-            if ready != 0 { age[(ready - 1) as usize] = 1; }
+            if ready != 0 {
+                if used == recent.len { return 0; }
+                recent[used] = ready as u8
+                recent[used + 1] = 1
+            }
             let bytes = MeshBankBytes(ready)
             if ready != 0 && (bytes == 0 || bytes % 96 != 0 || bytes > landing.len) { return 0; }
             var uploads = gpu.RenderBudget.{ writes: 3 }
@@ -146,10 +185,19 @@ func convoySubmit() -> str {
             } else if ready != 0 {
                 gpu.GpuOpWriteBuffer(out, s.window, 0, landing[0..bytes].as_bytes())
             }
-            // Bits 29..31 stay available for traversal and culling controls.
-            let status = wanted | (pending << 8) | ((serial & 8191) << 16)
+            // Two six-bit IDs preserve the whole 32-page namespace.
+            var status = (serial & 65535) << 12
+            var shift: u32
+            for i in 0..32 {
+                let id = i as u32
+                if (pending & (1u32 << id)) != 0 {
+                    if shift >= 12 { return 0; }
+                    status |= (id + 1) << shift
+                    shift += 6
+                }
+            }
             var step: MeridianClock
-            if !SetMeridianClock(&mut step, 0, tick) || !SetMeridianClock(&mut step, 1, ready | (((bytes / 32) as u32) << 8)) ||
+            if !SetMeridianClock(&mut step, 0, tick) || !SetMeridianClock(&mut step, 1, phase | ready | (((bytes / 32) as u32) << 8)) ||
                !SetMeridianClock(&mut step, 2, status) || !SetMeridianClock(&mut step, 3, side) { return 0; }
             UploadMeridianClock(out, &s, &step)
             if !camera(out, &s, mesh, tick, dir, 0) { return 0; }
@@ -157,9 +205,11 @@ func convoySubmit() -> str {
             if n != 0 {
                 var next = wire.NewByteWriter(state)
                 wire.WriteU32LE(&mut next, tick + 1)
-                wire.WriteU32LE(&mut next, side)
+                wire.WriteU32LE(&mut next, side | (fraction << 12))
                 wire.WriteU32LE(&mut next, pending)
-                for i in 0..8 { state[12 + i] = age[i]; }
+                for i in 0..recent.len { state[12 + i] = recent[i]; }
+                var stepTime = wire.NewByteWriter(state[20..])
+                wire.WriteU32LE(&mut stepTime, motion)
             }
 
         """
@@ -168,19 +218,25 @@ func convoySubmit() -> str {
 func convoyProducer(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     let app = "main.kd"
     let escorts = """
-        if !place(&mut fleet, mesh, 3, -0.48f32, -0.61f32, 0.40f32, 0.46f32) ||
-               !place(&mut fleet, mesh, 4, 0.73f32, -0.62f32, 0.55f32, 0.41f32) ||
-               !place(&mut fleet, mesh, 5, -0.15f32, 0.70f32, 1.80f32, 0.55f32) ||
-               !place(&mut fleet, mesh, 6, -0.93f32, 0.23f32, 0.275f32, 0.47f32) ||
-               !place(&mut fleet, mesh, 7, 0.95f32, 0.215f32, 0.40f32, 0.535f32) { return false; }
+        // Give each airframe its own approaching and receding arc.
+            for i in 1..16 {
+                let angle = 0.43f32 + tau * (((i as f32) - 0.5f32) / 15.0f32)
+                let a = trig.SinCosF32(angle)
+                let height = 0.33f32 - 0.66f32 * ((i % 2) as f32)
+                if !SetMeridianFleet(&mut fleet, i, [1.36f32 * a.sin, height, 1.36f32 * a.cos, 0.45f32]) { return false; }
+            }
             if !flights(&mut fleet, mesh) {
         """
     return section(dir, app, "// A device profile", "// Orient the convoy", convoyStorage()) &&
+        swap(dir, app, "std.scene3d as gpu", "std.scene3d as gpu\n    std.selena as sim") &&
+        swap(dir, app, "packet.len != 12", "(packet.len != 12 && packet.len != 16)") &&
+        swap(dir, app, "previousSide != side", "(previousSide & 4095) != side") &&
         swap(dir, app, ", side: u32, data: []u8, extra: []u8) -> bool", ", side: u32) -> bool") &&
         swap(dir, app, " || gpu.MeshLODCount(data, extra, 3, 0) != 13512", "") &&
-        swap(dir, app, "0.86f32 - 0.105f32 * sign", "0.755f32 - 0.06f32 * sign") &&
-        swap(dir, app, "0.75f32, 0.47f32", "0.75f32, 0.5375f32 + 0.0125f32 * sign") &&
         swap(dir, app, "if !flights(&mut fleet, mesh) {", escorts) &&
+        swap(dir, app, "0.43f32 + 0.94f32 * trig.SinF32(t)", "-0.48f32 + t") &&
+        swap(dir, app, "0.24f32 + 0.12f32 * trig.SinF32(2.0f32 * t)", "0.40f32 + 0.25f32 * trig.CosF32(2.0f32 * t)") &&
+        swap(dir, app, "let d = 2.65f32 * r", "let d = (2.65f32 + 4.05f32 * math.min(0.605f32, math.abs(dir[1]))) * r") &&
         section(dir, app, "// The static light", "func direction(", "return true\n}\n\n") &&
         section(dir, app, "// Estimate coverage", "func camera(", "") &&
         swap(dir, app, "hull.MaterialsOffset", "hull.UniformBytes") &&
@@ -201,10 +257,15 @@ func convoy(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
         if !complete { return false; }
     }
     if !convoyModels(dir) || !convoyProducer(dir) || !convoyShaders(dir) || !convoyCulling(dir) { return false; }
-    return swap(dir, "index.html", "<title>Meridian · Selena", "<title>Meridian · The convoy · Selena") &&
+    // Both animation kernels consume the same fixed-step phase.
+    let clock = "var tick = clock[0] & 511u;\n            if (clock[1] & 2147483648u) != 0u { tick = (clock[1] >> 20u) & 511u; }"
+    return swap(dir, "animate.sel", "var tick = clock[0] & 511u;", clock) &&
+        swap(dir, "distant.sel", "var tick = clock[0] & 511u;", clock) &&
+        swap(dir, "app.mjs", "import.meta.url));", "import.meta.url),true);") &&
+        swap(dir, "index.html", "<title>Meridian · Selena", "<title>Meridian · The convoy · Selena") &&
         swap(dir, "index.html", "Watch the fleet cross the sunset behind its brass and enamel hull.", "Watch the escorts trade detail as they cross the setting sun.") &&
-        swap(dir, "index.html", "A teal and vermilion airship on a navy plinth with distant airships against the setting sun", "A teal airship and seven escorts above the mountains at sunset") &&
+        swap(dir, "index.html", "A teal and vermilion airship on a navy plinth with distant airships against the setting sun", "A teal airship and fifteen escorts above the mountains at sunset") &&
         swap(dir, "index.html", "Study 09 &nbsp; / &nbsp; High tide", "Study 10 &nbsp; / &nbsp; The convoy") &&
-        swap(dir, "index.html", "494–4,504 triangles", "8 aircraft &nbsp; / &nbsp; 180 KiB detail heap") &&
+        swap(dir, "index.html", "494–4,504 triangles", "16 aircraft &nbsp; / &nbsp; 180 KiB detail heap") &&
         swap(dir, "index.html", "1,048,576 ships &nbsp; / &nbsp; Virtual geometry", "1,048,576 ships &nbsp; / &nbsp; Shared cache")
 }
