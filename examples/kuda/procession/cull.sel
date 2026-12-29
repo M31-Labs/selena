@@ -1,0 +1,75 @@
+// Each lane owns one 256-agent column. Prefix sums give stable offsets
+// across devices without atomics or a readback to schedule the draw.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        eye: vec4;
+        sun: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read walkers: [131072]vec4;
+    @group(0) @binding(2) storage read_write ranks: [65536]u32;
+    @group(0) @binding(3) storage read_write offsets: [513]u32;
+    @group(0) @binding(4) storage read_write draws: [5]u32;
+    @group(0) @binding(5) storage read_write farDraw: [4]u32;
+    @group(0) @binding(6) storage read_write unitPose: [1]vec4;
+
+    @workgroup(256) kernel choose(gid: global_invocation_id) {
+        shared nearSum: [256]u32;
+        shared farSum: [256]u32;
+        let lane = gid.x;
+        var closeCount = 0u;
+        var awayCount = 0u;
+        for (var j: u32 = 0u; j < 256u; j = j + 1u) {
+            let id = 256u * j + lane;
+            let pos = walkers[id * 2u].xy;
+            let clip = frame.mvp * vec4f(pos.x, 0.93, pos.y, 1.0);
+            var tag = 0u;
+            if clip.w > 0.2 && clip.z < clip.w && max(abs(clip.x), abs(clip.y)) < clip.w + 2.9 {
+                let diff = pos - frame.eye.xz;
+                if dot(diff,diff) < 784.0 {
+                    tag = closeCount + 1u;
+                    closeCount = closeCount + 1u;
+                } else {
+                    tag = 65536u + awayCount;
+                    awayCount = awayCount + 1u;
+                }
+            }
+            ranks[id] = tag;
+        }
+        nearSum[lane] = closeCount;
+        farSum[lane] = awayCount;
+        barrier;
+        for (var jump: u32 = 1u; jump < 256u; jump = jump * 2u) {
+            var a = 0u;
+            var b = 0u;
+            if lane >= jump {
+                a = nearSum[lane - jump];
+                b = farSum[lane - jump];
+            }
+            barrier;
+            nearSum[lane] = nearSum[lane] + a;
+            farSum[lane] = farSum[lane] + b;
+            barrier;
+        }
+        let base = nearSum[lane] - closeCount;
+        offsets[2u * lane] = base;
+        offsets[2u * lane + 1u] = farSum[lane] - awayCount;
+        if lane == 255u {
+            let visible = min(512u, nearSum[lane]);
+            let excess = nearSum[lane] - visible;
+            draws[0] = 960u * visible;
+            draws[1] = 1u;
+            draws[2] = 0u;
+            draws[3] = 0u;
+            draws[4] = 0u;
+            offsets[512] = farSum[lane];
+            farDraw[0] = 6u;
+            farDraw[1] = farSum[lane] + excess;
+            farDraw[2] = 0u;
+            farDraw[3] = 0u;
+            unitPose[0] = vec4f(0.0,0.0,0.0,1.0);
+        }
+    }
+}

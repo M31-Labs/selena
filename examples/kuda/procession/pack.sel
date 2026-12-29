@@ -1,0 +1,36 @@
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        eye: vec4;
+        sun: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read walkers: [131072]vec4;
+    @group(0) @binding(2) storage read ranks: [65536]u32;
+    @group(0) @binding(3) storage read offsets: [513]u32;
+    @group(0) @binding(4) storage read_write runners: [1024]vec4;
+    @group(0) @binding(5) storage read_write distant: [65536]vec4;
+
+    @workgroup(64) kernel gather(gid: global_invocation_id) {
+        let id = gid.x;
+        let tag = ranks[id];
+        if tag == 0u { return; }
+        let lane = (id & 255u) * 2u;
+        let pose = walkers[id * 2u];
+        let gait = walkers[id * 2u + 1u];
+        var index = 0u;
+        if tag < 65536u {
+            let slot = offsets[lane] + tag - 1u;
+            if slot < 512u {
+                runners[slot * 2u] = pose;
+                runners[slot * 2u + 1u] = gait;
+                return;
+            }
+            index = offsets[512] + (slot - 512u);
+        } else {
+            index = offsets[lane + 1u] + (tag - 65536u);
+        }
+        distant[index] = vec4f(pose.x, gait.z, pose.y, gait.w + min(gait.x, 0.99999));
+    }
+}

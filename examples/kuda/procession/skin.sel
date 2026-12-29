@@ -1,0 +1,191 @@
+// One 64-lane group skins one compacted runner. Lanes 0..12 first
+// build a shared palette of affine transforms in inverse-bind space.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        eye: vec4;
+        sun: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read runners: [1024]vec4;
+    @group(0) @binding(2) storage read args: [5]u32;
+    @group(0) @binding(3) storage read rest: [1920]vec4;
+    @group(0) @binding(4) storage read_write bodies: [983040]vec4;
+    @group(0) @binding(5) storage read_write jointAudit: [512]vec4;
+
+    @workgroup(64) kernel skin(gid: global_invocation_id) {
+        shared axisX: [13]vec3;
+        shared axisY: [13]vec3;
+        shared axisZ: [13]vec3;
+        shared offset: [13]vec3;
+        shared connections: [13]u32;
+        let agent = gid.x >> 6u;
+        let lane = gid.x & 63u;
+        let visible = agent * 960u < args[0];
+        let place = runners[2u * agent];
+        let gait = runners[2u * agent + 1u];
+
+        if visible && lane < 13u {
+            let speed = max(0.0, place.w);
+            let walk = smoothstep(0.14, 0.80, speed);
+            let run = smoothstep(1.50, 2.25, speed);
+            let pressure = clamp(gait.y, 0.0, 1.0);
+            let cycle = 6.2831853 * gait.x;
+            let sway = sin(cycle);
+            let breath = sin(2.0 * cycle + 0.7 * gait.w);
+
+            // Walk spends longer planted than run. The stride matches
+            // the distance used by flow to advance this agent's phase.
+            let stride = min(2.4, 1.1 + 0.30 * speed) * max(0.4, walk);
+            let stance = min(mix(0.60, 0.37, run), 0.64 / stride);
+            let ground = (fract(2.0 * gait.x - stance + 0.5) - 0.5) * 0.5;
+            let reach = min(abs(ground) * stride, 0.32);
+            let walkingHip = 0.09 + sqrt(0.710649 - reach * reach);
+            let runningHip = 0.869 - 0.026 * cos(12.5663706 * ground);
+            let hip = mix(0.928 + 0.004 * breath, mix(walkingHip, runningHip, run), walk);
+            let side = 1.0 - 2.0 * float((lane + 1u) & 1u);
+            let phase = fract(gait.x + (1.0 - side) * 0.25);
+            let root = vec3f(0.0, 0.942, 0.0);
+            var pivot = root;
+            var motion = vec3f(0.0);
+            var yaw = 0.0;
+            var pitch = 0.0;
+            var roll = 0.0;
+            var hinge = vec2f(1.0,0.0);
+            var parent = 0u;
+            var level = 0u;
+            if lane == 0u {
+                yaw = place.z;
+                motion = vec3f(0.0, hip - root.y, 0.0);
+            } else if lane == 1u {
+                level = 1u;
+                pitch = 0.018 + walk * 0.049 + run * 0.133 + pressure * 0.10;
+                yaw = (0.022 + walk * 0.088 + run * 0.055) * cos(cycle);
+                roll = (0.02 + 0.04 * pressure) * sway;
+            } else if lane == 2u {
+                level = 2u;
+                parent = 1u;
+                pivot = vec3f(0.0, 1.53, 0.0);
+                pitch = -0.044 - run * 0.11 + 0.034 * breath;
+                yaw = -0.076 * cos(cycle) + pressure * (0.26 - 0.075 * gait.w);
+            } else if lane < 9u {
+                // Solve the hip and knee angles together from the blended
+                // ankle trajectory. Flex the heel during swing, then land
+                // flat. The thigh and shin measure 435 and 417 mm.
+                let swing = clamp((phase - stance) / (1.0 - stance), 0.0, 1.0);
+                let arc = sin(3.14159265 * swing);
+                var travel = 0.5 * stance - phase;
+                if phase > stance {
+                    travel = stance * (smoothstep(0.0, 1.0, swing) - 0.5);
+                }
+                let forward = mix(0.048 * side, travel * stride, walk);
+                let lift = walk * mix(0.095, 0.29, run) * arc * (1.25 - swing * 0.50);
+                let down = hip - (0.09 + lift);
+                // Solve directly in the sagittal plane. Store (cos,sin)
+                // rather than taking inverse angles and rotating back.
+                // This preserves the ankle target near a straight knee.
+                let span = length(vec2f(forward, down));
+                let aim = vec2f(down, -forward) / max(0.00001, span);
+                let d = clamp(span, 0.019, 0.85199);
+                let along = clamp((0.015336 + d*d) / (0.87*d), -1.0, 1.0);
+                let bend = sqrt(max(0.0,1.0-along*along));
+                let thigh = aim * along + vec2f(aim.y, -aim.x) * bend;
+                let shin = (d * aim - 0.435 * thigh) / 0.417;
+                pivot = vec3f(0.098 * side, 0.942, 0.0);
+                level = 1u;
+                hinge = thigh;
+                if lane >= 5u {
+                    pivot.y = 0.507;
+                    level = 2u;
+                    parent = lane - 2u;
+                    hinge = vec2f(dot(thigh,shin), thigh.x*shin.y - thigh.y*shin.x);
+                }
+                if lane >= 7u {
+                    pivot.y = 0.09;
+                    level = 3u;
+                    hinge = vec2f(shin.x,-shin.y);
+                    pitch = walk * arc * (0.32 + run * 0.42) * (1.0 - swing);
+                }
+            } else {
+                // Counter-swing at the shoulder, flex at the elbow.
+                let angle = cos(6.2831853 * (phase - 0.5 * stance));
+                if lane < 11u {
+                    level = 2u;
+                    parent = 1u;
+                    pivot = vec3f(side * 0.208, 1.427, 0.0);
+                    pitch = 0.045 + walk * 0.118 + run * 0.276 + walk * (0.48 + run * 0.35) * angle;
+                    roll = side * (0.113 + run * 0.064 + 0.14 * pressure);
+                } else {
+                    level = 3u;
+                    parent = lane - 2u;
+                    pivot = vec3f(side * 0.208, 1.126, 0.0);
+                    pitch = -0.16 - walk * 0.31 - run * 0.92 - 0.28 * pressure + walk * 0.11 * angle;
+                    roll = -side * (0.11 + 0.09 * run);
+                }
+            }
+
+            // Compose Y, X and Z rotations about each bind pivot. The
+            // translation column includes the inverse rest transform.
+            let c = cos(vec3f(yaw, pitch, roll));
+            let s = sin(vec3f(yaw, pitch, roll));
+            let x = vec3f(c.x, 0.0, -s.x);
+            let cp = c.y * hinge.x - s.y * hinge.y;
+            let sp = s.y * hinge.x + c.y * hinge.y;
+            let y = vec3f(s.x * sp, cp, c.x * sp);
+            let z = vec3f(s.x * cp, -sp, c.x * cp);
+            let u = c.z * x + s.z * y;
+            let v = c.z * y - s.z * x;
+            axisX[lane] = u;
+            axisY[lane] = v;
+            axisZ[lane] = z;
+            offset[lane] = pivot + motion - (u * pivot.x + v * pivot.y + z * pivot.z);
+            connections[lane] = parent + 16u * level;
+        }
+        barrier;
+        // Each depth reads only parents completed by the previous depth.
+        for (var depth: u32 = 1u; depth <= 3u; depth = depth + 1u) {
+            if visible && lane < 13u {
+                let link = connections[lane];
+                if (link >> 4u) == depth {
+                    let parent = link & 15u;
+                    let basis = mat3(axisX[parent], axisY[parent], axisZ[parent]);
+                    axisX[lane] = basis * axisX[lane];
+                    axisY[lane] = basis * axisY[lane];
+                    axisZ[lane] = basis * axisZ[lane];
+                    offset[lane] = basis * offset[lane] + offset[parent];
+                }
+            }
+            barrier;
+        }
+
+        if !visible {
+            if lane == 0u { jointAudit[agent] = vec4f(0.0); }
+            return;
+        }
+        if lane == 0u {
+            jointAudit[agent] = gait.z * vec4f(
+                0.098 * axisX[7].y + 0.09 * axisY[7].y + offset[7].y,
+                -0.098 * axisX[8].y + 0.09 * axisY[8].y + offset[8].y,
+                0.208 * axisX[11].y + 1.126 * axisY[11].y + offset[11].y,
+                -0.208 * axisX[12].y + 1.126 * axisY[12].y + offset[12].y);
+        }
+        for (var i: u32 = lane; i < 960u; i = i + 64u) {
+            let p = rest[2u * i];
+            let n = rest[2u * i + 1u];
+            let a = u32(p.w) & 15u;
+            let b = u32(p.w) >> 4u;
+            let blend = 2.0 * fract(n.w);
+            let x = mix(axisX[a], axisX[b], blend);
+            let y = mix(axisY[a], axisY[b], blend);
+            let z = mix(axisZ[a], axisZ[b], blend);
+            let t = mix(offset[a], offset[b], blend);
+            let bone = mat3(x, y, z);
+            let world = vec3f(place.x, 0.0, place.y) + gait.z * (bone * p.xyz + t);
+            let normal = normalize(bone * n.xyz);
+            let k = agent * 1920u + i * 2u;
+            bodies[k] = vec4f(world, normal.x);
+            bodies[k + 1u] = vec4f(normal.yz, floor(n.w), gait.w);
+        }
+    }
+}

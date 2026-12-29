@@ -1,0 +1,119 @@
+// Read the immutable route snapshot. Only this invocation touches the
+// two history rows for its ID, regardless of visibility or draw order.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        eye: vec4;
+        sun: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read clock: [4]u32;
+    @group(0) @binding(2) storage read targets: [262144]vec4;
+    @group(0) @binding(3) storage read_write walkers: [131072]vec4;
+    @group(0) @binding(4) storage read_write contacts: [65536]u32;
+
+    @workgroup(64) kernel flow(gid: global_invocation_id) {
+        let i = gid.x;
+        let lane = i >> 8u;
+        let seed = (i * 2246822519u) ^ ((i >> 8u) * 3266489917u);
+        let size = 3768i + i32((seed >> 13u) & 255u) * 64i / 25i;
+        let scale = float(size) / 4096.0;
+        let style = float((seed >> 23u) & 7u);
+
+        // Integrate exactly the same 60 Hz steps regardless of whether
+        // the host presents one frame per step or combines up to four.
+        var previous = vec4f(0.0);
+        var motion = vec4f(0.0);
+        if clock[3] != 0u {
+            previous = walkers[i * 2u];
+            motion = walkers[i * 2u + 1u];
+        }
+        let count = clamp(clock[1], 1u, 4u);
+        for (var stepIndex: u32 = 0u; stepIndex < count; stepIndex = stepIndex + 1u) {
+            let slice = stepIndex * 65536u;
+            let route = targets[slice + i];
+            // Positions, speed and phase are carried as exact multiples of
+            // powers of two. Only the visual turn angle uses a float filter.
+            let rx = i32(route.x);
+            let rz = i32(route.y);
+            var forward = 1i;
+            var facing = 0.0;
+            if route.z < 0.0 {
+                forward = 0i - 1i;
+                facing = 3.14159265;
+            }
+            var lateral = 0i;
+            var brake = 0i;
+            var pressure = 0i;
+            var nearby = 0u;
+            if (clock[2] & 1u) == 0u {
+                // X varies by <= 0.375 m. Lanes two away are at least
+                // 1.25 m apart. The fourth closest row is >= 1.5 rows
+                // away before its <= 1/6 row offset, hence >= 2 m away.
+                // These nine cells contain the whole interaction ellipse.
+                let first = max(lane, 1u) - 1u;
+                let last = min(lane + 1u, 255u);
+                for (var column: u32 = first; column <= last; column = column + 1u) {
+                    let base = column << 8u;
+                    let origin = i32(targets[slice + base].w) * 24i;
+                    let row = u32((rz + 9449472i - origin) / 24576i);
+                    for (var j: u32 = 0u; j < 3u; j = j + 1u) {
+                        let id = base + ((row + j + 255u) & 255u);
+                        if id == i { continue; }
+                        let other = targets[slice + id];
+                        // Use 1/1024 m here. The 1.25 by 1.75 m
+                        // interaction ellipse has denominator 80281600.
+                        let dx = (rx - i32(other.x)) / 16i;
+                        let dz = i32(other.y) - rz;
+                        let ahead = (((dz + 9437184i) % 6291456i) - 3145728i) * forward / 16i;
+                        let metric = dx * dx * 49i + ahead * ahead * 25i;
+                        if metric >= 80281600i { continue; }
+                        nearby = nearby + 1u;
+                        let reach = 4096i - metric / 19600i;
+                        let weight = (reach * reach + 2048i) / 4096i;
+                        pressure = pressure + weight;
+                        lateral = lateral + dx * weight / 1024i;
+                        if ahead > 0i { brake = brake + ahead * weight / 1024i; }
+                    }
+                }
+            }
+            if stepIndex + 1u == count { contacts[i] = nearby; }
+
+            var phase = (seed & 1023u) * 1024u;
+            var speed = i32(abs(route.z) * 4096.0);
+            var x = rx + clamp(lateral * 68i / 25i, 0i - 4096i, 4096i);
+            var z = rz - forward * min(brake * 48i / 25i, 3277i);
+            pressure = min(4096i, pressure * 3i / 2i);
+            if clock[3] != 0u || stepIndex != 0u {
+                if clock[1] == 0u { return; }
+                let px = i32(previous.x * 16384.0);
+                let pz = i32(previous.y * 16384.0);
+                let along = (z - pz + 9437184i) % 6291456i - 3145728i;
+                let dx = (x - px) / 5i;
+                let dz = (along + i32(route.z * 1024.0) * 16i / 15i) / 5i;
+                x = px + dx;
+                z = pz + dz;
+                // Correct a rounded square root at integer boundaries.
+                let d2 = dx * dx + dz * dz;
+                var travel = i32(sqrt(float(d2)));
+                if travel * travel > d2 { travel = travel - 1i; }
+                if (travel + 1i) * (travel + 1i) <= d2 { travel = travel + 1i; }
+                let turn = clamp(float(dx) / max(137.0,float(travel)), -0.45, 0.45);
+                facing = mix(previous.z, facing + float(forward) * turn, 0.2);
+                pressure = (i32(motion.y * 4096.0) * 4i + pressure + 2i) / 5i;
+                speed = min(16384i, (i32(previous.w * 4096.0) * 4i + travel * 15i + 2i) / 5i);
+                // Stride length in 1/4096 m, gait phase in 1/1048576 cycles.
+                let t = clamp((speed - 573i) * 1024i / 2704i, 0i, 1024i);
+                let blend = t * t / 1024i * (3072i - 2i * t) / 1024i;
+                let stride = (4506i + 3i * speed / 10i) * size / 4096i * max(410i,blend) / 1024i;
+                phase = (u32(motion.x * 1048576.0) + u32(travel) * 262144u / u32(stride)) & 1048575u;
+            }
+            z = (z + 9437184i) % 6291456i - 3145728i;
+            previous = vec4f(float(x) / 16384.0, float(z) / 16384.0, facing, float(speed) / 4096.0);
+            motion = vec4f(float(phase) / 1048576.0, float(pressure) / 4096.0, scale, style);
+        }
+        walkers[i * 2u] = previous;
+        walkers[i * 2u + 1u] = motion;
+    }
+}

@@ -1,0 +1,89 @@
+// All counts cover the whole simulation, except the sampled joint heights
+// from the compacted rig pass. No CPU visibility or pose data is required.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        eye: vec4;
+        sun: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read clock: [4]u32;
+    @group(0) @binding(2) storage read walkers: [131072]vec4;
+    @group(0) @binding(3) storage read contacts: [65536]u32;
+    @group(0) @binding(4) storage read jointAudit: [512]vec4;
+    @group(0) @binding(5) storage read draws: [5]u32;
+    @group(0) @binding(6) storage read farDraw: [4]u32;
+    @group(0) @binding(7) storage read_write stats: [16]u32;
+
+    @workgroup(256) kernel count(gid: global_invocation_id) {
+        shared survey: [256]vec4u;
+        shared blending: [256]vec4u;
+        shared poses: [256]vec4u;
+        let lane = gid.x;
+        var population = vec4u(0u);
+        var clips = vec4u(0u);
+        var joints = vec4u(0u);
+        for (var j: u32 = 0u; j < 256u; j = j + 1u) {
+            let id = j * 256u + lane;
+            let p = walkers[2u * id];
+            let g = walkers[2u * id + 1u];
+            population.x = population.x + 1u;
+            population.y = population.y + contacts[id];
+            if g.y > 0.001 { population.z = population.z + 1u; }
+            if p.w < 0.45 { population.w = population.w + 1u; }
+            else if p.w < 1.85 { clips.x = clips.x + 1u; }
+            else { clips.y = clips.y + 1u; }
+            if p.w > 0.14 && p.w < 0.8 { clips.z = clips.z + 1u; }
+            if p.w > 1.5 && p.w < 2.25 { clips.w = clips.w + 1u; }
+            if abs(p.x) <= 128.25 && abs(p.y) <= 192.0 && abs(p.z) <= 4.5 &&
+               p.w >= 0.0 && p.w <= 4.0 && g.x >= 0.0 && g.x < 1.0 &&
+               g.y >= 0.0 && g.y <= 1.0 && g.z > 0.5 && g.z < 1.5 && g.w >= 0.0 && g.w < 8.0 {
+                joints.z = joints.z + 1u;
+            }
+            joints.w = joints.w + u32(g.x * 1024.0);
+        }
+        let nearCount = draws[0] / 960u;
+        for (var k: u32 = lane; k < nearCount; k = k + 256u) {
+            let a = jointAudit[k];
+            if min(a.x,a.y) > -0.12 && max(a.x,a.y) < 1.2 &&
+               min(a.z,a.w) > 0.35 && max(a.z,a.w) < 2.3 {
+                // Count joint height bands so the diagnostic is insensitive
+                // to last-bit differences in trigonometric implementations.
+                let bands = floor(a * 16.0 + vec4f(2.5));
+                joints.x = joints.x + u32(dot(bands, vec4f(37.0, 53.0, 71.0, 23.0)) * 6.0);
+                joints.y = joints.y + 1u;
+            }
+        }
+        survey[lane] = population;
+        blending[lane] = clips;
+        poses[lane] = joints;
+        barrier;
+        for (var stride: u32 = 128u; stride > 0u; stride = stride / 2u) {
+            if lane < stride {
+                survey[lane] = survey[lane] + survey[lane + stride];
+                blending[lane] = blending[lane] + blending[lane + stride];
+                poses[lane] = poses[lane] + poses[lane + stride];
+            }
+            barrier;
+        }
+        if lane == 0u {
+            stats[0] = survey[0].x;
+            stats[1] = nearCount;
+            stats[2] = farDraw[1];
+            stats[3] = survey[0].y;
+            stats[4] = survey[0].z;
+            stats[5] = survey[0].w;
+            stats[6] = blending[0].x;
+            stats[7] = blending[0].y;
+            stats[8] = blending[0].z;
+            stats[9] = blending[0].w;
+            stats[10] = poses[0].x;
+            stats[11] = poses[0].y;
+            stats[12] = poses[0].z;
+            stats[13] = poses[0].w;
+            stats[14] = clock[3] + 1u;
+            stats[15] = clock[0];
+        }
+    }
+}

@@ -1,0 +1,52 @@
+// Moving spatial grid. A stable ID gives the lane and the row within
+// that lane. Each lane owns a different cyclic origin in 1/1024 rows.
+// The next pass can invert this map without sorting or appending IDs.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        eye: vec4;
+        sun: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read clock: [4]u32;
+    @group(0) @binding(2) storage read_write targets: [262144]vec4;
+
+    @workgroup(64) kernel routes(gid: global_invocation_id) {
+        let i = gid.x;
+        let lane = i >> 8u;
+        let row = i & 255u;
+        let pace = (lane * 59u + 91u) & 255u;
+        var units = 1u;
+        if pace >= 16u { units = 7u + ((pace - 16u) >> 3u); }
+        if pace >= 192u { units = 29u + ((pace - 192u) >> 2u); }
+        var speed = float(units) * (90.0 / 1024.0);
+        if (lane & 1u) != 0u {
+            units = 0u - units;
+            speed = -speed;
+        }
+
+        // Emit one immutable slice per 60 Hz step. Even a paused
+        // frame needs the current slice for its contact count.
+        let seed = (i * 2654435761u) ^ (row * 1013904223u);
+        let count = clamp(clock[1], 1u, 4u);
+        for (var stepIndex: u32 = 0u; stepIndex < count; stepIndex = stepIndex + 1u) {
+            let tick = clock[0] - (count - 1u - stepIndex);
+            let origin = (lane * 793u + tick * units) & 262143u;
+
+            // Per-walker variation stays inside the moving cell. Cubic
+            // oscillations have zero slope at each turn and repeat cleanly.
+            let p = (vec2u(seed, seed >> 17u) + vec2u(1u, 2u) * tick) & vec2u(511u);
+            let h = min(p, vec2u(512u) - p);
+            // One position unit is 1/16384 m. Round the cubic once
+            // in integers to keep the route stable across GPU backends.
+            let ramp = h * h * (vec2u(384u) - h);
+            let across = i32((seed >> 9u) & 255u) * 16i - 2048i + i32((ramp.x + 512u) >> 10u) - 4096i;
+            let along = i32((seed >> 21u) & 255u) * 16i - 2048i + i32((ramp.y + 1024u) >> 11u) - 2048i;
+            let x = i32(lane) * 16384i - 2088960i + across;
+            let position = i32((origin + row * 1024u) & 262143u) * 24i + along;
+            let z = (position + 6291456i) % 6291456i - 3145728i;
+            targets[stepIndex * 65536u + i] = vec4f(float(x), float(z), speed, float(origin));
+        }
+    }
+}

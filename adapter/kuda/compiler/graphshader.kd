@@ -375,8 +375,8 @@ func checkGraphShader(g: &mut Graph, index: usize, signature: []u8) -> bool {
             if sig.kind != "mesh" || (sig.depth != "write" && sig.depth != "test") {
                 return graphPassError(g, "indexed indirect draws require a mesh with depth write or test", index)
             }
-        } else if sig.vertices != "instances" || sig.depth != "off" {
-            return graphPassError(g, "one vec4 instance stream for indirect draws and depth off without a mesh", index)
+        } else if sig.vertices != "instances" {
+            return graphPassError(g, "one vec4 instance stream for indirect draws", index)
         }
     } else if p.instanceLimit != 0 {
         if sig.kind != "mesh" || sig.vertices != "indexed-instances" || p.indexCount == 0 {
@@ -624,6 +624,16 @@ func graphIndexedChecks() -> bool {
     g.passes[0].colors[0] = 1
     var s = Shader.{ kind: "mesh", custom: true, mesh: true, uniformBytes: 112, instanceCount: 1, stride: 16 }
     s.instances[0].ty = "vec4"
+    // Each billboard emits its own corners from vertexIndex. It still
+    // needs depth when dispatch order differs from camera order.
+    s.mesh = false
+    s.targets.depth = "write"
+    if !graphShaderCase(&g, &s, true) { return false; }
+    g.passes[0].depth = 0
+    if !graphShaderCase(&g, &s, false) { return false; }
+    g.passes[0].depth = 2
+    s.mesh = true
+    s.targets.depth = ""
     if !graphShaderCase(&g, &s, true) {
         return false
     }

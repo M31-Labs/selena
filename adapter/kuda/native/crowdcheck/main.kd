@@ -1,0 +1,296 @@
+pkg crowdcheck
+
+import (
+    std.crypto
+    std.path
+    std.text
+    std.wire
+    validate
+)
+
+const agents: u32 = 65536
+const maxFrames: usize = 256
+const reportBytes: usize = 64
+const drawBytes: usize = 60
+const feedbackCapacity: usize = maxFrames * reportBytes
+const argumentCapacity: usize = maxFrames * drawBytes
+const countCapacity: usize = maxFrames * 12
+
+var reports: [feedbackCapacity]u8
+var baseline: [feedbackCapacity]u8
+var arguments: [argumentCapacity]u8
+var counts: [countCapacity]u8
+var frames: [16777216]u8
+
+func file(mut buf: []mut u8, dir: str, name: str) -> str {
+    let n = path.Join(dir.bytes(), name.bytes(), buf)
+    return str.from_bytes(buf[0..n])
+}
+
+func read(dir: str, name: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    var buf: [4096]u8
+    let fd = fs.open_ro(file(buf[..], dir, name))
+    if fd.err != 0 { return 0; }
+    defer fs.close(fd.val)
+    let size = fs.fsize(fd.val)
+    if size.err != 0 || size.val > dst.len as u64 { return 0; }
+    var at: usize
+    while at < size.val as usize {
+        let n = fs.pread(fd.val, at as u64, dst[at..(size.val as usize)])
+        if n.err != 0 || n.val == 0 { return 0; }
+        at += n.val
+    }
+    return at
+}
+
+func word(b: []u8, at: usize) -> u32 {
+    var input = wire.NewByteReader(b[at..])
+    return wire.ReadU32LE(&mut input)
+}
+
+func store(mut b: []mut u8, at: usize, value: u32) {
+    var output = wire.NewByteWriter(b[at..])
+    wire.WriteU32LE(&mut output, value)
+}
+
+// On the first tick the 256 lanes permute through every route speed
+// exactly once. Phase is still the low ten bits of the stable ID seed.
+func seedSum() -> u32 {
+    var sum: u32
+    for i in 0..65536 {
+        let id = i as u32
+        sum += ((id * (2246822519u32 & 1023)) ^ ((id >> 8) * (3266489917u32 & 1023))) & 1023
+    }
+    return sum
+}
+
+func valid(s: []u32, tick: u32, control: bool) -> bool {
+    if s[0] != agents || s[12] != agents || s[14] != tick + 1 || s[15] != tick { return false; }
+    let near = s[1]
+    if near == 0 || near > 512 || s[2] > agents - near || s[11] != near { return false; }
+    // Bounds follow the four weighted ankle and elbow limits in audit.sel.
+    if s[10] < 2200 * near || s[10] > 32500 * near || s[13] == 0 || s[13] > 1023 * agents { return false; }
+    for i in 5..10 {
+        if s[i] == 0 || s[i] > agents { return false; }
+    }
+    if s[5] + s[6] + s[7] != agents || s[8] + s[9] > agents ||
+       s[8] > s[5] + s[6] || s[9] > s[6] + s[7] { return false; }
+    if tick == 0 && (s[5] != 4096 || s[6] != 30720 || s[7] != 30720 ||
+        s[8] != 6144 || s[9] != 16384 || s[13] != seedSum()) { return false; }
+    if control { return s[3] == 0 && s[4] == 0; }
+    // A 3 by 3 neighborhood has at most eight other agents. The
+    // filtered pressure can outlive a contact after the first tick.
+    return s[3] > 0 && s[3] <= 8 * agents && s[4] > 0 && s[4] <= agents &&
+           (tick != 0 || s[4] <= s[3])
+}
+
+// The plain distant draw and both indexed draws share the five-word
+// Vulkan record layout. Check every range, including its zero offsets.
+func draws(s: []u32, args: []u8, indirect: []u8) -> bool {
+    for j in 0..3 {
+        var vertices = s[1] * 960
+        var instances: u32 = 1
+        if j == 0 { vertices = 6; instances = s[2]; }
+        if indirect.len != 0 && word(indirect, j * 4) != instances { return false; }
+        if args.len != 0 {
+            let at = j * 20
+            if word(args, at) != vertices || word(args, at + 4) != instances ||
+               word(args, at + 8) != 0 || word(args, at + 12) != 0 || word(args, at + 16) != 0 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func check(dir: str, control: bool, expected: usize) -> usize uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var buf: [4096]u8
+    let bytes = read(dir, "feedback.bin", reports[..])
+    let size = bytes / reportBytes
+    if bytes % reportBytes != 0 || size < 4 || (control && size != expected) {
+        eprintln("Expected 4 to 256 complete feedback records and matching replay lengths")
+        return 0
+    }
+    var stride: usize
+    var countStride: usize
+    if fs.exists(file(buf[..], dir, "arguments.bin")) {
+        stride = drawBytes
+        if read(dir, "arguments.bin", arguments[..]) != stride * size {
+            eprintln("Expected three indirect argument records per frame")
+            return 0
+        }
+    }
+    if fs.exists(file(buf[..], dir, "indirect.bin")) {
+        countStride = 12
+        if read(dir, "indirect.bin", counts[..]) != countStride * size {
+            eprintln("Expected three indirect counts per frame")
+            return 0
+        }
+    }
+    var changes: [3]usize
+    var moved = false
+    var cycled = false
+    var s: [16]u32
+    var peak: [16]u32
+    for tick in 0..size {
+        let offset = tick * reportBytes
+        let at = tick * stride
+        let n = tick * countStride
+        for i in 0..16 {
+            s[i] = word(reports[..], offset + 4 * i)
+            if s[i] > peak[i] { peak[i] = s[i]; }
+        }
+        if !valid(s[..], tick as u32, control) {
+            eprintln("Invalid crowd statistics on frame {} in {}", tick + 1, dir)
+            return 0
+        }
+        if !draws(s[..], arguments[at..(at + stride)], counts[n..(n + countStride)]) {
+            eprintln("Unexpected crowd draw range on frame {} in {}", tick + 1, dir)
+            return 0
+        }
+        if tick != 0 {
+            if s[10] != word(reports[..], 40) { moved = true; }
+            if s[13] != word(reports[..], 52) { cycled = true; }
+        }
+        if control {
+            if s[10] != word(baseline[..], offset + 40) { changes[0] += 1; }
+            if s[13] != word(baseline[..], offset + 52) { changes[1] += 1; }
+            if !text.Equal(reports[(offset + 20)..(offset + 40)], baseline[(offset + 20)..(offset + 40)]) {
+                changes[2] += 1
+            }
+        }
+    }
+    // A camera aimed at the ground can see only close runners.
+    // The default sweep must exercise the distant draw somewhere.
+    if peak[2] == 0 {
+        eprintln("Expected the sweep to reach the distant crowd")
+        return 0
+    }
+    if !moved || !cycled {
+        eprintln("Expected both joint motion and changing gait phases")
+        return 0
+    }
+    if control {
+        if changes[0] == 0 || changes[1] == 0 || changes[2] == 0 {
+            eprintln("Expected interactions to change joint poses, gait phases and speed or blend populations")
+            return 0
+        }
+        println("Interaction changed joint samples on {} frames, gait phases on {} and clip populations on {}",
+                changes[0], changes[1], changes[2])
+    } else {
+        for i in 0..bytes { baseline[i] = reports[i]; }
+    }
+    println("Checked {} frames of {} agents and {} draw arguments. Peak skinned = {}, distant = {}",
+            size, agents, size * stride / 20, peak[1], peak[2])
+    println("Peak directed contacts = {}, responding = {}, idle/walk blends = {}, walk/run blends = {}",
+            peak[3], peak[4], peak[8], peak[9])
+    println("Last frame idle = {}, walking = {}, running = {}, valid joint samples = {}", s[5], s[6], s[7], s[11])
+    return size
+}
+
+// validate.Check bounds every command and bulk range before this scan.
+// Rebuild only the control word and the CRC for each submitted frame.
+func disable(mut data: []mut u8, count: usize) -> bool {
+    var start: usize
+    var clock: u32
+    for tick in 0..count {
+        let frame = data[start..].as_bytes()
+        let end = 96 + (word(frame, 36) as usize)
+        var at: usize = 96
+        var offset: usize
+        while at < end {
+            let op = word(frame, at)
+            if op == 16 && word(frame, at + 12) == 16 && word(frame, at + 16) == 136 {
+                if clock != 0 || tick != 0 { return false; }
+                clock = word(frame, at + 8)
+            }
+            if op == 48 && word(frame, at + 8) == clock {
+                if offset != 0 || word(frame, at + 12) != 0 || word(frame, at + 20) != 16 { return false; }
+                offset = word(frame, at + 16) as usize
+            }
+            at += word(frame, at + 4) as usize
+        }
+        if offset == 0 || word(frame, offset) != tick as u32 || word(frame, offset + 8) != 0 ||
+           word(frame, offset + 12) != tick as u32 { return false; }
+        let next = start + (word(frame, 8) as usize)
+        store(data, start + offset + 8, 1)
+        store(data, start + 56, 0)
+        let crc = crypto.Crc32cBytes(data[start..next].as_bytes())
+        store(data, start + 56, crc)
+        start = next
+    }
+    return start == data.len
+}
+
+func transfer(dir: str, name: str, bytes: []u8, create: bool) -> bool uses /fs:rw {
+    var buf: [4096]u8
+    let dest = file(buf[..], dir, name)
+    if create {
+        let result = fs.write_file(dest, bytes)
+        return result.err == 0 && result.val == bytes.len
+    }
+    let fd = fs.open_ro(dest)
+    if fd.err != 0 { return false; }
+    defer fs.close(fd.val)
+    let size = fs.fsize(fd.val)
+    if size.err != 0 || size.val != bytes.len as u64 { return false; }
+    var at: usize
+    var chunk: [16384]u8
+    while at < bytes.len {
+        let n = fs.pread(fd.val, at as u64, chunk[..])
+        if n.err != 0 || n.val == 0 || n.val > bytes.len - at ||
+           !text.Equal(bytes[at..(at + n.val)], chunk[0..n.val]) { return false; }
+        at += n.val
+    }
+    return true
+}
+
+func controlTrace(base: str, other: str, count: usize, create: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    var packets: [countCapacity]u8
+    var table: [6144]u8
+    let n = read(base, "inputs.bin", packets[..])
+    let t = read(base, "pipelines.bin", table[..])
+    let length = read(base, "frames.bin", frames[..])
+    if n != count * 12 || t == 0 || length == 0 { return false; }
+    let side = word(packets[..], 0)
+    for i in 1..count {
+        if word(packets[..], i * 12) != side { return false; }
+    }
+    if validate.Check(frames[0..length], table[0..t], side) != count as u32 ||
+       !disable(frames[0..length], count) { return false; }
+    if create {
+        var buf: [4096]u8
+        if !fs.exists(other) || fs.exists(file(buf[..], other, "frames.bin")) ||
+            fs.exists(file(buf[..], other, "inputs.bin")) || fs.exists(file(buf[..], other, "pipelines.bin")) {
+            return false
+        }
+    }
+    return transfer(other, "inputs.bin", packets[0..n], create) && transfer(other, "pipelines.bin", table[0..t], create) &&
+           transfer(other, "frames.bin", frames[0..length], create)
+}
+
+func main() -> i32 uses /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    let create = os.argc() == 4 && os.argv(2) == "--no-interaction"
+    if os.argc() != 2 && os.argc() != 3 && !create || (os.argc() > 1 && os.argv(1) == "--help") {
+        eprintln("usage: crowdcheck BASE [CONTROL | --no-interaction NEW-TRACE]")
+        return 2
+    }
+    for i in 1..os.argc() {
+        if os.argv(i).len == 0 || os.argv(i).len > 4000 { return 2; }
+    }
+    let dir = os.argv(1)
+    let count = check(dir, false, 0)
+    if count == 0 { return 1; }
+    if os.argc() == 2 { return 0; }
+    let other = os.argv(os.argc() - 1)
+    if !controlTrace(dir, other, count, create) {
+        eprintln("Expected an existing empty destination or identical inputs, pipelines and frame commands except the interaction bit")
+        return 1
+    }
+    if create {
+        println("Wrote matched no-interaction trace to {}", other)
+    } else if check(other, true, count) != count {
+        return 1
+    }
+    return 0
+}

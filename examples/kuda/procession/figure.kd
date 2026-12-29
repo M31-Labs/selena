@@ -1,0 +1,223 @@
+pkg procession
+
+// Runner coordinates are metres. +Y is up, +Z faces down the track.
+// The skin shader uses the same joint order: pelvis, chest, head,
+// then paired thighs, shins, feet, upper arms and forearms.
+struct RunnerSection {
+    x: f32,
+    y: f32,
+    z: f32,
+    width: f32,
+    depth: f32,
+    pair: u32,
+    blend: f32,
+}
+
+struct RunnerPoint {
+    x: f32,
+    y: f32,
+    z: f32,
+    nx: f32,
+    nz: f32,
+    pair: u32,
+    blend: f32,
+}
+
+struct RunnerCursor {
+    count: usize,
+    failed: bool,
+}
+
+func runnerSection(x: f32, y: f32, z: f32, width: f32, depth: f32, a: u32, b: u32, blend: f32) -> RunnerSection {
+    return RunnerSection.{ x: x, y: y, z: z, width: width, depth: depth, pair: a + b * 16, blend: blend }
+}
+
+// Four-sided limbs and six-sided body sections both put a flat panel
+// across the front. Explicit stations keep the two producers identical.
+func runnerRim(s: RunnerSection, sides: usize, i: usize) -> RunnerPoint {
+    let x = [0.5f32, 1.0, 0.5, -0.5, -1.0, -0.5]
+    let z = [1.0f32, 0.0, -1.0, -1.0, 0.0, 1.0]
+    var u = x[i]
+    var v = z[i]
+    if sides == 4 {
+        u = 1.0f32
+        v = 1.0f32
+        if i >= 2 { u = -1.0f32; }
+        if i == 1 || i == 2 { v = -1.0f32; }
+    }
+    return RunnerPoint.{ x: s.x + s.width * u, y: s.y, z: s.z + s.depth * v,
+        nx: u, nz: v, pair: s.pair, blend: s.blend }
+}
+
+// A bind vertex uses two vec4 records. Slot 3 packs two four-bit joint
+// IDs. Slot 7 carries an integral finish and half a normalized weight.
+func runnerVertex(dst: &mut ProcessionRest, cur: &mut RunnerCursor, p: RunnerPoint, n: [3]f32, color: u32) {
+    let x = n[0] + 0.64f32 * p.nx
+    let z = n[2] + 0.64f32 * p.nz
+    let r = 1.0f32 / math.sqrt(x * x + n[1] * n[1] + z * z)
+    if (p.pair & 15) > 12 || (p.pair >> 4) > 12 || color > 7 || p.blend < 0 || p.blend > 1 ||
+       !SetProcessionRest(dst, 2 * cur.count, [p.x, p.y, p.z, p.pair as f32]) ||
+       !SetProcessionRest(dst, 2 * cur.count + 1, [x * r, n[1] * r, z * r, (color as f32) + 0.5f32 * p.blend]) {
+        cur.failed = true
+    }
+    cur.count += 1
+}
+
+func runnerFace(dst: &mut ProcessionRest, cur: &mut RunnerCursor, a: RunnerPoint, b: RunnerPoint, c: RunnerPoint, color: u32) {
+    let u = [b.x - a.x, b.y - a.y, b.z - a.z]
+    let v = [c.x - a.x, c.y - a.y, c.z - a.z]
+    let x = u[1] * v[2] - u[2] * v[1]
+    let y = u[2] * v[0] - u[0] * v[2]
+    let z = u[0] * v[1] - u[1] * v[0]
+    let len = math.sqrt(x * x + y * y + z * z)
+    if len <= 0.000001f32 { cur.failed = true; return; }
+    let n = [x / len, y / len, z / len]
+    runnerVertex(dst, cur, a, n, color)
+    runnerVertex(dst, cur, b, n, color)
+    runnerVertex(dst, cur, c, n, color)
+}
+
+// Skin weights belong to sections. Adjacent patches share the exact
+// positions and weights at a joint even when the fabric changes there.
+func runnerBand(dst: &mut ProcessionRest, cur: &mut RunnerCursor, lo: RunnerSection, hi: RunnerSection, sides: usize, color: u32, side: u32) {
+    for i in 0..sides {
+        let next = (i + 1) % sides
+        let a = runnerRim(lo, sides, i)
+        let b = runnerRim(lo, sides, next)
+        let c = runnerRim(hi, sides, next)
+        let d = runnerRim(hi, sides, i)
+        var finish = color
+        if i != sides - 1 && i != sides / 2 - 1 { finish = side; }
+        runnerFace(dst, cur, a, b, c, finish)
+        runnerFace(dst, cur, a, c, d, finish)
+    }
+}
+
+func runnerCap(dst: &mut ProcessionRest, cur: &mut RunnerCursor, rim: RunnerSection, sides: usize, rise: f32, color: u32) {
+    let center = RunnerPoint.{ x: rim.x, y: rim.y + rise, z: rim.z, pair: rim.pair, blend: rim.blend }
+    for i in 0..sides {
+        let a = runnerRim(rim, sides, i)
+        let b = runnerRim(rim, sides, (i + 1) % sides)
+        if rise >= 0 {
+            runnerFace(dst, cur, a, b, center, color)
+        } else {
+            runnerFace(dst, cur, b, a, center, color)
+        }
+    }
+}
+
+func runnerArm(dst: &mut ProcessionRest, cur: &mut RunnerCursor, side: f32, index: u32) {
+    let x = side * 0.208f32
+    let a = 9u32 + index
+    let b = 11u32 + index
+    let shoulder = runnerSection(x, 1.427, 0, 0.060, 0.086, 1, a, 0.68)
+    let sleeve = runnerSection(x, 1.307, 0, 0.060, 0.067, a, a, 0)
+    let elbow = runnerSection(x, 1.126, 0, 0.042, 0.046, a, b, 0.50)
+    let wrist = runnerSection(x, 0.865, 0, 0.029, 0.033, b, b, 0)
+    let hand = runnerSection(x, 0.793, 0.008, 0.037, 0.048, b, b, 0)
+    runnerCap(dst, cur, shoulder, 4, 0.059, 0)
+    runnerBand(dst, cur, sleeve, shoulder, 4, 0, 6)
+    runnerBand(dst, cur, elbow, sleeve, 4, 3, 3)
+    runnerBand(dst, cur, wrist, elbow, 4, 3, 3)
+    runnerBand(dst, cur, hand, wrist, 4, 3, 3)
+    runnerCap(dst, cur, hand, 4, -0.039, 3)
+}
+
+func runnerLeg(dst: &mut ProcessionRest, cur: &mut RunnerCursor, side: f32, index: u32) {
+    let x = side * 0.098f32
+    let a = 3u32 + index
+    let b = 5u32 + index
+    let c = 7u32 + index
+    let hip = runnerSection(x, 0.956, 0, 0.080, 0.104, 0, a, 0.33)
+    let shorts = runnerSection(x, 0.723, 0, 0.085, 0.092, a, a, 0)
+    let knee = runnerSection(x, 0.507, 0, 0.051, 0.056, a, b, 0.50)
+    let calf = runnerSection(x, 0.315, -0.009, 0.057, 0.059, b, b, 0)
+    let ankle = runnerSection(x, 0.106, -0.006, 0.038, 0.052, b, c, 0.27)
+    let shoe = runnerSection(x, 0.036, 0.064, 0.063, 0.144, c, c, 0)
+    let sole = runnerSection(x, 0.006, 0.064, 0.064, 0.145, c, c, 0)
+    runnerCap(dst, cur, hip, 4, 0.016, 2)
+    runnerBand(dst, cur, shorts, hip, 4, 2, 6)
+    runnerBand(dst, cur, knee, shorts, 4, 3, 3)
+    runnerBand(dst, cur, calf, knee, 4, 3, 3)
+    runnerBand(dst, cur, ankle, calf, 4, 1, 1)
+    runnerBand(dst, cur, shoe, ankle, 4, 4, 0)
+    runnerBand(dst, cur, sole, shoe, 4, 7, 7)
+    runnerCap(dst, cur, sole, 4, -0.006, 7)
+}
+
+func runnerHead(dst: &mut ProcessionRest, cur: &mut RunnerCursor, collar: RunnerSection) {
+    let chin = runnerSection(0, 1.593, 0.009, 0.079, 0.089, 2, 2, 0)
+    let temple = runnerSection(0, 1.709, 0, 0.111, 0.116, 2, 2, 0)
+    let band = runnerSection(0, 1.770, 0, 0.113, 0.122, 2, 2, 0)
+    let crown = runnerSection(0, 1.824, -0.015, 0.093, 0.098, 2, 2, 0)
+    runnerBand(dst, cur, collar, chin, 6, 3, 3)
+    runnerBand(dst, cur, chin, temple, 6, 3, 3)
+    runnerBand(dst, cur, temple, band, 6, 3, 5)
+    runnerBand(dst, cur, band, crown, 6, 0, 6)
+    runnerCap(dst, cur, crown, 6, 0.030, 0)
+}
+
+func runnerMark(x: f32, y: f32, z: f32, joint: u32) -> RunnerPoint {
+    return RunnerPoint.{ x: x, y: y, z: z, pair: joint * 17 }
+}
+
+// A thin panel with independently specified widths and depths at its
+// two ends. Reverse both widths to face the rear of the garment.
+func runnerPatch(dst: &mut ProcessionRest, cur: &mut RunnerCursor, lo: RunnerPoint, hi: RunnerPoint, w1: f32, w2: f32, color: u32) {
+    var a = lo
+    var b = lo
+    var c = hi
+    var d = hi
+    a.x -= w1
+    b.x += w1
+    c.x += w2
+    d.x -= w2
+    runnerFace(dst, cur, a, b, c, color)
+    runnerFace(dst, cur, a, c, d, color)
+}
+
+// Twenty triangles give the runner a brow, nose, cap visor and
+// contrasting race bibs. The forehead and bib panels follow rigid bones.
+func runnerDetails(dst: &mut ProcessionRest, cur: &mut RunnerCursor) {
+    for i in 0..2 {
+        let x = 0.031f32 - 0.062f32 * (i as f32)
+        runnerPatch(dst, cur, runnerMark(x, 1.689, 0.116, 2), runnerMark(x, 1.707, 0.119, 2), 0.009, 0.010, 5)
+    }
+    let a = runnerMark(-0.014, 1.658, 0.106, 2)
+    let b = runnerMark(0.014, 1.658, 0.106, 2)
+    let c = runnerMark(0, 1.703, 0.115, 2)
+    let d = runnerMark(0, 1.661, 0.136, 2)
+    runnerFace(dst, cur, a, d, c, 3)
+    runnerFace(dst, cur, d, b, c, 3)
+    runnerFace(dst, cur, a, b, d, 3)
+    runnerFace(dst, cur, a, c, b, 3)
+    runnerPatch(dst, cur, runnerMark(0, 1.744, 0.191, 2), runnerMark(0, 1.771, 0.098, 2), 0.082, 0.103, 4)
+    runnerPatch(dst, cur, runnerMark(0, 1.771, 0.098, 2), runnerMark(0, 1.782, -0.077, 2), 0.103, 0.084, 4)
+    for i in 0..2 {
+        let s = 1.0f32 - 2.0f32 * (i as f32)
+        runnerPatch(dst, cur, runnerMark(0, 1.268, 0.115f32 * s, 1), runnerMark(0, 1.386, 0.126f32 * s, 1), 0.072f32 * s, 0.085f32 * s, 1)
+        runnerPatch(dst, cur, runnerMark(0, 1.291, 0.120f32 * s, 1), runnerMark(0, 1.360, 0.126f32 * s, 1), 0.041f32 * s, 0.012f32 * s, 4)
+    }
+}
+
+func BuildRunner(dst: &mut ProcessionRest) -> bool {
+    var cur: RunnerCursor
+    let seat = runnerSection(0, 0.888, 0, 0.175, 0.114, 0, 0, 0)
+    let waist = runnerSection(0, 1.014, 0, 0.162, 0.102, 0, 1, 0.27)
+    let ribs = runnerSection(0, 1.236, 0, 0.168, 0.108, 1, 1, 0)
+    let chest = runnerSection(0, 1.422, 0, 0.226, 0.126, 1, 1, 0)
+    let collar = runnerSection(0, 1.534, 0, 0.064, 0.070, 1, 2, 0.32)
+    runnerCap(dst, &mut cur, seat, 6, -0.012, 2)
+    runnerBand(dst, &mut cur, seat, waist, 6, 2, 2)
+    runnerBand(dst, &mut cur, waist, ribs, 6, 0, 6)
+    runnerBand(dst, &mut cur, ribs, chest, 6, 0, 0)
+    runnerBand(dst, &mut cur, chest, collar, 6, 1, 0)
+    runnerHead(dst, &mut cur, collar)
+    for i in 0..2 {
+        let side = 1.0f32 - 2.0f32 * (i as f32)
+        runnerArm(dst, &mut cur, side, i as u32)
+        runnerLeg(dst, &mut cur, side, i as u32)
+    }
+    runnerDetails(dst, &mut cur)
+    return !cur.failed && cur.count == 960
+}

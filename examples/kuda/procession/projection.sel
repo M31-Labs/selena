@@ -1,0 +1,16 @@
+material Shadows {
+    param eye : vec4
+    param sun : vec4
+    instance pose : vec4
+    varying shadowPoint : vec2
+
+    vertex(geo) -> vec4 {
+        let foot = geo.position.xz - sun.xz * (geo.position.y / sun.y)
+        shadowPoint = foot
+        return mvp * vec4f(foot.x,0.0,foot.y,1.0)
+    }
+    surface(geo) -> color {
+        let fade = smoothstep(8.0,28.0,length(eye.xz-geo.shadowPoint))
+        return mix(vec3(0.29,0.235,0.285),vec3(0.79,0.625,0.53),fade)
+    }
+}

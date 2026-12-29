@@ -1,0 +1,126 @@
+pkg procession
+
+import source "figure.kd"
+import shader "routes.sel" as routes
+import shader "flow.sel" as flow
+import shader "cull.sel" as cull
+import shader "pack.sel" as pack
+import shader "skin.sel" as skin
+import shader "audit.sel" as audit
+import shader "plaza.sel" as plaza
+import shader "distance.sel" as distance
+import shader "projection.sel" as projection
+import shader "jersey.sel" as jersey
+import shader "finish.sel" as finish
+
+import (
+    std.math as trig
+    std.scene3d as gpu
+    std.selena as sim
+    std.wire
+)
+
+const corners: u32 = 512 * 960
+
+// Feedback is diagnostic. Simulation, visibility and animation never
+// depend on the host delivering a particular readback on time.
+@export("scene_feedback")
+func SceneFeedback(mut state: []mut u8, event: []u8) -> u32 {
+    if state.len != 32 || event.len != 64 { return 0; }
+    var counts = wire.NewByteReader(event)
+    if wire.ReadU32LE(&mut counts) != 65536 { return 0; }
+    let near = wire.ReadU32LE(&mut counts)
+    let far = wire.ReadU32LE(&mut counts)
+    if near > 512 || far > 65536 - near { return 0; }
+    var frame = wire.NewByteReader(state.as_bytes())
+    var tag = wire.NewByteReader(event[56..])
+    let serial = wire.ReadU32LE(&mut tag)
+    if serial == 0 || serial > wire.ReadU32LE(&mut frame) { return 0; }
+    return 1
+}
+
+func prepare(mut out: []mut u8, s: &Procession) -> bool {
+    // The compute shader emits interleaved position, normal and UV
+    // for each corner. Only the rest pose and linear indices cross once.
+    gpu.GpuResBuffer(out, s.indices, corners * 4, 24)
+    let at = gpu.GpuMapWriteBuffer(out, s.indices, (corners * 4) as usize)
+    if at == 0 { return false; }
+    var w = wire.NewByteWriter(out[at..(at + (corners as usize) * 4)])
+    for i in 0..(corners as usize) {
+        if !wire.WriteU32LE(&mut w, i as u32) { return false; }
+    }
+    var bindPose: ProcessionRest
+    if !BuildRunner(&mut bindPose) { return false; }
+    UploadProcessionRest(out, s, &bindPose)
+    return true
+}
+
+func camera(mut out: []mut u8, s: &Procession, motion: u32, x: f32, y: f32) -> bool {
+    var yaw = 0.53f32 + 6.283185307f32 * ((motion % 4096) as f32) / 4096.0f32
+    var pitch = 0.51f32
+    if x >= 0 {
+        yaw = 0.53f32 + 6.283185307f32 * (x - 0.5f32)
+        pitch = 1.26f32 - 1.06f32 * y
+    }
+    let a = trig.SinCosF32(yaw)
+    let b = trig.SinCosF32(pitch)
+    let eye = [7.4f32 * a.sin * b.cos, 1.0f32 + 7.4f32 * b.sin, 7.4f32 * a.cos * b.cos]
+    let target = [0.0f32, 1.0f32, 0.0f32]
+    var view = jersey.Defaults()
+    view.eye = [eye[0], eye[1], eye[2], 1.0f32]
+    view.sun = [-0.62f32, 0.76f32, 0.25f32, 0.0f32]
+    view.normalMatrix = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    if !gpu.PerspectiveMatrix(view.mvp[..], eye[..], target[..], 0.85f32, 1.0f32, 0.17f32, 90.0f32) { return false; }
+    var block: jersey.UniformBlock
+    if !jersey.Pack(block.bytes[..], &view) { return false; }
+    gpu.GpuOpWriteBuffer(out, s.camera, 0, block.bytes[..].as_bytes())
+    return true
+}
+
+@export("scene_frame")
+func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len != 32 || (packet.len != 12 && packet.len != 16) { return 0; }
+    var input = wire.NewByteReader(packet)
+    let side = wire.ReadU32LE(&mut input)
+    let x = wire.ReadF32LE(&mut input)
+    let y = wire.ReadF32LE(&mut input)
+    if side == 0 || side > ProcessionMaxSide || !trig.IsFiniteF32(x) || !trig.IsFiniteF32(y) ||
+        (x < 0 && x != -1) || x > 1 || (y < 0 && !(x == -1 && y == -1)) || y > 1 { return 0; }
+    var current = wire.NewByteReader(state.as_bytes())
+    let tick = wire.ReadU32LE(&mut current)
+    let priorSide = wire.ReadU32LE(&mut current)
+    var phase = wire.ReadU32LE(&mut current)
+    var fraction = wire.ReadU32LE(&mut current)
+    if tick >= 32768 * 65535 || (tick != 0 && priorSide != side) { return 0; }
+    var steps: u32 = 1
+    if packet.len == 16 {
+        let delta = sim.AdvanceSimulation(fraction, wire.ReadU32LE(&mut input), 60, 4)
+        if !delta.valid { return 0; }
+        steps = delta.steps
+        fraction = delta.remainder
+    }
+    if tick != 0 { phase = (phase + steps) % 262144; } else { steps = 1; }
+    var uploads = gpu.RenderBudget.{ writes: 2 }
+    if tick == 0 { uploads.writes = 5; }
+    if !BeginProcession(out, tick, side, uploads) { return 0; }
+    var slots: gpu.ResourceSlots
+    let s = AllocateProcession(&mut slots)
+    if tick == 0 {
+        if !CreateProcession(out, &s, side) || !prepare(out, &s) { return 0; }
+    }
+    if !camera(out, &s, phase, x, y) { return 0; }
+    var step: ProcessionClock
+    if !SetProcessionClock(&mut step, 0, phase) || !SetProcessionClock(&mut step, 1, steps) ||
+        !SetProcessionClock(&mut step, 2, 0) || !SetProcessionClock(&mut step, 3, tick) { return 0; }
+    UploadProcessionClock(out, &s, &step)
+    let mesh = gpu.Mesh.{ vertexCount: corners, indexCount: corners, partCount: 1, radius: 1.0f32 }
+    let n = DrawProcession(out, &s, tick, mesh)
+    if n != 0 {
+        var next = wire.NewByteWriter(state)
+        wire.WriteU32LE(&mut next, tick + 1)
+        wire.WriteU32LE(&mut next, side)
+        wire.WriteU32LE(&mut next, phase)
+        wire.WriteU32LE(&mut next, fraction)
+    }
+    return n
+}

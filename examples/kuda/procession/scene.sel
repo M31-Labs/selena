@@ -1,0 +1,44 @@
+// Only the nearest visible runners need a deformed mesh. Every agent
+// participates in the neighborhood pass even behind the camera.
+@budget(vram = 128MiB, commands = 12288, maxSide = 2048)
+graph Procession(size: uvec2) {
+    uniform camera: jersey
+    buffer clock: upload(u32, 4)
+    buffer routeSlices: storage(vec4, 262144)
+    buffer walkers: history(vec4, 131072)
+    buffer contacts: storage(u32, 65536)
+    buffer ranks: storage(u32, 65536)
+    buffer offsets: storage(u32, 513)
+    buffer draws: storage(u32, 5)
+    buffer farDraw: storage(u32, 4)
+    buffer unitPose: storage(vec4, 1)
+    buffer runners: storage(vec4, 1024)
+    buffer distant: storage(vec4, 65536)
+    buffer rest: upload(vec4, 1920)
+    buffer bodies: storage(vec4, 983040)
+    buffer jointAudit: storage(vec4, 512)
+    buffer stats: feedback(u32, 16)
+    resource color: texture2d(rgba16float, size)
+    resource depth: textureDepth2d(size)
+    resource cast: textureDepth2d(size)
+    resource backdrop: textureDepth2d(size)
+
+    pass layout = compute routes.routes(frame: camera, clock: clock, targets: routeSlices) dispatch(1024, 1, 1)
+    pass simulate = compute flow.flow(frame: camera, clock: clock, targets: routeSlices,
+        walkers: walkers, contacts: contacts) dispatch(1024, 1, 1)
+    pass visibility = compute cull.choose(frame: camera, walkers: walkers, ranks: ranks,
+        offsets: offsets, draws: draws, farDraw: farDraw, unitPose: unitPose) dispatch(1, 1, 1)
+    pass scatter = compute pack.gather(frame: camera, walkers: walkers, ranks: ranks,
+        offsets: offsets, runners: runners, distant: distant) dispatch(1024, 1, 1)
+    pass rig = compute skin.skin(frame: camera, runners: runners, args: draws,
+        rest: rest, bodies: bodies, jointAudit: jointAudit) dispatch(512, 1, 1)
+    pass measure = compute audit.count(frame: camera, clock: clock, walkers: walkers,
+        contacts: contacts, jointAudit: jointAudit, draws: draws, farDraw: farDraw,
+        stats: stats) dispatch(1, 1, 1)
+
+    pass track = render plaza(camera) -> color(color)
+    pass horizon = render distance(camera) indirect(distant, farDraw, 1) -> load(color), depth(backdrop)
+    pass shadows = render projection(camera) indirect(unitPose, draws, 1) vertices(bodies) -> load(color), depth(cast)
+    pass racers = render jersey(camera) indirect(unitPose, draws, 1) vertices(bodies) -> load(color), depth(depth)
+    pass finish = post finish(camera, selScene: color) -> color(swapchain)
+}

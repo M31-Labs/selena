@@ -38,8 +38,8 @@ func targetName(s: &Shader, id: str) -> bool {
 }
 
 func renderOptions(p: &mut Parser) -> bool {
-    if p.shader.kind != "screen" || p.shader.targets.render {
-        return diagnose(p, "one render block on a screen material")
+    if (p.shader.kind != "screen" && p.shader.kind != "mesh") || p.shader.targets.render {
+        return diagnose(p, "one render block on a mesh or screen material")
     }
     p.shader.targets.render = true
     if !need(p, "{") {
@@ -337,7 +337,7 @@ func layoutTargets(out: &mut Code, s: &Shader) {
     if s.targets.writesDepth {
         put(out, ",\"writesDepth\":true")
     }
-    if s.kind == "screen" && (hasTargets(s) || s.targets.render) {
+    if s.targets.render || (s.kind == "screen" && hasTargets(s)) {
         put(out, ",\"pipeline\":{")
         targetState(out, s)
         put(out, "}")

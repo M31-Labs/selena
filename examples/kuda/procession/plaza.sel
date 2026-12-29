@@ -1,0 +1,24 @@
+material Track kind screen {
+    render { blend opaque depth off }
+    param eye : vec4
+    param sun : vec4
+
+    surface(screen) -> color {
+        let q = screen.uv - vec2(0.5)
+        let forward = normalize(vec3(0.0,1.0,0.0) - eye.xyz)
+        let right = normalize(cross(forward,vec3(0.0,1.0,0.0)))
+        let up = cross(right,forward)
+        let ray = forward + (q.x*right - q.y*up)*0.905166
+        let t = eye.y/max(-ray.y,0.001)
+        let spot = eye.xz + ray.xz*t
+        let line = abs(fract(spot.x/3.0 + 0.5)-0.5)*3.0
+        let band = abs(fract(spot.y/24.0 + 0.425)-0.5)*24.0
+        let width = min(0.14,max(0.001,fwidth(spot.x)))
+        let marking = 1.0 - smoothstep(0.012,0.026+width,min(line,0.36*band))
+        let stripe = 1.0 - smoothstep(0.18,0.21+width,abs(band-0.53))
+        let base = mix(vec3(0.805,0.638,0.53),vec3(0.86,0.41,0.26),stripe)
+        let paint = mix(base,vec3(0.98,0.913,0.78),marking*0.92)
+        let sky = mix(vec3(0.99,0.85,0.72),vec3(0.70,0.838,0.87),smoothstep(0.0,0.20,ray.y))
+        return mix(paint,sky,smoothstep(8.0,40.0,t))
+    }
+}

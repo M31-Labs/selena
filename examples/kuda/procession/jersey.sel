@@ -1,0 +1,48 @@
+fn team(t: float) -> vec3 {
+    if t < 0.5 { return vec3(0.98,0.215,0.085) }
+    if t < 1.5 { return vec3(0.02,0.51,0.54) }
+    if t < 2.5 { return vec3(1.0,0.63,0.045) }
+    if t < 3.5 { return vec3(0.21,0.30,0.81) }
+    if t < 4.5 { return vec3(0.96,0.38,0.40) }
+    if t < 5.5 { return vec3(0.81,0.93,0.61) }
+    if t < 6.5 { return vec3(0.14,0.25,0.35) }
+    return vec3(0.95,0.93,0.83)
+}
+
+material Runners {
+    param eye : vec4
+    param sun : vec4
+    instance pose : vec4
+    varying point : vec3
+    varying n : vec3
+    varying code : vec2
+
+    vertex(geo) -> vec4 {
+        point = geo.position
+        n = geo.normal
+        code = geo.uv
+        return mvp * vec4f(geo.position,1.0)
+    }
+
+    surface(geo) -> color {
+        let t = floor(geo.code.y + 0.5)
+        let layer = geo.code.x
+        let fabric = team(t)
+        var base = fabric
+        if layer > 0.5 { base = vec3(0.98,0.95,0.84) }
+        if layer > 1.5 { base = vec3(0.085,0.129,0.21) }
+        if layer > 2.5 { base = mix(vec3(0.44,0.21,0.17),vec3(1.0,0.70,0.475),fract(0.53+t*0.38)) }
+        if layer > 3.5 { base = vec3(1.0,0.72,0.12) }
+        if layer > 4.5 { base = vec3(0.135,0.083,0.10) }
+        if layer > 5.5 { base = mix(fabric, vec3(0.97,0.95,0.83),0.48) }
+        if layer > 6.5 { base = vec3(0.08,0.09,0.16) }
+        let view = normalize(eye.xyz - geo.point)
+        let n = normalize(geo.n)
+        let light = max(0.0,dot(n,sun.xyz))
+        let rim = pow(1.0 - max(0.0,dot(n,view)),3.0)
+        let sky = vec3(0.60,0.61,0.69) + n.y * vec3(0.035,0.095,0.15)
+        let lit = base * (sky + vec3(0.65,0.55,0.44) * light) + vec3(0.11,0.09,0.065) * rim
+        let shoes = 0.69 + 0.31 * smoothstep(0.0,0.32,geo.point.y)
+        return mix(lit * shoes,vec3(0.99,0.85,0.72),smoothstep(8.0,34.0,length(eye.xyz-geo.point))*0.77)
+    }
+}
