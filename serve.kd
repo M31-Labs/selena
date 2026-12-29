@@ -518,6 +518,19 @@ func main() -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro 
     let checkMode = (arg == "cull" || arg == "opal" || streamStudy(arg)) && os.argc() == 3 && os.argv(2) == "check"
     var check = arg == "check" || checkMode
     var root: str = "dist/scene"
+    if arg == "--stream" {
+        let verifyOnly = os.argc() == 4 && os.argv(3) == "check"
+        if os.argc() != 3 && !verifyOnly {
+            println("Usage: kuda run serve.kd -- --stream directory [check]")
+            return 2
+        }
+        let bundle = os.argv(2)
+        if !available(bundle,"index.html") || !available(bundle,"producer.wasm") || !available(bundle,"kgpu.mjs") {
+            println("Expected a directory built with selena --stream.")
+            return 1
+        }
+        return serve(bundle,"--stream",verifyOnly)
+    }
     if arg == "--scene" {
         check = os.argv(4) == "check"
         if os.argc() != 4 && !(os.argc() == 5 && check) {
@@ -536,7 +549,7 @@ func main() -> i32 uses /io/stdout:wo, /fs:ro, /net/tcp:rw, /proc:exec, /env:ro 
             return serve(root, "--stream", check)
         }
     } else if (os.argc() > 2 && !checkMode) || arg == "--help" {
-        println("Usage: kuda run serve.kd [-- pulse|cull [check]|opal [check]|tide [check]|lantern [check]|solstice [check]|meridian [check]|check|directory]")
+        println("Usage: kuda run serve.kd [-- pulse|cull [check]|opal [check]|tide [check]|lantern [check]|solstice [check]|meridian [check]|--stream directory [check]|check|directory]")
         if arg == "--help" && os.argc() == 2 {
             return 0
         }

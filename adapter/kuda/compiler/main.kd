@@ -270,8 +270,44 @@ func wasmFile(src: str, material: str, output: str, assets: str, portable: bool)
     return cleanup(root) && ok
 }
 
-// The native compiler imports only this entry point. Keep process execution
-// and project discovery in the outer driver.
+// The native CLI and embedded Kuda callers use the same stage buffers.
+struct StageCode {
+    wgsl: [32768]u8,
+    metal: [32768]u8,
+    cb: [24576]u8,
+    mb: [24576]u8,
+    render: usize,
+    vertex: usize,
+    compute: usize,
+    kernel: usize,
+}
+
+func lowerStage(src: str, parser: &mut Parser, out: &mut StageCode) -> bool uses /io/stderr:wo {
+    var render = Code.{ data: out.wgsl[..] }
+    var vertex = Code.{ data: out.metal[..] }
+    var compute = Code.{ data: out.cb[..] }
+    var kernel = Code.{ data: out.mb[..] }
+    parser.src = src
+    if !translate(parser, &mut compute, &mut render, &mut kernel, &mut vertex) {
+        eprintln("line {}: expected {}, got '{}'", parser.badLine, parser.problem, parser.bad)
+        return false
+    }
+    out.render = render.n
+    out.vertex = vertex.n
+    out.compute = compute.n
+    out.kernel = kernel.n
+    return true
+}
+
+// Compile one in-memory Selena source into a caller-created directory.
+func CompileStage(src: str, dir: str) -> bool uses /fs:rw, /io/stderr:wo {
+    if src.len == 0 || src.len > 1048576 || dir == "" { return false; }
+    var parser: Parser
+    var out: StageCode
+    if !lowerStage(src, &mut parser, &mut out) { return false; }
+    return writeStage(dir, &parser.shader, out.cb[..out.compute], out.wgsl[..out.render], out.mb[..out.kernel], out.metal[..out.vertex])
+}
+
 func NativeCommand() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 3 {
         return 2
@@ -291,7 +327,7 @@ func NativeCommand() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     } else if wantCompute {
         path = os.argv(3)
     } else if os.argc() != 3 || (mode != "--check" && mode != "--wgsl" && mode != "--metal") {
-        eprintln("usage: shadernative --check INPUT.sel | --wgsl|--metal [--compute] INPUT.sel | --gltf MODEL NEW-FILE.ksm")
+        eprintln("usage: shadernative --check INPUT.sel | --stage INPUT.sel DIR | --wgsl|--metal [--compute] INPUT.sel | --gltf MODEL NEW-FILE.ksm")
         return 2
     }
     arena input(1MiB) {
@@ -300,37 +336,26 @@ func NativeCommand() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
             eprintln("cannot load shader {} (limit 1 MiB)", path)
             return 1
         }
-        var wgsl: [32768]u8
-        var metal: [32768]u8
-        var cb: [24576]u8
-        var mb: [24576]u8
-        var render = Code.{ data: wgsl[..], n: 0 }
-        var vertex = Code.{ data: metal[..], n: 0 }
-        var compute = Code.{ data: cb[..], n: 0 }
-        var kernel = Code.{ data: mb[..], n: 0 }
-        var parser: Parser
-        parser.src = str.from_bytes(data.val)
-        if !translate(&mut parser, &mut compute, &mut render, &mut kernel, &mut vertex) {
-            eprintln("line {}: expected {}, got '{}'", parser.badLine, parser.problem, parser.bad)
-            return 1
-        }
         if mode == "--stage" {
-            if !writeStage(dir, &parser.shader, cb[0..compute.n], wgsl[0..render.n], mb[0..kernel.n], metal[0..vertex.n]) {
-                return 1
-            }
-        } else if mode != "--check" {
-            if (wantCompute && compute.n == 0) || (!wantCompute && render.n == 0) {
+            if !CompileStage(str.from_bytes(data.val), dir) { return 1; }
+            return 0
+        }
+        var out: StageCode
+        var parser: Parser
+        if !lowerStage(str.from_bytes(data.val), &mut parser, &mut out) { return 1; }
+        if mode != "--check" {
+            if (wantCompute && out.compute == 0) || (!wantCompute && out.render == 0) {
                 eprintln("requested shader stage is absent")
                 return 1
             }
             if wantCompute && mode == "--wgsl" {
-                print(str.from_bytes(cb[0..compute.n]))
+                print(str.from_bytes(out.cb[..out.compute]))
             } else if wantCompute {
-                print(str.from_bytes(mb[0..kernel.n]))
+                print(str.from_bytes(out.mb[..out.kernel]))
             } else if mode == "--wgsl" {
-                print(str.from_bytes(wgsl[0..render.n]))
+                print(str.from_bytes(out.wgsl[..out.render]))
             } else {
-                print(str.from_bytes(metal[0..vertex.n]))
+                print(str.from_bytes(out.metal[..out.vertex]))
             }
         }
     }
