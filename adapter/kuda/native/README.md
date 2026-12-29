@@ -221,13 +221,40 @@ bin/kuda run adapter/kuda/native/replay -- --timing --trace dist/pressure-trace 
 bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/pressure --compare dist/million-sweep
 ```
 
-The control evicts the finer vertices on tick 8. The pinned coarse
-level covers ticks 8 through 11. The GPU refills the cache from the
-archive without asking Kuda to upload the mesh again. The checker
-reconstructs the vertex and index streams, checks that fallback changes
-near draws, verifies the distant counts stay unchanged and compares
-both endpoint images. Use `--flat` to check all 693 indirect counts
-against traversal with both hierarchies disabled.
+The [sweep checker](meshletcheck/motion.kd) reconstructs the geometry
+uploads, verifies reloaded vertices byte for byte and rejects draws from
+incomplete levels. The 256-pixel sweep retires and reloads 2,609 vertices
+with authored levels or 1,118 with generated levels. In both runs,
+37 transitions reverse toward billboards, three from fully visible meshes.
+
+`--pressure` limits the GPU to coarse detail on ticks 8 through 11 with
+the same uploads. The checker requires changed mesh counts during fallback,
+unchanged billboard counts and identical first and last images. Use
+`--flat` to compare all 693 indirect counts with both hierarchies disabled.
+
+If you run the native producer directly, keep `scene.pages` in its working
+directory. Kuda [reads and verifies](../../../docs/kuda.md#read-geometry-from-disk)
+the requested blocks. A `--trace` replay already contains the uploads.
+
+## Fill every promotion slot
+
+Reuse the sweep above. This control asks every visible distant ship to
+switch from a billboard to a mesh.
+
+```sh
+mkdir dist/saturate-trace
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/million-sweep --saturate dist/saturate-trace
+bin/kuda run adapter/kuda/native/replay -- --timing --trace dist/saturate-trace dist/saturate
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/saturate --compare dist/million-sweep
+```
+
+The [CPU projection](meshletcheck/distant.kd) checks that all 4,096 slots
+fill on every frame. Each remaining visible ship must keep its billboard.
+During a fade the ship appears in both draws and counts once toward
+visibility. The 33-frame sweep preserves 3,415,103 overflow billboard
+instances. Across those frames, 24,547 admissions start at one-eighth
+coverage after waiting seven or more frames. The images can differ
+because the control changes the geometry.
 
 ## Measure GPU time and calibrate occlusion
 
@@ -268,9 +295,9 @@ the input, pipeline table and both endpoint images with the zero control.
 It needs 32 valid warm device timings per run. Try `--sweep` or
 `--sweep=896` in place of `--size=896` to calibrate the moving camera.
 
-The motion and million presets keep the depth pass off for the first 16 ticks
-while detail levels arrive and start fading in. The tuner checks all
-32 warm samples and scores the 17 eligible frames on ticks 16 through 32.
+The motion and million presets keep the depth pass off for the first 16 ticks.
+The million presets also skip it whenever full geometry is unavailable.
+The tuner checks all 32 warm samples and scores ticks 16 through 32.
 The full timings remain in `timing.bin`.
 
 A count qualifies if its median beats zero by at least 3% and its 95th

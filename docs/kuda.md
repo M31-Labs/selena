@@ -935,13 +935,30 @@ bin/kuda run dist/million/scene.sel
 ```
 
 The [graph](../examples/kuda/meridian/fleet/million/graph.sel) animates
-1,048,576 ships in two fleets. Both update their bounds every frame.
-A flight contains 64 ships and a branch contains eight flights.
+1,048,576 ships. Add `--auto` after `--million` to generate the detail
+levels. Each frame has 21 indirect draws for the fleet, ten for shadows,
+one for distant silhouettes and ten for meshes in the camera view.
 
-| Fleet | Ships | Flights | Branches | Draws per tick |
-|---|---:|---:|---:|---|
-| Near | 100,352 | 1,568 | 196 | Ten indexed shadow draws and ten indexed camera draws |
-| Distant | 948,224 | 14,816 | 1,852 | One indirect draw of camera-facing quads |
+#### Switch between silhouettes and meshes
+
+The [distant shader](../examples/kuda/meridian/fleet/million/distant.sel)
+generates position, roll and size for 948,224 ships. The GPU tests their
+visibility, then [selects meshes](../examples/kuda/meridian/fleet/million/farview.sel)
+when a ship's projected diameter reaches 0.90% of the viewport height.
+Below 0.89% it switches back. An eight-step fade splits pixel coverage
+between the mesh and its [billboard](../examples/kuda/meridian/fleet/million/impostor.sel).
+Each visible ship keeps its own fade history as draw slots change.
+Leaving the view resets it.
+
+Up to 4,096 selected ships join the 100,352 near ships. A visible ship
+keeps its slot until it finishes fading back to a billboard. The
+[scan](../examples/kuda/meridian/fleet/million/farscan.sel) admits
+newcomers in ID order. A waiting ship keeps its whole billboard
+and starts at one-eighth mesh coverage when a slot opens.
+The mesh hierarchy has room for
+1,632 flights of 64 ships in 204 branches. At 512 pixels square and above,
+the camera requests full detail for promoted ships that cover at least
+1.15% of the viewport height. The sun chooses detail independently.
 
 The [near shader](../examples/kuda/meridian/fleet/million/animate.sel)
 rotates each hull around its own center and changes its scale. The fourth
@@ -952,29 +969,39 @@ normal cones with the hull. The cone test rounds both directions to a
 1/1,024 grid so the dot product fits exactly in a 32-bit float. Two
 extra grid steps account for rounding and keep grazing triangles visible.
 
-The [distant shader](../examples/kuda/meridian/fleet/million/distant.sel)
-generates positions, roll and scale from the ship ID and tick. The GPU
-tests branches, flights and individual ships against the camera. A prefix
-sum gives each visible flight a stable range in the draw buffer. The
-[silhouette material](../examples/kuda/meridian/fleet/million/impostor.sel)
-draws the distant formations over the sky before the near ships load
-the same color attachment. These ships stay in the distant group.
-
 #### Feed the vertex cache
+
+One hull supplies the whole fleet. Meridian sets a **400 KiB geometry
+budget** for the vertex cache, staging buffer, vertex directory and
+combined index buffer. `MeshDemandWindow` charges the full allocations
+before any upload. It returns zero bytes if they exceed the budget.
+The authored levels use 311,460 bytes and the generated levels use
+349,584 bytes. Dropping detail frees ranks for reuse within those
+allocations.
+
+The graph has a separate 128 MiB limit. At 2,048 × 2,048, `bin/kuda check`
+counts 127,534,576 bytes for its buffers and targets. This figure excludes
+external resources such as the model textures and index buffer, command
+storage and driver overhead.
 
 1. Call `std.scene3d.MeshVertexDirectory` with the spatial index order,
    one scratch byte per vertex and a destination of
    `4 * (levels + 1 + vertexCount)` bytes. The directory records
    cumulative vertex counts from coarse to fine, the page size and
    original vertex IDs in order of first use.
-2. Call `GpuStreamSpatialArchive` with the directory. Kuda sends the
-   coarsest records on tick zero, then at most 768 vertices and 1,365
-   triangles per tick in this example. Stop once both streams finish.
-3. The [request shader](../examples/kuda/meridian/fleet/million/request.sel)
-   estimates demand from the largest ship and queues one page ahead.
-   On the next tick the [fill shader](../examples/kuda/meridian/fleet/million/fill.sel)
-   writes those records to their original vertex IDs. Both views use
-   the finest complete level shared by the vertex and index streams.
+2. Pass the previous view's demand to `MeshDemandWindow`. Keep the
+   returned index cursor and ready vertex count for the next tick.
+   Below 96 pixels the example requests only coarse detail. Below
+   192 pixels or with an end-on view it caps detail at the middle level.
+3. Use `GpuStreamSpatialWindow` to send new vertices through a reusable
+   2,560-vertex staging buffer. Of 4,241 vertices, the first frame sends
+   718 for authored levels or 2,449 for generated levels. Later frames
+   send at most 768 vertices and 1,365 triangles each.
+4. The [fill shader](../examples/kuda/meridian/fleet/million/fill.sel)
+   restores original vertex IDs and clears retired records. The GPU
+   [publishes](../examples/kuda/meridian/fleet/million/request.sel) only
+   levels with complete vertex and index ranges. The coarse hull stays
+   available. Turning back reloads finer vertices and reuses uploaded indices.
 
 Use `vertices(buffer)` after an indexed draw to bind a computed mesh.
 Each vertex occupies two consecutive `vec4` records for position,
@@ -985,16 +1012,30 @@ pass sun = render shadow(light) indirect(casters, shadowDraw, 10)
     vertices(resident) -> depth(atlas)
 ```
 
-The first upload sends 718 of the 4,241 vertices for the authored
-levels or 2,449 for `--auto`. After both streams finish, Kuda sends
-only 80 bytes of camera data and a 16-byte clock per tick.
+When no geometry changes, a tick uploads 80 camera bytes and a 16-byte
+clock. Run the [native comparisons](../adapter/kuda/native/README.md#force-geometry-eviction)
+to check eviction, recovery and billboard coverage under load.
 
-The GPU services requests across frames without CPU readback. Source
-data comes from the bundled mesh. The graph reserves storage for both
-the incoming archive and the draw cache. Eviction clears records in the
-draw cache and leaves the allocation and archive intact. Use the
-[pressure replay](../adapter/kuda/native/README.md#force-geometry-eviction)
-to see the fallback and recovery.
+#### Read geometry from disk
+
+```sh
+bin/kuda selena --stream --native dist/million dist/million-native
+```
+
+The generated Kuda project uses `@paged_meshlets(3, 2, 5)` with authored
+levels or `@paged_meshlets(2, 2, 6)` with generated levels. This variant
+of `@spatial_meshlets` targets the windowed producer above. The native
+compiler packs vertices in first-use order followed by spatial indices.
+It embeds the directory, material table, texture data and meshlet bounds.
+
+For both `--million` and `--million --auto`, keep `scene.pages` beside
+`producer` and run it from that directory. The [Kuda reader](../adapter/kuda/compiler/pagereader.kd)
+uses synchronous `fs.pread` calls for the 4 KiB blocks a request touches.
+It checks each block against a SHA-256 digest embedded in the executable.
+If a requested block is missing or corrupt, the producer rejects that
+frame before submission. Frames that need no geometry make no page reads.
+The browser bundles the geometry. Both paths produce identical KGPU
+command bytes for the same project and input packets.
 
 ### Generate mesh levels at build time
 

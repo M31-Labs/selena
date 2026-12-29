@@ -44,6 +44,7 @@
 /adapter/kuda/native/meridiancheck/.kuda/
 /adapter/kuda/native/meshletcheck/.kuda/
 /adapter/kuda/testdata/geometry/.kuda/
+/adapter/kuda/testdata/pagecheck/.kuda/
 /examples/kuda/meridian/.kuda/
 /examples/kuda/meridian/fleet/.kuda/
 /examples/kuda/meridian/model/.kuda/

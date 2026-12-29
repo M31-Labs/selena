@@ -114,14 +114,15 @@ bin/kuda run examples/kuda/meridian/fleet -- dist/million --million
 bin/kuda run dist/million/scene.sel
 ```
 
-Drag to orbit the exhibit. Watch the near hulls turn as the distant
-formations cross the sky. Selena animates **1,048,576 ships**. The
-100,352 near ships use indexed meshes. The other 948,224 use small
-camera-facing silhouettes with independent position, roll and size.
+Drag to orbit **1,048,576 moving ships**. The GPU draws 100,352 near
+ships as meshes. The other 948,224 start as camera-facing silhouettes.
+As they grow on screen, up to 4,096 at a time can fade into meshes.
 
-The [GPU page queue](docs/kuda.md#page-geometry-for-a-million-ships)
-keeps the coarse hull available while finer vertices and triangles
-arrive. Append `--auto` after `--million` to try generated detail levels.
+The [geometry cache](docs/kuda.md#page-geometry-for-a-million-ships)
+keeps the coarse hull available and reloads fine detail as you turn.
+Append `--auto` after `--million` to generate the detail levels. The
+[native replays](adapter/kuda/native/README.md#force-geometry-eviction)
+test what happens when the cache shrinks or every mesh slot fills.
 
 ## Try Solstice
 
