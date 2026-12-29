@@ -1,0 +1,127 @@
+pkg scenecheck
+
+import std.scene
+
+func compose() {
+    let library = [
+        scene.Edit.{ path: "/Parts/Block", fields: scene.Diameter | scene.Density | scene.Visible,
+            values: scene.Values.{ diameterUm: 80000, densityKgM3: 7850.0, visible: true } },
+        scene.Edit.{ path: "/Parts/Hollow", fields: scene.Bore | scene.Reference, reference: "/Parts/Block",
+            values: scene.Values.{ boreUm: 24000 } },
+        scene.Edit.{ path: "/Pair/A", fields: scene.Reference, reference: "/Parts/Hollow" },
+        scene.Edit.{ path: "/Pair/B", fields: scene.Reference, reference: "/Parts/Hollow" }
+    ]
+    let revise = [
+        scene.Edit.{ path: "/Parts/Block", fields: scene.Bore | scene.Density,
+            values: scene.Values.{ boreUm: 40000, densityKgM3: 2700.0 } },
+        scene.Edit.{ path: "/Pair/B", fields: scene.Visible, values: scene.Values.{ visible: false } }
+    ]
+    let replace = [scene.Edit.{ path: "/Pair/B", fields: scene.Reference, reference: "/Parts/Block" }]
+    let clear = [scene.Edit.{ path: "/Pair/B", fields: scene.Reference }]
+    let layers = [
+        scene.Layer.{ name: "parts", edits: library[..] },
+        scene.Layer.{ name: "job", edits: revise[..] },
+        scene.Layer.{ name: "swap", edits: replace[..] },
+        scene.Layer.{ name: "clear", edits: clear[..] }
+    ]
+    assert(scene.Validate(layers[..]).status == scene.Ok)
+    let a = scene.Resolve(layers[..2], "/Pair/A")
+    let b = scene.Resolve(layers[..2], "/Pair/B")
+    assert(a.status == scene.Ok && b.status == scene.Ok && a.values.visible && !b.values.visible)
+    assert(scene.SameGeometry(&a, &b) && scene.Changes(&a, &b) == scene.RenderChange)
+    assert(b.values.boreUm == 24000 && b.values.densityKgM3 == 2700.0)
+    let bore = scene.Source(&b, scene.Bore)
+    assert(bore.path == "/Parts/Hollow" && bore.layer == "parts")
+    let density = scene.Source(&b, scene.Density)
+    assert(density.path == "/Parts/Block" && density.layer == "job")
+    assert(scene.Source(&b, scene.Reference).path == "/Pair/B")
+    let swapped = scene.Resolve(layers[..3], "/Pair/B")
+    assert(swapped.values.boreUm == 40000 && !scene.SameGeometry(&b, &swapped))
+    let cleared = scene.Resolve(layers[..], "/Pair/B")
+    assert(cleared.fields == (scene.Visible | scene.Reference) && cleared.reference == "")
+    assert(scene.Source(&cleared, scene.Reference).layer == "clear")
+    assert(scene.Source(&cleared, scene.Density).path == "")
+    let restored = scene.Resolve(layers[..2], "/Pair/B")
+    assert(scene.Changes(&restored, &b) == 0 && restored.reference == "/Parts/Hollow")
+}
+
+func effects() {
+    let v = scene.Values.{ asset: "hub", positionUm: [1i32, 2, 3], diameterUm: 4, boreUm: 2,
+        heightUm: 5, grooves: 7, toleranceUm: 8, color: [0.9f32, 0.8f32, 0.7f32],
+        metallic: 0.6f32, roughness: 0.5f32, visible: true, densityKgM3: 9.0, collision: true, dynamic: true }
+    let all = scene.GeometryFields | scene.RenderFields | scene.PhysicsFields | scene.Position
+    let base = [scene.Edit.{ path: "/A", fields: all, values: v },
+                scene.Edit.{ path: "/B", fields: scene.Reference, reference: "/A" }]
+    let layer = scene.Layer.{ name: "base", edits: base[..] }
+    let stack = [layer]
+    let a = scene.Resolve(stack[..], "/A")
+    let b = scene.Resolve(stack[..], "/B")
+    assert(b.fields == (all | scene.Reference) && scene.Changes(&a, &b) == 0)
+    assert(scene.Source(&b, scene.Asset | scene.Position).layer == "")
+    var bit: u32 = 1
+    while bit < scene.Reference {
+        // A masked zero or false overrides the inherited nonzero value.
+        let zero = [scene.Edit.{ path: "/B", fields: bit }]
+        let layers = [layer, scene.Layer.{ name: "zero", edits: zero[..] }]
+        let value = scene.Resolve(layers[..], "/B")
+        let origin = scene.Source(&value, bit)
+        assert(value.status == scene.Ok && origin.path == "/B" && origin.layer == "zero")
+        assert(scene.Source(&b, bit).path == "/A")
+        var want = scene.RenderChange
+        if (bit & scene.GeometryFields) != 0 { want = scene.GeometryChange | scene.PhysicsChange | scene.RenderChange; }
+        if (bit & scene.PhysicsFields) != 0 { want = scene.PhysicsChange; }
+        if bit == scene.Position { want = scene.TransformChange | scene.PhysicsChange | scene.RenderChange; }
+        assert(scene.Changes(&b, &value) == want && scene.Changes(&value, &b) == want)
+        bit *= 2
+    }
+    let absent = [scene.Edit.{ path: "/A" }]
+    let off = [scene.Edit.{ path: "/A", fields: scene.Dynamic }]
+    let defaults = [scene.Layer.{ name: "empty", edits: absent[..] }, scene.Layer.{ name: "static", edits: off[..] }]
+    let implicit = scene.Resolve(defaults[..1], "/A")
+    let explicit = scene.Resolve(defaults[..], "/A")
+    assert(scene.Changes(&implicit, &explicit) == scene.PhysicsChange)
+}
+
+func rejected(edit: scene.Edit, code: u32) {
+    let edits = [edit]
+    let layers = [scene.Layer.{ name: "bad", edits: edits[..] }]
+    let error = scene.Validate(layers[..])
+    assert(error.status == code && error.problem.layer == "bad" && error.problem.path == edit.path)
+}
+
+func errors() {
+    let paths = ["", "A", "/", "/2", "/A//X", "/A/2X", "/A/", "/A/..", "/A.__"]
+    for i in 0..paths.len { rejected(scene.Edit.{ path: paths[i] }, scene.InvalidPath); }
+    rejected(scene.Edit.{ path: "/A", fields: scene.Reference, reference: "../other" }, scene.InvalidPath)
+    rejected(scene.Edit.{ path: "/A", fields: scene.Reference, reference: "/A" }, scene.ReferenceCycle)
+    rejected(scene.Edit.{ path: "/A", fields: 32768 }, scene.InvalidField)
+    rejected(scene.Edit.{ path: "/A", fields: scene.Density, values: scene.Values.{ densityKgM3: -1.0 } }, scene.InvalidValue)
+    rejected(scene.Edit.{ path: "/A", fields: scene.Metallic, values: scene.Values.{ metallic: 1.1f32 } }, scene.InvalidValue)
+    let edits = [
+        scene.Edit.{ path: "/A", fields: scene.Reference, reference: "/B" },
+        scene.Edit.{ path: "/B", fields: scene.Reference, reference: "/C" },
+        scene.Edit.{ path: "/C", fields: scene.Reference, reference: "/D" },
+        scene.Edit.{ path: "/D", fields: scene.Reference, reference: "/B" }
+    ]
+    let clear = [scene.Edit.{ path: "/D", fields: scene.Reference }]
+    let layers = [scene.Layer.{ name: "loop", edits: edits[..] }, scene.Layer.{ name: "clear", edits: clear[..] }]
+    assert(scene.Validate(layers[..1]).status == scene.ReferenceCycle)
+    assert(scene.Validate(layers[..]).status == scene.Ok)
+    let duplicate = [layers[1], layers[1]]
+    assert(scene.Validate(duplicate[..]).status == scene.InvalidLayer)
+    let repeated = [edits[0], edits[0]]
+    let bad = [scene.Layer.{ name: "dup", edits: repeated[..] }]
+    assert(scene.Validate(bad[..]).status == scene.DuplicateEdit)
+    let short = [scene.Layer.{ name: "short", edits: edits[..3] }]
+    let missing = scene.Resolve(short[..], "/A")
+    assert(missing.status == scene.MissingTarget && missing.problem.path == "/C" && missing.reference == "/D")
+    assert(!scene.SameGeometry(&missing, &missing))
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    compose()
+    effects()
+    errors()
+    println("Scene composition passed reference swaps, clears, origins, all field masks, invalidation and rejection checks")
+    return 0
+}

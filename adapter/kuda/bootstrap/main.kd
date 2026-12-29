@@ -163,7 +163,7 @@ func stageSources(state: &mut crypto.Sha256State, dir: str, files: []str) -> boo
 }
 
 func sourceDigest(state: &mut crypto.Sha256State, project: str, mut out: []mut u8) -> str uses /fs:ro {
-    let files = ["cmd/kuda/selena_preview.kd", "stdlib/selena.kd", "stdlib/scene3d.kd", "stdlib/stdlib.go", "pkg/resolver.go", "internal/apidoc/catalog.go", "cmd/kuda/main.go", "cmd/kuda/cmd_build.go", "cmd/kuda/cmd_check.go", "cmd/kuda/cmd_run.go", "emit/c23/proc_runtime.go", "emit/js/scene3d.go", "emit/js/gpu_v2_mir.go"]
+    let files = ["cmd/kuda/selena_preview.kd", "stdlib/selena.kd", "stdlib/scene.kd", "stdlib/scene3d.kd", "stdlib/stdlib.go", "pkg/resolver.go", "internal/apidoc/catalog.go", "cmd/kuda/main.go", "cmd/kuda/cmd_build.go", "cmd/kuda/cmd_check.go", "cmd/kuda/cmd_run.go", "emit/c23/proc_runtime.go", "emit/js/scene3d.go", "emit/js/gpu_v2_mir.go"]
     var buf: [4096]u8
     for i in 0..files.len {
         if !hashFile(state, join(buf[..], project, files[i])) {
@@ -242,6 +242,12 @@ func stage(root: str, project: str, dest: str, state: &mut crypto.Sha256State) -
         eprintln("Kuda already provides std.selena")
         return false
     }
+    // Keep the bundled shader tool compatible with the standalone compiler's scene API.
+    var layerBuf: [4096]u8
+    let layers = join(layerBuf[..], project, "stdlib/scene.kd")
+    if layers.len == 0 || fs.exists(layers) || !stageFile("adapter/kuda/stdlib/scene.kd", layers) {
+        return false
+    }
     var serverBuf: [4096]u8
     let server = join(serverBuf[..], project, "cmd/kuda/selena_preview.kd")
     if server.len == 0 || fs.exists(server) {
@@ -282,7 +288,7 @@ func patch(project: str) -> bool uses /fs:rw, /io/stderr:wo {
     }
     var stdlibBuf: [4096]u8
     let stdlib = join(stdlibBuf[..], project, "stdlib/stdlib.go")
-    if !kgpu.Edit(stdlib, "\"sci\",", "\"scene3d\",\n\t\"sci\",\n\t\"selena\",") {
+    if !kgpu.Edit(stdlib, "\"sci\",", "\"scene\",\n\t\"scene3d\",\n\t\"sci\",\n\t\"selena\",") {
         return false
     }
     var resolverBuf: [4096]u8

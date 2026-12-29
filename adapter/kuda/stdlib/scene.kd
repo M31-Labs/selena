@@ -1,0 +1,284 @@
+// Shared scene description. Layers are ordered weakest to strongest.
+// All strings and slices borrow the caller's storage.
+pkg std.scene
+
+const Asset: u32 = 1
+const Position: u32 = 2
+const Diameter: u32 = 4
+const Bore: u32 = 8
+const Height: u32 = 16
+const Grooves: u32 = 32
+const Tolerance: u32 = 64
+const Color: u32 = 128
+const Metallic: u32 = 256
+const Roughness: u32 = 512
+const Visible: u32 = 1024
+const Density: u32 = 2048
+const Collision: u32 = 4096
+const Dynamic: u32 = 8192
+const Reference: u32 = 16384
+
+const GeometryFields: u32 = Asset | Diameter | Bore | Height | Grooves | Tolerance
+const RenderFields: u32 = Color | Metallic | Roughness | Visible
+const PhysicsFields: u32 = Density | Collision | Dynamic
+const valueFields: u32 = GeometryFields | Position | RenderFields | PhysicsFields
+
+struct Values {
+    asset: str,
+    densityKgM3: f64,
+    positionUm: [3]i32,
+    diameterUm: i32,
+    boreUm: i32,
+    heightUm: i32,
+    grooves: u32,
+    toleranceUm: u32,
+    color: [3]f32,
+    metallic: f32,
+    roughness: f32,
+    visible: bool,
+    collision: bool,
+    dynamic: bool,
+}
+
+// Only fields in the mask participate. Zero and false are explicit
+// opinions. An empty reference with the Reference bit set clears the arc.
+struct Edit {
+    path: str,
+    reference: str,
+    values: Values,
+    fields: u32,
+}
+
+struct Layer {
+    name: str,
+    edits: []Edit,
+}
+
+struct Origin {
+    layer: str,
+    path: str,
+}
+
+const Ok: u32 = 0
+const InvalidLayer: u32 = 1
+const InvalidPath: u32 = 2
+const DuplicateEdit: u32 = 3
+const InvalidField: u32 = 4
+const MissingTarget: u32 = 5
+const ReferenceCycle: u32 = 6
+const InvalidValue: u32 = 7
+
+struct Result {
+    values: Values,
+    reference: str,
+    problem: Origin,
+    sources: [15]Origin,
+    fields: u32,
+    status: u32,
+}
+
+// Query one field at a time. The empty origin means no authored opinion.
+func Source(result: &Result, field: u32) -> Origin {
+    var bit: u32 = 1
+    for i in 0..15 {
+        if field == bit { return result.sources[i]; }
+        bit *= 2
+    }
+    return Origin.{}
+}
+
+// Absolute paths with one or more ASCII identifier segments.
+func validPath(path: str) -> bool {
+    if path.len < 2 || path[0] != 47 { return false; }
+    var start = true
+    for i in 1..path.len {
+        let c = path[i]
+        if c == 47 {
+            if start { return false; }
+            start = true
+        } else {
+            let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            if !letter && c != 95 && (start || c < 48 || c > 57) { return false; }
+            start = false
+        }
+    }
+    return !start
+}
+
+// Validate authored values, including opinions hidden by stronger layers.
+// Shape-specific constraints belong to the asset's geometry evaluator.
+func checkEdit(edit: &Edit) -> u32 {
+    let mask = edit.fields
+    if mask > (valueFields | Reference) { return InvalidField; }
+    if (mask & Reference) != 0 && edit.reference.len != 0 && !validPath(edit.reference) { return InvalidPath; }
+    let v = edit.values
+    if (mask & Diameter) != 0 && v.diameterUm < 0 { return InvalidValue; }
+    if (mask & Bore) != 0 && v.boreUm < 0 { return InvalidValue; }
+    if (mask & Height) != 0 && v.heightUm < 0 { return InvalidValue; }
+    if (mask & Metallic) != 0 && !(v.metallic >= 0.0 && v.metallic <= 1.0) { return InvalidValue; }
+    if (mask & Roughness) != 0 && !(v.roughness >= 0.0 && v.roughness <= 1.0) { return InvalidValue; }
+    if (mask & Color) != 0 {
+        for i in 0..3 {
+            let c = v.color[i]
+            if !(c >= 0.0 && c - c == 0.0) { return InvalidValue; }
+        }
+    }
+    if (mask & Density) != 0 {
+        let d = v.densityKgM3
+        if !(d >= 0.0 && d - d == 0.0) { return InvalidValue; }
+    }
+    return Ok
+}
+
+// Visit stronger opinions first. A reference belongs to its own prim,
+// so only the requested prim contributes an arc to the returned result.
+func apply(result: &mut Result, edit: &Edit, origin: Origin, direct: bool) {
+    var mask = edit.fields & (valueFields ^ (result.fields & valueFields))
+    if direct && (edit.fields & Reference) != 0 && (result.fields & Reference) == 0 {
+        result.reference = edit.reference
+        mask = mask | Reference
+    }
+    if mask == 0 { return; }
+    let v = edit.values
+    if (mask & Asset) != 0 { result.values.asset = v.asset; }
+    if (mask & Position) != 0 { result.values.positionUm = v.positionUm; }
+    if (mask & Diameter) != 0 { result.values.diameterUm = v.diameterUm; }
+    if (mask & Bore) != 0 { result.values.boreUm = v.boreUm; }
+    if (mask & Height) != 0 { result.values.heightUm = v.heightUm; }
+    if (mask & Grooves) != 0 { result.values.grooves = v.grooves; }
+    if (mask & Tolerance) != 0 { result.values.toleranceUm = v.toleranceUm; }
+    if (mask & Color) != 0 { result.values.color = v.color; }
+    if (mask & Metallic) != 0 { result.values.metallic = v.metallic; }
+    if (mask & Roughness) != 0 { result.values.roughness = v.roughness; }
+    if (mask & Visible) != 0 { result.values.visible = v.visible; }
+    if (mask & Density) != 0 { result.values.densityKgM3 = v.densityKgM3; }
+    if (mask & Collision) != 0 { result.values.collision = v.collision; }
+    if (mask & Dynamic) != 0 { result.values.dynamic = v.dynamic; }
+    result.fields = result.fields | mask
+    var bit: u32 = 1
+    for i in 0..15 {
+        if (mask & bit) != 0 { result.sources[i] = origin; }
+        bit *= 2
+    }
+}
+
+// Resolve one prim without editing its layers. Follow only winning arcs.
+// Every opinion local to a prim is stronger than its referenced prim.
+func Resolve(layers: []Layer, path: str) -> Result {
+    if !validPath(path) { return Result.{ status: InvalidPath, problem: Origin.{ path: path } }; }
+    var result: Result
+    var current = path
+    var arc = Origin.{ path: path }
+    var direct = true
+    var anchor = path
+    var span: usize = 1
+    var steps: usize
+    while true {
+        var found = false
+        var next: str
+        var referenced = false
+        var index = layers.len
+        while index != 0 {
+            index -= 1
+            let layer = layers[index]
+            if direct {
+                if layer.name.len == 0 { return Result.{ status: InvalidLayer }; }
+                for k in 0..index {
+                    if layer.name == layers[k].name {
+                        return Result.{ status: InvalidLayer, problem: Origin.{ layer: layer.name } }
+                    }
+                }
+            }
+            var seen = false
+            for i in 0..layer.edits.len {
+                if layer.edits[i].path != current { continue; }
+                let edit = layer.edits[i]
+                let origin = Origin.{ layer: layer.name, path: current }
+                if seen { return Result.{ status: DuplicateEdit, problem: origin }; }
+                seen = true
+                found = true
+                let status = checkEdit(&edit)
+                if status != Ok { return Result.{ status: status, problem: origin }; }
+                if !referenced && (edit.fields & Reference) != 0 {
+                    referenced = true
+                    next = edit.reference
+                    arc = origin
+                }
+                apply(&mut result, &edit, origin, direct)
+            }
+        }
+        if !found { return Result.{ status: MissingTarget, problem: arc, reference: current }; }
+        if !referenced || next.len == 0 { return result; }
+        // Brent's cycle check takes constant space even for a deep chain.
+        if next == anchor { return Result.{ status: ReferenceCycle, problem: arc, reference: next }; }
+        steps += 1
+        if steps == span {
+            anchor = next
+            span *= 2
+            steps = 0
+        }
+        current = next
+        direct = false
+    }
+    return result
+}
+
+// Validate the whole stack, including prims unused by the current view.
+func Validate(layers: []Layer) -> Result {
+    for i in 0..layers.len {
+        let layer = layers[i]
+        if layer.name.len == 0 { return Result.{ status: InvalidLayer }; }
+        for k in 0..i {
+            if layer.name == layers[k].name { return Result.{ status: InvalidLayer, problem: Origin.{ layer: layer.name } }; }
+        }
+        for j in 0..layer.edits.len {
+            let path = layer.edits[j].path
+            if !validPath(path) {
+                return Result.{ status: InvalidPath, problem: Origin.{ layer: layer.name, path: path } }
+            }
+            let result = Resolve(layers, path)
+            if result.status != Ok { return result; }
+        }
+    }
+    return Result.{}
+}
+
+const GeometryChange: u32 = 1
+const RenderChange: u32 = 2
+const PhysicsChange: u32 = 4
+const TransformChange: u32 = 8
+
+// Geometry can be shared across placements, materials and physical roles.
+// Unset and explicitly zero fields may select different asset defaults.
+func SameGeometry(a: &Result, b: &Result) -> bool {
+    if a.status != Ok || b.status != Ok || ((a.fields ^ b.fields) & GeometryFields) != 0 { return false; }
+    let x = a.values
+    let y = b.values
+    return x.asset == y.asset && x.diameterUm == y.diameterUm && x.boreUm == y.boreUm &&
+           x.heightUm == y.heightUm && x.grooves == y.grooves && x.toleranceUm == y.toleranceUm
+}
+
+// Compare resolved inputs. A source-only change costs no downstream work.
+func Changes(before: &Result, after: &Result) -> u32 {
+    if before.status != Ok || after.status != Ok {
+        return GeometryChange | RenderChange | PhysicsChange | TransformChange
+    }
+    let x = before.values
+    let y = after.values
+    let changed = before.fields ^ after.fields
+    var effects: u32
+    if !SameGeometry(before, after) { effects = GeometryChange | RenderChange | PhysicsChange; }
+    if (changed & Position) != 0 || x.positionUm[0] != y.positionUm[0] ||
+       x.positionUm[1] != y.positionUm[1] || x.positionUm[2] != y.positionUm[2] {
+        effects = effects | TransformChange | RenderChange | PhysicsChange
+    }
+    if (changed & RenderFields) != 0 || x.visible != y.visible || x.metallic != y.metallic ||
+       x.roughness != y.roughness || x.color[0] != y.color[0] || x.color[1] != y.color[1] || x.color[2] != y.color[2] {
+        effects = effects | RenderChange
+    }
+    if (changed & PhysicsFields) != 0 || x.densityKgM3 != y.densityKgM3 ||
+       x.collision != y.collision || x.dynamic != y.dynamic {
+        effects = effects | PhysicsChange
+    }
+    return effects
+}
