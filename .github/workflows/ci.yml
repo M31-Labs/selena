@@ -353,13 +353,20 @@ jobs:
             kuda run adapter/kuda/native/replay -- --trace "$capture-$mode-trace" "$capture-$mode"
             "$RUNNER_TEMP/meshletcheck" "$capture-$mode" --compare "$capture"
           done
-          # Drop the fine pages on the GPU, fall back to the pinned hull
-          # and recover the same final image without resending the asset.
+          # Exercise GPU eviction and contention for the 4,096 mesh slots.
           capture="$RUNNER_TEMP/ships-million"
-          mkdir "$capture-pressure-trace"
-          "$RUNNER_TEMP/meshletcheck" "$capture" --pressure "$capture-pressure-trace"
-          kuda run adapter/kuda/native/replay -- --trace "$capture-pressure-trace" "$capture-pressure"
-          "$RUNNER_TEMP/meshletcheck" "$capture-pressure" --compare "$capture"
+          for mode in pressure saturate; do
+            mkdir "$capture-$mode-trace"
+            "$RUNNER_TEMP/meshletcheck" "$capture" "--$mode" "$capture-$mode-trace"
+            kuda run adapter/kuda/native/replay -- --trace "$capture-$mode-trace" "$capture-$mode"
+            "$RUNNER_TEMP/meshletcheck" "$capture-$mode" --compare "$capture"
+          done
+          # Demand caps on both sides of the two viewport thresholds.
+          for side in 80 160 513; do
+            kuda run adapter/kuda/native/replay -- million "$capture-$side" "--sweep=$side"
+            "$RUNNER_TEMP/meshletcheck" "$capture-$side" --sweep
+            node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/million" "$capture-$side"
+          done
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

@@ -7,7 +7,7 @@ struct Turn {
     s: f32,
 }
 
-var turns: [100352]Turn
+var turns: [104448]Turn
 
 func poseTag(i: usize, tick: usize, scale: f32) -> usize {
     let page = i / 64
@@ -68,8 +68,7 @@ func snappedBackFacing(eye: Sphere, bounds: Sphere, axis: Sphere) -> bool {
     return dot < -(threshold + 2) * 1024
 }
 
-func turnPose(i: usize, m: &Model, tick: usize, center: Sphere) -> Sphere {
-    let tag = poseTag(i, tick, m.fleet[i].radius)
+func turnPose(i: usize, m: &Model, tag: usize, center: Sphere) -> Sphere {
     let scale = (tag % 8192) as f32 / 4096.0f32
     let t = ((tag / 8192) as f32 - 128.0f32) / 512.0f32
     let denominator = 1.0f32 + t * t

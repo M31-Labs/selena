@@ -169,12 +169,14 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
             mode = frozen
         } else if os.argv(2) == "--pressure" {
             mode = pressure
+        } else if os.argv(2) == "--saturate" {
+            mode = saturate
         }
     }
     let create = mode != 0
     let paired = os.argc() == 4 && os.argv(2) == "--compare"
     if os.argc() != 2 && !sweep && !prefix && !cap && !create && !paired {
-        eprintln("usage: kuda run --target=native adapter/kuda/native/meshletcheck -- DIR [--sweep | --prefix N | --cap N | --control EMPTY-DIR | --no-cones EMPTY-DIR | --flat EMPTY-DIR | --frozen EMPTY-DIR | --pressure EMPTY-DIR | --compare BASE]")
+        eprintln("usage: kuda run --target=native adapter/kuda/native/meshletcheck -- DIR [--sweep | --prefix N | --cap N | --control EMPTY-DIR | --no-cones EMPTY-DIR | --flat EMPTY-DIR | --frozen EMPTY-DIR | --pressure EMPTY-DIR | --saturate EMPTY-DIR | --compare BASE]")
         return 2
     }
     var limit: u32 = 3
@@ -199,8 +201,8 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
         return 1
     }
     profile(&mut t.model, pipeSize / 96)
-    if mode == pressure && !t.model.million {
-        eprintln("The pressure control requires GPU vertex residency")
+    if (mode == pressure || mode == saturate) && !t.model.million {
+        eprintln("The pressure and saturation controls require the million-ship profile")
         return 2
     }
     if mode == frozen && !t.model.motion {
@@ -216,7 +218,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
         eprintln("Expected a valid 33-frame KGPU stream")
         return 1
     }
-    var r = Resources.{ spatial: t.model.spatial, motion: t.model.motion, million: t.model.million }
+    var r = Resources.{ spatial: t.model.spatial, motion: t.model.motion, million: t.model.million, rows: meshRows(&t.model) as u32 }
     var start: usize
     for i in 0..33 {
         if word(inputs[..], i * 12) != t.side || !scan(&mut t, &mut r, frames[0..n], start, i) {
@@ -224,7 +226,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
             return 1
         }
         var allowed = limit
-        if t.model.motion && i < 16 {
+        if (t.model.motion && i < 16) || (t.model.million && (t.frames[i].ready < 4241 || t.frames[i].finest != 0)) {
             allowed = 0
         }
         if t.frames[i].casters > allowed || (prefix && t.frames[i].casters != allowed) {
@@ -272,7 +274,18 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
         eprintln("Expected {} shadow and {} camera counts in indirect.bin", shadows, cameraDraws)
         return 1
     }
-    if !image(dir, base, "first.rgba", t.side, false) || !image(dir, base, "last.rgba", t.side, t.model.mode == frozen) {
+    if t.model.mode == saturate {
+        // The forced fleet changes which geometry is drawn. Still check
+        // the size, opacity and variation of both replay endpoints.
+        let endpoints: [2]str = ["first.rgba", "last.rgba"]
+        for i in 0..2 {
+            let name = endpoints[i]
+            if !image(dir, dir, name, t.side, false) || !image(base, base, name, t.side, false) {
+                eprintln("Invalid saturation endpoint {}", name)
+                return 1
+            }
+        }
+    } else if !image(dir, base, "first.rgba", t.side, false) || !image(dir, base, "last.rgba", t.side, t.model.mode == frozen) {
         eprintln("Expected opaque matching endpoints, except a changed last frame when frozen")
         return 1
     }

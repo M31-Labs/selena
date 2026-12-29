@@ -69,11 +69,11 @@ func trajectories(m: &Model) -> bool {
     return true
 }
 
-var moving: [100352]Sphere
+var moving: [104448]Sphere
 
-var leaves: [1568]Sphere
+var leaves: [1632]Sphere
 
-var branches: [196]Sphere
+var branches: [204]Sphere
 
 func enclose(children: []Sphere) -> Sphere {
     var lx: f32
@@ -116,33 +116,49 @@ func enclose(children: []Sphere) -> Sphere {
 
 // The oracle projects all ships. Use the refitted spheres only to estimate
 // page visibility, never to eliminate a candidate from the reference counts.
-func refit(m: &Model, tick: usize) {
+func refit(m: &Model, tick: usize, promoted: usize) {
     var flight: [64]Sphere
-    for page in 0..leaves.len {
+    let rows = m.rows + promoted
+    let pages = (rows + 63) / 64
+    for page in 0..pages {
+        var n: usize
         for j in 0..64 {
             let i = page * 64 + j
+            if i >= rows {
+                break
+            }
+            n += 1
+            if i >= m.rows {
+                flight[j] = promotions[i - m.rows]
+                continue
+            }
             let pose = move(m.fleet[i], i, tick, m.body.radius)
             let center = world(pose, m.body)
             if m.million {
-                flight[j] = turnPose(i, m, tick, center)
+                flight[j] = turnPose(i, m, poseTag(i, tick, pose.radius), center)
             } else {
                 moving[i] = pose
                 flight[j] = center
             }
         }
-        leaves[page] = enclose(flight[..])
+        leaves[page] = enclose(flight[0..n])
     }
-    for i in 0..branches.len {
-        branches[i] = enclose(leaves[(8 * i)..(8 * i + 8)])
+    for i in 0..((pages + 7) / 8) {
+        var end = 8 * i + 8
+        if end > pages {
+            end = pages
+        }
+        branches[i] = enclose(leaves[(8 * i)..end])
     }
 }
 
 func movingPages(view: &View) -> usize {
     var active: usize
-    for i in 0..branches.len {
+    let pages = 1568 + (view.promoted + 63) / 64
+    for i in 0..((pages + 7) / 8) {
         if inside(view, branches[i]) {
             for j in 0..8 {
-                if inside(view, leaves[8 * i + j]) {
+                if 8 * i + j < pages && inside(view, leaves[8 * i + j]) {
                     active += 1
                 }
             }
@@ -163,12 +179,18 @@ struct MotionTotals {
     prefixes: [4]usize,
     distant: u32,
     ready: [3]usize,
+    promoted: usize,
+    promotedFine: usize,
+    blended: usize,
+    outgoing: usize,
+    solidToFade: usize,
+    overflow: usize,
 }
 
 func motionPass(t: &Trace, b: []u8, actual: []u8, control: []u8, mode: u32, totals: &mut MotionTotals) -> bool uses /io/stderr:wo {
     var light: View
     var view: View
-    var queue: Pages
+    var published: usize
     let freeze = mode == frozen
     view.cushion = t.model.body.radius * 0.00001f32
     view.quantized = t.model.million
@@ -185,17 +207,52 @@ func motionPass(t: &Trace, b: []u8, actual: []u8, control: []u8, mode: u32, tota
         if !finite(view.eye) || !perspective(&mut view, b, f.view) {
             return false
         }
-        if !freeze || tick == 0 {
-            refit(&t.model, tick)
+        let at = tick * (actual.len / t.frames.len)
+        var nearAt = at + 40
+        var time = tick
+        if freeze {
+            time = 0
         }
         view.finest = f.finest
         if t.model.million {
-            view.finest = residentTier(&mut queue, &view, &t.model, tick, f.finest, mode == pressure)
-            if queue.ready > f.archived || (f.casters > 0 && view.finest != 0) {
+            let far = distantCount(&view, &t.model, time, tick == 0, mode == saturate)
+            let count = word(actual, nearAt)
+            if count != far.billboards {
+                eprintln("Frame {} expected {} billboards, got {}", tick, far.billboards, count)
+                return false
+            }
+            if control.len != 0 && word(control, nearAt) != count {
+                eprintln("Frame {} changed the distant draw under control mode {}", tick, t.model.mode)
+                return false
+            }
+            // A fading ship is intentionally submitted twice. Count it
+            // once when reconciling both draws with the visible fleet.
+            if (count as usize) + far.promoted != (far.visible as usize) + far.blended {
+                return false
+            }
+            if mode == saturate && (far.promoted != promotions.len || far.overflow == 0 || (count as usize) != far.overflow + far.blended) {
+                eprintln("Expected all {} mesh slots filled and overflow retained on frame {}", promotions.len, tick)
+                return false
+            }
+            totals.distant += count
+            totals.promoted += far.promoted
+            totals.blended += far.blended
+            totals.outgoing += far.outgoing
+            totals.solidToFade += far.solidToFade
+            totals.overflow += far.overflow
+            view.promoted = far.promoted
+            light.promoted = far.promoted
+            nearAt += 4
+            refit(&t.model, time, view.promoted)
+            published = workingSet(&t.model, &view, f.ready, published, tick, mode == pressure)
+            view.finest = residentTier(&t.model, f.finest, published)
+            if view.finest < t.model.geometryTier || (f.casters > 0 && view.finest != 0) {
                 eprintln("Frame {} consumed unavailable geometry", tick)
                 return false
             }
             totals.ready[view.finest] += 1
+        } else if !freeze || tick == 0 {
+            refit(&t.model, time, view.promoted)
         }
         light.finest = view.finest
         totals.sunPages += movingPages(&light)
@@ -207,30 +264,9 @@ func motionPass(t: &Trace, b: []u8, actual: []u8, control: []u8, mode: u32, tota
         project(&t.model, &light, 0, true, history[..], &mut sun)
         project(&t.model, &view, n, false, history[..], &mut camera)
         totals.fades += camera.fades
+        totals.promotedFine += camera.promotedFine
         for j in 0..t.model.starts[3] {
             totals.coneCandidates += camera.noCones[j].high - camera.clusters[j].high
-        }
-        // The million-ship profile inserts one distant draw between the
-        // shadow and camera draws. Missing tiers must have zero instances.
-        let at = tick * (actual.len / t.frames.len)
-        var nearAt = at + 40
-        if t.model.million {
-            var time = tick
-            if freeze {
-                time = 0
-            }
-            let expected = distantCount(&view, t.model.body, time)
-            let count = word(actual, nearAt)
-            if count != expected {
-                eprintln("Frame {} expected {} distant ships, got {}", tick, expected, count)
-                return false
-            }
-            if control.len != 0 && word(control, nearAt) != count {
-                eprintln("Frame {} changed the distant draw under control mode {}", tick, t.model.mode)
-                return false
-            }
-            totals.distant += count
-            nearAt += 4
         }
         var sunAt: usize
         var cameraAt: usize
@@ -247,14 +283,14 @@ func motionPass(t: &Trace, b: []u8, actual: []u8, control: []u8, mode: u32, tota
             return false
         }
     }
-    return totals.sun.instances > 0 && totals.view.instances > 0 && totals.fades > 0
+    return totals.sun.instances > 0 && totals.view.instances > 0 && (totals.fades > 0 || t.model.geometryTier == 2)
 }
 
 func movingCheck(t: &Trace, b: []u8, actual: []u8, control: []u8, sweep: bool) -> bool uses /io/stderr:wo, /io/stdout:wo {
     var totals: MotionTotals
     var paired = control.len
     let mode = t.model.mode
-    if mode == frozen || mode == pressure {
+    if mode == frozen || mode == pressure || mode == saturate {
         paired = 0
     }
     if !motionPass(t, b, actual, control[0..paired], 0, &mut totals) {
@@ -271,8 +307,20 @@ func movingCheck(t: &Trace, b: []u8, actual: []u8, control: []u8, sweep: bool) -
                 return false
             }
             println("Verified distinct motion phases for 100,352 mesh ships and 948,224 distant ships")
+            if totals.blended == 0 || totals.promoted <= totals.blended || totals.solidToFade == 0 {
+                eprintln("Expected promotion, cross-fading and a return to billboards")
+                return false
+            }
+            if (totals.promotedFine > 0) != (t.model.detail.y <= 0.3125f32 && t.model.geometryTier == 0) {
+                eprintln("Unexpected full-detail promotion policy for this viewport")
+                return false
+            }
+            if t.side >= 192 && (t.retired == 0 || t.retired != t.reloaded) {
+                eprintln("Expected the camera sweep to release and refill the fine vertex range")
+                return false
+            }
         }
-        if totals.prefixes[0] == 33 || totals.prefixes[0] <= 16 {
+        if (t.side >= 192 && totals.prefixes[0] == 33) || totals.prefixes[0] <= 16 {
             eprintln("Expected active and inactive depth passes after the initial fade")
             return false
         }
@@ -287,12 +335,14 @@ func movingCheck(t: &Trace, b: []u8, actual: []u8, control: []u8, sweep: bool) -
     println("Shadow submitted {} meshlet instances and {} triangles", totals.sun.instances, totals.sun.triangles)
     println("Camera submitted {} meshlet instances and {} triangles", totals.view.instances, totals.view.triangles)
     if t.model.million {
-        println("Distant fleet submitted {} instances. Frames with fine, middle or coarse geometry = {}, {}, {}", totals.distant, totals.ready[0], totals.ready[1], totals.ready[2])
-        if totals.distant == 0 || totals.ready[0] == 0 {
+        println("Distant fleet submitted {} billboards and {} promoted meshes, with {} fades and {} overflow billboards", totals.distant, totals.promoted, totals.blended, totals.overflow)
+        println("Camera selected full detail {} times for promoted ships. {} handoffs reversed to billboards, {} from a solid mesh", totals.promotedFine, totals.outgoing, totals.solidToFade)
+        println("Fine, middle and coarse frames = {}, {}, {}. Retired {} vertices and reloaded {}", totals.ready[0], totals.ready[1], totals.ready[2], t.retired, t.reloaded)
+        if totals.distant == 0 || totals.ready[t.model.geometryTier] == 0 {
             return false
         }
     }
-    if mode == frozen || mode == pressure {
+    if mode == frozen || mode == pressure || mode == saturate {
         // Recompute history independently when motion or residency differs.
         var rest: MotionTotals
         if !motionPass(t, b, control, control[0..0], mode, &mut rest) {
@@ -305,7 +355,7 @@ func movingCheck(t: &Trace, b: []u8, actual: []u8, control: []u8, sweep: bool) -
         for i in 0..(actual.len / 4) {
             if word(actual, i * 4) != word(control, i * 4) {
                 let tick = i / stride
-                if tick == 0 || (mode == pressure && tick < 8) {
+                if (mode != saturate && tick == 0) || (mode == pressure && tick < 8) {
                     return false
                 }
                 if t.model.million && i % stride == 10 {
@@ -318,7 +368,13 @@ func movingCheck(t: &Trace, b: []u8, actual: []u8, control: []u8, sweep: bool) -
                 }
             }
         }
-        if mode == pressure {
+        if mode == saturate {
+            if changed == 0 || far == 0 || rest.promoted != t.frames.len * promotions.len {
+                eprintln("Saturation failed to change both billboard and mesh counts")
+                return false
+            }
+            println("All 4,096 mesh slots filled on every frame. Preserved {} overflow billboard instances", rest.overflow)
+        } else if mode == pressure {
             if fallback == 0 || far != 0 || rest.ready[2] < 4 {
                 eprintln("Expected a four-frame coarse fallback without changes to the distant fleet")
                 return false
@@ -332,7 +388,7 @@ func movingCheck(t: &Trace, b: []u8, actual: []u8, control: []u8, sweep: bool) -
             println("Freezing the fleet changed {} draw counts and the last image", changed + far)
         }
     } else if mode == flatTraversal {
-        let possible: usize = 33 * 1568
+        let possible = 33 * (meshRows(&t.model) / 64)
         println("CPU refit estimates {} shadow and {} camera pages skipped out of {} per view sequence", possible - totals.sunPages, possible - totals.viewPages, possible)
         println("All {} draw counts matched the flat traversal", actual.len / 4)
     } else if mode == noCones && totals.coneCandidates == 0 {

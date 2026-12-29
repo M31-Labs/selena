@@ -14,6 +14,8 @@ const frozen: u32 = 4
 
 const pressure: u32 = 5
 
+const saturate: u32 = 6
+
 struct Sphere {
     x: f32,
     y: f32,
@@ -42,6 +44,7 @@ struct Model {
     fleet: [100352]Sphere,
     indexStarts: [4]usize,
     vertexEnds: [3]usize,
+    geometryTier: usize,
     clusters: [64]Cluster,
     marker: usize,
     mode: u32,
@@ -66,6 +69,15 @@ func profile(m: &mut Model, programs: usize) {
         m.shadows = 48
         m.starts = [0, 36, 54, 64]
     }
+}
+
+// Promotion adds working space for visible distant ships. The source
+// seed upload and the number of actually simulated ships stay fixed.
+func meshRows(m: &Model) -> usize {
+    if m.million {
+        return m.rows + 4096
+    }
+    return m.rows
 }
 
 func word(b: []u8, at: usize) -> u32 {
@@ -229,7 +241,7 @@ func readModel(m: &mut Model, b: []u8, u: &Uploads, indices: []u8) -> bool {
                 smallRadius = maximum(s.radius, length(s.x, s.y, s.z) + 0.00001f32)
             }
             let cluster = Cluster.{ local: s, smallRadius: smallRadius, cone: cone, tier: tier, flags: row.radius as u32, triangles: (count / 3) as u32 }
-            if !checkRange(vertices, indices[(first * 4)..], count, cluster) {
+            if tier >= m.geometryTier && !checkRange(vertices, indices[(first * 4)..], count, cluster) {
                 return false
             }
             m.clusters[i] = cluster

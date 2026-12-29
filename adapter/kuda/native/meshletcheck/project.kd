@@ -9,6 +9,7 @@ struct View {
     finest: usize,
     cushion: f32,
     quantized: bool,
+    promoted: usize,
 }
 
 struct Phase {
@@ -27,6 +28,7 @@ struct Projection {
     clusters: [64]Interval,
     noCones: [64]Interval,
     fades: usize,
+    promotedFine: usize,
 }
 
 func length(x: f32, y: f32, z: f32) -> f32 {
@@ -82,12 +84,13 @@ func inside(v: &View, s: Sphere) -> bool {
 
 // Track source rows, not GPU-compacted positions. An offscreen ship loses
 // history. A depth-hidden one continues to advance by one eighth per tick.
-func phase(v: &View, body: Sphere, detail: Sphere, scale: f32, prev: Phase, pin: bool) -> Phase {
+func phase(v: &View, body: Sphere, detail: Sphere, scale: f32, prev: Phase, pin: bool, promoted: bool) -> Phase {
     if !inside(v, body) {
         return Phase.{  }
     }
     let w = body.x * v.matrix[3] + body.y * v.matrix[7] + body.z * v.matrix[11] + v.matrix[15]
     let diameter = detail.x * scale * v.height / maximum(0.0001f32, w)
+    let flagship = promoted && detail.y <= 0.3125f32 && diameter >= 0.0115f32
     var next = Phase.{ valid: true }
     let limits: [2]f32 = [detail.y, detail.z]
     for i in 0..2 {
@@ -97,7 +100,7 @@ func phase(v: &View, body: Sphere, detail: Sphere, scale: f32, prev: Phase, pin:
         } else if prev.valid {
             gate *= 1.08f32
         }
-        if !pin && diameter < gate {
+        if !pin && !flagship && diameter < gate {
             next.target = i + 1
         }
     }
@@ -122,7 +125,7 @@ func shadowCounts(m: &Model, view: &View, counts: []u8) -> bool uses /io/stderr:
     var expected: [48]u32
     for i in 0..m.rows {
         let pose = m.fleet[i]
-        let tier = phase(view, world(pose, m.body), m.detail, pose.radius, Phase.{  }, false)
+        let tier = phase(view, world(pose, m.body), m.detail, pose.radius, Phase.{  }, false, false)
         if tier.valid {
             expected[3 * (i / 64) + tier.target] += 1
         }
@@ -176,21 +179,27 @@ func projectCluster(v: &View, pose: Sphere, c: Cluster, sun: bool, guaranteed: b
 // must fit both the CPU frustum bound and the GPU's uncropped parent tier.
 func project(m: &Model, v: &View, casters: usize, sun: bool, mut history: []mut Phase, out: &mut Projection) {
     var depth = casters != 0 && v.finest == 0
-    for i in 0..m.rows {
-        var pose = m.fleet[i]
+    for i in 0..(m.rows + v.promoted) {
+        var pose: Sphere
         if m.motion {
             pose = moving[i]
+        } else {
+            pose = m.fleet[i]
         }
+        // Promoted rows already have a complementary billboard fade.
+        // They are compacted each tick and cannot inherit slot history.
+        let retain = !sun && i < m.rows
         var previous: Phase
-        if !sun {
+        if retain {
             previous = history[i]
         }
         var yaw = Turn.{ c: 1 }
         if m.million {
             yaw = turns[i]
         }
-        let p = phase(v, world(pose, rotate(yaw, m.body)), m.detail, pose.radius, previous, !sun && (i == 1 || i == 2))
-        if !sun {
+        let promoted = !sun && i >= m.rows
+        let p = phase(v, world(pose, rotate(yaw, m.body)), m.detail, pose.radius, previous, !sun && (i == 1 || i == 2), promoted)
+        if retain {
             history[i] = p
         }
         if i < casters && (!p.valid || p.step != 0) {
@@ -198,6 +207,9 @@ func project(m: &Model, v: &View, casters: usize, sun: bool, mut history: []mut 
         }
         if !p.valid {
             continue
+        }
+        if promoted && p.step == 0 {
+            out.promotedFine += 1
         }
         let guaranteed = i < casters || !depth
         let substep = p.step % 8

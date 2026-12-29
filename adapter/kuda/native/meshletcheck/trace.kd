@@ -6,6 +6,7 @@ struct Resources {
     spatial: bool,
     motion: bool,
     million: bool,
+    rows: u32,
     sizes: [256]u32,
     groups: [256]usize,
     entries: [256]u32,
@@ -24,7 +25,7 @@ struct Resources {
     pyramid: u32,
     vertices: u32,
     indices: u32,
-    archive: u32,
+    window: u32,
     directory: u32,
     queue: u32,
 }
@@ -55,7 +56,7 @@ struct Frame {
     casters: u32,
     clock: usize,
     finest: usize,
-    archived: usize,
+    ready: usize,
 }
 
 struct Trace {
@@ -66,6 +67,9 @@ struct Trace {
     initial: Uploads,
     suffix: usize,
     finest: usize,
+    highWater: usize,
+    retired: usize,
+    reloaded: usize,
 }
 
 func slot(id: u32) -> usize {
@@ -76,14 +80,11 @@ func declare(r: &mut Resources, b: []u8, p: usize) {
     let id = word(b, p + 8)
     let size = word(b, p + 12)
     let usage = word(b, p + 16)
-    var fleetBytes: u32 = 16384
     var clusterBytes: u32 = 2048
     if r.spatial {
-        fleetBytes = 32768 * 16
         clusterBytes = 96 * 16
     }
     if r.motion {
-        fleetBytes = 100352 * 16
         clusterBytes = 30 * 16
     }
     r.sizes[slot(id)] = size
@@ -91,8 +92,8 @@ func declare(r: &mut Resources, b: []u8, p: usize) {
         r.light = id
     } else if usage == 72 && size == 592 {
         r.camera = id
-    } else if r.million && usage == 136 && size == 4241 * 32 {
-        r.archive = id
+    } else if r.million && usage == 136 && size == 2560 * 32 {
+        r.window = id
     } else if r.million && usage == 136 && size == 4245 * 4 {
         r.directory = id
     } else if r.million && usage == 128 && size == 8 * 4 {
@@ -101,15 +102,15 @@ func declare(r: &mut Resources, b: []u8, p: usize) {
         r.vertices = id
     } else if usage == 24 {
         r.indices = id
-    } else if r.motion && usage == 136 && size == fleetBytes {
+    } else if r.motion && usage == 136 && size == 100352 * 16 {
         r.seeds = id
     } else if r.motion && usage == 136 && size == 16 {
         r.clock = id
-    } else if r.motion && usage == 128 && size == 1568 * 16 {
+    } else if r.motion && usage == 128 && size == r.rows / 64 * 16 {
         r.leaves = id
-    } else if r.motion && usage == 128 && size == 196 * 16 {
+    } else if r.motion && usage == 128 && size == r.rows / 512 * 16 {
         r.branches = id
-    } else if size == fleetBytes && ((r.motion && usage == 164) || (!r.motion && usage == 168)) {
+    } else if size == r.rows * 16 && ((r.motion && usage == 164) || (!r.motion && usage == 168)) {
         r.fleet = id
     } else if usage == 136 && size == 32 {
         r.bounds = id
@@ -148,7 +149,7 @@ func upload(r: &Resources, u: &mut Uploads, b: []u8, p: usize, cold: bool) -> bo
         u.indices = data
         u.indexOffset = offset as usize
         u.indexBytes = size as usize
-    } else if r.million && id == r.archive && u.vertices == 0 {
+    } else if r.million && id == r.window && u.vertices == 0 {
         u.vertices = data
         u.vertexOffset = offset as usize
         u.vertexBytes = size as usize
@@ -240,7 +241,8 @@ func dispatch(r: &Resources, result: &mut Results, frames: []u8, group: usize, x
         return active && x == (side + 31) / 32 && x == y && n == 3 && ids[0] == r.camera && ids[2] == r.pyramid
     }
     if stage == animatePass {
-        return n == 6 && x == 1568 && y == 1 && ids[0] == r.camera && ids[1] == r.seeds && ids[2] == r.bounds && ids[3] == r.clock && ids[4] == r.fleet && ids[5] == r.leaves && word(frames, p + 100) == 3 && word(frames, p + 124) == 3
+        let linked = (r.million && n == 7 && ids[6] == result.far.promoted) || (!r.million && n == 6)
+        return linked && x == r.rows / 64 && y == 1 && ids[0] == r.camera && ids[1] == r.seeds && ids[2] == r.bounds && ids[3] == r.clock && ids[4] == r.fleet && ids[5] == r.leaves && word(frames, p + 100) == 3 && word(frames, p + 124) == 3
     }
     if stage == refitPass {
         return n == 3 && x == 4 && y == 1 && ids[0] == r.camera && ids[1] == r.leaves && ids[2] == r.branches && word(frames, p + 52) == 3
@@ -249,7 +251,7 @@ func dispatch(r: &Resources, result: &mut Results, frames: []u8, group: usize, x
         return n == 6 && x == 1 && y == 1 && ids[0] == r.camera && ids[1] == r.fleet && ids[2] == r.bounds && ids[3] == r.clock && ids[4] == r.directory && ids[5] == r.queue && word(frames, p + 124) == 3
     }
     if stage == fillPass {
-        return n == 5 && x == 17 && y == 1 && ids[0] == r.camera && ids[1] == r.archive && ids[2] == r.directory && ids[3] == r.queue && ids[4] == r.vertices && word(frames, p + 100) == 3
+        return n == 5 && x == 17 && y == 1 && ids[0] == r.camera && ids[1] == r.window && ids[2] == r.directory && ids[3] == r.queue && ids[4] == r.vertices && word(frames, p + 100) == 3
     }
     if stage >= orbitPass {
         return y == 1 && ids[0] == r.camera && farDispatch(r, &mut result.far, ids[0..(n as usize)], frames, p, stage - orbitPass, x)
@@ -265,17 +267,14 @@ func dispatch(r: &Resources, result: &mut Results, frames: []u8, group: usize, x
         if r.motion {
             result.pages = ids[3]
             let linked = (r.million && n == 6 && ids[5] == r.queue) || (!r.million && n == 5)
-            return linked && x == 1 && ids[1] == r.branches && ids[2] == r.leaves && ids[4] == r.clock && word(frames, p + 76) == 3 && r.sizes[slot(ids[3])] == 3140 * 4
+            return linked && x == 1 && ids[1] == r.branches && ids[2] == r.leaves && ids[4] == r.clock && word(frames, p + 76) == 3 && r.sizes[slot(ids[3])] == (4 + 2 * (r.rows / 64)) * 4
         }
         result.pages = ids[2]
         return r.spatial && n == 4 && x == 1 && ids[1] == r.nodes && ids[3] == r.levels && word(frames, p + 52) == 3 && r.sizes[slot(ids[2])] == 1028 * 4
     }
     if r.spatial && (stage == lightShips || stage == viewShips) {
         result.history = ids[4]
-        var groups: u32 = 512
-        if r.motion {
-            groups = 1568
-        }
+        let groups = r.rows / 64
         return n == 5 && x == groups && ids[1] == r.fleet && ids[2] == r.bounds && ids[3] == result.pages && word(frames, p + 100) == 3 && r.sizes[slot(ids[4])] == groups * 64 * 4
     }
     if n != 8 || word(frames, p + 100) != 3 || word(frames, p + 124) != 3 {
@@ -287,20 +286,17 @@ func dispatch(r: &Resources, result: &mut Results, frames: []u8, group: usize, x
     }
     if stage == lightPieces || stage == viewPieces {
         var batches: u32 = 64
-        var capacity: u32 = 1024
         var poses = result.poses
         var source = result.args
         if r.spatial {
             batches = 32
-            capacity = 32768
             poses = r.fleet
             source = result.pages
         }
         if r.motion {
             batches = 10
-            capacity = 100352
         }
-        if x != batches || ids[1] != poses || ids[2] != result.history || ids[3] != r.clusters || ids[6] != depth || ids[7] != source || r.sizes[slot(ids[4])] != batches * capacity * 16 || r.sizes[slot(ids[5])] != batches * 20 {
+        if x != batches || ids[1] != poses || ids[2] != result.history || ids[3] != r.clusters || ids[6] != depth || ids[7] != source || r.sizes[slot(ids[4])] != batches * r.rows * 16 || r.sizes[slot(ids[5])] != batches * 20 {
             return false
         }
     } else {
@@ -329,6 +325,9 @@ func scan(t: &mut Trace, r: &mut Resources, frames: []u8, start: usize, tick: us
     if r.motion {
         stage = animatePass
     }
+    if r.million {
+        stage = orbitPass
+    }
     var u: Uploads
     var result: Results
     var group: usize
@@ -340,10 +339,6 @@ func scan(t: &mut Trace, r: &mut Resources, frames: []u8, start: usize, tick: us
     var instances = false
     var distant = false
     var impostors = false
-    var afterDepth = viewTree
-    if r.million {
-        afterDepth = orbitPass
-    }
     var p: usize = 96
     let end = p + (word(b, 36) as usize)
     while p < end {
@@ -358,14 +353,14 @@ func scan(t: &mut Trace, r: &mut Resources, frames: []u8, start: usize, tick: us
             r.groups[id] = word(b, p + 24) as usize
             r.entries[id] = word(b, p + 20)
         } else if op == 48 {
-            if (r.million && stage != animatePass) || !upload(r, &mut u, b, p, cold) {
+            if (r.million && stage != orbitPass) || !upload(r, &mut u, b, p, cold) {
                 return false
             }
         } else if op == 34 {
             group = slot(word(b, p + 12))
         } else if op == 39 {
             if stage == depthPass && casters == 0 {
-                stage = afterDepth
+                stage = viewTree
             }
             if stage == viewTree && !r.spatial {
                 stage = viewShips
@@ -375,10 +370,8 @@ func scan(t: &mut Trace, r: &mut Resources, frames: []u8, start: usize, tick: us
             }
             if stage == fillPass || (stage == refitPass && !r.million) {
                 stage = lightTree
-            } else if stage == depthPass {
-                stage = afterDepth
             } else if stage == scatterPass {
-                stage = viewTree
+                stage = animatePass
             } else {
                 stage += 1
             }
@@ -405,7 +398,7 @@ func scan(t: &mut Trace, r: &mut Resources, frames: []u8, start: usize, tick: us
             } else {
                 var stride: u32 = 1024
                 if r.spatial || stage == finalPass {
-                    stride = (t.model.rows as u32) * 16
+                    stride = r.rows * 16
                 }
                 instances = id == result.poses && size == stride && pos == stride * draws
             }

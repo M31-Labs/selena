@@ -45,10 +45,9 @@ func onRing(body: Sphere, r: Turn, x: f32, y: f32, z: f32, size: f32) -> Sphere 
     return Sphere.{ x: body.x + ((r.c * x + r.s * z) / 65536.0f32) * body.radius, y: body.y + (y / 256.0f32) * body.radius, z: body.z + ((r.c * z - r.s * x) / 65536.0f32) * body.radius, radius: size * body.radius }
 }
 
-func distantPose(body: Sphere, turn: Turn, baseY: usize, baseZ: usize, wing: usize, i: usize, tick: usize) -> Sphere {
+func distantPose(body: Sphere, turn: Turn, baseY: usize, baseZ: usize, q: [3]usize, i: usize, tick: usize) -> Sphere {
     let f = (i / 64) % 8
     let row = (i / 8) % 8
-    let q = distantPhases(i, wing)
     let x = ((i % 8) * 24 + (f % 2) * 224 + row * 4 + crest(q[0] + 2 * tick)) as f32 - 338.0f32
     let y = (baseY + row * 22 + f * 78 + crest(q[1] + tick) / 2) as f32 - 5350.0f32 + x * 0.25f32
     let z = (baseZ + (f / 2) * 256 + row * 21 + crest(q[2] + 2 * tick)) as f32
@@ -83,9 +82,44 @@ func wholeWing(v: &View, center: Sphere) -> i32 {
     return result
 }
 
-func distantCount(v: &View, body: Sphere, tick: usize) -> u32 {
-    var count: u32
-    for wing in 0..1852 {
+// Promotion belongs to the original ship ID, not its compacted slot.
+// Keep the direction of the fade and the current step independently.
+var coverage: [948224]u8
+
+var promotions: [4096]Sphere
+
+struct Transition {
+    visible: u32,
+    billboards: u32,
+    promoted: usize,
+    blended: usize,
+    outgoing: usize,
+    solidToFade: usize,
+    overflow: usize,
+}
+
+func advanceCoverage(prev: u8, diameter: f32) -> u8 {
+    var step = prev & 15
+    if diameter >= 0.009f32 || (prev >= 16 && diameter >= 0.0089f32) {
+        if step < 8 {
+            step += 1
+        }
+        return 16 + step
+    }
+    if step > 0 {
+        step -= 1
+    }
+    return step
+}
+
+// Process in source order rather than using the GPU's masks and offsets.
+// Full meshes replace their billboard. A partial mesh shares it. Ships
+// past the slot limit keep all their billboard coverage.
+func distantCount(v: &View, m: &Model, time: usize, cold: bool, force: bool) -> Transition {
+    var result: Transition
+    let body = m.body
+    for block in 0..1852 {
+        let wing = 1851 - block
         let theta = angle(wing)
         let turn = ringTurn(theta)
         let band = wing / 463
@@ -93,18 +127,60 @@ func distantCount(v: &View, body: Sphere, tick: usize) -> u32 {
         let z = 9728 + band * 3584
         let bound = onRing(body, turn, 0, (y as f32) - 4936.0f32, (z + 586) as f32, 5)
         let status = wholeWing(v, bound)
-        if status > 0 {
-            count += 512
-        } else if status == 0 {
-            let start = (1851 - wing) * 512
-            for i in start..(start + 512) {
-                if inside(v, distantPose(body, turn, y, z, wing, i, tick)) {
-                    count += 1
+        let start = block * 512
+        for i in start..(start + 512) {
+            var prev = coverage[i]
+            coverage[i] = 0
+            if status < 0 {
+                continue
+            }
+            let q = distantPhases(i, wing)
+            let pose = distantPose(body, turn, y, z, q, i, time)
+            if status == 0 && !inside(v, pose) {
+                continue
+            }
+            result.visible += 1
+            result.billboards += 1
+            if cold {
+                prev = 0
+            }
+            let w = pose.x * v.matrix[3] + pose.y * v.matrix[7] + pose.z * v.matrix[11] + v.matrix[15]
+            var diameter = pose.radius * v.height / maximum(w, 0.0001f32)
+            if force {
+                diameter = 1.0f32
+            }
+            coverage[i] = advanceCoverage(prev, diameter)
+            if prev >= 16 && coverage[i] < 16 {
+                result.outgoing += 1
+                if (prev & 15) == 8 {
+                    result.solidToFade += 1
                 }
             }
+            let step = coverage[i] & 15
+            if step == 0 {
+                continue
+            }
+            if result.promoted == promotions.len {
+                result.overflow += 1
+                continue
+            }
+            if step == 8 {
+                result.billboards -= 1
+            } else {
+                result.blended += 1
+            }
+            var yaw = crest(q[2] + 3 * time + (i % 64) * 7)
+            if yaw > 255 {
+                yaw = 255
+            }
+            let scale = (pose.radius / body.radius * 512.0f32 + 0.5f32) as usize
+            let tag = yaw * 8192 + scale * 8
+            let row = m.rows + result.promoted
+            promotions[result.promoted] = turnPose(row, m, tag, pose)
+            result.promoted += 1
         }
     }
-    return count
+    return result
 }
 
 // Sort all phase triples together to catch repetitions across rings.
@@ -133,6 +209,8 @@ struct DistantBuffers {
     offsets: u32,
     args: u32,
     instances: u32,
+    promoted: u32,
+    history: u32,
 }
 
 func storageOutput(r: &Resources, b: []u8, p: usize, ids: []u32, i: usize, size: u32) -> bool {
@@ -151,18 +229,20 @@ func farDispatch(r: &Resources, f: &mut DistantBuffers, ids: []u32, b: []u8, p: 
         f.branches = ids[2]
         return ids[1] == f.leaves && storageOutput(r, b, p, ids, 2, 1852 * 16)
     }
-    if stage == 2 && ids.len == 6 && x == 232 {
+    if stage == 2 && ids.len == 7 && x == 232 {
         f.masks = ids[5]
-        return ids[1] == f.poses && ids[2] == f.leaves && ids[3] == f.branches && ids[4] == r.clock && storageOutput(r, b, p, ids, 5, 44448 * 4)
+        f.history = ids[6]
+        return ids[1] == f.poses && ids[2] == f.leaves && ids[3] == f.branches && ids[4] == r.clock && storageOutput(r, b, p, ids, 5, 44448 * 4) && storageOutput(r, b, p, ids, 6, 237056 * 4)
     }
-    if stage == 3 && ids.len == 4 && x == 1 {
+    if stage == 3 && ids.len == 5 && x == 1 {
         f.offsets = ids[2]
         f.args = ids[3]
-        return ids[1] == f.masks && storageOutput(r, b, p, ids, 2, 14816 * 4) && storageOutput(r, b, p, ids, 3, 16)
+        return ids[1] == f.masks && ids[4] == f.history && storageOutput(r, b, p, ids, 2, 29633 * 4) && storageOutput(r, b, p, ids, 3, 16)
     }
-    if stage == 4 && ids.len == 5 && x == 232 {
+    if stage == 4 && ids.len == 7 && x == 232 {
         f.instances = ids[4]
-        return f.instances != f.poses && ids[1] == f.poses && ids[2] == f.masks && ids[3] == f.offsets && storageOutput(r, b, p, ids, 4, 948224 * 16)
+        f.promoted = ids[5]
+        return f.instances != f.poses && ids[1] == f.poses && ids[2] == f.masks && ids[3] == f.offsets && ids[6] == f.history && storageOutput(r, b, p, ids, 4, 948224 * 16) && storageOutput(r, b, p, ids, 5, 4096 * 16)
     }
     return false
 }
