@@ -43,6 +43,7 @@
 /adapter/kuda/compiler/kgpu/.kuda/
 /adapter/kuda/native/meridiancheck/.kuda/
 /adapter/kuda/native/meshletcheck/.kuda/
+/adapter/kuda/native/convoycheck/.kuda/
 /adapter/kuda/testdata/geometry/.kuda/
 /adapter/kuda/testdata/pagecheck/.kuda/
 /adapter/kuda/testdata/asyncpage/.kuda/

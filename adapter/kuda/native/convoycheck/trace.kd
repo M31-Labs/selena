@@ -1,0 +1,282 @@
+pkg convoycheck
+
+// validate.Check has already established command bounds, handle lifetimes,
+// buffer ranges and checksums. Follow those handles through both views.
+struct Resources {
+    sizes: [256]u32,
+    entries: [256]u32,
+    groups: [256]usize,
+    archive: [4]usize,
+    seedData: usize,
+    bodyData: usize,
+    seeds: u32,
+    bounds: u32,
+    light: u32,
+    camera: u32,
+    cache: u32,
+    window: u32,
+    clock: u32,
+    queue: u32,
+    indices: u32,
+}
+
+struct Frame {
+    clock: usize,
+    page: usize,
+    indices: usize,
+    view: usize,
+    matrices: [256]usize,
+    commands: usize,
+    dispatches: usize,
+    fleet: u32,
+    pages: u32,
+    visibility: u32,
+    farArgs: u32,
+    farPoses: u32,
+    args: u32,
+    poses: u32,
+}
+
+func slot(id: u32) -> usize {
+    return (id & 255) as usize
+}
+
+func buffer(r: &mut Resources, id: u32, size: u32, usage: u32) -> bool {
+    r.sizes[slot(id)] = size
+    if usage == 24 {
+        if r.indices != 0 || size != indexBytes {
+            return false
+        }
+        r.indices = id
+    } else if usage == 164 && size == vertexBytes {
+        if r.cache != 0 {
+            return false
+        }
+        r.cache = id
+    } else if usage == 136 && size == fineBytes as u32 {
+        if r.window != 0 {
+            return false
+        }
+        r.window = id
+    } else if usage == 136 && size == 16 {
+        if r.clock != 0 {
+            return false
+        }
+        r.clock = id
+    } else if usage == 136 && size == 100352 * 16 {
+        r.seeds = id
+    } else if usage == 136 && size == 32 {
+        r.bounds = id
+    } else if usage == 128 && size == 64 {
+        if r.queue != 0 {
+            return false
+        }
+        r.queue = id
+    }
+    return true
+}
+
+func upload(f: &mut Frame, r: &mut Resources, b: []u8, p: usize, cold: bool) -> bool {
+    let id = word(b, p + 8)
+    let offset = word(b, p + 12)
+    let at = word(b, p + 16) as usize
+    let n = word(b, p + 20)
+    if id == r.clock {
+        if f.clock != 0 || offset != 0 || n != 16 {
+            return false
+        }
+        f.clock = at
+    } else if id == r.indices {
+        if !cold || f.indices != 0 || offset != 0 || n != indexBytes {
+            return false
+        }
+        f.indices = at
+    } else if id == r.window {
+        var expected = fineBytes
+        if cold {
+            expected = pinnedBytes
+        }
+        if f.page != 0 || offset != 0 || n != expected as u32 {
+            return false
+        }
+        f.page = at
+    } else if r.sizes[slot(id)] == 208 {
+        if offset == 0 {
+            if f.matrices[slot(id)] != 0 || n < 64 {
+                return false
+            }
+            f.matrices[slot(id)] = at
+        } else if offset < 64 {
+            return false
+        }
+    } else if !cold {
+        return false
+    } else if id == r.seeds {
+        if r.seedData != 0 || n != 100352 * 16 {
+            return false
+        }
+        r.seedData = at
+    } else if id == r.bounds {
+        if r.bodyData != 0 || n != 32 {
+            return false
+        }
+        r.bodyData = at
+    }
+    return true
+}
+
+// In order: distant fleet, animation, page admission and fill, then
+// traversal, visibility and draw setup separately for each view.
+func dispatch(f: &mut Frame, r: &mut Resources, b: []u8, group: usize, x: u32) -> bool {
+    let widths = [14816u32, 29, 232, 1, 232, 1632, 4, 1, 20, 1, 1632, 12, 1, 1632, 12]
+    let stage = f.dispatches
+    let n = r.entries[group] as usize
+    if stage >= widths.len || widths[stage] != x || r.groups[group] == 0 || n > 8 {
+        return false
+    }
+    var id: [8]u32
+    var writable: u32
+    for i in 0..n {
+        let at = r.groups[group] + i * 24
+        let kind = word(b, at + 4)
+        id[i] = word(b, at + 8)
+        if word(b, at) != i as u32 || word(b, at + 12) != 0 || word(b, at + 16) != r.sizes[slot(id[i])] {
+            return false
+        }
+        if kind == 3 {
+            writable |= 1u32 << (i as u32)
+        }
+    }
+    if stage == 0 {
+        if r.camera == 0 {
+            r.camera = id[0]
+        }
+        f.view = f.matrices[slot(id[0])]
+    }
+    if stage == 9 && r.light == 0 {
+        if f.matrices[slot(id[0])] == 0 || id[0] == r.camera {
+            return false
+        }
+        r.light = id[0]
+    }
+    var frame = r.camera
+    if stage >= 9 && stage <= 11 {
+        frame = r.light
+    }
+    if id[0] != frame {
+        return false
+    }
+    f.dispatches += 1
+    if stage == 3 {
+        f.farArgs = id[3]
+        return r.sizes[slot(id[3])] == 16
+    }
+    if stage == 4 {
+        f.farPoses = id[4]
+        return r.sizes[slot(id[4])] == 948224 * 16
+    }
+    if stage == 5 {
+        f.fleet = id[4]
+        return n == 7 && id[1] == r.seeds && id[2] == r.bounds && id[3] == r.clock && r.sizes[slot(id[4])] == 104448 * 16
+    }
+    if stage == 7 {
+        return n == 4 && writable == 8 && id[1] == f.fleet && id[2] == r.clock && id[3] == r.queue
+    }
+    if stage == 8 {
+        return n == 4 && writable == 8 && id[1] == r.window && id[2] == r.queue && id[3] == r.cache
+    }
+    if stage == 9 || stage == 12 {
+        f.pages = id[3]
+        return n == 6 && writable == 8 && id[4] == r.clock && id[5] == r.queue
+    }
+    if stage == 10 || stage == 13 {
+        f.visibility = id[4]
+        return n == 5 && writable == 16 && id[1] == f.fleet && id[2] == r.bounds && id[3] == f.pages
+    }
+    if stage == 11 || stage == 14 {
+        if f.args != 0 || n != 7 || writable != 48 || id[1] != f.fleet || id[2] != f.visibility || id[3] != r.queue || id[6] != f.pages {
+            return false
+        }
+        f.poses = id[4]
+        f.args = id[5]
+        return r.sizes[slot(id[4])] == 350208 * 16 && r.sizes[slot(id[5])] == 240
+    }
+    return true
+}
+
+func scan(r: &mut Resources, f: &mut Frame, b: []u8, start: usize, cold: bool) -> bool {
+    let frame = b[start..]
+    var p: usize = 96
+    let end = p + (word(frame, 36) as usize)
+    var group: usize
+    var mesh = false
+    var distant = false
+    var indexed = false
+    var pose = false
+    var batch: u32
+    while p < end {
+        let op = word(frame, p)
+        var a: u32
+        if op != 37 && op != 40 {
+            a = word(frame, p + 8)
+        }
+        if op < 24 && !cold {
+            return false
+        }
+        if op == 16 {
+            if !buffer(r, a, word(frame, p + 12), word(frame, p + 16)) {
+                return false
+            }
+        } else if op == 19 {
+            r.groups[slot(a)] = word(frame, p + 24) as usize
+            r.entries[slot(a)] = word(frame, p + 20)
+        } else if op == 48 {
+            if !upload(f, r, frame, p, cold) {
+                return false
+            }
+        } else if op == 34 {
+            group = slot(word(frame, p + 12))
+        } else if op == 39 {
+            if word(frame, p + 12) != 1 || word(frame, p + 16) != 1 || !dispatch(f, r, b, group, a) {
+                return false
+            }
+        } else if op == 32 {
+            mesh = false
+            distant = false
+            indexed = false
+            pose = false
+        } else if op == 35 {
+            let id = word(frame, p + 12)
+            let offset = word(frame, p + 16)
+            let size = word(frame, p + 20)
+            if a == 0 {
+                mesh = id == r.cache && offset == 0 && size == vertexBytes
+                distant = id == f.farPoses && offset == 0 && size == 948224 * 16
+            } else {
+                pose = id == f.poses && size == 29184 * 16 && size * 12 == r.sizes[slot(id)] && offset == batch * size
+            }
+        } else if op == 41 {
+            indexed = a == r.indices && word(frame, p + 12) == 1 && word(frame, p + 16) == 0 && word(frame, p + 20) == indexBytes
+        } else if op == 42 {
+            return false
+        } else if op == 43 {
+            if f.commands != 12 || !distant || a != f.farArgs || word(frame, p + 12) != 0 {
+                return false
+            }
+            f.commands += 1
+        } else if op == 44 {
+            if !mesh || !indexed || !pose || a != f.args || word(frame, p + 12) != batch * 20 || f.commands == 12 {
+                return false
+            }
+            f.commands += 1
+            pose = false
+            batch += 1
+            if batch == 12 {
+                batch = 0
+                f.args = 0
+            }
+        }
+        p += word(frame, p + 4) as usize
+    }
+    return f.dispatches == 15 && f.commands == draws && f.clock != 0 && f.view != 0 && r.seedData != 0 && r.bodyData != 0 && (!cold || (f.page != 0 && f.indices != 0))
+}

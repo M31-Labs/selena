@@ -1,0 +1,122 @@
+pkg convoycheck
+
+import (
+    std.math
+    std.text
+)
+
+func shape(vertices: []u8) -> bool {
+    var extent: u32
+    var colors: u32
+    for i in 0..(vertices.len / 32) {
+        let p = 32 * i
+        // Every complete triangle precedes the zero-filled suffix. A fine
+        // page has one extra vertex for alignment beyond its draw range.
+        if i % 3 == 0 && word(vertices, p + 28) == 0 {
+            for j in p..vertices.len {
+                if vertices[j] != 0 {
+                    return false
+                }
+            }
+            break
+        }
+        if i == 2559 {
+            return false
+        }
+        var length: f32
+        for j in 0..8 {
+            let bits = word(vertices, p + 4 * j)
+            if (bits & 0x7f800000) == 0x7f800000 {
+                return false
+            }
+            if j < 3 && bits != word(vertices, 4 * j) {
+                extent |= 1u32 << (j as u32)
+            }
+            if j >= 3 && j < 6 {
+                let n = math.f32_from_bits(bits)
+                length += n * n
+            }
+        }
+        let x = math.f32_from_bits(word(vertices, p))
+        let u = math.f32_from_bits(word(vertices, p + 24))
+        let delta = u - (0.5f32 + 0.49f32 * x)
+        let v = math.f32_from_bits(word(vertices, p + 28))
+        if v < 0 || v >= 1 || delta < -0.00001f32 || delta > 0.00001f32 || length < 0.99f32 || length > 1.01f32 {
+            return false
+        }
+        let band = (v * 8.0f32) as u32
+        if v != ((band as f32) + 0.5f32) / 8.0f32 || word(vertices, p + 28) != word(vertices, (i / 3) * 96 + 28) {
+            return false
+        }
+        colors |= 1u32 << band
+    }
+    return extent == 7 && (colors & (colors - 1)) != 0
+}
+
+// Check positions independently of palette and normals. Changing only
+// the material ID must not make an otherwise identical page distinct.
+func samePositions(a: []u8, b: []u8) -> bool {
+    for i in 0..(a.len / 32) {
+        let p = i * 32
+        if !text.Equal(a[p..(p + 12)], b[p..(p + 12)]) {
+            return false
+        }
+    }
+    return true
+}
+
+func variants(b: []u8, stride: usize, used: usize) -> bool {
+    for id in 0..4 {
+        let p = id * stride
+        let mesh = b[p..(p + used)]
+        if !shape(mesh) {
+            return false
+        }
+        for j in 0..id {
+            let other = j * stride
+            if samePositions(mesh, b[other..(other + used)]) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func pinned(b: []u8, indices: []u8) -> bool {
+    for i in 0..7038 {
+        if word(indices, 4 * i) != i as u32 {
+            return false
+        }
+    }
+    return variants(b, 96 * 32, 96 * 32) && variants(b[(4 * 96 * 32)..], 384 * 32, 384 * 32)
+}
+
+func arrival(mut archive: []mut usize, frames: []u8, pages: []u8, p: usize, ready: u32) -> bool {
+    if ready == 0 {
+        return p == 0
+    }
+    if p == 0 || ready > 4 {
+        return false
+    }
+    let asset = (ready - 1) as usize
+    let data = frames[p..(p + fineBytes)]
+    let source = asset * fineBytes
+    if pages.len != 0 && !text.Equal(data, pages[source..(source + fineBytes)]) {
+        return false
+    }
+    let prior = archive[asset]
+    if prior != 0 {
+        return text.Equal(data, frames[prior..(prior + fineBytes)])
+    }
+    if !shape(data) {
+        return false
+    }
+    for i in 0..archive.len {
+        let q = archive[i]
+        if q != 0 && samePositions(data, frames[q..(q + fineBytes)]) {
+            return false
+        }
+    }
+    archive[asset] = p
+    return true
+}

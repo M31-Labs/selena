@@ -1,0 +1,242 @@
+pkg convoycheck
+
+struct Cache {
+    owner: [2]u32,
+    lastSeen: [2]usize,
+    seen: u32,
+    fallback: u32,
+    stable: u32,
+    previous: u32,
+    uploads: u32,
+    evictions: u32,
+    admitted: u32,
+    reloaded: u32,
+    offered: u32,
+    wanted: u32,
+    pending: u32,
+}
+
+// The producer offers at most one page per tick. A late read for the
+// previous request cannot be published for the new camera direction.
+func requested(c: &mut Cache, wanted: u32, ready: u32, tick: usize) -> bool {
+    if ready > 4 || (wanted != 0 && wanted != 7 && wanted != 9 && wanted != 11 && wanted != 13) {
+        return false
+    }
+    if wanted != c.wanted {
+        c.offered &= 1
+        c.wanted = wanted
+    }
+    let prior = c.pending
+    c.pending = 0
+    if tick != 0 {
+        for id in 0..4 {
+            if (wanted & (15 ^ c.offered) & (1u32 << (id as u32))) != 0 {
+                c.pending = (id as u32) + 1
+                break
+            }
+        }
+    }
+    if ready == 0 {
+        return true
+    }
+    if ready != prior || ready != c.pending {
+        return false
+    }
+    c.pending = 0
+    c.offered |= 1u32 << (ready - 1)
+    c.uploads += 1
+    return true
+}
+
+// Reconstruct the two owners before checking either view. A wanted
+// replacement must beat the weaker incumbent by more than 5 percent.
+// Recency breaks ties, including between two currently unwanted assets.
+func update(c: &mut Cache, tick: usize, ready: u32, scores: []f32) {
+    var victim: usize
+    var lowest = 10000.0f32
+    var oldest = tick
+    for i in 0..2 {
+        let value = scores[c.owner[i] as usize]
+        if value > 0.015f32 {
+            c.lastSeen[i] = tick
+        }
+        if value < lowest || (value == lowest && c.lastSeen[i] < oldest) {
+            lowest = value
+            oldest = c.lastSeen[i]
+            victim = i
+        }
+    }
+    if ready == 0 || ready == c.owner[0] || ready == c.owner[1] {
+        return
+    }
+    let price = scores[ready as usize]
+    if price <= 0 || (lowest > 0 && price <= 1.05f32 * lowest) {
+        return
+    }
+    if c.owner[victim] != 0 {
+        c.evictions += 1
+    }
+    let bit = 1u32 << (ready - 1)
+    if (c.admitted & bit) != 0 {
+        c.reloaded += 1
+    }
+    c.admitted |= bit
+    c.owner[victim] = ready
+    c.lastSeen[victim] = tick
+}
+
+func residents(c: &Cache) -> u32 {
+    var mask: u32
+    for i in 0..2 {
+        if c.owner[i] != 0 {
+            mask |= 1u32 << (c.owner[i] - 1)
+        }
+    }
+    return mask
+}
+
+func bits(mask: u32) -> u32 {
+    return (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1) + ((mask >> 3) & 1)
+}
+
+func cacheChecks() -> bool {
+    // Reoffering a just-completed page still requires a new ticket.
+    var trial: Cache
+    if !requested(&mut trial, 7, 0, 1) || !requested(&mut trial, 7, 1, 2) ||
+        !requested(&mut trial, 7, 0, 3) || !requested(&mut trial, 7, 2, 4) ||
+        requested(&mut trial, 11, 2, 5) {
+        return false
+    }
+    var c: Cache
+    let p = [-1.0f32, 0.8f32, 0.5f32, 0.52f32, 0.6f32]
+    update(&mut c, 1, 1, p[..])
+    update(&mut c, 2, 2, p[..])
+    update(&mut c, 3, 3, p[..])
+    if residents(&c) != 3 || c.evictions != 0 {
+        return false
+    }
+    update(&mut c, 4, 4, p[..])
+    if residents(&c) != 9 || c.evictions != 1 {
+        return false
+    }
+    let q = [-1.0f32, 0.8f32, 0.5f32, 0.0f32, 0.0f32]
+    update(&mut c, 5, 2, q[..])
+    return residents(&c) == 3 && c.reloaded == 1 && c.evictions == 2
+}
+
+// Every logical batch has one independent instance range. A changing LOD
+// may submit one pose to two adjacent ranges in the same view.
+func drawsFit(c: &mut Cache, counts: []u8, visible: []bool, ready: u32, wanted: u32) -> bool {
+    let distant = word(counts, 48)
+    if distant == 0 || distant > 948224 {
+        return false
+    }
+    var fine: u32
+    let live = residents(c)
+    for view in 0..2 {
+        let base = view * 52
+        var submitted: u32
+        for id in 0..4 {
+            let at = base + 4 * id
+            let coarse = word(counts, at)
+            let mid = word(counts, at + 16)
+            let high = word(counts, at + 32)
+            if coarse > 29184 || mid > 29184 || high > 29184 || coarse + high > 29184 {
+                return false
+            }
+            let bit = 1u32 << (id as u32)
+            let n = coarse + mid + high
+            if high > 0 {
+                fine |= bit
+            }
+            if view == 1 {
+                // A leader with its center inside the frustum is pinned
+                // to the best available tier even during a cache miss.
+                let hit = (live & bit) != 0
+                if n == 0 || (visible[id] && ((hit && high == 0) || (!hit && mid == 0))) {
+                    return false
+                }
+                if (wanted & bit) != 0 && !hit && mid != 0 {
+                    c.fallback += 1
+                }
+            }
+            submitted += n
+        }
+        if submitted == 0 || submitted > 2 * 104448 {
+            return false
+        }
+    }
+    if (fine & live) != fine {
+        return false
+    }
+    c.seen |= fine
+    if ready == 0 {
+        c.stable += bits(c.previous & fine)
+    }
+    c.previous = fine
+    return true
+}
+
+func check(b: []u8, indirect: []u8, pages: []u8, side: u32, fallback: bool) -> bool uses /io/stderr:wo, /io/stdout:wo {
+    var r: Resources
+    var c: Cache
+    var start: usize
+    for tick in 0..ticks {
+        var f: Frame
+        if !scan(&mut r, &mut f, b, start, tick == 0) {
+            eprintln("Unexpected physical cache, dispatch or draw on tick {}", tick)
+            return false
+        }
+        let at = start + f.clock
+        let ready = word(b, at + 4)
+        let wanted = word(b, at + 8)
+        if word(b, at) != tick as u32 || word(b, at + 12) != side || (wanted == 0) != (side < 128) || !requested(&mut c, wanted, ready, tick) {
+            eprintln("Unexpected clock on tick {}", tick)
+            return false
+        }
+        if tick == 0 {
+            if ready != 0 || word(b, r.bodyData) != 0 || word(b, r.bodyData + 4) != 0 || word(b, r.bodyData + 8) != 0 || scalar(b, r.bodyData + 12) != 1 || !pinned(b[f.page..(f.page + pinnedBytes)], b[f.indices..(f.indices + (indexBytes as usize))]) {
+                eprintln("Invalid pinned geometry or sequential indices")
+                return false
+            }
+        } else {
+            var offset: usize
+            if f.page != 0 {
+                offset = start + f.page
+            }
+            if !arrival(r.archive[..], b, pages, offset, ready) {
+                eprintln("Unexpected fine upload on tick {} for asset {}", tick, ready)
+                return false
+            }
+        }
+        var scores: [5]f32
+        var visible: [4]bool
+        if !priorities(scores[..], visible[..], b, r.seedData, start + f.view, tick, wanted) {
+            return false
+        }
+        update(&mut c, tick, ready, scores[..])
+        if !drawsFit(&mut c, indirect[(tick * draws * 4)..], visible[..], ready, wanted) {
+            eprintln("Impossible draw counts or residency on tick {} (ready {}, wanted {})", tick, ready, wanted)
+            return false
+        }
+        start += word(b, start + 8) as usize
+    }
+    if fallback {
+        if c.uploads != 0 || c.seen != 0 {
+            eprintln("Fallback replay must use only the pinned geometry")
+            return false
+        }
+        println("Verified all four assets on pinned geometry for 33 frames without fine uploads")
+        return true
+    }
+    if c.seen != 15 || c.stable == 0 || c.fallback == 0 || c.evictions < 2 {
+        eprintln("Expected all four assets to reach fine detail, persist between uploads and use pinned fallback")
+        return false
+    }
+    println("Checked 825 indirect draws with {} fine uploads. Projected eviction count = {}, reload count = {}", c.uploads, c.evictions, c.reloaded)
+    println("Confirmed {} fine asset reuses without an upload and {} camera fallbacks", c.stable, c.fallback)
+    if pages.len != 0 {
+        println("All fine uploads match scene.pages")
+    }
+    return true
+}

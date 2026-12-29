@@ -1,0 +1,162 @@
+pkg convoycheck
+
+import (
+    std.path
+    std.text
+    std.wire
+    validate
+)
+
+const ticks: usize = 33
+
+const draws: usize = 25
+
+const fineBytes: usize = 81920
+
+const pinnedBytes: usize = 61440
+
+const vertexBytes: u32 = 7040 * 32
+
+const indexBytes: u32 = 7038 * 4
+
+func word(b: []u8, at: usize) -> u32 {
+    var r = wire.NewByteReader(b[at..])
+    return wire.ReadU32LE(&mut r)
+}
+
+func file(mut buf: []mut u8, dir: str, name: str) -> str {
+    let n = path.Join(dir.bytes(), name.bytes(), buf)
+    return str.from_bytes(buf[0..n])
+}
+
+// The largest capture has room for an 80 KiB response on every warm
+// frame. Keep bulk bytes outside the native stack on both SDKs.
+var recording: [8388608]u8
+
+var archive: [327680]u8
+
+func read(dir: str, name: str, mut data: []mut u8) -> usize uses /fs:ro {
+    var buf: [4096]u8
+    let fd = fs.open_ro(file(buf[..], dir, name))
+    if fd.err != 0 {
+        return 0
+    }
+    defer fs.close(fd.val)
+    let size = fs.fsize(fd.val)
+    if size.err != 0 || size.val > data.len as u64 {
+        return 0
+    }
+    var at: usize
+    while at < size.val as usize {
+        let n = fs.pread(fd.val, at as u64, data[at..(size.val as usize)])
+        if n.err != 0 || n.val == 0 {
+            return 0
+        }
+        at += n.val
+    }
+    return at
+}
+
+func endpoints(dir: str, side: u32) -> bool uses /fs:ro {
+    var buf: [4096]u8
+    let first = fs.open_ro(file(buf[..], dir, "first.rgba"))
+    if first.err != 0 {
+        return false
+    }
+    defer fs.close(first.val)
+    let last = fs.open_ro(file(buf[..], dir, "last.rgba"))
+    if last.err != 0 {
+        return false
+    }
+    defer fs.close(last.val)
+    let sx = fs.fsize(first.val)
+    let sy = fs.fsize(last.val)
+    if sx.err != 0 || sy.err != 0 || sx.val != sy.val || sx.val != (4 * side * side) as u64 {
+        return false
+    }
+    var a: [16384]u8
+    var b: [16384]u8
+    var x: u32
+    var y: u32
+    var colors: u32
+    var at: u64
+    while at < sx.val {
+        let n = fs.pread(first.val, at, a[..])
+        if n.err != 0 || n.val == 0 || n.val % 4 != 0 {
+            return false
+        }
+        let m = fs.pread(last.val, at, b[0..n.val])
+        if m.err != 0 || m.val != n.val {
+            return false
+        }
+        if at == 0 {
+            x = word(a[..], 0)
+            y = word(b[..], 0)
+        }
+        if !text.Equal(a[0..n.val], b[0..n.val]) {
+            colors |= 1
+        }
+        for i in 0..(n.val / 4) {
+            let p = i * 4
+            if a[p + 3] != 255 || b[p + 3] != 255 {
+                return false
+            }
+            if word(a[..], p) != x {
+                colors |= 2
+            }
+            if word(b[..], p) != y {
+                colors |= 4
+            }
+        }
+        at += n.val as u64
+    }
+    return colors == 7
+}
+
+func verify(dir: str, fallback: bool) -> bool uses /fs:ro, /io/stderr:wo, /io/stdout:wo {
+    var inputs: [396]u8
+    var counts: [3300]u8
+    var table: [6144]u8
+    var buf: [4096]u8
+    if read(dir, "inputs.bin", inputs[..]) != inputs.len || read(dir, "indirect.bin", counts[..]) != counts.len {
+        eprintln("Expected 33 inputs and 25 indirect counts per frame")
+        return false
+    }
+    let side = word(inputs[..], 0)
+    for tick in 0..ticks {
+        if word(inputs[..], tick * 12) != side {
+            return false
+        }
+    }
+    let n = read(dir, "frames.bin", recording[..])
+    let t = read(dir, "pipelines.bin", table[..])
+    if validate.Check(recording[0..n], table[0..t], side) != ticks as u32 {
+        return false
+    }
+    if !endpoints(dir, side) {
+        eprintln("Expected two distinct opaque readbacks")
+        return false
+    }
+    var size: usize
+    if fs.exists(file(buf[..], dir, "scene.pages")) {
+        size = read(dir, "scene.pages", archive[..])
+        if size != archive.len || !variants(archive[..], fineBytes, fineBytes) {
+            eprintln("Expected four distinct 80 KiB fine assets in scene.pages")
+            return false
+        }
+    }
+    return check(recording[0..n], counts[..], archive[0..size], side, fallback)
+}
+
+func main() -> i32 uses /env:ro, /fs:ro, /io/stderr:wo, /io/stdout:wo {
+    let fallback = os.argc() == 3 && os.argv(2) == "--fallback"
+    if (os.argc() != 2 && !fallback) || os.argv(1).len == 0 || os.argv(1).len > 4000 {
+        eprintln("usage: convoycheck DIR [--fallback]")
+        return 2
+    }
+    if !cacheChecks() || !verify(os.argv(1), fallback) {
+        eprintln("Invalid 33-frame convoy capture in {}", os.argv(1))
+        return 1
+    }
+    return 0
+}

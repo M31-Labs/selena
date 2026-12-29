@@ -97,6 +97,15 @@ func convoyShaders(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
         !swap(dir, "impostor.sel", "let tag = pose.w - phase", "let tag = record - phase") ||
         !swap(dir, "impostor.sel", "let edge = min(outer, min(fin, cabin))", aircraftOutlines()) { return false; }
 
+    // Discard silhouettes narrower than 0.6 pixels before compaction.
+    // Stay below the 0.0089 hold threshold for mesh handoffs at any size.
+    let coverage = """
+        if !inView { continue; }
+                    let cutoff = min(0.0088, 0.60 / float(clock[3]));
+                    if radius * lens < cutoff * dot(rows[3], center) { continue; }
+        """
+    if !swap(dir, "farview.sel", "if !inView { continue; }", coverage) { return false; }
+
     // Both light and eye traversal publish the same mapping. Empty
     // fine slots clamp previous LOD history as well as the target.
     let residency = """

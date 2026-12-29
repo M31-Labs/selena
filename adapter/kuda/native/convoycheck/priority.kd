@@ -1,0 +1,78 @@
+pkg convoycheck
+
+import std.math
+
+func scalar(b: []u8, p: usize) -> f32 {
+    return math.f32_from_bits(word(b, p))
+}
+
+func wave(phase: usize) -> usize {
+    var x = phase % 512
+    if x > 256 {
+        x = 512 - x
+    }
+    return x * x * (384 - x)
+}
+
+func shift(phase: usize, time: usize) -> f32 {
+    return ((wave(phase + time) as f32) - (wave(phase) as f32)) / 8388608.0f32
+}
+
+// Only the four leaders establish cache priority. All are in flight
+// zero, with their pivot at the origin and unit model radius.
+func sizeAt(scale: f32, id: usize, tick: usize) -> f32 {
+    let pulse = wave(73 * id + 57 + 5 * tick)
+    var q = 4096 + (pulse * 128 + 4194304) / 8388608
+    if scale < 1 {
+        let seed = (scale * 4096.0f32 + 0.5f32) as usize
+        q = (seed * (3584 + (pulse + 4096) / 8192) + 2048) / 4096
+        if q < 1 {
+            q = 1
+        }
+        if q > 4095 {
+            q = 4095
+        }
+    }
+    return (q as f32) / 4096.0f32
+}
+
+// Recompute priorities from captured seeds and the current camera.
+// No slot selection, LOD or visibility values come from the draw counts.
+func priorities(mut score: []mut f32, mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tick: usize, wanted: u32) -> bool {
+    var m: [16]f32
+    for k in 0..16 {
+        m[k] = scalar(b, view + k * 4)
+        if !math.IsFiniteF32(m[k]) {
+            return false
+        }
+    }
+    let lens = math.sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9])
+    if lens <= 0 || !math.IsFiniteF32(lens) {
+        return false
+    }
+    score[0] = -1
+    for id in 0..4 {
+        let p = seeds + 16 * id
+        let x = scalar(b, p) + shift(173 + (id * 37) % 64, 2 * tick) * 0.02734375f32
+        let y = scalar(b, p + 4) + shift(43 + (id * 29) % 64, tick) * 0.015625f32
+        let z = scalar(b, p + 8) + shift(227 + (id * 17) % 64, 2 * tick) * 0.01953125f32
+        let scale = scalar(b, p + 12)
+        if !math.IsFiniteF32(x) || !math.IsFiniteF32(y) || !math.IsFiniteF32(z) || !(scale > 0 && scale <= 1) {
+            return false
+        }
+        let radius = lens * sizeAt(scale, id, tick)
+        let w = m[3] * x + m[7] * y + m[11] * z + m[15]
+        let u = m[0] * x + m[4] * y + m[8] * z + m[12]
+        let v = m[1] * x + m[5] * y + m[9] * z + m[13]
+        let depth = m[2] * x + m[6] * y + m[10] * z + m[14]
+        visible[id] = math.abs(u) < w && math.abs(v) < w && depth > 0 && depth < w
+        if (wanted & (1u32 << (id as u32))) == 0 {
+            continue
+        }
+        score[id + 1] = 0.015f32
+        if w > 0 && math.abs(u) < w + radius && math.abs(v) < w + radius {
+            score[id + 1] += radius / math.max(w, 0.001f32)
+        }
+    }
+    return true
+}

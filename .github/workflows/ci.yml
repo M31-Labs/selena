@@ -402,6 +402,29 @@ jobs:
             fi
             grep -Fx "Kuda rejected frame 5" error.log
           )
+          # Four airframes compete for two slots. Validate live worker
+          # arrivals separately from the deterministic browser timeline.
+          project="$RUNNER_TEMP/project-convoy"
+          convoy="$RUNNER_TEMP/ships-convoy"
+          kuda run examples/kuda/meridian/fleet -- "$project" --convoy
+          kuda build "$project/scene.sel" -o "$RUNNER_TEMP/gpu/convoy"
+          kuda build --target=native -o "$RUNNER_TEMP/convoycheck" adapter/kuda/native/convoycheck
+          kuda run adapter/kuda/native/replay -- convoy "$convoy" --sweep
+          test "$(wc -c < "$convoy/page.reply")" -eq 81936
+          "$RUNNER_TEMP/convoycheck" "$convoy"
+          kuda run adapter/kuda/native/replay -- convoy "$convoy-lite" --sweep=80
+          test "$(wc -c < "$convoy-lite/page.reply")" -eq 0
+          "$RUNNER_TEMP/convoycheck" "$convoy-lite" --fallback
+          node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/convoy" "$convoy-lite"
+          mkdir "$convoy-direct"
+          (
+            cd "$convoy-direct"
+            cp "$convoy/inputs.bin" "$convoy/scene.pages" .
+            "$convoy/producer" inputs.bin > frames.bin
+          )
+          kuda run adapter/kuda/native/replay -- --trace "$convoy-direct" "$convoy-bundled"
+          "$RUNNER_TEMP/convoycheck" "$convoy-bundled"
+          node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/convoy" "$convoy-bundled"
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

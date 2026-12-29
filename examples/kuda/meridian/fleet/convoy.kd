@@ -108,7 +108,7 @@ func convoySubmit() -> str {
             }
             var step: MeridianClock
             if !SetMeridianClock(&mut step, 0, tick) || !SetMeridianClock(&mut step, 1, ready) ||
-               !SetMeridianClock(&mut step, 2, wanted) || !SetMeridianClock(&mut step, 3, 0) { return 0; }
+               !SetMeridianClock(&mut step, 2, wanted) || !SetMeridianClock(&mut step, 3, side) { return 0; }
             UploadMeridianClock(out, &s, &step)
             if !camera(out, &s, mesh, tick, dir, 0) { return 0; }
             let n = DrawMeridian(out, &s, tick, mesh)
