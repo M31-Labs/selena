@@ -33,6 +33,7 @@ func usage() -> i32 uses /io/stderr:wo {
     eprintln("Run from the Selena root")
     eprintln("  kuda run examples/kuda/turntable -- hub NEWDIR [--diameter-um=N] [--bore-um=N] [--height-um=N] [--grooves=N] [--tolerance-um=N] [--stl]")
     eprintln("  kuda run examples/kuda/turntable -- grip NEWDIR [--fine] [--stl]")
+    eprintln("  kuda run examples/kuda/turntable -- assembly NEWDIR [--bore-um=N] [--density-kg-m3=N] [--base]")
     eprintln("  kuda run examples/kuda/turntable -- --self-test NEWDIR")
     return 2
 }
@@ -167,11 +168,17 @@ func preparePreview(files: []str, options: Options, part: Part, mut page: []mut 
     return inspectionPage(str.from_bytes(file.val), options, part, page)
 }
 
-func preview(dir: str, files: []str, page: []u8) -> bool uses /fs:rw {
+// Both viewers use the same browser device and pointer bridge.
+func previewFile(mut buf: []mut u8, source: str, name: str) -> str {
+    if name == "app.mjs" { return joined(buf, "examples/kuda/inspection", name); }
+    return joined(buf, source, name)
+}
+
+func preview(source: str, dir: str, files: []str, page: []u8) -> bool uses /fs:rw {
     var src: [128]u8
     var dst: [4096]u8
     for i in 0..files.len {
-        let file = fs.mmap_ro(joined(src[..], "examples/kuda/inspection", files[i]))
+        let file = fs.mmap_ro(previewFile(src[..], source, files[i]))
         if file.err != 0 { return false; }
         defer fs.munmap(file.val)
         if !writeNew(joined(dst[..], dir, files[i]), file.val) { return false; }
@@ -289,19 +296,24 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let command = os.argv(1)
     let dir = os.argv(2)
     let testing = command == "--self-test"
-    if (testing && os.argc() != 3) || (!testing && command != "hub" && command != "grip") ||
+    if (testing && os.argc() != 3) || (!testing && command != "hub" && command != "grip" && command != "assembly") ||
        dir.len == 0 || dir.len > 4080 || str.starts_with(dir, "-") { return usage(); }
     var options = Options.{ hub: DefaultHub(), grip: command == "grip" }
-    if !parseFlags(&mut options) { return usage(); }
+    if command != "assembly" && !parseFlags(&mut options) { return usage(); }
     if fs.exists(dir) {
         eprintln("Choose a new output directory. {} already exists.", dir)
         return 1
     }
+    if command == "assembly" { return assembly(dir); }
     var part: Part
     var moments: selena.SolidMoments
     if testing {
         if !checkPartInputs() {
             eprintln("Part or inspection check failed")
+            return 1
+        }
+        if !checkAssembly() {
+            eprintln("Assembly composition, geometry reuse or physical properties check failed")
             return 1
         }
     } else {
@@ -349,7 +361,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let normals = faceNormals[0..(part.triangles*3)]
     if !WriteGLB(glb, xyz, indices, normals) || !VerifyGLB(glb, xyz, indices, normals) { return 1; }
     if options.stl && (!WriteSTL(stl, xyz, indices, normals) || !VerifySTL(stl, xyz, indices, normals)) { return 1; }
-    if show && !preview(dir, files[..], page[0..n].as_bytes()) {
+    if show && !preview("examples/kuda/inspection", dir, files[..], page[0..n].as_bytes()) {
         eprintln("Could not write the inspection viewer in {}", dir)
         return 1
     }

@@ -4,6 +4,21 @@ Selena is Kuda’s shader language. Write materials and compute
 kernels in the same `.sel` file. Selena checks their interfaces and emits GPU
 shaders, typed host bindings and a plan for dispatching kernels and drawing.
 
+## Compose a scene with Kuda
+
+Kuda’s built-in `std.scene` layers placement, finish and physics edits over
+shared assets. Generate [two hubs](docs/kuda.md#compose-a-scene-for-rendering-and-physics)
+from one definition. Changing the right bore updates its mesh, mass and
+inertia. The left hub keeps its original geometry.
+
+```sh
+kuda run examples/kuda/turntable -- assembly dist/paired-hubs --bore-um=36000
+```
+
+Use the standalone compiler with `std.scene` and `std.selena` for export.
+The [integrated SDK](docs/kuda.md#build-the-compiler) opens the GPU preview
+with `bin/kuda run dist/paired-hubs/scene.sel`.
+
 ## Shape a part or animate a crowd
 
 With the [integrated SDK](docs/kuda.md#build-the-compiler), export a grooved

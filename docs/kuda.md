@@ -5,6 +5,64 @@ or overlapping stacks through Kuda's `std.scene3d` GPU runtime. Switch modes
 in the browser to see how Kuda groups objects and how many bytes it sends
 each frame.
 
+## Compose a scene for rendering and physics
+
+Run these commands in the Selena checkout with the self-hosted Kuda
+compiler containing `std.scene` and `std.selena`
+([Kuda 8b6c1f5](https://github.com/odvcencio/kuda/commit/8b6c1f53888318cfd41369b17e07b60224e07f3f)
+or later). The scene, geometry, measurements and export run in pure Kuda.
+Pick new output directories.
+
+```sh
+kuda api std.scene
+kuda run examples/kuda/turntable -- assembly dist/pair
+kuda run examples/kuda/turntable -- assembly dist/plain --base
+kuda run examples/kuda/turntable -- assembly dist/light --base --density-kg-m3=2700
+kuda run examples/kuda/turntable -- assembly dist/wide --bore-um=36000
+```
+
+The [assembly](../examples/kuda/turntable/assembly.kd) defines one grooved
+hub at `/Library/Hub`. Two placements reference it at ±50 mm on the X axis.
+Both start with a satin brass finish over a substrate of 7,850 kg/m³.
+A stronger layer changes the right finish to brushed steel. Use `--base`
+to remove that layer. The engineering layer independently overrides the right
+bore (even integer, 6,000 to 48,000 µm) or density (1 to 100,000 kg/m³).
+
+| Case | Distinct meshes | Right mass | Changed inputs relative to the base |
+|---|---:|---:|---|
+| Plain | 1 | 768.681 g | None |
+| Default finish | 1 | 768.681 g | Rendering |
+| Lower density | 1 | 264.387 g | Physics |
+| 36 mm bore | 2 | 687.656 g | Geometry, rendering and physics |
+
+Read `assembly.json` for each value's winning layer and path, per-body
+bounds, center of mass, inertia tensor and totals. The mass properties
+come from the closed mesh at the selected tolerance. `geometry_rebuilds`
+counts shapes regenerated after composing the base in this invocation.
+There is no cache across processes.
+
+`scene.glb` stores one primitive per distinct shape in metres, Y up.
+The mesh file alone shows the geometry at the origin. `placements.kd`
+contains the per-instance transforms and finishes. The viewer uses both
+for its indirect draws and shadow pass. Run it with the
+[integrated shader SDK](#build-the-compiler).
+
+```sh
+bin/kuda run dist/wide/scene.sel
+```
+
+Drag or use the arrow keys to orbit. Escape resets the view. The app
+uses the inspection viewer’s browser device bridge. Check the new library
+and the example without a GPU using these commands.
+
+```sh
+kuda run adapter/kuda/stdlib/testdata/scene
+kuda run examples/kuda/turntable -- --self-test dist/turntable-check
+```
+
+This is in-memory composition with local references and per-field
+overrides. It does not read or write OpenUSD files.
+
 ## Generate a part, inspect it and export it
 
 Run these from the checkout root. Give each command a new directory.

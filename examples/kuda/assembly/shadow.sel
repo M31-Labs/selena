@@ -1,0 +1,43 @@
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        leftPose: vec4;
+        rightPose: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read ranges: [4]u32;
+    @group(0) @binding(2) storage read_write instances: [2]vec4;
+    @group(0) @binding(3) storage read_write args: [10]u32;
+
+    @workgroup(2) kernel place(gid: global_invocation_id) {
+        let i = gid.x;
+        var row = frame.leftPose;
+        if i == 1u { row = frame.rightPose; }
+        instances[i] = row;
+        // An invisible placement emits zero instances, including in the atlas.
+        args[5u * i] = ranges[2u * i + 1u];
+        args[5u * i + 1u] = u32(row.w);
+        args[5u * i + 2u] = ranges[2u * i];
+        args[5u * i + 3u] = 0u;
+        args[5u * i + 4u] = 0u;
+    }
+}
+
+material KeyLight {
+    param leftPose : vec4
+    param rightPose : vec4
+    instance pose : vec4
+    varying projected : float
+    depth z : float
+
+    vertex(geo) -> vec4 {
+        let clip = mvp * vec4f(geo.position + pose.xyz, 1.0)
+        projected = clip.z
+        return clip
+    }
+
+    surface(geo) -> Fragment {
+        return Fragment(geo.projected)
+    }
+}

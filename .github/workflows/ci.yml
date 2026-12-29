@@ -155,6 +155,18 @@ jobs:
             kuda build "$RUNNER_TEMP/$part/scene.sel" -o "$RUNNER_TEMP/gpu/$part"
             cmp "$RUNNER_TEMP/$part/scene.glb" "$RUNNER_TEMP/gpu/$part/scene.glb"
           done
+          kuda run examples/kuda/turntable -- assembly "$RUNNER_TEMP/pair"
+          kuda run examples/kuda/turntable -- assembly "$RUNNER_TEMP/plain" --base
+          kuda run examples/kuda/turntable -- assembly "$RUNNER_TEMP/light" --base --density-kg-m3=2700
+          kuda run examples/kuda/turntable -- assembly "$RUNNER_TEMP/wide" --bore-um=36000
+          cmp "$RUNNER_TEMP/plain/scene.glb" "$RUNNER_TEMP/pair/scene.glb"
+          cmp "$RUNNER_TEMP/plain/scene.glb" "$RUNNER_TEMP/light/scene.glb"
+          cmp "$RUNNER_TEMP/plain/placements.kd" "$RUNNER_TEMP/light/placements.kd"
+          for part in pair wide; do
+            kuda run "$RUNNER_TEMP/$part/scene.sel" -- check
+            kuda build "$RUNNER_TEMP/$part/scene.sel" -o "$RUNNER_TEMP/gpu/$part"
+            cmp "$RUNNER_TEMP/$part/scene.glb" "$RUNNER_TEMP/gpu/$part/scene.glb"
+          done
           mkdir "$RUNNER_TEMP/pagecheck"
           (
             fixture="$PWD/adapter/kuda/testdata/pagecheck"

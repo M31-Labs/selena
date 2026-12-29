@@ -1,0 +1,161 @@
+pkg assembly
+
+import source "placements.kd"
+import shader "shadow.sel" as shadow
+import shader "steel.sel" as steel
+import shader "ground.sel" as ground
+import shader "resolve.sel" as resolve
+
+import (
+    std.math as trig
+    std.scene3d as gpu
+    std.selena as sim
+    std.wire
+)
+
+// The generated Left and Right functions preserve the composed stage units.
+// Only the render boundary converts micrometres and Z-up to glTF metres and Y-up.
+struct Placement {
+    x: i64,
+    y: i64,
+    z: i64,
+    color: [3]f32,
+    metallic: f32,
+    roughness: f32,
+    visible: bool,
+    geometry: u32,
+}
+
+func pose(p: Placement) -> [4]f32 {
+    var visible = 0.0f32
+    if p.visible { visible = 1.0f32; }
+    return [(p.x as f32) * 0.000001f32, (p.z as f32) * 0.000001f32, -(p.y as f32) * 0.000001f32, visible]
+}
+
+func ranges(mut out: []mut u8, s: &Assembly, data: []u8) -> bool {
+    var rows: AssemblyRanges
+    let placements = [Left(), Right()]
+    for i in 0..2 {
+        let part = gpu.ReadMeshPart(data, placements[i].geometry)
+        if part.indexCount == 0 || !SetAssemblyRanges(&mut rows, 2*i, part.firstIndex) ||
+            !SetAssemblyRanges(&mut rows, 2*i+1, part.indexCount) { return false; }
+    }
+    UploadAssemblyRanges(out, s, &rows)
+    return true
+}
+
+// Read the actual lower face once. The centre and radius alone do not
+// locate the workplane under a thin part.
+func floorHeight(data: []u8, mesh: gpu.Mesh) -> f32 {
+    let base = 32 + 64 * (mesh.partCount as usize)
+    var bottom = mesh.centerY
+    for i in 0..(mesh.vertexCount as usize) {
+        var v = wire.NewByteReader(data[(base + i * 32 + 4)..])
+        bottom = math.min(bottom, wire.ReadF32LE(&mut v))
+    }
+    return bottom
+}
+
+func material(mut out: []mut u8, handle: u32, view: &mut steel.Uniforms, p: Placement, first: bool) -> bool {
+    var block: steel.UniformBlock
+    if first {
+        view.finish = [p.color[0], p.color[1], p.color[2], p.metallic]
+        view.roughness = p.roughness
+        if !steel.Pack(block.bytes[..], view) { return false; }
+        gpu.GpuOpWriteBuffer(out, handle, 0, block.bytes[..].as_bytes())
+    } else {
+        if !steel.PackMvp(block.bytes[..], view) { return false; }
+        gpu.GpuOpWriteBuffer(out, handle, steel.MvpOffset as u32, block.bytes[0..steel.MvpBytes].as_bytes())
+        if !steel.PackEye(block.bytes[..], view) { return false; }
+        gpu.GpuOpWriteBuffer(out, handle, steel.EyeOffset as u32, block.bytes[0..steel.EyeBytes].as_bytes())
+    }
+    return true
+}
+
+func camera(mut out: []mut u8, s: &Assembly, mesh: gpu.Mesh, first: bool, phase: u32, x: f32, y: f32, bottom: f32) -> bool {
+    var yaw = 0.70f32 + 6.28318530718f32 * ((phase as f32) / 2880.0f32)
+    var pitch = 0.84f32
+    if x >= 0 {
+        yaw = 0.70f32 + 6.28318530718f32 * (x - 0.5f32)
+        pitch = 1.54f32 - 3.08f32 * y
+    }
+    let a = trig.SinCosF32(yaw)
+    let b = trig.SinCosF32(pitch)
+    let left = pose(Left())
+    let right = pose(Right())
+    let dx = left[0] - right[0]
+    let dy = left[1] - right[1]
+    let dz = left[2] - right[2]
+    let r = mesh.radius + 0.5f32 * math.sqrt(dx*dx + dy*dy + dz*dz)
+    let target = [mesh.centerX + 0.5f32*(left[0]+right[0]), mesh.centerY + 0.5f32*(left[1]+right[1]), mesh.centerZ + 0.5f32*(left[2]+right[2])]
+    var view = steel.Defaults()
+    view.eye = [a.sin * b.cos, b.sin, a.cos * b.cos, (bottom + math.min(left[1], right[1]) - target[1]) / r]
+    let eye = [target[0] + 2.0f32 * r * view.eye[0], target[1] + 2.0f32 * r * view.eye[1], target[2] + 2.0f32 * r * view.eye[2]]
+    if !gpu.OrthographicMatrix(view.mvp[..], eye[..], target[..], 2.16f32*r, 2.16f32*r, 0.5f32*r, 3.5f32*r) { return false; }
+    if first {
+        view.normalMatrix = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        view.datum = [target[0], target[1], target[2], r]
+        view.sun = [-0.36f32, 0.80f32, 0.48f32, mesh.radius]
+        view.leftPose = left
+        view.rightPose = right
+        let light = [target[0] + 2.0f32 * r * view.sun[0], target[1] + 2.0f32 * r * view.sun[1], target[2] + 2.0f32 * r * view.sun[2]]
+        if !gpu.OrthographicMatrix(view.lightSpace[..], light[..], target[..], 2.1f32*r, 2.1f32*r, 0.5f32*r, 3.8f32*r) { return false; }
+        let caster = shadow.Uniforms.{ mvp: view.lightSpace, normalMatrix: view.normalMatrix, leftPose: left, rightPose: right }
+        var atlas: shadow.UniformBlock
+        if !shadow.Pack(atlas.bytes[..], &caster) { return false; }
+        gpu.GpuOpWriteBuffer(out, s.light, 0, atlas.bytes[..].as_bytes())
+    }
+    return material(out, s.left, &mut view, Left(), first) && material(out, s.right, &mut view, Right(), first)
+}
+
+@export("scene_frame")
+func SceneFrame(mut state: []mut u8, packet: []u8, mut out: []mut u8) -> u32 {
+    if state.len < 32 || (packet.len != 12 && packet.len != 16) { return 0; }
+    var input = wire.NewByteReader(packet)
+    let side = wire.ReadU32LE(&mut input)
+    let x = wire.ReadF32LE(&mut input)
+    let y = wire.ReadF32LE(&mut input)
+    if side == 0 || side > AssemblyMaxSide || !trig.IsFiniteF32(x) || !trig.IsFiniteF32(y) ||
+        (x < 0 && x != -1) || x > 1 || (y < 0 && !(x == -1 && y == -1)) || y > 1 { return 0; }
+
+    var current = wire.NewByteReader(state.as_bytes())
+    let tick = wire.ReadU32LE(&mut current)
+    let priorSide = wire.ReadU32LE(&mut current)
+    var phase = wire.ReadU32LE(&mut current)
+    var fraction = wire.ReadU32LE(&mut current)
+    var bottom = wire.ReadF32LE(&mut current)
+    if tick >= 32768 * 65535 || (tick != 0 && priorSide != side) { return 0; }
+    if packet.len == 16 {
+        let delta = sim.AdvanceSimulation(fraction, wire.ReadU32LE(&mut input), 60, 4)
+        if !delta.valid { return 0; }
+        fraction = delta.remainder
+        phase = (phase + delta.steps) % 2880
+    } else {
+        phase = tick % 2880
+    }
+
+    let data = @embed_bytes("scene.ksm")
+    let mesh = gpu.ReadMesh(data)
+    if mesh.partCount == 0 || mesh.partCount > 2 { return 0; }
+    var uploads = gpu.RenderBudget.{ writes: 4 }
+    if tick == 0 { uploads.meshes = 1; }
+    if !BeginAssembly(out, tick, side, uploads) { return 0; }
+    var slots: gpu.ResourceSlots
+    let s = AllocateAssembly(&mut slots)
+    if tick == 0 {
+        if !CreateAssembly(out, &s, side) || !gpu.GpuUploadMesh(out, s.vertices, s.indices, data) ||
+            !ranges(out, &s, data) { return 0; }
+        bottom = floorHeight(data, mesh)
+    }
+    if !camera(out, &s, mesh, tick == 0, phase, x, y, bottom) { return 0; }
+    let n = DrawAssembly(out, &s, tick, mesh)
+    if n != 0 {
+        var next = wire.NewByteWriter(state)
+        wire.WriteU32LE(&mut next, tick + 1)
+        wire.WriteU32LE(&mut next, side)
+        wire.WriteU32LE(&mut next, phase)
+        wire.WriteU32LE(&mut next, fraction)
+        wire.WriteF32LE(&mut next, bottom)
+    }
+    return n
+}

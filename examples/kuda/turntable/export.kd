@@ -13,6 +13,12 @@ struct ExportBounds {
     high: [3]f32,
 }
 
+struct ExportMesh {
+    xyz: []f64,
+    indices: []u32,
+    normals: []f64,
+}
+
 func exportPosition(xyz: []f64, at: usize, glb: bool) -> [3]f32 {
     if glb {
         // Right-handed Z-up to Y-up, millimetres to metres.
@@ -81,39 +87,62 @@ func glbExtent(b: &mut text.StringBuilder, p: []f32) -> bool {
     return true
 }
 
-func glbHeader(mut buf: []mut u8, count: usize, bounds: &ExportBounds) -> usize {
-    let bytes = count * 36
+func glbAccessors(b: &mut text.StringBuilder, view: u64, count: usize, bounds: &ExportBounds) -> bool {
+    let kinds = ["VEC3", "VEC3", "VEC2", "SCALAR"]
+    let offsets = [0u64, 12, 24, 0]
+    for j in 0..4 {
+        if j > 0 && !b.Append(",") { return false; }
+        if !b.Append("{\"bufferView\":") { return false; }
+        if j == 3 {
+            if !b.AppendU64(view + 1) || !b.Append(",\"componentType\":5125") { return false; }
+        } else {
+            if !b.AppendU64(view) || !b.Append(",\"componentType\":5126,\"byteOffset\":") ||
+               !b.AppendU64(offsets[j]) { return false; }
+        }
+        if !b.Append(",\"type\":\"") || !b.Append(kinds[j]) || !b.Append("\",\"count\":") ||
+           !b.AppendU64(count as u64) { return false; }
+        if j == 0 && (!b.Append(",\"min\":[") || !glbExtent(b, bounds.low[..]) ||
+                     !b.Append("],\"max\":[") || !glbExtent(b, bounds.high[..]) ||
+                     !b.Append("]")) { return false; }
+        if !b.Append("}") { return false; }
+    }
+    return true
+}
+
+// The viewer draws instances from ranges in this geometry library. Keep
+// one primitive per distinct shape and all placements outside the GLB.
+func glbHeader(mut buf: []mut u8, meshes: []ExportMesh, bounds: []ExportBounds) -> usize {
+    var bytes: usize
+    for i in 0..meshes.len {
+        if meshes[i].indices.len > (4294967295usize - buf.len - bytes) / 36 { return 0; }
+        bytes += 36 * meshes[i].indices.len
+    }
     var b = text.NewStringBuilder(buf[20..(buf.len - 8)])
     if !b.Append("""
         {"asset":{"version":"2.0","generator":"Kuda Turntable"},
          "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
-         "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],
+         "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}
+        """) { return 0; }
+    if meshes.len == 2 && !b.Append(",{\"attributes\":{\"POSITION\":4,\"NORMAL\":5,\"TEXCOORD_0\":6},\"indices\":7,\"material\":0}") { return 0; }
+    if !b.Append("""
+        ]}],
          "materials":[{"name":"Satin brass","pbrMetallicRoughness":{"baseColorFactor":[0.83,0.48,0.17,1],"metallicFactor":0.87,"roughnessFactor":0.28}}],
          "buffers":[{"byteLength":
-        """) || !b.AppendU64(bytes as u64) ||
-        !b.Append("}],\"bufferViews\":[{\"buffer\":0,\"target\":34962,\"byteStride\":32,\"byteLength\":") ||
-        !b.AppendU64((count * 32) as u64) ||
-        !b.Append("},{\"buffer\":0,\"target\":34963,\"byteOffset\":") ||
-        !b.AppendU64((count * 32) as u64) || !b.Append(",\"byteLength\":") ||
-        !b.AppendU64((count * 4) as u64) || !b.Append("}],\"accessors\":[") {
-        return 0
+        """) || !b.AppendU64(bytes as u64) || !b.Append("}],\"bufferViews\":[") { return 0; }
+    var offset: usize
+    for i in 0..meshes.len {
+        let count = meshes[i].indices.len
+        if (i > 0 && !b.Append(",")) || !b.Append("{\"buffer\":0,\"target\":34962,\"byteStride\":32,\"byteLength\":") ||
+           !b.AppendU64((count * 32) as u64) ||
+           (offset > 0 && (!b.Append(",\"byteOffset\":") || !b.AppendU64(offset as u64))) ||
+           !b.Append("},{\"buffer\":0,\"target\":34963,\"byteOffset\":") || !b.AppendU64((offset + count * 32) as u64) ||
+           !b.Append(",\"byteLength\":") || !b.AppendU64((count * 4) as u64) || !b.Append("}") { return 0; }
+        offset += count * 36
     }
-    let kinds = ["VEC3", "VEC3", "VEC2", "SCALAR"]
-    let offsets = [0u64, 12, 24, 0]
-    for j in 0..4 {
-        if j > 0 && !b.Append(",") { return 0; }
-        if j == 3 {
-            if !b.Append("{\"bufferView\":1,\"componentType\":5125") { return 0; }
-        } else {
-            if !b.Append("{\"bufferView\":0,\"componentType\":5126,\"byteOffset\":") ||
-               !b.AppendU64(offsets[j]) { return 0; }
-        }
-        if !b.Append(",\"type\":\"") || !b.Append(kinds[j]) || !b.Append("\",\"count\":") ||
-           !b.AppendU64(count as u64) { return 0; }
-        if j == 0 && (!b.Append(",\"min\":[") || !glbExtent(&mut b, bounds.low[..]) ||
-                     !b.Append("],\"max\":[") || !glbExtent(&mut b, bounds.high[..]) ||
-                     !b.Append("]")) { return 0; }
-        if !b.Append("}") { return 0; }
+    if !b.Append("],\"accessors\":[") { return 0; }
+    for i in 0..meshes.len {
+        if (i > 0 && !b.Append(",")) ||
+           !glbAccessors(&mut b, (2*i) as u64, meshes[i].indices.len, &bounds[i]) { return 0; }
     }
     if !b.Append("]}") { return 0; }
     while b.count % 4 != 0 {
@@ -197,26 +226,30 @@ func exportPayload(fd: i32, start: usize, xyz: []f64, indices: []u32, normals: [
     return exportBytes(fd, offset, chunk[0..w.pos].as_bytes())
 }
 
-func exportSolid(path: str, xyz: []f64, indices: []u32, normals: []f64, glb: bool) -> bool uses /fs:rw, /io/stderr:wo {
+func exportMeshes(path: str, meshes: []ExportMesh, glb: bool) -> bool uses /fs:rw, /io/stderr:wo {
     if path.len == 0 || text.IndexOfByte(path.bytes(), 0) >= 0 || fs.exists(path) {
         eprintln("Choose a new file for export")
         return false
     }
-    var bounds: ExportBounds
-    if !exportCheck(xyz, indices, normals, glb, &mut bounds) {
-        eprintln("Cannot export {}. Check triangle indices, winding, normals and f32 precision.", path)
-        return false
+    var bounds: [2]ExportBounds
+    if meshes.len == 0 || meshes.len > bounds.len || (!glb && meshes.len != 1) { return false; }
+    for i in 0..meshes.len {
+        let m = meshes[i]
+        if !exportCheck(m.xyz, m.indices, m.normals, glb, &mut bounds[i]) {
+            eprintln("Cannot export {}. Check triangle indices, winding, normals and f32 precision.", path)
+            return false
+        }
     }
     var header: [4096]u8
     var start: usize = 84
     if glb {
-        start = glbHeader(header[..], indices.len, &bounds)
+        start = glbHeader(header[..], meshes, bounds[..])
         if start == 0 { return false; }
     } else {
         let title = b"Kuda Turntable / millimetres / Z up"
         for i in 0..title.len { header[i] = title[i]; }
         var count = wire.NewByteWriter(header[80..84])
-        if !wire.WriteU32LE(&mut count, (indices.len / 3) as u32) { return false; }
+        if !wire.WriteU32LE(&mut count, (meshes[0].indices.len / 3) as u32) { return false; }
     }
     let file = fs.open_rw(path)
     if file.err != 0 {
@@ -227,8 +260,13 @@ func exportSolid(path: str, xyz: []f64, indices: []u32, normals: []f64, glb: boo
     defer fs.close(fd)
     let size = fs.fsize(fd)
     if size.err != 0 || size.val != 0 { return false; }
-    if !exportBytes(fd, 0, header[0..start].as_bytes()) ||
-       !exportPayload(fd, start, xyz, indices, normals, &bounds, glb) || fs.fsync(fd).err != 0 {
+    if !exportBytes(fd, 0, header[0..start].as_bytes()) { return false; }
+    for i in 0..meshes.len {
+        let m = meshes[i]
+        if !exportPayload(fd, start, m.xyz, m.indices, m.normals, &bounds[i], glb) { return false; }
+        if glb { start += 36 * m.indices.len; }
+    }
+    if fs.fsync(fd).err != 0 {
         eprintln("Cannot finish writing {}", path)
         return false
     }
@@ -236,9 +274,11 @@ func exportSolid(path: str, xyz: []f64, indices: []u32, normals: []f64, glb: boo
 }
 
 func WriteGLB(path: str, xyz: []f64, indices: []u32, normals: []f64) -> bool uses /fs:rw, /io/stderr:wo {
-    return exportSolid(path, xyz, indices, normals, true)
+    let meshes = [ExportMesh.{ xyz: xyz, indices: indices, normals: normals }]
+    return exportMeshes(path, meshes[..], true)
 }
 
 func WriteSTL(path: str, xyz: []f64, indices: []u32, normals: []f64) -> bool uses /fs:rw, /io/stderr:wo {
-    return exportSolid(path, xyz, indices, normals, false)
+    let meshes = [ExportMesh.{ xyz: xyz, indices: indices, normals: normals }]
+    return exportMeshes(path, meshes[..], false)
 }

@@ -14,8 +14,12 @@ func exportWord(bytes: []u8, at: usize) -> u32 {
 // The reader uses the public binary layouts and the original mesh. It
 // checks every corner after conversion, including the last partial chunk.
 func verifyFile(b: []u8, xyz: []f64, indices: []u32, normals: []f64, glb: bool) -> bool {
-    if indices.len == 0 || indices.len % 3 != 0 || xyz.len % 3 != 0 ||
-       normals.len != indices.len || b.len < 84 { return false; }
+    let meshes = [ExportMesh.{ xyz: xyz, indices: indices, normals: normals }]
+    return verifyMeshes(b, meshes[..], glb)
+}
+
+func verifyMeshes(b: []u8, meshes: []ExportMesh, glb: bool) -> bool {
+    if b.len < 84 || meshes.len == 0 || meshes.len > 2 || (!glb && meshes.len != 1) { return false; }
     var begin: usize = 84
     if glb {
         if exportWord(b,0) != 0x46546c67 || exportWord(b,4) != 2 ||
@@ -27,10 +31,21 @@ func verifyFile(b: []u8, xyz: []f64, indices: []u32, normals: []f64, glb: bool) 
         if text.IndexOfSub(doc, b"\"TEXCOORD_0\":2") < 0 ||
            text.IndexOfSub(doc, b"\"indices\":3") < 0 ||
            exportWord(b,begin-4) != 0x004e4942 || exportWord(b,begin-8) as usize != b.len - begin ||
-           (b.len - begin) % 36 != 0 || (b.len - begin) / 36 != indices.len { return false; }
-    } else if (b.len - 84) % 50 != 0 || (b.len - 84) / 50 != indices.len / 3 ||
-              exportWord(b,80) as usize != indices.len / 3 { return false; }
+           (text.IndexOfSub(doc, b"\"indices\":7") >= 0) != (meshes.len == 2) { return false; }
+        for i in 0..meshes.len {
+            let m = meshes[i]
+            if m.indices.len > (b.len - begin) / 36 || !verifyCorners(b, begin, m.xyz, m.indices, m.normals, true) { return false; }
+            begin += m.indices.len * 36
+        }
+        return begin == b.len
+    } else if (b.len - 84) % 50 != 0 || (b.len - 84) / 50 != meshes[0].indices.len / 3 ||
+              exportWord(b,80) as usize != meshes[0].indices.len / 3 { return false; }
+    return verifyCorners(b, begin, meshes[0].xyz, meshes[0].indices, meshes[0].normals, false)
+}
 
+func verifyCorners(b: []u8, begin: usize, xyz: []f64, indices: []u32, normals: []f64, glb: bool) -> bool {
+    if indices.len == 0 || indices.len % 3 != 0 || xyz.len % 3 != 0 ||
+       normals.len != indices.len { return false; }
     let axes = [0usize, 2, 1]
     for i in 0..indices.len {
         let face = i / 3
@@ -66,14 +81,14 @@ func verifyFile(b: []u8, xyz: []f64, indices: []u32, normals: []f64, glb: bool) 
     return true
 }
 
-func verifyExport(path: str, xyz: []f64, indices: []u32, normals: []f64, glb: bool) -> bool uses /fs:ro, /io/stderr:wo {
+func verifyExport(path: str, meshes: []ExportMesh, glb: bool) -> bool uses /fs:ro, /io/stderr:wo {
     let data = fs.mmap_ro(path)
     if data.err != 0 {
         eprintln("Could not read {}", path)
         return false
     }
     defer fs.munmap(data.val)
-    if !verifyFile(data.val, xyz, indices, normals, glb) {
+    if !verifyMeshes(data.val, meshes, glb) {
         eprintln("Export did not match the source mesh in {}", path)
         return false
     }
@@ -81,11 +96,13 @@ func verifyExport(path: str, xyz: []f64, indices: []u32, normals: []f64, glb: bo
 }
 
 func VerifyGLB(path: str, xyz: []f64, indices: []u32, normals: []f64) -> bool uses /fs:ro, /io/stderr:wo {
-    return verifyExport(path, xyz, indices, normals, true)
+    let meshes = [ExportMesh.{ xyz: xyz, indices: indices, normals: normals }]
+    return verifyExport(path, meshes[..], true)
 }
 
 func VerifySTL(path: str, xyz: []f64, indices: []u32, normals: []f64) -> bool uses /fs:ro, /io/stderr:wo {
-    return verifyExport(path, xyz, indices, normals, false)
+    let meshes = [ExportMesh.{ xyz: xyz, indices: indices, normals: normals }]
+    return verifyExport(path, meshes[..], false)
 }
 
 // Repeat a tetrahedron across vertex, index and STL chunk boundaries.

@@ -1,0 +1,22 @@
+// There are two placements but only as many packed parts as distinct meshes.
+// Both passes use the same two instance records and index ranges.
+@budget(vram = 96MiB, commands = 4096, maxSide = 2048)
+graph Assembly(size: uvec2) {
+    uniform light: shadow
+    uniform left: steel
+    uniform right: steel
+    buffer ranges: upload(u32, 4)
+    buffer poses: storage(vec4, 2)
+    buffer draws: storage(u32, 10)
+    resource atlas: textureDepth2d(2048, 2048)
+    resource depth: textureDepth2d(size)
+    resource color: texture2d(rgba16float, size)
+
+    pass place = once compute shadow.place(frame: light, ranges: ranges,
+        instances: poses, args: draws) dispatch(1, 1, 1)
+    pass key = once render shadow(light) indirect(poses, draws, 2) -> depth(atlas)
+    pass bed = render ground(left, atlas: atlas) -> color(color)
+    pass parts = render steel(left, right, atlas: atlas) indirect(poses, draws, 2)
+        -> load(color), depth(depth)
+    pass finish = post resolve(light, selScene: color) -> color(swapchain)
+}

@@ -1,0 +1,77 @@
+// Moving studio reflections make subtle changes of curvature visible.
+fn panelGlow(a: float, b: float, softness: float) -> float {
+    return 1.0 - smoothstep(1.0 - softness, 1.0 + softness, max(abs(a),abs(b)))
+}
+
+material MachinedMetal {
+    param lightSpace : mat4
+    param sun : vec4
+    param datum : vec4
+    param eye : vec4
+    param leftPose : vec4
+    param rightPose : vec4
+    param finish : vec4
+    param roughness : float
+    param atlas : textureDepth2d
+    instance pose : vec4
+    varying worldPos : vec3
+    varying worldNormal : vec3
+    varying localPos : vec3
+
+    vertex(geo) -> vec4 {
+        let p = geo.position + pose.xyz
+        worldPos = p
+        worldNormal = normalMatrix * geo.normal
+        localPos = geo.position
+        return mvp * vec4f(p, 1.0)
+    }
+
+    surface(geo) -> color {
+        let p = geo.worldPos
+        let n = normalize(geo.worldNormal)
+        let v = normalize(eye.xyz)
+        let u = geo.localPos / sun.w
+        let lit = saturate(dot(n, sun.xyz))
+        let clip = lightSpace * vec4f(p + n * datum.w * (0.0016 + 0.003 * (1.0 - lit)), 1.0)
+        let uv = clip.xy * vec2(0.5, -0.5) + vec2(0.5)
+        let shadow = sampleShadow(atlas, uv, clip.z - 0.00022)
+
+        // Circumferential tool paths on end faces and axial spacing on
+        // the barrel. Each frequency fades before it aliases on screen.
+        let ring = length(u.xz)
+        let face = smoothstep(0.55,0.91,abs(n.y))
+        let path = mix(u.y,ring,face)
+        let slope = fwidth(path)
+        let coarse = sin(path * 384.0 + 0.24 * sin(path * 42.0))
+        let fine = sin(path * 1109.0) + 0.48 * sin(path * 1537.0)
+        let grain = 0.044 * coarse * (1.0-smoothstep(1.2,2.8,slope*384.0)) + 0.027 * fine * (1.0-smoothstep(1.0,2.3,slope*1109.0))
+        // A finite-distance softbox sweeps across a face as the camera moves.
+        // Align the specular streaks with the circular brush direction.
+        let radial = u.xz / max(0.0001,ring)
+        let brush = vec2(-radial.y,radial.x)
+        let across = dot(brush,v.xz + vec2(-0.17,0.23))
+        let sheen = exp(-across*across / (0.035 + roughness*roughness))
+        let r = normalize(reflect(-v,n) + 0.26*u)
+        let key = panelGlow((r.x+0.34)*2.80,(r.y-0.82)*6.2,0.70)
+        let fill = panelGlow((r.x-0.79)*10.0,(r.y-0.26)*1.54,0.66)
+        let flag = panelGlow((r.y+0.22)*12.0,(r.z+0.38)*1.36,0.46)
+        let strip = panelGlow((r.x+0.74)*12.8,(r.y+0.1)*1.30,0.80)
+        let rim = pow(1.0-saturate(dot(n,v)), 3.0)
+        let horizon = smoothstep(-0.065,0.27,r.y)
+        let sky = mix(vec3(0.032,0.052,0.077),vec3(0.38,0.49,0.60),horizon)
+        let room = sky + vec3(0.23,0.30,0.37) * (0.5-0.5*r.y) * (1.0-horizon)
+        let lights = vec3(1.63,1.59,1.45)*key*mix(1.0,0.14+0.86*sheen,face) + vec3(0.64,0.94,1.28)*fill + vec3(1.02,0.43,0.12)*strip
+        let reflected = mix(room * (1.0-0.65*flag) + lights,vec3(0.42,0.48,0.55),roughness*roughness)
+        let tint = mix(vec3(0.04),finish.rgb,finish.w)
+        // Ambient light falls off inside the bore and the recessed web.
+        let inward = saturate(-dot(n.xz,radial))
+        let recess = 1.0-smoothstep(0.10,0.39,abs(u.y))
+        let ambient = (1.0-0.44*inward) * (1.0-0.50*recess*max(inward,face))
+        let metal = reflected * tint * (0.36 + 1.08*shadow) * ambient
+        let base = finish.rgb * (1.0-0.74*finish.w) * (0.24*ambient + 0.76*lit*shadow)
+        let h = sun.xyz + v
+        let sparkle = pow(saturate(dot(h / max(0.00001,length(h)),n)),mix(164.0,16.0,roughness))
+        let energy = (metal + base + tint * (1.6 * sparkle * shadow) + vec3(0.52,0.62,0.80)*rim*ambient) * (1.0+grain)
+        return sqrt(energy / (energy + vec3(0.65)))
+    }
+}

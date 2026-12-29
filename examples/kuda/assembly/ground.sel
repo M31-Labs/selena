@@ -1,0 +1,54 @@
+// Intersect each orthographic view ray with the imported part's base.
+// Fade the workplane at grazing angles to keep the underside inspectable.
+material Workplane kind screen {
+    render { blend opaque depth off }
+    param lightSpace : mat4
+    param sun : vec4
+    param datum : vec4
+    param eye : vec4
+    param leftPose : vec4
+    param rightPose : vec4
+    param atlas : textureDepth2d
+
+    surface(screen) -> color {
+        let q = screen.uv - vec2(0.5)
+        let right = normalize(cross(vec3(0.0,1.0,0.0),eye.xyz))
+        let up = cross(eye.xyz,right)
+        let origin = (q.x * right - q.y * up) * 2.16
+        let t = (eye.w - origin.y) / max(0.04,eye.y)
+        let local = origin + t * eye.xyz
+        let planePoint = datum.xyz + datum.w * local
+        let clip = lightSpace * vec4f(planePoint,1.0)
+        let uv = clip.xy * vec2(0.5,-0.5) + vec2(0.5)
+        let edge = max(abs(clip.x),abs(clip.y))
+        let offset = vec2(0.0020,0.0008)
+        let perpendicular = vec2(-offset.y,offset.x)
+        let z = clip.z-0.00028
+        let soft = sampleShadow(atlas,uv+offset,z) + sampleShadow(atlas,uv-offset,z)
+                 + sampleShadow(atlas,uv+perpendicular,z) + sampleShadow(atlas,uv-perpendicular,z)
+        let shadow = 1.0 - 0.32*sampleShadow(atlas,uv,z) - 0.17*soft
+        let mask = shadow * (1.0 - smoothstep(0.985,1.0,edge))
+        // The grid stays at a 10 mm pitch. Each centre gets a separate
+        // dial, even when both placements share the same vertex buffer.
+        let a0 = (planePoint.xz - leftPose.xz) / sun.w
+        let a1 = (planePoint.xz - rightPose.xz) / sun.w
+        let nearest = step(length(a1) + 10.0*(1.0-rightPose.w),length(a0) + 10.0*(1.0-leftPose.w))
+        let pos = mix(a0,a1,nearest)
+        let d = length(pos) + 10.0*(1.0-mix(leftPose.w,rightPose.w,nearest))
+        let g = planePoint.xz * 100.0
+        let width = max(fwidth(g),vec2(0.0001))
+        let grid = abs(fract(g+vec2(0.5))-vec2(0.5)) / width
+        let wire = (1.0-smoothstep(0.0,1.1,min(grid.x,grid.y))) * (1.0-smoothstep(0.12,0.25,max(width.x,width.y)))
+        let rad = abs(d-1.00) / max(0.0001,fwidth(d))
+        let dial = 1.0 - smoothstep(0.0,1.3,rad)
+        let a = atan2(pos.y,pos.x + 0.00001) * 11.4591559
+        let tick = abs(fract(a + 0.5) - 0.5) / max(0.0001,fwidth(a))
+        let marks = (1.0-smoothstep(0.15,1.0,tick)) * (1.0-smoothstep(0.025,0.036,abs(d-1.032)))
+        let field = smoothstep(0.04,0.30,eye.y) * (1.0-smoothstep(1.18,2.75,length(local.xz)))
+        let halo = exp(-4.2*dot(q,q))
+        let bench = vec3(0.055,0.082,0.104) + vec3(0.047,0.083,0.118)*halo
+        let ink = vec3(0.050,0.078,0.089)*wire + vec3(0.071,0.147,0.162)*dial + vec3(0.41,0.27,0.11)*marks
+        let contact = (1.0 - smoothstep(0.84,1.09,d)) * smoothstep(0.08,0.40,d)
+        return (bench + ink*field) * (1.0 - field*(0.40*mask+0.49*contact))
+    }
+}

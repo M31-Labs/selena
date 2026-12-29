@@ -1,0 +1,514 @@
+pkg turntable
+
+import (
+    std.json
+    std.scene
+    std.selena
+    std.text
+)
+
+struct AssemblyOptions {
+    base: bool,
+    boreUm: i32,
+    densityKgM3: u32,
+}
+
+func positiveNumber(data: []u8, limit: u32) -> u32 {
+    var n: u32
+    for i in 0..data.len {
+        if data[i] < 48 || data[i] > 57 { return 0; }
+        n = n * 10 + ((data[i] - 48) as u32)
+        if n > limit { return 0; }
+    }
+    return n
+}
+
+func assemblyFlags(o: &mut AssemblyOptions) -> bool uses /env:ro {
+    let bore = "--bore-um="
+    let density = "--density-kg-m3="
+    for i in 3..os.argc() {
+        let flag = os.argv(i)
+        if flag == "--base" && !o.base {
+            o.base = true
+        } else if str.starts_with(flag, bore) && o.boreUm == 0 {
+            let n = positiveNumber(flag.bytes()[bore.len..], 48000)
+            if n < 6000 || n % 2 != 0 { return false; }
+            o.boreUm = n as i32
+        } else if str.starts_with(flag, density) && o.densityKgM3 == 0 {
+            o.densityKgM3 = positiveNumber(flag.bytes()[density.len..], 100000)
+            if o.densityKgM3 == 0 { return false; }
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+struct Body {
+    massKg: f64,
+    centerMm: [3]f64,
+    lowMm: [3]f64,
+    highMm: [3]f64,
+    inertiaKgM2: [6]f64,
+}
+
+struct Instance {
+    path: str,
+    resolved: scene.Result,
+    changes: u32,
+    mesh: usize,
+    body: Body,
+}
+
+struct Geometry {
+    source: scene.Result,
+    solid: selena.SolidMoments,
+    lowMm: [3]f64,
+    highMm: [3]f64,
+}
+
+struct Assembly {
+    instances: [2]Instance,
+    meshes: [2]ExportMesh,
+    geometry: [2]Geometry,
+    meshCount: usize,
+    rebuilds: usize,
+    total: Body,
+}
+
+// Layer edit slices borrow this storage for the lifetime of the assembly.
+struct Authored {
+    layers: [4]scene.Layer,
+    edits: [5]scene.Edit,
+    paths: [2]str,
+}
+
+// Only the edit masks carry opinions. The appearance layer cannot
+// accidentally change the steel substrate's density or collision role.
+func compose(o: AssemblyOptions, authored: &mut Authored, stage: &mut Assembly) -> bool uses /io/stderr:wo {
+    let hub = DefaultHub()
+    let values = scene.Values.{
+        asset: "turntable.hub", diameterUm: hub.diameterUm, boreUm: hub.boreUm,
+        heightUm: hub.heightUm, grooves: hub.grooves, toleranceUm: hub.toleranceUm,
+        color: [0.83f32, 0.48f32, 0.17f32], metallic: 0.87f32, roughness: 0.28f32, visible: true,
+        densityKgM3: 7850.0, collision: true, dynamic: true,
+    }
+    let source = "/Library/Hub"
+    authored.paths = ["/World/Left", "/World/Right"]
+    authored.edits[0] = scene.Edit.{ path: source, values: values,
+        fields: scene.GeometryFields | scene.RenderFields | scene.PhysicsFields }
+    authored.edits[1] = scene.Edit.{ path: authored.paths[0], reference: source, fields: scene.Reference | scene.Position,
+        values: scene.Values.{ positionUm: [-50000i32, 0, 0] } }
+    authored.edits[2] = scene.Edit.{ path: authored.paths[1], reference: source, fields: scene.Reference | scene.Position,
+        values: scene.Values.{ positionUm: [50000i32, 0, 0] } }
+
+    authored.edits[3] = scene.Edit.{ path: authored.paths[1], fields: scene.Color | scene.Metallic | scene.Roughness,
+        values: scene.Values.{ color: [0.48f32, 0.57f32, 0.66f32], metallic: 0.95f32, roughness: 0.38f32 } }
+    var fields: u32
+    if o.boreUm != 0 { fields = fields | scene.Bore; }
+    if o.densityKgM3 != 0 { fields = fields | scene.Density; }
+    authored.edits[4] = scene.Edit.{ path: authored.paths[1], fields: fields,
+        values: scene.Values.{ boreUm: o.boreUm, densityKgM3: o.densityKgM3 as f64 } }
+
+    authored.layers[0] = scene.Layer.{ name: "library", edits: authored.edits[0..1] }
+    authored.layers[1] = scene.Layer.{ name: "layout", edits: authored.edits[1..3] }
+    var count: usize = 2
+    if !o.base {
+        authored.layers[count] = scene.Layer.{ name: "finish", edits: authored.edits[3..4] }
+        count += 1
+    }
+    if fields != 0 {
+        authored.layers[count] = scene.Layer.{ name: "engineering", edits: authored.edits[4..5] }
+        count += 1
+    }
+    let checked = scene.Validate(authored.layers[0..count])
+    if checked.status != scene.Ok {
+        eprintln("Scene error {} in layer {} at {}", checked.status, checked.problem.layer, checked.problem.path)
+        return false
+    }
+    for i in 0..authored.paths.len {
+        let base = scene.Resolve(authored.layers[0..2], authored.paths[i])
+        let result = scene.Resolve(authored.layers[0..count], authored.paths[i])
+        if base.status != scene.Ok || result.status != scene.Ok { return false; }
+        stage.instances[i] = Instance.{ path: authored.paths[i], resolved: result, changes: scene.Changes(&base, &result) }
+    }
+    return true
+}
+
+// Generate into the shared scratch buffers at the first free offsets.
+func buildGeometry(stage: &mut Assembly, i: usize, p: usize, f: usize) -> bool uses /io/stderr:wo {
+    let v = stage.instances[i].resolved.values
+    let spec = HubSpec.{ diameterUm: v.diameterUm, boreUm: v.boreUm, heightUm: v.heightUm,
+                         grooves: v.grooves, toleranceUm: v.toleranceUm }
+    let shape = Hub(spec, positions[p..], faces[f..], faceNormals[f..])
+    if shape.status != 0 || f + shape.triangles*3 > 524288 {
+        eprintln("Cannot create hub {} for Selena, status {}", stage.instances[i].path, shape.status)
+        return false
+    }
+    let mesh = ExportMesh.{ xyz: positions[p..(p+shape.vertices*3)], indices: faces[f..(f+shape.triangles*3)],
+                            normals: faceNormals[f..(f+shape.triangles*3)] }
+    let part = Part.{ vertices: shape.vertices, diameterUm: spec.diameterUm, heightUm: spec.heightUm }
+    if !dimensionsMatch(part, mesh.xyz, spec.boreUm) { return false; }
+    let solid = selena.SolidProperties(mesh.xyz, mesh.indices)
+    if solid.status != 0 {
+        eprintln("Cannot integrate hub {} for physics, status {}", stage.instances[i].path, solid.status)
+        return false
+    }
+    var g = Geometry.{ source: stage.instances[i].resolved, solid: solid }
+    for point in 0..shape.vertices {
+        for j in 0..3 {
+            let x = mesh.xyz[point*3+j]
+            if point == 0 || x < g.lowMm[j] { g.lowMm[j] = x; }
+            if point == 0 || x > g.highMm[j] { g.highMm[j] = x; }
+        }
+    }
+    stage.meshes[i] = mesh
+    stage.geometry[i] = g
+    stage.rebuilds += 1
+    return true
+}
+
+// Keep the base mesh and its moments across layer edits. Geometry records
+// borrow the export buffers, so rebuilding one invalidates later offsets.
+func updateAssembly(o: AssemblyOptions, authored: &mut Authored, stage: &mut Assembly) -> bool uses /io/stderr:wo {
+    if !compose(o, authored, stage) { return false; }
+    var retained = stage.meshCount
+    stage.rebuilds = 0
+    stage.meshCount = 1
+    if !scene.SameGeometry(&stage.instances[0].resolved, &stage.instances[1].resolved) {
+        stage.meshCount = 2
+        stage.instances[1].mesh = 1
+    }
+    var p: usize
+    var f: usize
+    for i in 0..stage.meshCount {
+        if i >= retained || !scene.SameGeometry(&stage.geometry[i].source, &stage.instances[i].resolved) {
+            if !buildGeometry(stage, i, p, f) { return false; }
+            retained = i
+        }
+        p += stage.meshes[i].xyz.len
+        f += stage.meshes[i].indices.len
+    }
+    for k in 0..stage.instances.len {
+        let g = stage.geometry[stage.instances[k].mesh]
+        let v = stage.instances[k].resolved.values
+        var body = Body.{ massKg: g.solid.volumeMm3 * v.densityKgM3 * 1.0e-9 }
+        for j in 0..3 {
+            let offset = (v.positionUm[j] as f64) * 0.001
+            body.centerMm[j] = g.solid.centerMm[j] + offset
+            body.lowMm[j] = g.lowMm[j] + offset
+            body.highMm[j] = g.highMm[j] + offset
+        }
+        for j in 0..6 { body.inertiaKgM2[j] = g.solid.inertiaMm5[j] * v.densityKgM3 * 1.0e-15; }
+        stage.instances[k].body = body
+    }
+    stage.total = combineBodies(stage.instances[0].body, stage.instances[1].body)
+    return true
+}
+
+// Parallel-axis theorem in metres. Each tensor is about its own center,
+// in the authoring frame, with signed xy, xz and yz off-diagonals.
+func combineBodies(a: Body, b: Body) -> Body {
+    var total = Body.{ massKg: a.massKg + b.massKg }
+    var d: [3]f64
+    for j in 0..3 {
+        total.centerMm[j] = (a.massKg*a.centerMm[j] + b.massKg*b.centerMm[j]) / total.massKg
+        total.lowMm[j] = math.min(a.lowMm[j], b.lowMm[j])
+        total.highMm[j] = math.max(a.highMm[j], b.highMm[j])
+        d[j] = (b.centerMm[j] - a.centerMm[j]) * 0.001
+    }
+    let reduced = a.massKg*b.massKg / total.massKg
+    let shift = [d[1]*d[1]+d[2]*d[2], d[0]*d[0]+d[2]*d[2], d[0]*d[0]+d[1]*d[1],
+                 -d[0]*d[1], -d[0]*d[2], -d[1]*d[2]]
+    for j in 0..6 {
+        total.inertiaKgM2[j] = a.inertiaKgM2[j] + b.inertiaKgM2[j] + reduced*shift[j]
+    }
+    return total
+}
+
+func boolText(value: bool) -> str {
+    if value { return "true"; }
+    return "false"
+}
+
+func placements(stage: &Assembly, mut buf: []mut u8) -> usize {
+    var b = text.NewStringBuilder(buf)
+    if !b.Append("pkg assembly\n") { return 0; }
+    let names = ["Left", "Right"]
+    for i in 0..names.len {
+        let v = stage.instances[i].resolved.values
+        if !b.Append("\nfunc ") || !b.Append(names[i]) || !b.Append("() -> Placement {\n    return Placement.{ x: ") ||
+           !b.AppendI64(v.positionUm[0] as i64) || !b.Append(", y: ") || !b.AppendI64(v.positionUm[1] as i64) ||
+           !b.Append(", z: ") || !b.AppendI64(v.positionUm[2] as i64) || !b.Append(",\n        color: [") { return 0; }
+        for j in 0..3 {
+            if (j > 0 && !b.Append(", ")) || !b.AppendF64(v.color[j] as f64, 9) || !b.Append("f32") { return 0; }
+        }
+        if !b.Append("],\n        metallic: ") || !b.AppendF64(v.metallic as f64, 9) ||
+           !b.Append("f32, roughness: ") || !b.AppendF64(v.roughness as f64, 9) ||
+           !b.Append("f32, visible: ") || !b.Append(boolText(v.visible)) || !b.Append(", geometry: ") ||
+           !b.AppendU64(stage.instances[i].mesh as u64) || !b.Append(" }\n}\n") { return 0; }
+    }
+    return b.count
+}
+
+func finishName(result: &scene.Result) -> str {
+    if scene.Source(result, scene.Color).layer == "finish" { return "Brushed steel"; }
+    return "Satin brass"
+}
+
+func assemblyPage(stage: &Assembly, files: []str, mut buf: []mut u8) -> usize uses /fs:ro {
+    var src: [128]u8
+    for i in 0..files.len {
+        if !fs.exists(previewFile(src[..], "examples/kuda/assembly", files[i])) { return 0; }
+    }
+    let file = fs.mmap_ro("examples/kuda/assembly/index.html")
+    if file.err != 0 { return 0; }
+    defer fs.munmap(file.val)
+    let source = str.from_bytes(file.val)
+    let tokens = ["{{leftFinish}}", "{{rightFinish}}", "{{leftBore}}", "{{rightBore}}",
+                  "{{leftMass}}", "{{rightMass}}", "{{meshes}}"]
+    var seen: [7]bool
+    var offset: usize
+    var b = text.NewStringBuilder(buf)
+    while offset < source.len {
+        let next = text.IndexOfSub(source.bytes()[offset..], b"{{")
+        if next < 0 { break; }
+        let start = offset + (next as usize)
+        if !b.Append(str.slice(source, offset, start)) { return 0; }
+        let tail = str.slice(source, start, source.len)
+        var field: usize
+        while field < tokens.len && !str.starts_with(tail, tokens[field]) { field += 1; }
+        if field == tokens.len || seen[field] { return 0; }
+        seen[field] = true
+        if field < 2 {
+            if !b.Append(finishName(&stage.instances[field].resolved)) { return 0; }
+        } else if field < 4 {
+            if !millimetres(&mut b, stage.instances[field-2].resolved.values.boreUm) { return 0; }
+        } else if field < 6 {
+            if !b.AppendF64(stage.instances[field-4].body.massKg * 1000.0, 3) { return 0; }
+        } else if !b.AppendU64(stage.meshCount as u64) { return 0; }
+        offset = start + tokens[field].len
+    }
+    for i in 0..seen.len { if !seen[i] { return 0; } }
+    if !b.Append(str.slice(source, offset, source.len)) { return 0; }
+    return b.count
+}
+
+func assembly(dir: str) -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var o: AssemblyOptions
+    if !assemblyFlags(&mut o) {
+        eprintln("Use an even bore 6000..48000 µm and an integer density 1..100000 kg/m³.")
+        return usage()
+    }
+    var authored: Authored
+    var stage: Assembly
+    if !updateAssembly(AssemblyOptions.{ base: true }, &mut authored, &mut stage) ||
+       !updateAssembly(o, &mut authored, &mut stage) { return 1; }
+    let files = ["scene.sel", "main.kd", "kuda.toml", "app.mjs", "steel.sel", "shadow.sel", "ground.sel", "resolve.sel"]
+    var page: [16384]u8
+    var report: [8192]u8
+    var code: [2048]u8
+    let n = assemblyPage(&stage, files[..], page[..])
+    let c = placements(&stage, code[..])
+    let r = assemblyManifest(&stage, report[..])
+    if n == 0 || c == 0 || r == 0 {
+        eprintln("Cannot prepare the assembly viewer. Run from the Selena root.")
+        return 1
+    }
+    var dst: [4096]u8
+    let glb = joined(dst[..], dir, "scene.glb")
+    let meshes = stage.meshes[0..stage.meshCount]
+    if fs.mkdir_all(dir).err != 0 || !exportMeshes(glb, meshes, true) || !verifyExport(glb, meshes, true) ||
+       !writeNew(joined(dst[..], dir, "placements.kd"), code[0..c].as_bytes()) ||
+       !writeNew(joined(dst[..], dir, "assembly.json"), report[0..r].as_bytes()) ||
+       !preview("examples/kuda/assembly", dir, files[..], page[0..n].as_bytes()) {
+        eprintln("Could not write the assembly in {}", dir)
+        return 1
+    }
+    println("{}", str.from_bytes(report[0..r]))
+    return 0
+}
+
+// Keep all seventeen significant digits on SDKs predating json.F64Val.
+func jsonNumber(w: &mut json.JsonBuf, mut out: []mut u8, value: f64) {
+    if w.overflow || w.pos >= w.cap || w.cap > out.len {
+        w.overflow = true
+        return
+    }
+    if w.need_comma {
+        out[w.pos] = 44
+        w.pos += 1
+    }
+    let n = text.FmtF64(value, 16, true, 0, 32, out[w.pos..w.cap])
+    if n == 0 { w.overflow = true; }
+    w.pos += n
+    w.need_comma = true
+}
+
+func jsonVector(w: &mut json.JsonBuf, mut out: []mut u8, key: str, values: []f64) {
+    json.Key(w, out, key.bytes())
+    json.ArrBegin(w, out)
+    for i in 0..values.len { jsonNumber(w, out, values[i]); }
+    json.ArrEnd(w, out)
+}
+
+func jsonBody(w: &mut json.JsonBuf, mut out: []mut u8, body: Body) {
+    json.Key(w, out, b"mass_kg")
+    jsonNumber(w, out, body.massKg)
+    jsonVector(w, out, "center_mm", body.centerMm[..])
+    jsonVector(w, out, "inertia_kg_m2", body.inertiaKgM2[..])
+    json.Key(w, out, b"world_bounds_mm")
+    json.ObjBegin(w, out)
+    jsonVector(w, out, "min", body.lowMm[..])
+    jsonVector(w, out, "max", body.highMm[..])
+    json.ObjEnd(w, out)
+}
+
+func jsonInstance(w: &mut json.JsonBuf, mut out: []mut u8, part: &Instance) {
+    let v = part.resolved.values
+    json.ObjBegin(w, out)
+    json.Key(w, out, b"path")
+    json.StrVal(w, out, part.path.bytes())
+    json.Key(w, out, b"reference")
+    json.StrVal(w, out, part.resolved.reference.bytes())
+    json.Key(w, out, b"asset")
+    json.StrVal(w, out, v.asset.bytes())
+    json.Key(w, out, b"mesh")
+    json.U64Val(w, out, part.mesh as u64)
+    json.Key(w, out, b"position_um")
+    json.ArrBegin(w, out)
+    for i in 0..3 { json.I64Val(w, out, v.positionUm[i] as i64); }
+    json.ArrEnd(w, out)
+    json.Key(w, out, b"diameter_um")
+    json.I64Val(w, out, v.diameterUm as i64)
+    json.Key(w, out, b"bore_um")
+    json.I64Val(w, out, v.boreUm as i64)
+    json.Key(w, out, b"height_um")
+    json.I64Val(w, out, v.heightUm as i64)
+    json.Key(w, out, b"grooves")
+    json.U64Val(w, out, v.grooves as u64)
+    json.Key(w, out, b"tolerance_um")
+    json.U64Val(w, out, v.toleranceUm as u64)
+    json.Key(w, out, b"finish")
+    json.StrVal(w, out, finishName(&part.resolved).bytes())
+    let color = [v.color[0] as f64, v.color[1] as f64, v.color[2] as f64]
+    jsonVector(w, out, "color", color[..])
+    json.Key(w, out, b"metallic")
+    jsonNumber(w, out, v.metallic as f64)
+    json.Key(w, out, b"roughness")
+    jsonNumber(w, out, v.roughness as f64)
+    json.Key(w, out, b"visible")
+    json.BoolVal(w, out, v.visible)
+    json.Key(w, out, b"collision")
+    json.BoolVal(w, out, v.collision)
+    json.Key(w, out, b"dynamic")
+    json.BoolVal(w, out, v.dynamic)
+    json.Key(w, out, b"density_kg_m3")
+    jsonNumber(w, out, v.densityKgM3)
+    jsonBody(w, out, part.body)
+
+    let effects = [scene.GeometryChange, scene.RenderChange, scene.PhysicsChange, scene.TransformChange]
+    let terms = ["geometry", "render", "physics", "transform"]
+    json.Key(w, out, b"changes")
+    json.ArrBegin(w, out)
+    for i in 0..effects.len {
+        if (part.changes & effects[i]) != 0 { json.StrVal(w, out, terms[i].bytes()); }
+    }
+    json.ArrEnd(w, out)
+    let fields = [scene.Asset, scene.Position, scene.Diameter, scene.Bore, scene.Height, scene.Grooves,
+                  scene.Tolerance, scene.Color, scene.Metallic, scene.Roughness, scene.Visible,
+                  scene.Density, scene.Collision, scene.Dynamic, scene.Reference]
+    let names = ["asset", "position_um", "diameter_um", "bore_um", "height_um", "grooves", "tolerance_um",
+                 "color", "metallic", "roughness", "visible", "density_kg_m3", "collision", "dynamic", "reference"]
+    json.Key(w, out, b"sources")
+    json.ObjBegin(w, out)
+    for i in 0..fields.len {
+        let source = scene.Source(&part.resolved, fields[i])
+        json.Key(w, out, names[i].bytes())
+        json.ObjBegin(w, out)
+        json.Key(w, out, b"layer")
+        json.StrVal(w, out, source.layer.bytes())
+        json.Key(w, out, b"path")
+        json.StrVal(w, out, source.path.bytes())
+        json.ObjEnd(w, out)
+    }
+    json.ObjEnd(w, out)
+    json.ObjEnd(w, out)
+}
+
+func assemblyManifest(stage: &Assembly, mut out: []mut u8) -> usize {
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"part")
+    json.StrVal(&mut w, out, b"assembly")
+    json.Key(&mut w, out, b"up_axis")
+    json.StrVal(&mut w, out, b"Z")
+    json.Key(&mut w, out, b"mesh_count")
+    json.U64Val(&mut w, out, stage.meshCount as u64)
+    json.Key(&mut w, out, b"geometry_rebuilds")
+    json.U64Val(&mut w, out, stage.rebuilds as u64)
+    json.Key(&mut w, out, b"meshes")
+    json.ArrBegin(&mut w, out)
+    for i in 0..stage.meshCount {
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"vertices")
+        json.U64Val(&mut w, out, (stage.meshes[i].xyz.len / 3) as u64)
+        json.Key(&mut w, out, b"triangles")
+        json.U64Val(&mut w, out, (stage.meshes[i].indices.len / 3) as u64)
+        json.Key(&mut w, out, b"volume_mm3")
+        jsonNumber(&mut w, out, stage.geometry[i].solid.volumeMm3)
+        json.ObjEnd(&mut w, out)
+    }
+    json.ArrEnd(&mut w, out)
+    json.Key(&mut w, out, b"instances")
+    json.ArrBegin(&mut w, out)
+    for i in 0..stage.instances.len { jsonInstance(&mut w, out, &stage.instances[i]); }
+    json.ArrEnd(&mut w, out)
+    jsonBody(&mut w, out, stage.total)
+    json.ObjEnd(&mut w, out)
+    if w.overflow || w.depth != 0 { return 0; }
+    return w.pos
+}
+
+// Resolve several edits against the same base and remove them again.
+// The left hub always keeps its original geometry, finish and mass.
+func checkAssembly() -> bool uses /io/stderr:wo {
+    var authored: Authored
+    var stage: Assembly
+    let base = AssemblyOptions.{ base: true }
+    if !updateAssembly(base, &mut authored, &mut stage) ||
+       stage.meshCount != 1 || stage.rebuilds != 1 || stage.instances[1].changes != 0 { return false; }
+    let single = stage.instances[0].body
+    let pair = stage.total
+    if math.abs(single.massKg - 0.768680869) > 0.000001 || pair.massKg != 2.0*single.massKg ||
+       math.abs(pair.centerMm[0]) > 1.0e-9 || math.abs(pair.lowMm[0]+90.0) > 1.0e-9 ||
+       math.abs(pair.highMm[0]-90.0) > 1.0e-9 || math.abs(pair.highMm[2]-18.0) > 1.0e-9 ||
+       math.abs(pair.inertiaKgM2[0]-2.0*single.inertiaKgM2[0]) > 1.0e-12 ||
+       math.abs(pair.inertiaKgM2[2]-2.0*single.inertiaKgM2[2]-pair.massKg*0.05*0.05) > 1.0e-12 { return false; }
+
+    if !updateAssembly(AssemblyOptions.{}, &mut authored, &mut stage) ||
+       stage.rebuilds != 0 || stage.total.massKg != pair.massKg || stage.instances[1].changes != scene.RenderChange ||
+       scene.Source(&stage.instances[0].resolved, scene.Color).layer != "library" ||
+       scene.Source(&stage.instances[1].resolved, scene.Color).layer != "finish" { return false; }
+    let light = AssemblyOptions.{ base: true, densityKgM3: 2700 }
+    if !updateAssembly(light, &mut authored, &mut stage) ||
+       stage.rebuilds != 0 || stage.instances[1].changes != scene.PhysicsChange ||
+       math.abs(stage.instances[1].body.massKg - single.massKg*2700.0/7850.0) > 1.0e-12 ||
+       stage.total.centerMm[0] >= 0.0 || stage.instances[0].body.massKg != single.massKg { return false; }
+
+    let bore = AssemblyOptions.{ boreUm: 36000 }
+    if !updateAssembly(bore, &mut authored, &mut stage) || stage.rebuilds != 1 || stage.meshCount != 2 ||
+       stage.instances[1].changes != (scene.GeometryChange | scene.PhysicsChange | scene.RenderChange) ||
+       stage.instances[1].mesh != 1 || stage.instances[1].body.massKg >= single.massKg ||
+       stage.instances[0].changes != 0 || stage.instances[0].body.massKg != single.massKg ||
+       scene.Source(&stage.instances[1].resolved, scene.Bore).layer != "engineering" { return false; }
+    var buf: [8192]u8
+    if assemblyManifest(&stage, buf[0..64]) != 0 { return false; }
+    let n = assemblyManifest(&stage, buf[..])
+    if n == 0 || json.SkipValue(buf[0..n].as_bytes(), 0) != n { return false; }
+    let count = placements(&stage, buf[..])
+    if count == 0 || text.IndexOfSub(buf[0..count].as_bytes(), b"geometry: 1") < 0 { return false; }
+
+    return updateAssembly(base, &mut authored, &mut stage) && stage.rebuilds == 0 && stage.meshCount == 1 &&
+           stage.instances[1].mesh == 0 && stage.total.massKg == pair.massKg && stage.instances[1].changes == 0
+}
