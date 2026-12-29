@@ -612,6 +612,10 @@ radii or adding batches.
   before its first read, including lanes for hidden objects. Index by a
   stable object ID so the history follows the object when draw order
   changes. The graph counts the 256 bytes against its memory budget.
+- Use `geo.frontFacing` in a surface function to test triangle winding.
+  For a single-sided surface, write `if !geo.frontFacing { discard }`.
+  Selena exposes counterclockwise faces as front-facing across its
+  WebGPU, Vulkan and Metal targets. Use the same test in a depth prepass.
 - Read `geo.fragCoord.xy` in a surface function to anchor a pattern to
   pixel centers. The fragment stage exposes the rasterizer's position as
   a `vec4` in WGSL and Metal. It costs no extra varying.
@@ -788,6 +792,78 @@ poses, so the instance buffer occupies 1 MiB. At 2,048 pixels per side
 the graph budgets 58,668,212 bytes for targets and buffers. Camera
 updates still upload 80 bytes. Use the [paired replay](../adapter/kuda/native/README.md#check-meshlet-culling)
 to compare against the same groups with meshlet rejection disabled.
+
+### Traverse a scene and reject back-facing meshlets
+
+```sh
+bin/kuda run examples/kuda/meridian/fleet -- dist/spatial --spatial
+bin/kuda check dist/spatial/scene.sel
+bin/kuda run dist/spatial/scene.sel
+```
+
+Add `--auto` after `--spatial` for generated detail levels. The
+[Kuda producer](../examples/kuda/meridian/fleet/spatial.kd) places
+32,768 ships in 512 groups of 64. Each group is a leaf in a tree with
+64 branches. It uploads the tree and poses once. Camera changes still
+take 80 bytes per frame.
+
+Declare `buffer fleet: mapped(vec4, 32768)` to write the half-MiB table
+directly into the KGPU frame. `MapMeridianFleet` reserves one buffer
+write and returns a zeroed view. Check that it fits, then fill it before
+using the frame again. The view expires at submission. Omit the separate
+upload call.
+
+```kuda
+var fleet = MapMeridianFleet(out, s)
+if fleet.bytes.len == 0 { return false; }
+if !SetMeridianFleet(&mut fleet, 0, [0.0f32, 0.0f32, 0.0f32, 1.0f32]) { return false; }
+```
+
+Use `@spatial_meshlets` to reorder whole triangles within each level.
+Kuda groups triangles by their geometric normals and positions. It keeps
+vertex IDs and winding intact. The counts follow the same rules as
+`@meshlets`. Each record takes 48 bytes. The combined little-endian
+`u32` index stream immediately follows the last record.
+
+```kuda
+let pieces = @spatial_meshlets(16, 10, 6)
+if pieces.len <= 1536 { return false; }
+gpu.GpuOpWriteBuffer(out, s.clusters, 0, pieces[0..1536])
+return gpu.GpuUploadSpatialMesh(out, s.vertices, s.indices, data, extra, 3, pieces[1536..])
+```
+
+Use the first two rows of each record as in `@meshlets`. The third
+`vec4` holds the cone axis in XYZ and the padded sine of its half-angle
+in W. A value of one disables cone rejection. Index offsets start at
+the first index after the records. Use the reordered indices for the
+shadow, depth and color passes.
+
+The [graph](../examples/kuda/meridian/fleet/spatial.sel) runs three
+compute passes per view. It caches the light view and repeats the
+camera passes as you move.
+
+1. [Traverse](../examples/kuda/meridian/fleet/traverse.sel) tests
+   branch spheres against the six frustum planes. It tests the eight
+   children of each surviving branch and packs visible leaf IDs in order.
+2. [Classify](../examples/kuda/meridian/fleet/visibility.sel) clears
+   history for rejected leaves. It selects levels and advances fades for
+   visible ships using stable ship IDs.
+3. [Cull](../examples/kuda/meridian/fleet/meshlets.sel) reads the packed
+   list. Each workgroup tests one meshlet across all surviving leaves.
+   It applies the frustum, cone and optional depth tests, then writes
+   poses and one indexed indirect command. The 32 draws can each hold
+   every ship. The two views use separate 16 MiB instance buffers.
+
+Only use a cone when the material is single-sided and the transform
+preserves the cone. Here each ship has a positive uniform scale. With
+`delta` pointing from the world sphere center to the eye, the shader
+rejects a meshlet only if `dot(axis, delta) + radius` lies below
+`-cone.w * length(delta)` by a small margin. The radius covers variation
+in view direction across the meshlet. Mixed meshlets that deform when
+the stand collapses skip this test. The shadow pass stays two-sided.
+
+Use [paired replays](../adapter/kuda/native/README.md#check-spatial-traversal-and-normal-cones)
+to measure tree, cone and combined savings on your GPU.
 
 ### Generate mesh levels at build time
 

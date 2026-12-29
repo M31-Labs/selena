@@ -314,6 +314,22 @@ jobs:
             kuda build "$RUNNER_TEMP/fleet-profile/scene/scene.sel" -o "$RUNNER_TEMP/tuned-fleet"
             node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/tuned-fleet" "$RUNNER_TEMP/fleet-profile/adaptive"
           fi
+          # Each spatial view writes 32 draws. Compare all 1,088 counts
+          # with flat traversal, then isolate normal-cone rejection.
+          spatial="$RUNNER_TEMP/spatial"
+          kuda run examples/kuda/meridian/fleet -- "$spatial" --spatial
+          kuda build "$spatial/scene.sel" -o "$RUNNER_TEMP/gpu/spatial"
+          kuda run adapter/kuda/native/replay -- spatial "$spatial-native" --sweep
+          "$RUNNER_TEMP/meshletcheck" "$spatial-native" --sweep
+          node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/spatial" "$spatial-native"
+          for mode in flat no-cones control; do
+            mkdir "$spatial-$mode-trace"
+            "$RUNNER_TEMP/meshletcheck" "$spatial-native" "--$mode" "$spatial-$mode-trace"
+            kuda run adapter/kuda/native/replay -- --trace "$spatial-$mode-trace" "$spatial-$mode"
+            "$RUNNER_TEMP/meshletcheck" "$spatial-$mode" --compare "$spatial-native"
+          done
+          kuda run examples/kuda/meridian/fleet -- "$spatial-auto" --spatial --auto
+          kuda build "$spatial-auto/scene.sel" -o "$RUNNER_TEMP/gpu/spatial-auto"
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

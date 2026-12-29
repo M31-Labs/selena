@@ -152,6 +152,31 @@ requires a reduction in submitted instances and triangles, and requires
 byte-identical first and last RGBA images. Run both replays on the same
 device. For Windows, add `--windows` before `--timing` in both.
 
+## Check spatial traversal and normal cones
+
+Run `spatial` for the [32,768-ship scene](../../../docs/kuda.md#traverse-a-scene-and-reject-back-facing-meshlets)
+or `spatial-auto` for automatic detail levels. Choose a fresh directory
+for each replay. Add `--windows` before `--timing` in both runs for Windows.
+
+```sh
+bin/kuda run adapter/kuda/native/replay -- --timing spatial dist/spatial-sweep --sweep
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/spatial-sweep --sweep
+mkdir dist/flat-trace
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/spatial-sweep --flat dist/flat-trace
+bin/kuda run adapter/kuda/native/replay -- --timing --trace dist/flat-trace dist/flat
+bin/kuda run --target=native adapter/kuda/native/meshletcheck -- dist/flat --compare dist/spatial-sweep
+```
+
+The checker verifies parent and child bounds and checks the normal cones
+against the indexed triangles. It projects all 32,768 poses independently.
+Each comparison requires identical first and last images on the same GPU.
+
+| Control flag | What changes | What to check |
+|---|---|---|
+| `--flat` | Keep every branch and leaf | All 1,088 indirect counts must agree. The checker estimates skipped pages on the CPU. |
+| `--no-cones` | Keep back-facing meshlets | Compare submitted camera triangles. Shadow counts must agree. |
+| `--control` | Disable all meshlet tests | Measure combined savings with the same tree, ship frustum tests and fades. |
+
 ## Measure GPU time and calibrate occlusion
 
 Use the integrated Kuda compiler from the repository root. These commands
@@ -174,7 +199,8 @@ presentation and browser overhead. Use it to compare GPU work on the
 same device. If timing is unavailable the replay still renders and
 reports the reason.
 
-`--tune` accepts `meridian`, `fleet` and `fleet-auto`. For example, to
+`--tune` accepts `meridian`, `fleet`, `fleet-auto`, `spatial` and
+`spatial-auto`. For example, to
 calibrate the automatically simplified fleet on a moving camera, run
 
 ```sh

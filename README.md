@@ -80,6 +80,19 @@ from the glTF mesh. Use [native replay](adapter/kuda/native/README.md#check-mesh
 to compare the rendered pixels, count saved triangles and calibrate
 the depth passes for your GPU.
 
+### Traverse 32,768 ships on the GPU
+
+```sh
+bin/kuda run examples/kuda/meridian/fleet -- dist/spatial --spatial
+bin/kuda run dist/spatial/scene.sel
+```
+
+The GPU skips flights outside the camera view, selects detail per ship
+and rejects groups of triangles that face away from the camera. The
+[spatial meshlet example](docs/kuda.md#traverse-a-scene-and-reject-back-facing-meshlets)
+uses the same adaptive depth passes and keeps the shadow view independent.
+Append `--auto` after `--spatial` to simplify the model at build time.
+
 ## Try Solstice
 
 ```sh
