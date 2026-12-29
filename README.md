@@ -133,15 +133,16 @@ bin/kuda run dist/convoy/scene.sel
 
 Orbit the airship, biplane, twin-hull packet and racer. The million-ship
 convoy keeps two levels of each model ready. Only **two aircraft types**
-can use full detail at once. As you turn, a [Selena compute shader](examples/kuda/meridian/fleet/convoy/request.sel)
-chooses which page to keep, replace or decline. The camera and the sun
-use the same slot assignments.
+can use full detail at once. A [Selena compute shader](examples/kuda/meridian/fleet/convoy/request.sel)
+ranks the moving aircraft on screen and requests pages from Kuda. It
+also decides which slot to replace. The camera and sun use the same slots.
 
 Kuda checks a [400 KiB geometry budget](docs/kuda.md#share-fine-detail-slots-across-aircraft)
-at build time. The browser bundles the pages. The
-[native replay and checker](adapter/kuda/native/README.md#check-the-shared-geometry-cache)
-let you test asynchronous delivery and verify that aircraft stay visible
-while their pages load.
+at build time. Each fine mesh takes only the bytes its triangles need.
+WebGPU reads the GPU requests as you fly and serves them from the bundle.
+The [native replay and checker](adapter/kuda/native/README.md#check-the-shared-geometry-cache)
+exercise asynchronous file reads, inspect the GPU's slot assignments and
+measure how much work depth and back-face culling save.
 
 ## Try Solstice
 

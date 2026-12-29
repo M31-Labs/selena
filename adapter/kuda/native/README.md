@@ -269,24 +269,62 @@ bin/kuda run adapter/kuda/native/replay -- --timing convoy dist/convoy-lite --sw
 bin/kuda run --target=native adapter/kuda/native/convoycheck -- dist/convoy-lite --fallback
 ```
 
-Keep `async.pages` and `scene.pages` beside the native producer. The
-[Linux recorder](replay/main.kd) starts a separate Kuda process to read
-and verify one 80 KiB page at a time. A simulated 16 ms clock advances
-capture while reads are pending. Arrival times can vary. From WSL, add
-`--windows` before `--timing` to run Vulkan playback on Windows. Recording
-and page reads still run on Linux.
+Keep `feedback.size`, `async.pages` and `scene.pages` beside the native
+producer. The [Linux recorder](replay/main.kd) validates a whole recording
+before passing it to Vulkan, so replay runs the graph twice.
 
-The [checker](convoycheck/cache.kd) validates upload order, compares fine
-uploads with `scene.pages` when present, and checks all 825 indirect counts
-against batch capacities, visible leaders and slot ownership. The GPU
-reports only the instance count for each indirect draw, so the checker
-infers evictions from projected aircraft sizes and recent use.
+1. The GPU draws from pinned geometry and records a 64-byte request
+   record per frame in `requests.bin`. Its priorities depend on the
+   animated leaders and camera, independently of slot ownership.
+2. Kuda passes each record to the producer before the following frame.
+   A separate Kuda worker reads and verifies one variable-sized page at
+   a time. A simulated 16 ms clock advances capture while reads are
+   pending. Vulkan replays the result and writes the actual slot state
+   to `feedback.bin`.
+
+From WSL, add `--windows` before `--timing` for both Vulkan passes on
+Windows. Recording and page reads stay on Linux. Timings cover the
+second GPU pass and exclude recording and disk access.
+
+The [checker](convoycheck/cache.kd) verifies the request mask, upload
+order, per-slot vertex counts and actual GPU admissions and evictions.
+It compares fine uploads with `scene.pages` when present and checks
+1,749 indirect counts across 33 frames. Each frame has four depth
+contributors, 24 shadow batches, one billboard batch and 24 camera batches.
 `--fallback` requires zero fine uploads and zero fine draws.
+
+To test reloading, revisit earlier camera positions as the fleet moves.
+The checker requires a previously evicted model to regain a slot.
+
+```sh
+bin/kuda run adapter/kuda/native/replay -- convoy dist/convoy-return --revisit
+bin/kuda run --target=native adapter/kuda/native/convoycheck -- dist/convoy-return --revisit
+```
+
+To isolate each culling test, start with the sweep above. Each control
+keeps the original camera packets, page arrivals and GPU request history.
+
+```sh
+mkdir dist/convoy-no-hiz-trace dist/convoy-no-cones-trace
+bin/kuda run --target=native adapter/kuda/native/convoycheck -- dist/convoy-sweep --no-hiz dist/convoy-no-hiz-trace
+bin/kuda run adapter/kuda/native/replay -- --trace dist/convoy-no-hiz-trace dist/convoy-no-hiz
+bin/kuda run --target=native adapter/kuda/native/convoycheck -- dist/convoy-no-hiz --compare dist/convoy-sweep
+bin/kuda run --target=native adapter/kuda/native/convoycheck -- dist/convoy-sweep --no-cones dist/convoy-no-cones-trace
+bin/kuda run adapter/kuda/native/replay -- --trace dist/convoy-no-cones-trace dist/convoy-no-cones
+bin/kuda run --target=native adapter/kuda/native/convoycheck -- dist/convoy-no-cones --compare dist/convoy-sweep
+```
+
+Use the same device for the sweep and controls. The comparison checks
+the first and last images and all feedback records byte for byte.
+Counts are batch instances. A ship can contribute to both normal groups
+and, during a fade, two detail levels. The two savings overlap.
 
 The [geometry budget](../../../examples/kuda/meridian/fleet/convoy.kd)
 covers 335,416 of 409,600 bytes for resident vertices, one staging page,
 indices and the GPU request queue. It excludes the disk archive, host
-memory, simulation and instance buffers, textures and render targets.
+memory, the 48-byte cone table, simulation and instance buffers,
+textures and render targets. The graph accounts for GPU buffers and
+targets separately.
 
 ## Measure GPU time and calibrate occlusion
 

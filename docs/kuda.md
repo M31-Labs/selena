@@ -1047,14 +1047,13 @@ bin/kuda run examples/kuda/meridian/fleet -- dist/convoy --convoy
 ```
 
 The [producer](../examples/kuda/meridian/fleet/convoy.kd) pins every
-coarse and middle mesh. The [GPU](../examples/kuda/meridian/fleet/convoy/request.sel)
-uses projected size and recent use to assign two fine-detail slots
-shared by the camera and shadow passes. Kuda predicts candidates from
-the viewport and camera direction. Selena can decline an incoming page
-or replace the lowest-scoring owner. If the owner is still in demand,
-the incoming score must beat it by more than 5%. A displaced ship can
-immediately use its pinned mesh. The convoy uses frustum culling and
-skips the depth pyramid and normal-cone tests used by `--million`.
+coarse and middle mesh. The [request shader](../examples/kuda/meridian/fleet/convoy/request.sel)
+ranks the four animated leaders by projected radius, with less weight
+near the horizontal edges. It gives the previous choices a 2.5% bonus
+to avoid repeated loads when two scores are close. The two winners
+form a request mask. Kuda reads the mask and loads one missing page
+at a time. The GPU can decline a late arrival or replace a slot before
+either camera or shadow draws. A displaced ship uses its pinned mesh.
 
 The fourth clock word carries the viewport width in pixels. Before
 compacting the distant fleet, the GPU drops silhouettes narrower than
@@ -1078,12 +1077,31 @@ expressions, `@mesh_lod` or embedded `levels.bin`.
   of replacement state. The archive and host memory are separate.
 
 Place `mesh0.bin` through `mesh3.bin` beside `main.kd`. Each file holds
-coarse, middle and fine triangle lists in order (97,280 bytes). Write
+coarse, middle and fine triangle lists in order. Write
 eight finite little-endian `f32` values per vertex for position XYZ,
 nonzero normal XYZ and UV. Supply at least one complete triangle per
-level and zero-fill unused trailing records. Kuda packs all coarse
-meshes then all middle meshes into `pinned.bin` (61,440 bytes).
-Each fine mesh occupies one 81,920-byte page in `scene.pages`.
+level. Zero-fill each unused coarse or middle record. The fine tier
+can end after its last triangle or include trailing zero records up
+to the page limit. Kuda packs all coarse meshes then all middle meshes
+into `pinned.bin` (61,440 bytes).
+
+The `KMB2` archive in `scene.pages` starts with the four magic bytes,
+a little-endian `u32` asset count and one more `u32` offset than there
+are assets. Offsets are absolute byte positions. The last offset is
+the file size. The compiler trims padding, packs the payloads together
+and embeds the directory and one digest per asset in the producer.
+
+| Model | Fine triangles | Page bytes |
+| --- | ---: | ---: |
+| Airship | 840 | 80,640 |
+| Biplane | 846 | 81,216 |
+| Twin-hull packet | 620 | 59,520 |
+| Racer | 548 | 52,608 |
+
+The two physical slots stay fixed. `AssetBytes` is the upper bound
+of 81,920 bytes. Use `MeshBankBytes(id)` for the transfer length.
+The GPU copies that many bytes and limits each draw to the new owner's
+vertex range. No draw can use the previous owner's unused tail.
 
 Call `MeshBankPoll(wanted, prior, dst)` each tick with the current and
 previous pending request IDs and exactly `AssetBytes` of space. Clear
@@ -1091,12 +1109,36 @@ the prior ID on delivery, even if that same page is wanted again. ID 1 selects
 `mesh0.bin`. Request 0 drops demand. The result is 0 while pending,
 the asset ID on delivery, or `AssetCount + 1` on failure.
 
-The browser embeds the pages. A direct native capture reads `scene.pages`
-synchronously from its working directory. Both deliver on the next
-tick if demand holds.
+#### Send GPU requests back to Kuda
+
+Declare one `buffer requests: feedback(u32, 16)` in the graph. Its
+compute writer sees the previous frame's values like a history buffer.
+The player returns the 64 bytes to the producer through
+`@export("scene_feedback")`. The convoy names this function
+`SceneFeedback(mut state: []mut u8, event: []u8) -> u32`. Return 1 to
+accept a sample. The convoy uses word 3 for demand and word 8 for the
+frame serial. Older samples cannot roll back the producer's demand.
+
+WebGPU keeps at most one readback pending. Frames can skip samples
+while the buffer maps. The browser serves requested pages from Wasm.
 [Linux replay](../adapter/kuda/native/README.md#check-the-shared-geometry-cache)
-uses a Kuda worker to read and verify one page at a time. Draw the
-resident levels while the request is pending.
+records demand on the GPU first, then serves it from disk with a Kuda
+worker. Direct recording with `requests.bin` reads the pages synchronously.
+Direct and bundled producers deliver on the next tick if demand holds.
+
+#### Cull heterogeneous meshes
+
+The [Kuda generator](../examples/kuda/meridian/fleet/hiz.kd) splits each
+model level into a mixed batch and triangles whose face normals fit a
+cone around local negative Z. Regenerate the project when changing
+models so the twelve ranges match the geometry. The camera can omit
+the cone batch when it faces away. Shadows stay two-sided.
+
+Up to four leaders write the depth prepass using their actual resident
+geometry. A fading leader cannot occlude other ships. The
+[culling shader](../examples/kuda/meridian/fleet/convoy/meshlets.sel)
+tests padded bounds against the depth pyramid. It keeps oversized or
+near-plane-crossing bounds visible.
 
 ### Generate mesh levels at build time
 
