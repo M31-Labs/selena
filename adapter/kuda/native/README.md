@@ -4,7 +4,9 @@ From the Selena checkout on little-endian Linux, use the
 [integrated CLI](../../../docs/kuda.md#build-the-compiler) or run
 the convoy tools with Kuda 0.16 or 0.17 and keep `bin/kuda` in the checkout.
 The runner detects `bin/kuda` and uses it to build the scene. You can
-also use Kuda 0.14 or the 0.15 self-hosted CLI with its stage 0 companion.
+also use Kuda 0.14 or the 0.15 self-hosted CLI with its stage 0 companion
+for older scenes. The convoy needs a current integrated build for
+`std.selena.AdvanceSimulation`.
 Install a C compiler for the Vulkan binding, the Vulkan development headers and loader, a Vulkan 1.1 driver,
 Naga and `spirv-val`. The driver needs a
 graphics and compute queue and support for the image formats the project
@@ -265,8 +267,9 @@ because the control changes the geometry.
 
 ## Check the shared geometry cache
 
-Eight aircraft share a 180 KiB fine-detail heap. Run the 64-frame
-sweep, then repeat at 80 × 80 to test the pinned meshes alone.
+Sixteen aircraft share a 180 KiB heap for 32 middle and fine meshes.
+Run the 192-frame sweep, then repeat at 80 × 80 to test the pinned
+coarse meshes alone.
 
 ```sh
 bin/kuda run adapter/kuda/native/replay -- --timing convoy dist/convoy-sweep --sweep
@@ -289,7 +292,8 @@ Graphs with `scene_feedback` run live by default. Keep `feedback.size`,
    end of the capture. Kuda consumes the replies in order. Frame four
    uses feedback from frame one. A missing or partial reply fails the
    capture, even when the whole run has fewer than three frames.
-3. The GPU ranks every missing mesh in a [packed queue](../../../docs/kuda.md#send-gpu-requests-back-to-kuda).
+3. The GPU ranks missing parents before their children. It places current
+   demand ahead of predicted pages in a [packed queue](../../../docs/kuda.md#send-gpu-requests-back-to-kuda).
    Two Kuda workers read and verify pages concurrently. Kuda stages one
    ready page per frame, favoring the higher priority when both finish.
    It ignores canceled reads and skips uploads still awaiting feedback.
@@ -314,10 +318,10 @@ kuda run adapter/kuda/native/convoycheck -- dist/convoy-live
 
 The [checker](convoycheck/cache.kd) reconstructs allocations from the
 uploads, verifies moves, evictions and every ranked GPU request, and
-checks 6,720 indirect draw records. Each frame has eight depth draws,
-48 shadow batches, one billboard batch and 48 camera batches. The
+checks 40,128 indirect draw records. Each frame has 16 depth draws,
+96 shadow batches, one billboard batch and 96 camera batches. The
 sweep requires at least three models at fine detail together.
-`--fallback` requires zero fine uploads and zero fine draws.
+`--fallback` requires zero page uploads and only coarse mesh draws.
 
 For a byte-for-byte comparison with Wasm, use `--sync-pages`. Vulkan
 returns feedback after every frame and Kuda serves the highest-ranked
@@ -328,6 +332,19 @@ pending ticket on the same tick as the bundled producer. Use
 bin/kuda run adapter/kuda/native/replay -- --sync-pages convoy dist/convoy-sync --sweep
 bin/kuda run adapter/kuda/native/replay -- --trace dist/convoy-sweep dist/convoy-repeat
 bin/kuda run adapter/kuda/native/compare -- dist/convoy-sweep dist/convoy-repeat
+```
+
+To measure prefetching, run a second sweep with prediction disabled.
+Use the same resolution and `--sync-pages` for both captures. This fixes
+the delivery delay at one frame. The checker requires matching inputs,
+scene data, camera matrices, pipelines and demand. Each missing middle
+or fine page counts once per frame of demand. A positive saving means
+fewer missing page-frames. Compare the upload byte totals to see the
+bandwidth cost.
+
+```sh
+bin/kuda run adapter/kuda/native/replay -- --sync-pages convoy-demand dist/convoy-demand --sweep
+bin/kuda run --target=native adapter/kuda/native/convoycheck -- dist/convoy-demand --compare-prefetch dist/convoy-sync
 ```
 
 To test reloading, revisit earlier camera positions as the fleet moves.
@@ -357,9 +374,9 @@ Counts are batch instances. A ship can contribute to both normal groups
 and, during a fade, two detail levels. The two savings overlap.
 
 The [geometry budget](../../../examples/kuda/meridian/fleet/convoy.kd)
-covers 403,456 of 409,600 bytes. This includes pinned and fine vertices,
-the staging window, indices, feedback, cone cuts, relocation records
-and both traversal directories. The graph separately budgets simulation
+covers 355,648 of 409,600 bytes. This includes coarse meshes, the heap,
+the staging window, indices, feedback, cone cuts, relocation records,
+page ranges, forecast history and both traversal directories. The graph separately budgets simulation
 buffers, instance data, textures and render targets. Host memory and
 the file archive are outside the GPU budget.
 

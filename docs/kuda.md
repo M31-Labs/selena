@@ -624,7 +624,7 @@ radii or adding batches.
   two equal ranges. For Lantern each range needs four `u32` values
   in `draws` for vertex count, instance count, first vertex and first
   instance. Lantern writes zero for first instance because each draw
-  binds its own range. Supply one shared uniform block for up to 64
+  binds its own range. Supply one shared uniform block for up to 128
   batches, as in `shadows`, or one per batch for up to 16 batches, as in
   `surfaces`. Lantern uses a single `vec4` instance attribute, opaque
   blending and depth off.
@@ -1039,28 +1039,40 @@ command bytes for the same project and input packets.
 
 ### Share a geometry heap across aircraft
 
-Generate 1,048,576 aircraft from eight [Kuda models](../examples/kuda/meridian/fleet/ships.kd).
-Choose a new directory and omit `--auto`.
+Generate 1,048,576 aircraft from the 16 Kuda models in
+[ships.kd](../examples/kuda/meridian/fleet/ships.kd) and
+[hangar.kd](../examples/kuda/meridian/fleet/hangar.kd). Use a fresh
+directory and the [current integrated compiler](#build-the-compiler).
 
 ```sh
 bin/kuda run examples/kuda/meridian/fleet -- dist/convoy --convoy
 bin/kuda run dist/convoy/scene.sel
 ```
 
-The [producer](../examples/kuda/meridian/fleet/convoy.kd) pins 96 coarse
-and 264 middle vertices per aircraft. All eight models share 2,880 pinned
-vertices, leaving the full 180 KiB heap available for fine detail.
+The [producer](../examples/kuda/meridian/fleet/convoy.kd) keeps a coarse
+mesh of 96 vertices per aircraft on the GPU. The middle and fine levels
+share a 180 KiB heap. Each middle page is the parent of one fine page.
+The GPU can request the child once the parent arrives. An aircraft
+can draw its coarse mesh whenever both pages are missing.
+
 The [request shader](../examples/kuda/meridian/fleet/convoy/request.sel)
-ranks eight animated leaders by projected radius, with less weight
-near the horizontal edges. It gives the previous choices a 2.5% bonus
-to avoid repeated loads when two scores are close. The GPU selects
-meshes in priority order while they fit. It queues all missing pages in
-that order. A displaced ship uses its pinned mesh.
+ranks 16 animated leaders by projected radius and distance from the
+center of the screen. It gives previous choices a 2.5% bonus to reduce
+churn. It reserves space for the middle and fine meshes of up to three
+leaders. With spare blocks, it can prefetch up to two middle meshes.
+
+Prediction uses two nonzero observations. If the score rises by more
+than 0.0001, the shader extends that change six frames ahead. An estimate
+of at least 0.35 qualifies for prefetch. Requests for current detail
+always come first. Use `--convoy-demand` in place of `--convoy` to
+[measure the difference](../adapter/kuda/native/README.md#check-the-shared-geometry-cache)
+on a recorded sweep.
 
 The heap contains 120 blocks of 48 vertices each. The GPU rounds each
 allocation up to a block boundary. It checks that an incoming page is
 still wanted, then evicts the oldest unwanted pages until the new one
-fits. The [copy shader](../examples/kuda/meridian/fleet/convoy/fill.sel)
+fits. Evicting a parent takes its child out of the heap too.
+The [copy shader](../examples/kuda/meridian/fleet/convoy/fill.sel)
 slides surviving ranges toward the start of the heap before copying the
 arrival. Each vertex occupies two `vec4` values. Each of the 96 lanes
 copies every 96th value in increasing address order. Source and destination
@@ -1071,78 +1083,90 @@ The fourth clock word carries the viewport width in pixels. Before
 compacting the distant fleet, the GPU drops silhouettes narrower than
 0.6 pixels. The cutoff never exceeds 0.0088 of the viewport width, so
 ships in the mesh handoff range keep their silhouettes through the fade.
-Below 128 pixels, the GPU requests no fine pages.
+Below 128 pixels, the GPU requests no pages.
 
 ```kuda
-let pinned = @mesh_bank(8, 96, 264, 2880, heap(5760), 409600)
+let pinned = @mesh_bank(16, 96, 264, 2880, tree(5760), 409600)
 ```
 
-`@mesh_bank(assets, coarse, middle, page, heap(vertices), budget)` takes positive
-decimal literals. Use one bank per producer in place of meshlet
+`@mesh_bank(assets, coarse, middle, page, tree(vertices), budget)` takes
+positive decimal literals. Use one bank per producer in place of meshlet
 expressions, `@mesh_lod` or embedded `levels.bin`.
 
 - Use `assets <= 16` and `coarse < middle < page <= 8192`.
 - Count vertices per asset. Coarse and middle counts must be multiples
-  of three, with `assets * (coarse + middle) <= page`.
-- Size the fine heap in vertices. Choose a multiple of three up to
-  131,072 that fits the largest complete triangle list allowed by
-  `page`. The heap can hold a fractional number of maximum-size pages.
-  A plain number in place of `heap(...)` still sets a fixed page count
-  smaller than the asset count.
-- Budget in bytes. Here `BankBytes` charges 403,264 for 8,640 resident
-  vertices, one staging page, 8,640 indices and 64 bytes of GPU feedback.
-  Cone cuts, relocations and two traversal directories add 192 bytes.
-  The total is **403,456 of 409,600 bytes**. This cap covers geometry.
-  Simulation buffers, textures and render targets have a separate graph budget.
+  of three. All pinned vertices together must fit in one staging page.
+- `tree(vertices)` pins only coarse meshes and streams two pages per
+  model. `heap(vertices)` pins coarse and middle meshes and streams one
+  fine page per model. For either heap, choose a multiple of three up to
+  131,072 that fits the largest complete triangle list allowed by `page`.
+  A plain number sets a fixed count of fine slots smaller than `assets`.
+- Budget in bytes. Here `BankBytes` charges 354,880 for 7,296 resident
+  vertices, one staging page, 7,296 indices and 64 bytes of GPU feedback.
+  Cone cuts, relocation records, the heap directory, forecast history
+  and two traversal maps add 768 bytes. The total is **355,648 of
+  409,600 bytes**. Simulation, textures and render targets have separate
+  allocations.
 
-`BankPinnedVertices` gives the start of the fine area. `BankHeapVertices`
-gives its capacity. Their sum is `BankVertices`. For example, a 4,320-vertex
-heap with the same page limit costs 351,424 bytes before the extra tables.
-Keep the graph's buffer sizes, draw ranges and allocation limits in sync
-with the declaration.
+`BankPinnedVertices` gives the start of the heap and `BankHeapVertices`
+gives its capacity. Their sum is `BankVertices`. Keep the graph's buffer
+sizes, draw ranges and allocation limits in sync with the declaration.
 
-Place `mesh0.bin` through `mesh7.bin` beside `main.kd`. Each file holds
-coarse, middle and fine triangle lists in order. Write
-eight finite little-endian `f32` values per vertex for position XYZ,
-nonzero normal XYZ and UV. Supply at least one complete triangle per
-level. Zero-fill each unused coarse or middle record. The fine tier
-can end after its last triangle or include trailing zero records up
-to the page limit. Kuda packs all coarse meshes then all middle meshes
-into `pinned.bin` (92,160 bytes).
+Place `mesh0.bin` through `mesh15.bin` beside `main.kd`. Each file holds
+coarse, middle and fine triangle lists in order. Write eight finite
+little-endian `f32` values per vertex for position XYZ, nonzero normal
+XYZ and UV. Supply at least one complete triangle per level. Zero-fill
+unused coarse and middle records. The fine tier can end after its last
+triangle or include trailing zero records up to the page limit.
 
+Kuda packs the 16 coarse meshes into `pinned.bin` (49,152 bytes).
 The `KMB2` archive in `scene.pages` starts with the four magic bytes,
-a little-endian `u32` asset count and one more `u32` offset than there
-are assets. Offsets are absolute byte positions. The last offset is
-the file size. The compiler trims padding, packs the payloads together
-and embeds the directory and one digest per asset in the producer.
+a little-endian `u32` page count and one more `u32` offset than there are
+pages. Each offset is an absolute byte position. The last is the file
+size. The compiler trims padding and embeds the directory and one
+digest per page in the producer. IDs 1–16 are the middle pages in
+model order. IDs 17–32 are their fine children.
 
-| Model | Fine triangles | Page bytes |
-| --- | ---: | ---: |
-| Airship | 840 | 80,640 |
-| Biplane | 846 | 81,216 |
-| Twin-hull packet | 620 | 59,520 |
-| Racer | 548 | 52,608 |
-| Glider | 304 | 29,184 |
-| Seaplane | 420 | 40,320 |
-| Delta-wing interceptor | 552 | 52,992 |
-| Twin-boom courier | 544 | 52,224 |
+| Model | Middle triangles | Fine triangles | Fine page bytes |
+| --- | ---: | ---: | ---: |
+| Airship | 84 | 840 | 80,640 |
+| Biplane | 86 | 846 | 81,216 |
+| Twin-hull packet | 88 | 620 | 59,520 |
+| Racer | 88 | 548 | 52,608 |
+| Glider | 88 | 304 | 29,184 |
+| Seaplane | 88 | 420 | 40,320 |
+| Delta-wing interceptor | 80 | 552 | 52,992 |
+| Twin-boom courier | 82 | 544 | 52,224 |
+| Autogyro | 82 | 494 | 47,424 |
+| Flying boat | 82 | 696 | 66,816 |
+| Solar surveyor | 88 | 340 | 32,640 |
+| Heavy-lift helicopter | 84 | 580 | 55,680 |
+| Rocket plane | 80 | 684 | 65,664 |
+| Triplane | 76 | 668 | 64,128 |
+| Shuttle | 80 | 650 | 62,400 |
+| Aerostat | 84 | 536 | 51,456 |
 
-`AssetBytes` caps a transfer at 92,160 bytes. Use `MeshBankBytes(id)`
-for the payload length. The archive contains 448,704 bytes of geometry
-and a 44-byte directory. Alignment padding stays on the GPU.
+`AssetCount` is the number of pages. `AssetBytes` caps a transfer at
+92,160 bytes. Use `MeshBankBytes(id)` for the payload length. This
+archive contains 128,640 bytes of middle meshes, 894,912 bytes of fine
+meshes and a 140-byte directory. Alignment padding stays on the GPU.
 
-Call `MeshBankStream(order, prior, dst)` every tick. Give it a slice of
-distinct `u8` asset IDs in descending priority, the previous pending mask
-and a staging window of exactly `AssetBytes` bytes. ID 1 selects
-`mesh0.bin`. Bit 0 of the mask represents ID 1. An empty slice drops
-all requests. A repeated, zero or out-of-range ID fails the call.
+Call `MeshTreeStream(order, prior, dst)` every tick. Give it a slice of
+distinct `u8` page IDs in descending priority, the previous `u32` pending
+mask and a staging window of exactly `AssetBytes` bytes. Bit 0 of the
+mask represents ID 1. An empty slice drops all requests. A repeated,
+zero or out-of-range ID fails the call.
 
 ```kuda
-let ticket = MeshBankStream(order, prior, landing[..])
-let ready = ticket & 255
+let ticket = MeshTreeStream(order, prior, landing[..])
+let ready = (ticket & 255) as u32
 if ready > AssetCount { return 0; }
-let pending = ticket >> 8
+let pending = (ticket >> 8) as u32
 ```
+
+Shift the `u64` ticket before narrowing it to preserve page 32. For
+the one-page-per-model layouts, `MeshBankStream` still returns a
+`u32` ticket.
 
 Keep `pending` for the next tick. If `ready` is zero, keep drawing
 resident geometry. Otherwise upload the first `MeshBankBytes(ready)`
@@ -1160,7 +1184,7 @@ counts against the GPU budget.
 
 For a single request, `MeshBankPoll(wanted, prior, dst)` still takes
 one pending ID. Clear the prior ID after delivery. Request 0 drops
-demand. Both APIs return `AssetCount + 1` on failure.
+demand. The low byte of each API's result is `AssetCount + 1` on failure.
 
 #### Send GPU requests back to Kuda
 
@@ -1173,17 +1197,22 @@ accept a sample. The convoy uses the following zero-based words.
 
 | Words | Contents |
 | --- | --- |
-| 0–3 | Resident mask, allocated vertices, accepted asset and demand mask |
-| 4 | Cumulative number of vertices moved by compaction |
+| 0–3 | Resident page mask, allocated vertices, accepted page and demand mask |
+| 4 | Cumulative vertices moved by compaction |
 | 5 | Admissions in bits 0–9, evictions in bits 10–19 and compactions in bits 20–29. Each counter wraps at 1,024 |
-| 6–13 | One range per model. Low 16 bits give the first vertex, high 16 bits give the length. Zero means absent |
+| 6 | Predicted middle pages |
+| 7 | Checksum of the 32 ranges in the GPU directory |
+| 8–13 | Reserved, zero |
 | 14 | Frame serial, starting at one |
-| 15 | Missing asset IDs in priority order, four bits per ID starting at the low end |
+| 15 | Up to five eligible page IDs in priority order, six bits per ID starting at the low end |
 
-Word 2 is zero without a transfer and nine for the initial pinned upload.
-For example, `0x541` asks for assets 1, 4 and 5 in that order. Kuda
-checks that the queue lists each missing asset once, with zero padding
-after the final ID. Older samples cannot roll demand back.
+Word 2 is zero without an admission and 33 for the initial pinned
+upload. A demand mask includes both levels of each selected model.
+The queue lists only the first missing page on each path. For example,
+`0x801` requests page 1 then page 32. Page 16 must already be present
+for page 32 to qualify. Kuda rejects missing, duplicate and ineligible
+IDs, and requires predictions to follow demand. A late reply cannot
+roll back a newer decision.
 
 WebGPU keeps up to three 64-byte readbacks in flight. If all are busy
 it skips that sample and keeps drawing. The browser serves pages from
@@ -1193,19 +1222,64 @@ the remaining replies at the end of the capture. For deterministic
 comparisons with Wasm, pass `--sync-pages` to replay. This selects
 one-frame feedback and synchronous page reads.
 
-The third clock word records demand in bits 0–7, pending reads in
-bits 8–15 and the low 13 bits of the feedback serial in bits 16–28.
-The top three bits remain available for culling controls.
+The four `u32` clock words keep rendering independent of motion.
+
+| Word | Contents |
+| --- | --- |
+| 0 | Render tick, starting at zero |
+| 1 | Offered page in bits 0–7 and its vertex count in bits 8–19. When bit 31 is set, bits 20–28 carry the simulation phase |
+| 2 | Two pending page IDs in bits 0–5 and 6–11, low 16 bits of the feedback serial in bits 12–27, prediction disabled in bit 28 and culling controls above it |
+| 3 | Viewport width in pixels |
+
+#### Advance a simulation at a fixed rate
+
+Use `std.selena.AdvanceSimulation` to run animation or game updates at
+a fixed rate while rendering at the display rate. Start with a remainder
+of zero and carry it between frames. For example, a 60 Hz simulation
+can cap catch-up work at four steps per draw.
+
+```kuda
+import std.selena as sim
+
+func update(mut clock: []mut u32, elapsedMicros: u32) -> bool {
+    if clock.len < 2 { return false; }
+    let delta = sim.AdvanceSimulation(clock[1], elapsedMicros, 60, 4)
+    if !delta.valid { return false; }
+    clock[0] += delta.steps
+    clock[1] = delta.remainder
+    return true
+}
+```
+
+A procedural pose can sample the new tick directly. For a simulation
+that depends on its previous state, run the update once per returned
+step. `remainder` counts millionths of a step. `dropped` counts discarded
+whole steps above the cap. A rate outside 1–1,000 Hz, a zero cap or
+a remainder of 1,000,000 or more produces `valid == false`.
+
+The convoy's browser preview appends a little-endian `u32` elapsed time
+in microseconds to the 12-byte pointer packet. The camera and both
+animation kernels follow the simulation tick. A paused input sends
+zero elapsed time, so a camera change or page arrival can redraw the
+scene without advancing motion. Native recordings and untimed browser
+calls use 12 bytes and advance one tick per frame.
+
+A timed producer can export `scene_redraw(state: []u8, extra: u32) -> u32`.
+The paused preview waits for the latest feedback, then asks the producer
+whether to draw again with zero elapsed time. Return 1 to continue or 0
+to stop. The first query uses `extra == 0`. New input cancels the old
+sequence. The convoy allows 16 draws for two detail transitions and
+extends that window for late arrivals, up to 48 extra draws in total.
 
 #### Cull heterogeneous meshes
 
 The [Kuda generator](../examples/kuda/meridian/fleet/hiz.kd) splits each
 model level into a mixed batch and triangles whose face normals fit a
 cone around local negative Z. Regenerate the project when changing
-models so the 24 ranges match the geometry. The camera can omit
+models so the 48 ranges match the geometry. The camera can omit
 the cone batch when it faces away. Shadows stay two-sided.
 
-Up to eight leaders write the depth prepass using their actual resident
+Up to 16 leaders write the depth prepass using their actual resident
 geometry. A fading leader cannot occlude other ships. The
 [culling shader](../examples/kuda/meridian/fleet/convoy/meshlets.sel)
 tests padded bounds against the depth pyramid. It keeps oversized or
