@@ -1,6 +1,6 @@
 // Vulkan 1.1 binding for Kuda-validated KGPU v2 streams. The producer owns
 // frame sequencing, shader selection and the pipeline table. This process
-// runs one offscreen surface and waits for each submission before host writes.
+// runs one offscreen surface. Live queues retire readbacks in submit order.
 #include <vulkan/vulkan.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -76,6 +76,18 @@ typedef struct Pass {
     struct Pass *next;
 } Pass;
 
+// The graph, immutable descriptor sets and resource handles are shared.
+// Only the command recording, pass objects and readbacks belong to a frame.
+enum { QUEUE_DEPTH = 3, MAX_TIMESTAMPS = 2 + 2*4096 };
+typedef struct {
+    VkCommandBuffer command;
+    VkFence done;
+    Pass *passes;
+    Buffer pixels, counts;
+    uint32_t id, drawCount, queryBase, queryCount;
+} Submission;
+static Submission ring[QUEUE_DEPTH];
+
 static VkInstance instance;
 static VkDevice device;
 static VkPhysicalDeviceMemoryProperties memoryTypes;
@@ -87,7 +99,6 @@ static Resource resources[MAX_SLOTS];
 static PipelineInfo table[65];
 static Image surface;
 static uint32_t surfaceId;
-static Buffer pixels, counts;
 static VkBuffer feedback;
 static FILE *feedbackFile, *argumentsFile;
 enum { FEEDBACK_BYTES = 64, ARG_BYTES = 20 };
@@ -95,19 +106,18 @@ _Static_assert(sizeof(VkDrawIndexedIndirectCommand) == ARG_BYTES, "indexed argum
 _Static_assert(sizeof(VkDrawIndirectCommand) == ARG_BYTES - 4, "argument layout");
 
 // Optional raw timestamp transport. The Kuda preflight permits 4096
-// passes per frame. Reset and read only the slots this frame actually uses.
-enum { MAX_TIMESTAMPS = 2 + 2*4096 };
+// passes per frame. Each outstanding submission owns a disjoint range.
 static VkQueryPool timestampPool;
-static uint32_t timestampBits, timestampCount;
+static uint32_t timestampBits;
 static FILE *timestamps;
 
-static void openTimestamps(const char *path) {
+static void openTimestamps(const char *path, uint32_t depth) {
     timestamps = fopen(path, "wb");
     REQUIRE(timestamps);
     VkResult result = VK_SUCCESS;
     if (timestampBits) {
         VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
+            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = depth * MAX_TIMESTAMPS};
         result = vkCreateQueryPool(device, &info, NULL, &timestampPool);
         if (result != VK_SUCCESS) timestampPool = VK_NULL_HANDLE;
     }
@@ -116,20 +126,19 @@ static void openTimestamps(const char *path) {
     REQUIRE(fwrite(header, sizeof(header), 1, timestamps) == 1);
 }
 
-static void timestamp(void) {
+static void timestamp(Submission *slot) {
     if (!timestampPool) return;
-    REQUIRE(timestampCount < MAX_TIMESTAMPS);
-    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestampPool, timestampCount++);
+    REQUIRE(slot->queryCount < MAX_TIMESTAMPS);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestampPool, slot->queryBase + slot->queryCount++);
 }
 
-static void readTimestamps(const uint32_t *frame) {
+static void readTimestamps(const Submission *slot) {
     static uint64_t ticks[MAX_TIMESTAMPS];
-    REQUIRE(timestampCount == 2 + 2*frame[12]);
-    VkResult result = vkGetQueryPoolResults(device, timestampPool, 0, timestampCount,
+    VkResult result = vkGetQueryPoolResults(device, timestampPool, slot->queryBase, slot->queryCount,
         sizeof(ticks), ticks, sizeof(*ticks), VK_QUERY_RESULT_64_BIT);
-    uint32_t header[4] = {frame[4], frame[12], (uint32_t)result, 0};
+    uint32_t header[4] = {slot->id, (slot->queryCount - 2)/2, (uint32_t)result, 0};
     REQUIRE(fwrite(header, sizeof(header), 1, timestamps) == 1);
-    if (result == VK_SUCCESS) REQUIRE(fwrite(ticks, sizeof(*ticks), timestampCount, timestamps) == timestampCount);
+    if (result == VK_SUCCESS) REQUIRE(fwrite(ticks, sizeof(*ticks), slot->queryCount, timestamps) == slot->queryCount);
 }
 
 static void reportDevice(FILE *out, uint32_t index, VkPhysicalDevice physical, const VkPhysicalDeviceProperties *props) {
@@ -202,11 +211,9 @@ static void init(uint32_t requested, FILE *out) {
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &queues};
     VK(vkCreateDevice(physical, &info, NULL, &device));
     vkGetDeviceQueue(device, family, 0, &queue);
-    VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
+    VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
     VK(vkCreateCommandPool(device, &pool, NULL, &commands));
-    VkCommandBufferAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    VK(vkAllocateCommandBuffers(device, &alloc, &cmd));
 }
 
 static VkDeviceMemory allocate(VkMemoryRequirements req, VkMemoryPropertyFlags flags) {
@@ -268,6 +275,40 @@ static void freeBuffer(Buffer b) {
     if (b.mapped) vkUnmapMemory(device, b.memory);
     vkDestroyBuffer(device, b.handle, NULL);
     vkFreeMemory(device, b.memory, NULL);
+}
+
+static void initSlot(Submission *slot, uint32_t index, uint32_t side) {
+    VkCommandBufferAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VK(vkAllocateCommandBuffers(device, &alloc, &slot->command));
+    VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VK(vkCreateFence(device, &fence, NULL, &slot->done));
+    slot->pixels = makeBuffer(side*side*4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    slot->queryBase = index * MAX_TIMESTAMPS;
+}
+
+// Keep writes to a shared buffer on the queue while other frames are
+// outstanding. Vulkan copies the payload into the command buffer at
+// record time. Each update is word aligned and at most 64 KiB.
+static void upload(Buffer *b, uint32_t offset, const uint32_t *data, uint32_t bytes, int queued) {
+    REQUIRE(b->mapped && offset <= b->size && bytes <= b->size - offset);
+    if (!queued) {
+        memcpy(b->mapped + offset, data, bytes);
+        return;
+    }
+    REQUIRE(bytes && !(bytes % 4) && !(offset % 4));
+    while (bytes) {
+        uint32_t n = bytes > 65536 ? 65536 : bytes;
+        vkCmdUpdateBuffer(cmd, b->handle, offset, n, data);
+        offset += n;
+        data += n/4;
+        bytes -= n;
+    }
+    VkMemoryBarrier ready = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0, 1, &ready, 0, NULL, 0, NULL);
 }
 
 static VkFormat format(uint32_t id) {
@@ -645,7 +686,13 @@ static void copyTexture(const uint32_t *w) {
         .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
         .imageExtent = {w[3], w[4], 1}};
     vkCmdCopyBufferToImage(cmd, b->handle, img->handle, img->layout, 1, &copy);
-    if (img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) transition(img, sampledLayout(img));
+    if (img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) {
+        transition(img, sampledLayout(img));
+    } else {
+        // A subsequent upload may overwrite the source of this copy.
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 0, NULL);
+    }
 }
 
 static void dispatch(const uint32_t *w) {
@@ -664,18 +711,18 @@ static void dispatch(const uint32_t *w) {
 typedef struct { VkBuffer buffer; uint32_t offset, bytes; } Indirect;
 static Indirect draws[MAX_COMMANDS];
 
-// One readback per draw in either mode. Reuse the count buffer unless
-// even the command-count bound for full draw arguments exceeds its size.
-static void reserveArguments(uint32_t commandCount) {
+// Use this recording's command bound, so a queue of small frames does
+// not need three maximum-size argument buffers. Grow only retired slots.
+static void reserveArguments(Submission *slot, uint32_t commandCount) {
     REQUIRE(commandCount <= MAX_COMMANDS);
     uint32_t bytes = commandCount*ARG_BYTES + FEEDBACK_BYTES;
-    if (bytes > counts.size) {
-        freeBuffer(counts);
-        counts = makeBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if (bytes > slot->counts.size) {
+        if (slot->counts.handle) freeBuffer(slot->counts);
+        slot->counts = makeBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     }
 }
 
-static void endRender(Pass *pass, uint32_t first, uint32_t end) {
+static void endRender(Pass *pass, uint32_t first, uint32_t end, Buffer counts) {
     vkCmdEndRenderPass(cmd);
     for (uint32_t i = 0; i < pass->count; ++i) {
         Image *img = pass->targets[i];
@@ -687,13 +734,17 @@ static void endRender(Pass *pass, uint32_t first, uint32_t end) {
             ? (VkBufferCopy){.srcOffset = draws[i].offset, .dstOffset = i*ARG_BYTES, .size = draws[i].bytes}
             : (VkBufferCopy){.srcOffset = draws[i].offset + 4, .dstOffset = i*4, .size = 4};
         vkCmdCopyBuffer(cmd, draws[i].buffer, counts.handle, 1, &copy);
+        // Pad a plain draw here so the next recording can reuse draws[].
+        if (feedback && draws[i].bytes < ARG_BYTES)
+            vkCmdFillBuffer(cmd, counts.handle, i*ARG_BYTES + draws[i].bytes, 4, 0);
     }
     // Finish reads of vertex, index and indirect data before compute reuses it.
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
 }
 
-static void submit(void) {
+static void submit(Submission *slot) {
+    Buffer counts = slot->counts;
     if (feedback) {
         VkBufferCopy copy = {.dstOffset = counts.size - FEEDBACK_BYTES, .size = FEEDBACK_BYTES};
         vkCmdCopyBuffer(cmd, feedback, counts.handle, 1, &copy);
@@ -701,28 +752,40 @@ static void submit(void) {
     transition(&surface, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy copy = {.imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
         .imageExtent = {surface.size.width, surface.size.height, 1}};
-    vkCmdCopyImageToBuffer(cmd, surface.handle, surface.layout, pixels.handle, 1, &copy);
+    vkCmdCopyImageToBuffer(cmd, surface.handle, surface.layout, slot->pixels.handle, 1, &copy);
     VkMemoryBarrier host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 1, &host, 0, NULL, 0, NULL);
     VK(vkEndCommandBuffer(cmd));
     VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
-    VK(vkQueueSubmit(queue, 1, &info, VK_NULL_HANDLE));
-    VK(vkQueueWaitIdle(queue));
+    VK(vkQueueSubmit(queue, 1, &info, slot->done));
 }
 
-static void replay(const uint32_t *frame, FILE *indirect, int live) {
+static void replay(Submission *slot, const uint32_t *frame, int live, int queued) {
     REQUIRE(frame[9] <= frame[2] - 96);
-    VK(vkResetCommandPool(device, commands, 0));
+    cmd = slot->command;
+    slot->id = frame[4];
+    VK(vkResetCommandBuffer(cmd, 0));
+    reserveArguments(slot, frame[7]);
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VK(vkBeginCommandBuffer(cmd, &begin));
+    if (queued) {
+        // Serialize the shared graph on the device, including feedback and
+        // indirect copies that must finish before the next shader writes.
+        VkMemoryBarrier prior = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 1, &prior, 0, NULL, 0, NULL);
+    }
     if (timestampPool) {
         REQUIRE(frame[12] <= (MAX_TIMESTAMPS - 2) / 2);
-        vkCmdResetQueryPool(cmd, timestampPool, 0, 2 + 2*frame[12]);
-        timestampCount = 0;
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestampPool, timestampCount++);
+        vkCmdResetQueryPool(cmd, timestampPool, slot->queryBase, 2 + 2*frame[12]);
+        slot->queryCount = 1;
+        vkCmdWriteTimestamp(cmd, queued ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            timestampPool, slot->queryBase);
     }
     Pass *passes = NULL, *active = NULL;
     Pipeline *pipeline = NULL;
@@ -746,20 +809,18 @@ static void replay(const uint32_t *frame, FILE *indirect, int live) {
             break;
         case 48: {
             Buffer *b = &get(w[0], BUFFER)->buffer;
-            REQUIRE(b->mapped && w[1] <= b->size && w[3] <= b->size - w[1]);
-            memcpy(b->mapped + w[1], bulk(frame, w[2], w[3]), w[3]);
+            upload(b, w[1], bulk(frame, w[2], w[3]), w[3], queued);
             break;
         }
         case 50:
             copyTexture(w);
             break;
         case 38:
-            timestamp();
+            timestamp(slot);
             active = NULL;
             break;
         case 32:
-            if (feedback && !drawCount) reserveArguments(frame[7]);
-            timestamp();
+            timestamp(slot);
             active = passes = beginPass(frame, w, passes);
             first = drawCount;
             break;
@@ -811,17 +872,19 @@ static void replay(const uint32_t *frame, FILE *indirect, int live) {
             dispatch(w);
             break;
         case 37:
-            if (active) endRender(active, first, drawCount);
-            timestamp();
+            if (active) endRender(active, first, drawCount, slot->counts);
+            timestamp(slot);
             active = NULL;
             pipeline = NULL;
             break;
         case 40:
             REQUIRE(pos == end && surfaceId && (!live || feedback));
-            timestamp();
-            submit();
+            timestamp(slot);
+            if (timestampPool) REQUIRE(slot->queryCount == 2 + 2*frame[12]);
+            slot->drawCount = drawCount;
+            slot->passes = passes;
+            submit(slot);
             submitted = 1;
-            if (timestampPool) readTimestamps(frame);
             break;
         default:
             fprintf(stderr, "Unsupported KGPU opcode %u\n", op);
@@ -829,13 +892,28 @@ static void replay(const uint32_t *frame, FILE *indirect, int live) {
         }
     }
     REQUIRE(submitted);
+}
+
+static void writePixels(const char *name, Buffer pixels) {
+    FILE *file = fopen(name, "wb");
+    REQUIRE(file && fwrite(pixels.mapped, pixels.size, 1, file) == 1 && fclose(file) == 0);
+}
+
+// Only wait for the oldest submission, when the ring fills or input ends.
+// The fence covers its timestamp range, pass objects and both readbacks.
+static uint32_t retire(Submission *slot, FILE *indirect, int live) {
+    VkResult state = vkGetFenceStatus(device, slot->done);
+    if (state == VK_NOT_READY) VK(vkWaitForFences(device, 1, &slot->done, VK_TRUE, UINT64_MAX));
+    else VK(state);
+    VK(vkResetFences(device, 1, &slot->done));
+    if (timestampPool) readTimestamps(slot);
+    Buffer counts = slot->counts;
+    uint32_t drawCount = slot->drawCount;
     if (feedback) {
         // arguments.bin uses five little-endian words per draw. A plain
         // draw has four words and a zero tail. The second word is always
         // instanceCount, so compact in place for the original count file.
         uint32_t *words = (uint32_t *)counts.mapped;
-        for (uint32_t i = 0; i < drawCount; ++i)
-            if (draws[i].bytes < ARG_BYTES) words[5*i + 4] = 0;
         REQUIRE(fwrite(words, ARG_BYTES, drawCount, argumentsFile) == drawCount);
         for (uint32_t i = 0; i < drawCount; ++i) words[i] = words[5*i + 1];
         const uint8_t *reply = counts.mapped + counts.size - FEEDBACK_BYTES;
@@ -846,6 +924,8 @@ static void replay(const uint32_t *frame, FILE *indirect, int live) {
         }
     }
     REQUIRE(fwrite(counts.mapped, 4, drawCount, indirect) == drawCount);
+    if (slot->id == 1) writePixels("first.rgba", slot->pixels);
+    Pass *passes = slot->passes;
     while (passes) {
         Pass *next = passes->next;
         vkDestroyFramebuffer(device, passes->framebuffer, NULL);
@@ -853,10 +933,17 @@ static void replay(const uint32_t *frame, FILE *indirect, int live) {
         free(passes);
         passes = next;
     }
+    slot->passes = NULL;
+    return state == VK_NOT_READY;
 }
 
-static void shutdownPlayer(void) {
+static void shutdownPlayer(uint32_t depth) {
     vkDestroyCommandPool(device, commands, NULL);
+    for (uint32_t i = 0; i < depth; ++i) {
+        vkDestroyFence(device, ring[i].done, NULL);
+        freeBuffer(ring[i].counts);
+        freeBuffer(ring[i].pixels);
+    }
     for (uint32_t i = 1; i < MAX_SLOTS; ++i) {
         Resource *r = &resources[i];
         if (r->kind == GROUP) vkDestroyDescriptorPool(device, r->group.pool, NULL);
@@ -876,15 +963,8 @@ static void shutdownPlayer(void) {
         }
     }
     freeImage(surface);
-    freeBuffer(counts);
-    freeBuffer(pixels);
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
-}
-
-static void writePixels(const char *name) {
-    FILE *file = fopen(name, "wb");
-    REQUIRE(file && fwrite(pixels.mapped, pixels.size, 1, file) == 1 && fclose(file) == 0);
 }
 
 // Both transports carry complete Kuda-validated KGPU frames. EOF is
@@ -907,13 +987,15 @@ static uint32_t *readFrame(FILE *input, uint32_t id) {
 int main(int argc, char **argv) {
     const uint32_t endian = 1;
     REQUIRE(*(const uint8_t *)&endian);
-    int live = argc > 1 && !strcmp(argv[1], "--live");
+    int queued = argc > 1 && !strcmp(argv[1], "--live-queue");
+    int live = queued || (argc > 1 && !strcmp(argv[1], "--live"));
+    uint32_t depth = queued ? QUEUE_DEPTH : 1;
     if (live) {
         ++argv;
         --argc;
     }
     if (argc < 2 || argc > 4) {
-        fprintf(stderr, "usage: player [--live] SIDE [DEVICE-INDEX|auto [RAW-TIMESTAMPS]]\n");
+        fprintf(stderr, "usage: player [--live|--live-queue] SIDE [DEVICE-INDEX|auto [RAW-TIMESTAMPS]]\n");
         return 2;
     }
     char *end;
@@ -947,27 +1029,32 @@ int main(int argc, char **argv) {
         REQUIRE(table[i].id == i && memchr(table[i].entry, 0, sizeof(table[i].entry)));
     }
     init(requested, log);
-    if (argc == 4) openTimestamps(argv[3]);
+    if (argc == 4) openTimestamps(argv[3], depth);
     FILE *indirect = fopen("indirect.bin", "wb");
     REQUIRE(indirect);
     surface = makeImage(side, side, format(0), VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    pixels = makeBuffer(side*side*4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    counts = makeBuffer(MAX_COMMANDS*4 + FEEDBACK_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    uint32_t frameCount = 0;
+    for (uint32_t i = 0; i < depth; ++i) initSlot(&ring[i], i, side);
+    uint32_t frameCount = 0, completed = 0, waits = 0;
     while (frame) {
-        replay(frame, indirect, live);
+        replay(&ring[frameCount % depth], frame, live, queued);
         free(frame);
-        if (frameCount++ == 0) writePixels("first.rgba");
+        ++frameCount;
+        if (frameCount - completed == depth) {
+            waits += retire(&ring[completed++ % depth], indirect, live);
+        }
         frame = readFrame(frames, frameCount + 1);
     }
+    if (queued) fprintf(log, "Vulkan queue peak %u submissions, %u full-ring waits, %u replies at EOF\n",
+                        frameCount < depth ? frameCount : depth, waits, frameCount - completed);
+    while (completed < frameCount) retire(&ring[completed++ % depth], indirect, live);
     REQUIRE(fclose(indirect) == 0);
     if (feedbackFile) REQUIRE(fclose(feedbackFile) == 0);
     if (argumentsFile) REQUIRE(fclose(argumentsFile) == 0);
     fclose(frames);
-    writePixels("last.rgba");
+    writePixels("last.rgba", ring[(frameCount - 1) % depth].pixels);
     if (timestampPool) vkDestroyQueryPool(device, timestampPool, NULL);
     if (timestamps) REQUIRE(fclose(timestamps) == 0);
-    shutdownPlayer();
+    shutdownPlayer(depth);
     fprintf(log, "Vulkan %s %u frames at %lux%lu\n", live ? "streamed" : "replayed", frameCount, side, side);
     return 0;
 }
