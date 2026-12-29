@@ -1,0 +1,140 @@
+pkg sculpt
+
+import (
+    geometry
+    std.path
+    std.text
+)
+
+// All workspaces are caller-owned. The optional map uses eight FLOAT
+// channels at up to 2048 square, plus EXR header and row offsets.
+var rest: [500000]geometry.Vec3
+var points: [500000]geometry.Vec3
+var normals: [500000]geometry.Vec3
+var indices: [3000000]u32
+var scratch: [1500000]geometry.Vec3
+var mask: [500000]f64
+var reportBytes: [1048576]u8
+var ply: [37000320]u8
+var pixels: [33554432]f32
+var exr: [134251520]u8
+
+func Usage() -> i32 uses /io/stderr:wo {
+    eprintln("kuda run examples/kuda/sculpt -- INPUT.ply NEWDIR [--exr=N]")
+    eprintln("kuda run examples/kuda/sculpt -- INPUT.ply --dry-run")
+    eprintln("N must be a whole number between 16 and 2048.")
+    return 2
+}
+
+func mapSize(arg: str) -> usize {
+    if !str.starts_with(arg,"--exr=") { return 0; }
+    let n = text.ScanU64(arg.bytes()[6..],2048)
+    if !n.ok || n.consumed != arg.len-6 || n.val < 16 { return 0; }
+    return n.val as usize
+}
+
+func save(dir: str, name: str, data: []u8) -> bool uses /fs:rw, /io/stderr:wo {
+    var buf: [4096]u8
+    let file = str.from_bytes(path.JoinInto(dir.bytes(),name.bytes(),buf[..]) ?? b"")
+    if file.len == 0 {
+        eprintln("Cannot create {} in {}",name,dir)
+        return false
+    }
+    let ownerReadWrite: usize = 384
+    let opened = fs.open_excl(file,ownerReadWrite)
+    if opened.err != 0 {
+        eprintln("Cannot create {} (error {})",file,opened.err)
+        return false
+    }
+    defer fs.close(opened.val)
+    let wrote = fs.pwrite(opened.val,0,data)
+    if wrote.err != 0 || wrote.val != data.len {
+        eprintln("Cannot write {}",file)
+        return false
+    }
+    return true
+}
+
+// A simple single-mesh command driver. Use geometry.BeginSculpt directly
+// to own the buffers or edit several meshes concurrently.
+func Open(file: str) -> geometry.Sculptor uses /fs:ro, /io/stderr:wo {
+    let input = fs.mmap_ro(file)
+    if input.err != 0 { return geometry.Sculptor.{ problem: "cannot open PLY" }; }
+    defer fs.munmap(input.val)
+    let shape = geometry.PlyLayout(input.val)
+    let n = shape.vertices
+    let count = shape.triangles*3
+    if n == 0 { return geometry.Sculptor.{ problem: "expected a binary PLY with double positions and normals" }; }
+    if n > points.len || count > indices.len {
+        return geometry.Sculptor.{ problem: "over 500000 vertices or 1000000 triangles" }
+    }
+    if !geometry.DecodePly(input.val,points[..n],normals[..n],indices[..count]) {
+        return geometry.Sculptor.{ problem: "cannot decode PLY" }
+    }
+    for i in 0..n { rest[i] = points[i]; }
+    return geometry.BeginSculpt(points[..n],normals[..n],indices[..count],mask[..n],scratch[..(3*n)],reportBytes[..])
+}
+
+func Publish(edit: &mut geometry.Sculptor) -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 3 && os.argc() != 4 { return Usage(); }
+    let dir = os.argv(2)
+    let dry = dir == "--dry-run"
+    var side: usize
+    if os.argc() == 4 {
+        side = mapSize(os.argv(3))
+        if dry || side == 0 { return Usage(); }
+    }
+    if !dry && (dir.len == 0 || dir.len > 4080 || str.starts_with(dir,"-")) { return Usage(); }
+    if !edit.Finish() {
+        eprintln("Sculpt failed: {}",edit.problem)
+        return 1
+    }
+    if dry {
+        println("{}",edit.report.String())
+        return 0
+    }
+    let n = edit.points.len
+    if n > rest.len || fs.exists(dir) {
+        eprintln("Expected a mesh from Open and a new output directory.")
+        return 1
+    }
+    let meshBytes = geometry.EncodePly(edit.points,edit.normals,edit.indices,ply[..])
+    if meshBytes == 0 {
+        eprintln("Cannot encode sculpt.ply")
+        return 1
+    }
+    var mapBytes: usize
+    if side != 0 {
+        let view = edit.view
+        let samples = side*side*8
+        let names = ["A","B","G","R","Z","displacement.X","displacement.Y","displacement.Z"]
+        let need = geometry.ExrSize(side,side,names[..])
+        if need == 0 || need > exr.len || !geometry.BakeMap(side,view.origin,view.right,view.up,view.span,
+            rest[..n],edit.points,edit.normals,edit.indices,pixels[..samples]) {
+            eprintln("Cannot bake sculpt.exr from the current view")
+            return 1
+        }
+        mapBytes = geometry.EncodeExr(side,side,names[..],pixels[..samples],exr[..need])
+        if mapBytes != need {
+            eprintln("Cannot encode sculpt.exr")
+            return 1
+        }
+    }
+    // Finish all geometry work before creating the destination. Check
+    // again in case another invocation published while this one ran.
+    if fs.exists(dir) || fs.mkdir_all(dir).err != 0 {
+        eprintln("Cannot create new directory {}",dir)
+        return 1
+    }
+    if !save(dir,"sculpt.ply",ply[..meshBytes].as_bytes()) ||
+       (side != 0 && !save(dir,"sculpt.exr",exr[..mapBytes].as_bytes())) ||
+       !save(dir,"report.json",edit.report.Bytes()) { return 1; }
+    println("{}",edit.report.String())
+    return 0
+}
+
+test "map size accepts only complete in-range integers" {
+    assert(mapSize("--exr=16") == 16 && mapSize("--exr=2048") == 2048)
+    assert(mapSize("--exr=15") == 0 && mapSize("--exr=2049") == 0)
+    assert(mapSize("--exr=") == 0 && mapSize("--exr=64px") == 0 && mapSize("64") == 0)
+}

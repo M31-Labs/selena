@@ -1,0 +1,10 @@
+[package]
+name = "sculpt_example"
+version = "0.1.0"
+
+[dependencies]
+sculpt = { path = "../../../adapter/kuda/sculpt" }
+edits = { path = "edits" }
+
+[targets]
+enabled = ["bin"]

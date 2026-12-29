@@ -1,0 +1,9 @@
+[package]
+name = "sculpt"
+version = "0.1.0"
+
+[dependencies]
+geometry = { path = "../geometry" }
+
+[targets]
+enabled = ["bin"]

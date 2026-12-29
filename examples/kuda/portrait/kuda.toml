@@ -3,6 +3,7 @@ name = "portrait"
 version = "0.1.0"
 
 [dependencies]
+edits = { path = "../sculpt/edits" }
 selena_compiler = { path = "../../../adapter/kuda/compiler" }
 geometry = { path = "../../../adapter/kuda/geometry" }
 

@@ -1,0 +1,47 @@
+pkg portrait
+
+import (
+    edits
+    geometry
+)
+
+var surfacePositions: [260000]geometry.Vec3
+var surfaceNormals: [260000]geometry.Vec3
+var surfaceMask: [260000]f64
+var surfaceWork: [780000]geometry.Vec3
+var sculptReport: [1048576]u8
+var reportSize: usize
+
+// Sculpt the source mesh before resolving pins, expression deltas and
+// shaders. Publish only a successful edit.
+func applySculpt() -> bool uses /io/stderr:wo {
+    for i in 0..count {
+        surfacePositions[i] = guideVector(points[i].p)
+        surfaceNormals[i] = guideVector(points[i].n)
+    }
+    var s = geometry.BeginSculpt(surfacePositions[..count],surfaceNormals[..count],
+        indices[..length],surfaceMask[..count],surfaceWork[..(3*count)],sculptReport[..])
+    if !s.valid || !edits.Shape(&mut s) || !s.Finish() {
+        eprintln("Sculpt stopped after {} dabs: {}",s.dabs,s.problem)
+        return false
+    }
+    reportSize = s.report.Len()
+    for i in 0..count {
+        points[i].p = objectPoint(surfacePositions[i])
+        points[i].n = objectPoint(surfaceNormals[i])
+    }
+    return true
+}
+
+func publishSculpt(dir: str, o: PortraitOptions) -> bool uses /fs:rw {
+    if o.edit && !saveStageFile(dir,"report.json",sculptReport[..reportSize]) { return false; }
+    if !o.ply { return true; }
+    for i in 0..count {
+        let v = portablePoint(i)
+        surfacePositions[i] = guideVector(v.p)
+        surfaceNormals[i] = guideVector(v.n)
+    }
+    // PLY is written before USD, so both can share the encoding buffer.
+    let n = geometry.EncodePly(surfacePositions[..count],surfaceNormals[..count],indices[..length],usdBytes[..])
+    return n != 0 && saveStageFile(dir,"portrait.ply",usdBytes[..n])
+}

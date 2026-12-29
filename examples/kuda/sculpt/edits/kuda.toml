@@ -1,0 +1,9 @@
+[package]
+name = "edits"
+version = "0.1.0"
+
+[dependencies]
+geometry = { path = "../../../../adapter/kuda/geometry" }
+
+[targets]
+enabled = ["bin"]

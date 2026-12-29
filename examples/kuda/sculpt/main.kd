@@ -1,0 +1,16 @@
+pkg sculpt_example
+
+import (
+    edits
+    sculpt
+)
+
+func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 3 && os.argc() != 4 { return sculpt.Usage(); }
+    var s = sculpt.Open(os.argv(1))
+    if !s.valid || !edits.Shape(&mut s) {
+        eprintln("Cannot sculpt {} after {} dabs: {}",os.argv(1),s.dabs,s.problem)
+        return 1
+    }
+    return sculpt.Publish(&mut s)
+}

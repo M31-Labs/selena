@@ -6,6 +6,8 @@ struct PortraitOptions {
     base: bool,
     animate: bool,
     usd: bool,
+    ply: bool,
+    edit: bool,
     smile: i32,
     blink: i32,
     brow: i32,
@@ -21,6 +23,7 @@ func usage() -> i32 uses /io/stderr:wo {
     eprintln("Use --contract=target,baseX,baseY,baseZ,tipX,tipY,tipZ,radius,strength for a shortening fiber.")
     eprintln("Surface: --dermis=R,G,B,roughness --tissue=scatter,freckles,pores,blush --fibers=R,G,B,sheen --iris=R,G,B,pupil")
     eprintln("Geometry: --subdivisions=N --seed=N --curl=N --turns=N --clump=N --strand-width=N --flyaway=N")
+    eprintln("Sculpt: --sculpt --ply (write double-precision rest mesh)")
     eprintln("Expression controls use whole percentages from 0 through 100, or run with --self-test.")
     return 2
 }
@@ -40,6 +43,8 @@ func options(o: &mut PortraitOptions) -> bool uses /env:ro {
             continue
         }
         if arg == "--usd" && !o.usd { o.usd = true; continue; }
+        if arg == "--ply" && !o.ply { o.ply = true; continue; }
+        if arg == "--sculpt" && !o.edit { o.edit = true; continue; }
         if arg == "--front" && !actor.front { actor.front = true; continue; }
         if setting(arg,seen[..]) || handle(arg) { continue; }
         var key: usize
@@ -77,6 +82,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         eprintln("Invalid portrait mesh ({} vertices, {} indices)",count,length)
         return 1
     }
+    if o.edit && !applySculpt() { return 1; }
     if !fit() {
         eprintln("Cannot resolve pins. Check ray hits, distinct sources, radii and precision.")
         return 1
@@ -93,7 +99,8 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stdout:wo, /io/stderr:wo {
         return 0
     }
     let e = portraitStage(dir,o)
-    if !e.valid || !writeMesh(dir,size) || !writeRig(dir,e,o.animate) || !writeMeasurements(dir) {
+    if !e.valid || !writeMesh(dir,size) || !writeRig(dir,e,o.animate) || !writeMeasurements(dir) ||
+       !publishSculpt(dir,o) {
         eprintln("Could not publish portrait in {}",dir)
         return 1
     }
