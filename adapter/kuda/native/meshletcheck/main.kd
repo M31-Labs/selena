@@ -3,9 +3,9 @@ pkg meshletcheck
 import validate
 
 // Keep bulk replay storage and persistent per-ship state off the native stack.
-var recording: [2097152]u8
+var recording: [4194304]u8
 
-var history: [32768]Phase
+var history: [100352]Phase
 
 struct Total {
     instances: u32,
@@ -56,6 +56,9 @@ func compareFrame(m: &Model, tick: usize, expected: &Projection, actual: []u8, c
 }
 
 func check(t: &Trace, b: []u8, actual: []u8, control: []u8, sweep: bool) -> bool uses /io/stderr:wo, /io/stdout:wo {
+    if t.model.motion {
+        return movingCheck(t, b, actual, control, sweep)
+    }
     var view: View
     if !perspective(&mut view, b, t.light) {
         return false
@@ -162,12 +165,14 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
             mode = noCones
         } else if os.argv(2) == "--flat" {
             mode = flatTraversal
+        } else if os.argv(2) == "--frozen" {
+            mode = frozen
         }
     }
     let create = mode != 0
     let paired = os.argc() == 4 && os.argv(2) == "--compare"
     if os.argc() != 2 && !sweep && !prefix && !cap && !create && !paired {
-        eprintln("usage: kuda run --target=native adapter/kuda/native/meshletcheck -- DIR [--sweep | --prefix N | --cap N | --control EMPTY-DIR | --no-cones EMPTY-DIR | --flat EMPTY-DIR | --compare BASE]")
+        eprintln("usage: kuda run --target=native adapter/kuda/native/meshletcheck -- DIR [--sweep | --prefix N | --cap N | --control EMPTY-DIR | --no-cones EMPTY-DIR | --flat EMPTY-DIR | --frozen EMPTY-DIR | --compare BASE]")
         return 2
     }
     var limit: u32 = 3
@@ -182,18 +187,22 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     let dir = os.argv(1)
     var t: Trace
     var inputs: [396]u8
-    var descriptors: [864]u8
+    var descriptors: [1056]u8
     let pipeSize = read(dir, "pipelines.bin", descriptors[..])
     let pipes = descriptors[0..pipeSize]
     let frames = recording[..]
     let n = read(dir, "frames.bin", frames[..])
-    if read(dir, "inputs.bin", inputs[..]) != inputs.len || (pipeSize != 672 && pipeSize != 864) {
-        eprintln("Expected 33 packets and seven or nine pipeline descriptors")
+    if read(dir, "inputs.bin", inputs[..]) != inputs.len || (pipeSize != 672 && pipeSize != 864 && pipeSize != 1056) {
+        eprintln("Expected 33 packets and seven, nine or eleven pipeline descriptors")
         return 1
     }
-    profile(&mut t.model, pipeSize == 864)
+    profile(&mut t.model, pipeSize / 96)
+    if mode == frozen && !t.model.motion {
+        eprintln("Only the moving fleet can be frozen")
+        return 2
+    }
     if !t.model.spatial && mode > allClusters {
-        eprintln("The cone and tree controls require the 32768-ship profile")
+        eprintln("The cone and tree controls require a spatial profile")
         return 2
     }
     t.side = word(inputs[..], 0)
@@ -201,14 +210,18 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
         eprintln("Expected a valid 33-frame KGPU stream")
         return 1
     }
-    var r = Resources.{ spatial: t.model.spatial }
+    var r = Resources.{ spatial: t.model.spatial, motion: t.model.motion }
     var start: usize
     for i in 0..33 {
         if word(inputs[..], i * 12) != t.side || !scan(&mut t, &mut r, frames[0..n], start, i) {
             eprintln("Unexpected mesh, dispatch, draw or camera in frame {}", i)
             return 1
         }
-        if t.frames[i].casters > limit || (prefix && t.frames[i].casters != limit) {
+        var allowed = limit
+        if t.model.motion && i < 16 {
+            allowed = 0
+        }
+        if t.frames[i].casters > allowed || (prefix && t.frames[i].casters != allowed) {
             eprintln("Frame {} selected {} occluders for {} {}", i, t.frames[i].casters, os.argv(2), limit)
             return 1
         }
@@ -219,7 +232,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
         return 1
     }
     if create || paired {
-        setMode(frames[0..n], &t.model, mode)
+        setMode(frames[0..n], &t, mode)
     }
     if create {
         if !writeTrace(os.argv(3), frames[0..n], inputs[..], pipes[..]) {
@@ -230,7 +243,11 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     }
     var base = dir
     var control: [8640]u8
-    let expectedBytes = 4 * (t.model.shadows + 33 * t.model.starts[3])
+    var shadows = t.model.shadows
+    if t.model.motion {
+        shadows *= 33
+    }
+    let expectedBytes = 4 * (shadows + 33 * t.model.starts[3])
     var size: usize
     if paired {
         base = os.argv(3)
@@ -242,11 +259,11 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo, /io/stdout:wo {
     }
     var actual: [8640]u8
     if read(base, "indirect.bin", actual[..]) != expectedBytes {
-        eprintln("Expected {} shadow and {} camera counts in indirect.bin", t.model.shadows, t.model.starts[3] * 33)
+        eprintln("Expected {} shadow and {} camera counts in indirect.bin", shadows, t.model.starts[3] * 33)
         return 1
     }
-    if !image(dir, base, "first.rgba", t.side) || !image(dir, base, "last.rgba", t.side) {
-        eprintln("Expected matching opaque first and last readbacks at {} square", t.side)
+    if !image(dir, base, "first.rgba", t.side, false) || !image(dir, base, "last.rgba", t.side, t.model.mode == frozen) {
+        eprintln("Expected opaque matching endpoints, except a changed last frame when frozen")
         return 1
     }
     if !check(&t, frames[0..n], actual[0..expectedBytes], control[0..size], sweep) {

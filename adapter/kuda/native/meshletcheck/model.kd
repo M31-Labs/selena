@@ -10,6 +10,8 @@ const noCones: u32 = 2
 
 const flatTraversal: u32 = 3
 
+const frozen: u32 = 4
+
 struct Sphere {
     x: f32,
     y: f32,
@@ -30,18 +32,27 @@ struct Model {
     body: Sphere,
     detail: Sphere,
     spatial: bool,
+    motion: bool,
     rows: usize,
     shadows: usize,
     starts: [4]usize,
-    fleet: [32768]Sphere,
+    fleet: [100352]Sphere,
+    indexStarts: [4]usize,
     clusters: [64]Cluster,
     marker: usize,
     mode: u32,
 }
 
-func profile(m: &mut Model, spatial: bool) {
-    m.spatial = spatial
-    if spatial {
+func profile(m: &mut Model, programs: usize) {
+    m.spatial = programs >= 9
+    m.motion = programs == 11
+    if m.motion {
+        m.rows = 100352
+        m.shadows = 10
+        // Motion assets may split the ten ranges differently. Read the
+        // three nonempty tiers from the cold meshlet table in startStream.
+        m.starts[3] = 10
+    } else if m.spatial {
         m.rows = 32768
         m.shadows = 32
         m.starts = [0, 16, 26, 32]
@@ -77,14 +88,14 @@ func finite(s: Sphere) -> bool {
 
 // Check the actual indexed triangles rather than trusting the uploaded flag.
 // U >= 1 tags stand geometry collapsed to the origin on small instances.
-func checkRange(b: []u8, vertices: usize, indices: usize, count: usize, c: Cluster) -> bool {
+func checkRange(b: []u8, vertices: usize, indices: []u8, count: usize, c: Cluster) -> bool {
     var tagged: usize
     var farthest: f32
     var low: [3]f32
     var high: [3]f32
     var tri: [3]Sphere
     for i in 0..count {
-        let id = word(b, indices + i * 4)
+        let id = word(indices, i * 4)
         if id >= 4241 {
             return false
         }
@@ -137,8 +148,8 @@ func checkRange(b: []u8, vertices: usize, indices: usize, count: usize, c: Clust
 
 // The draw records must partition each LOD exactly. Compare
 // integer-valued fields as floats before converting them to native indices.
-func readModel(m: &mut Model, b: []u8, u: &Uploads) -> bool {
-    if u.fleet == 0 || u.bounds == 0 || u.levels == 0 || u.clusters == 0 || u.vertices == 0 || u.indices == 0 {
+func readModel(m: &mut Model, b: []u8, u: &Uploads, indices: []u8) -> bool {
+    if u.fleet == 0 || u.bounds == 0 || (!m.motion && u.levels == 0) || u.clusters == 0 || u.vertices == 0 || u.indices == 0 {
         return false
     }
     m.body = vector(b, u.bounds)
@@ -155,7 +166,7 @@ func readModel(m: &mut Model, b: []u8, u: &Uploads) -> bool {
     }
     var stride: usize = 32
     if m.spatial {
-        if !readTree(m, b, u.nodes) {
+        if !m.motion && !readTree(m, b, u.nodes) {
             return false
         }
         stride = 48
@@ -168,13 +179,18 @@ func readModel(m: &mut Model, b: []u8, u: &Uploads) -> bool {
     var limit: u32 = 13513
     var first: usize
     for tier in 0..3 {
-        let level = word(b, u.levels + 4 * tier)
+        var level: u32
+        if m.motion {
+            level = (m.indexStarts[tier + 1] - m.indexStarts[tier]) as u32
+        } else {
+            level = word(b, u.levels + 4 * tier)
+        }
         if (tier == 0 && level != 13512) || level == 0 || level >= limit || level % 3 != 0 {
             return false
         }
         limit = level
         let end = first + (level as usize)
-        if end * 4 > u.indexBytes {
+        if end * 4 > indices.len {
             return false
         }
         for i in m.starts[tier]..m.starts[tier + 1] {
@@ -204,7 +220,7 @@ func readModel(m: &mut Model, b: []u8, u: &Uploads) -> bool {
                 smallRadius = maximum(s.radius, length(s.x, s.y, s.z) + 0.00001f32)
             }
             let cluster = Cluster.{ local: s, smallRadius: smallRadius, cone: cone, tier: tier, flags: row.radius as u32, triangles: (count / 3) as u32 }
-            if !checkRange(b, u.vertices, u.indices + first * 4, count, cluster) {
+            if !checkRange(b, u.vertices, indices[(first * 4)..], count, cluster) {
                 return false
             }
             m.clusters[i] = cluster
@@ -214,5 +230,5 @@ func readModel(m: &mut Model, b: []u8, u: &Uploads) -> bool {
             return false
         }
     }
-    return first * 4 == u.indexBytes
+    return first * 4 == indices.len
 }

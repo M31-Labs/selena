@@ -2,6 +2,99 @@ pkg replay
 
 import std.wire
 
+// Exercise the motion shader's largest workgroup tile independently of
+// the camera. Every live page contributes exactly 64 candidate poses.
+func motionMaskCheck(pages: usize, stride: usize) {
+    let total = pages * 64
+    let span = (pages + 3) / 4
+    let words = (span + 31) / 32
+    var masks: [3328]u32
+    var counts: [256]usize
+    var sums: [16]usize
+    assert(span <= 392 && words <= 13)
+    for lane in 0..256 {
+        var count: usize
+        for j in 0..words {
+            var bits: u32
+            for bit in 0..32 {
+                let local = j * 32 + bit
+                let source = lane * span + local
+                if local < span && source < total && source % stride == 0 {
+                    bits |= (1u32 << (bit as u32))
+                    count += 1
+                }
+            }
+            masks[j * 256 + lane] = bits
+        }
+        counts[lane] = count
+    }
+    for lane in 0..256 {
+        let block = lane / 16
+        var rank: usize
+        for j in (block * 16)..lane {
+            rank += counts[j]
+        }
+        if lane % 16 == 15 {
+            sums[block] = rank + counts[lane]
+        }
+        for j in 0..block {
+            rank += sums[j]
+        }
+        for j in 0..words {
+            var bits = masks[j * 256 + lane]
+            var source = lane * span + j * 32
+            while bits != 0 {
+                if (bits & 1) != 0 {
+                    assert(source == rank * stride && source < total)
+                    rank += 1
+                }
+                bits >>= 1
+                source += 1
+            }
+        }
+        if lane == 255 {
+            assert(rank == (total + stride - 1) / stride)
+        }
+    }
+}
+
+// A near carrier starts at coarse detail. Keep both halves of each
+// signed fade in resident tiers and recover its scale at the vertex.
+func motionPhaseCheck(middle: usize, fine: usize) {
+    var prior: u32
+    for tick in 0..33 {
+        var finest = 2u32
+        if tick >= middle {
+            finest = 1
+        }
+        if tick >= fine {
+            finest = 0
+        }
+        let goal = finest * 8
+        var phase = goal
+        if prior != 0 {
+            phase = prior >> 2
+            if phase < goal {
+                phase = goal
+            }
+            if phase > goal {
+                phase -= 1
+            }
+        }
+        prior = (phase << 2) | (finest + 1)
+        let first = phase >> 3
+        let last = (phase + 7) >> 3
+        assert(first >= finest && last <= 2)
+        assert((phase == 0) == (tick >= middle + 15))
+        if first != last {
+            let amount = phase & 7
+            let tag = (amount as f32) + 0.5f32 * 0.375f32
+            let step = tag as u32
+            assert(step == amount && 2.0f32 * (tag - (step as f32)) == 0.375f32)
+        }
+    }
+}
+
 // Synthetic preflighted command excerpts. Only the timing decoder runs on
 // these records, so omit draw parameters and the unrelated bulk section.
 func timingWord(mut data: []mut u8, at: usize, value: u32) {

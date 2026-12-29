@@ -4,12 +4,17 @@ pkg meshletcheck
 // Follow the actual handles through the compute graph and indexed draws.
 struct Resources {
     spatial: bool,
+    motion: bool,
     sizes: [256]u32,
     groups: [256]usize,
     entries: [256]u32,
     light: u32,
     camera: u32,
     fleet: u32,
+    seeds: u32,
+    clock: u32,
+    leaves: u32,
+    branches: u32,
     bounds: u32,
     levels: u32,
     clusters: u32,
@@ -27,6 +32,8 @@ struct Uploads {
     vertices: usize,
     indices: usize,
     indexBytes: usize,
+    indexOffset: usize,
+    clock: usize,
     fleet: usize,
     bounds: usize,
     levels: usize,
@@ -39,6 +46,8 @@ struct Frame {
     view: usize,
     eye: usize,
     casters: u32,
+    clock: usize,
+    finest: usize,
 }
 
 struct Trace {
@@ -46,6 +55,9 @@ struct Trace {
     model: Model,
     light: usize,
     frames: [33]Frame,
+    initial: Uploads,
+    suffix: usize,
+    finest: usize,
 }
 
 func slot(id: u32) -> usize {
@@ -62,6 +74,10 @@ func declare(r: &mut Resources, b: []u8, p: usize) {
         fleetBytes = 32768 * 16
         clusterBytes = 96 * 16
     }
+    if r.motion {
+        fleetBytes = 100352 * 16
+        clusterBytes = 30 * 16
+    }
     r.sizes[slot(id)] = size
     if usage == 72 && size == 208 {
         r.light = id
@@ -71,7 +87,15 @@ func declare(r: &mut Resources, b: []u8, p: usize) {
         r.vertices = id
     } else if usage == 24 {
         r.indices = id
-    } else if usage == 168 && size == fleetBytes {
+    } else if r.motion && usage == 136 && size == fleetBytes {
+        r.seeds = id
+    } else if r.motion && usage == 136 && size == 16 {
+        r.clock = id
+    } else if r.motion && usage == 128 && size == 1568 * 16 {
+        r.leaves = id
+    } else if r.motion && usage == 128 && size == 196 * 16 {
+        r.branches = id
+    } else if size == fleetBytes && ((r.motion && usage == 164) || (!r.motion && usage == 168)) {
         r.fleet = id
     } else if usage == 136 && size == 32 {
         r.bounds = id
@@ -104,6 +128,12 @@ func upload(r: &Resources, u: &mut Uploads, b: []u8, p: usize, cold: bool) -> bo
         } else {
             return cold && offset == 208 && size == 384
         }
+    } else if r.motion && id == r.clock && offset == 0 && size == 16 && u.clock == 0 {
+        u.clock = data
+    } else if r.motion && id == r.indices && u.indices == 0 {
+        u.indices = data
+        u.indexOffset = offset as usize
+        u.indexBytes = size as usize
     } else if !cold || offset != 0 || size != r.sizes[slot(id)] {
         return false
     } else if id == r.light && u.light == 0 {
@@ -113,7 +143,7 @@ func upload(r: &Resources, u: &mut Uploads, b: []u8, p: usize, cold: bool) -> bo
     } else if id == r.indices && u.indices == 0 {
         u.indices = data
         u.indexBytes = size as usize
-    } else if id == r.fleet && u.fleet == 0 {
+    } else if ((r.motion && id == r.seeds) || (!r.motion && id == r.fleet)) && u.fleet == 0 {
         u.fleet = data
     } else if id == r.bounds && u.bounds == 0 {
         u.bounds = data
@@ -156,6 +186,10 @@ const viewPieces: usize = 6
 
 const finalPass: usize = 7
 
+const animatePass: usize = 8
+
+const refitPass: usize = 9
+
 // A zero-occluder frame must bind the one-word sentinel to BOTH kernels.
 // The cluster dispatch consumes the classifier's poses, history and counts.
 func dispatch(r: &Resources, result: &mut Results, frames: []u8, group: usize, x: u32, y: u32, side: u32, stage: usize, active: bool) -> bool {
@@ -176,6 +210,12 @@ func dispatch(r: &Resources, result: &mut Results, frames: []u8, group: usize, x
     if stage == depthPass {
         return active && x == (side + 31) / 32 && x == y && n == 3 && ids[0] == r.camera && ids[2] == r.pyramid
     }
+    if stage == animatePass {
+        return n == 6 && x == 1568 && y == 1 && ids[0] == r.camera && ids[1] == r.seeds && ids[2] == r.bounds && ids[3] == r.clock && ids[4] == r.fleet && ids[5] == r.leaves && word(frames, p + 100) == 3 && word(frames, p + 124) == 3
+    }
+    if stage == refitPass {
+        return n == 3 && x == 4 && y == 1 && ids[0] == r.camera && ids[1] == r.leaves && ids[2] == r.branches && word(frames, p + 52) == 3
+    }
     var projection = r.camera
     if stage < depthPass {
         projection = r.light
@@ -184,12 +224,20 @@ func dispatch(r: &Resources, result: &mut Results, frames: []u8, group: usize, x
         return false
     }
     if stage == lightTree || stage == viewTree {
+        if r.motion {
+            result.pages = ids[3]
+            return n == 5 && x == 1 && ids[1] == r.branches && ids[2] == r.leaves && ids[4] == r.clock && word(frames, p + 76) == 3 && r.sizes[slot(ids[3])] == 3140 * 4
+        }
         result.pages = ids[2]
         return r.spatial && n == 4 && x == 1 && ids[1] == r.nodes && ids[3] == r.levels && word(frames, p + 52) == 3 && r.sizes[slot(ids[2])] == 1028 * 4
     }
     if r.spatial && (stage == lightShips || stage == viewShips) {
         result.history = ids[4]
-        return n == 5 && x == 512 && ids[1] == r.fleet && ids[2] == r.bounds && ids[3] == result.pages && word(frames, p + 100) == 3 && r.sizes[slot(ids[4])] == 32768 * 4
+        var groups: u32 = 512
+        if r.motion {
+            groups = 1568
+        }
+        return n == 5 && x == groups && ids[1] == r.fleet && ids[2] == r.bounds && ids[3] == result.pages && word(frames, p + 100) == 3 && r.sizes[slot(ids[4])] == groups * 64 * 4
     }
     if n != 8 || word(frames, p + 100) != 3 || word(frames, p + 124) != 3 {
         return false
@@ -208,6 +256,10 @@ func dispatch(r: &Resources, result: &mut Results, frames: []u8, group: usize, x
             capacity = 32768
             poses = r.fleet
             source = result.pages
+        }
+        if r.motion {
+            batches = 10
+            capacity = 100352
         }
         if x != batches || ids[1] != poses || ids[2] != result.history || ids[3] != r.clusters || ids[6] != depth || ids[7] != source || r.sizes[slot(ids[4])] != batches * capacity * 16 || r.sizes[slot(ids[5])] != batches * 20 {
             return false
@@ -234,6 +286,9 @@ func scan(t: &mut Trace, r: &mut Resources, frames: []u8, start: usize, tick: us
     if !cold {
         stage = depthPass
         warm = 1
+    }
+    if r.motion {
+        stage = animatePass
     }
     var u: Uploads
     var result: Results
@@ -270,10 +325,13 @@ func scan(t: &mut Trace, r: &mut Resources, frames: []u8, start: usize, tick: us
             if stage == viewTree && !r.spatial {
                 stage = viewShips
             }
-            if stage >= finalPass || word(b, p + 16) != 1 || !dispatch(r, &mut result, frames, group, word(b, p + 8), word(b, p + 12), t.side, stage, casters != 0) {
+            if stage == finalPass || word(b, p + 16) != 1 || !dispatch(r, &mut result, frames, group, word(b, p + 8), word(b, p + 12), t.side, stage, casters != 0) {
                 return false
             }
             stage += 1
+            if stage > refitPass {
+                stage = lightTree
+            }
             if stage == lightPieces && !r.spatial {
                 stage = depthPass
             }
@@ -300,7 +358,14 @@ func scan(t: &mut Trace, r: &mut Resources, frames: []u8, start: usize, tick: us
                 instances = id == result.poses && size == stride && pos == stride * draws
             }
         } else if op == 41 {
-            index = word(b, p + 8) == r.indices && word(b, p + 12) == 1 && word(b, p + 16) == 0 && word(b, p + 20) == r.sizes[slot(r.indices)]
+            var offset: u32
+            if r.motion {
+                if u.clock == 0 || word(b, u.clock + 12) >= r.sizes[slot(r.indices)] / 4 {
+                    return false
+                }
+                offset = word(b, u.clock + 12) * 4
+            }
+            index = word(b, p + 8) == r.indices && word(b, p + 12) == 1 && word(b, p + 16) == offset && word(b, p + 20) == r.sizes[slot(r.indices)] - offset
         } else if op == 42 {
             if casters != 0 || !mesh || !index || !instances || word(b, p + 8) != 13512 || word(b, p + 16) != 0 || word(b, p + 20) != 0 || word(b, p + 24) != 0 {
                 return false
@@ -318,15 +383,26 @@ func scan(t: &mut Trace, r: &mut Resources, frames: []u8, start: usize, tick: us
         }
         p += word(b, p + 4) as usize
     }
-    if (cold && shadow != (t.model.shadows as u32)) || (!cold && shadow != 0) || stage != finalPass || draws != (t.model.starts[3] as u32) || u.view == 0 || u.eye == 0 || word(b, u.eye + 12) != math.f32_bits((2 * casters + warm) as f32) {
+    var expected: u32
+    if cold || r.motion {
+        expected = t.model.shadows as u32
+    }
+    if shadow != expected || stage != finalPass || draws != (t.model.starts[3] as u32) || u.view == 0 || u.eye == 0 || word(b, u.eye + 12) != math.f32_bits((2 * casters + warm) as f32) {
         return false
     }
     if cold {
-        if u.light == 0 || u.sentinel == 0 || word(b, u.light + 204) != 0 || !readModel(&mut t.model, b, &u) {
+        if u.light == 0 || u.sentinel == 0 || word(b, u.light + 204) != 0 {
+            return false
+        }
+        if !r.motion && !readModel(&mut t.model, b, &u, b[u.indices..(u.indices + u.indexBytes)]) {
             return false
         }
         t.light = u.light
+        t.initial = u
     }
     t.frames[tick] = Frame.{ view: start + u.view, eye: start + u.eye, casters: casters }
+    if r.motion {
+        return streamPage(t, &u, frames, start, tick, r.sizes[slot(r.indices)] as usize)
+    }
     return true
 }

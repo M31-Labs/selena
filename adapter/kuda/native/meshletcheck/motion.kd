@@ -1,0 +1,279 @@
+pkg meshletcheck
+
+import std.sort
+
+// Sample each trajectory from the original seed, never from the last frame.
+// The folded cubic reaches exactly 2^23, so each sample fits in binary32.
+func wave(q: usize) -> f32 {
+    var t = q % 512
+    if t > 256 {
+        t = 512 - t
+    }
+    return (t * t * (384 - t)) as f32
+}
+
+func change(origin: usize, ticks: usize) -> f32 {
+    return (wave(origin + ticks) - wave(origin)) / 8388608.0f32
+}
+
+func offsets(i: usize) -> [3]usize {
+    let page = i / 64
+    let x = 181 * page + 173 + (i * 37 + page / 64) % 64
+    let y = 113 * page + 43 + (i * 29 + page / 4) % 64
+    let z = 171 * page + 227 + (i * 17 + page / 16) % 64
+    return [x % 512, y % 512, z % 512]
+}
+
+func move(seed: Sphere, i: usize, tick: usize, scale: f32) -> Sphere {
+    let q = offsets(i)
+    let dx = change(q[0], 2 * tick)
+    let dy = change(q[1], tick)
+    let dz = change(q[2], 2 * tick)
+    var x = 0.5625f32
+    var y = 0.1875f32
+    var z = 0.375f32
+    if i < 64 {
+        x = 0.02734375f32
+        y = 0.015625f32
+        z = 0.01953125f32
+    }
+    return Sphere.{ x: seed.x + dx * x * scale, y: seed.y + dy * y * scale, z: seed.z + dz * z * scale, radius: seed.radius }
+}
+
+// Check all trajectories, including ships that never enter either view.
+// Each phase fits in nine bits. Packing three together is lossless.
+func trajectories(m: &Model) -> bool {
+    var keys: [100352]u32
+    if m.rows != keys.len {
+        return false
+    }
+    for i in 0..keys.len {
+        let q = offsets(i)
+        keys[i] = (q[0] + 512 * (q[1] + 512 * q[2])) as u32
+        let a = m.fleet[i]
+        let b = move(a, i, 1, m.body.radius)
+        let c = move(a, i, 512, m.body.radius)
+        if (a.x == b.x && a.y == b.y && a.z == b.z) || a.x != c.x || a.y != c.y || a.z != c.z {
+            return false
+        }
+    }
+    sort.SortU32(keys[..])
+    for i in 1..keys.len {
+        if keys[i] == keys[i - 1] {
+            return false
+        }
+    }
+    return true
+}
+
+var moving: [100352]Sphere
+
+var leaves: [1568]Sphere
+
+var branches: [196]Sphere
+
+func enclose(children: []Sphere) -> Sphere {
+    var lx: f32
+    var ly: f32
+    var lz: f32
+    var hx: f32
+    var hy: f32
+    var hz: f32
+    for i in 0..children.len {
+        let s = children[i]
+        if i == 0 || s.x - s.radius < lx {
+            lx = s.x - s.radius
+        }
+        if i == 0 || s.y - s.radius < ly {
+            ly = s.y - s.radius
+        }
+        if i == 0 || s.z - s.radius < lz {
+            lz = s.z - s.radius
+        }
+        if i == 0 || s.x + s.radius > hx {
+            hx = s.x + s.radius
+        }
+        if i == 0 || s.y + s.radius > hy {
+            hy = s.y + s.radius
+        }
+        if i == 0 || s.z + s.radius > hz {
+            hz = s.z + s.radius
+        }
+    }
+    let x = (lx + hx) * 0.5f32
+    let y = (ly + hy) * 0.5f32
+    let z = (lz + hz) * 0.5f32
+    var radius: f32
+    for i in 0..children.len {
+        let s = children[i]
+        radius = maximum(radius, length(s.x - x, s.y - y, s.z - z) + s.radius)
+    }
+    return Sphere.{ x: x, y: y, z: z, radius: radius * 1.00001f32 + 0.00001f32 }
+}
+
+// The oracle projects all ships. Use the refitted spheres only to estimate
+// page visibility, never to eliminate a candidate from the reference counts.
+func refit(m: &Model, tick: usize) {
+    var flight: [64]Sphere
+    for page in 0..leaves.len {
+        for j in 0..64 {
+            let i = page * 64 + j
+            let pose = move(m.fleet[i], i, tick, m.body.radius)
+            moving[i] = pose
+            flight[j] = world(pose, m.body)
+        }
+        leaves[page] = enclose(flight[..])
+    }
+    for i in 0..branches.len {
+        branches[i] = enclose(leaves[(8 * i)..(8 * i + 8)])
+    }
+}
+
+func movingPages(view: &View) -> usize {
+    var active: usize
+    for i in 0..branches.len {
+        if inside(view, branches[i]) {
+            for j in 0..8 {
+                if inside(view, leaves[8 * i + j]) {
+                    active += 1
+                }
+            }
+        }
+    }
+    return active
+}
+
+struct MotionTotals {
+    sun: Total,
+    view: Total,
+    sunRef: Total,
+    viewRef: Total,
+    sunPages: usize,
+    viewPages: usize,
+    fades: usize,
+    coneCandidates: u32,
+    prefixes: [4]usize,
+}
+
+func motionPass(t: &Trace, b: []u8, actual: []u8, control: []u8, freeze: bool, totals: &mut MotionTotals) -> bool uses /io/stderr:wo {
+    var light: View
+    var view: View
+    view.cushion = t.model.body.radius * 0.00001f32
+    light.cushion = view.cushion
+    if !perspective(&mut light, b, t.light) {
+        return false
+    }
+    for i in 0..t.model.rows {
+        history[i] = Phase.{  }
+    }
+    for tick in 0..t.frames.len {
+        let f = t.frames[tick]
+        light.finest = f.finest
+        view.finest = f.finest
+        view.eye = vector(b, f.eye)
+        if !finite(view.eye) || !perspective(&mut view, b, f.view) {
+            return false
+        }
+        if !freeze || tick == 0 {
+            refit(&t.model, tick)
+        }
+        totals.sunPages += movingPages(&light)
+        totals.viewPages += movingPages(&view)
+        let n = f.casters as usize
+        totals.prefixes[n] += 1
+        var sun: Projection
+        var camera: Projection
+        project(&t.model, &light, 0, true, history[..], &mut sun)
+        project(&t.model, &view, n, false, history[..], &mut camera)
+        totals.fades += camera.fades
+        for j in 0..t.model.starts[3] {
+            totals.coneCandidates += camera.noCones[j].high - camera.clusters[j].high
+        }
+        // Each tick contains ten shadow draws followed by ten camera draws.
+        // Missing tiers have zero expected instances in both projections.
+        let at = tick * 80
+        var sunAt: usize
+        var cameraAt: usize
+        if control.len != 0 {
+            sunAt = at
+            cameraAt = at + 40
+        }
+        if !compareFrame(&t.model, tick, &sun, actual[at..], control[sunAt..], &mut totals.sun, &mut totals.sunRef) {
+            eprintln("Unexpected shadow draw on tick {}", tick)
+            return false
+        }
+        if !compareFrame(&t.model, tick, &camera, actual[(at + 40)..], control[cameraAt..], &mut totals.view, &mut totals.viewRef) {
+            eprintln("Unexpected camera draw on tick {}", tick)
+            return false
+        }
+    }
+    return totals.sun.instances > 0 && totals.view.instances > 0 && totals.fades > 0
+}
+
+func movingCheck(t: &Trace, b: []u8, actual: []u8, control: []u8, sweep: bool) -> bool uses /io/stderr:wo, /io/stdout:wo {
+    var totals: MotionTotals
+    var paired = control.len
+    let mode = t.model.mode
+    if mode == frozen {
+        paired = 0
+    }
+    if !motionPass(t, b, actual, control[0..paired], false, &mut totals) {
+        return false
+    }
+    if sweep {
+        if !trajectories(&t.model) {
+            eprintln("Expected 100,352 distinct moving trajectories with a 512-tick period")
+            return false
+        }
+        if totals.prefixes[0] == 33 || totals.prefixes[0] <= 16 {
+            eprintln("Expected active and inactive depth passes after the initial fade")
+            return false
+        }
+        for i in 0..16 {
+            if word(b, t.frames[0].view + 4 * i) != word(b, t.frames[32].view + 4 * i) {
+                eprintln("Expected the sweep to return to its opening camera")
+                return false
+            }
+        }
+    }
+    println("Prepass frames by prefix 0..3 = {}, {}, {}, {}. Fading ships summed across frames = {}", totals.prefixes[0], totals.prefixes[1], totals.prefixes[2], totals.prefixes[3], totals.fades)
+    println("Shadow submitted {} meshlet instances and {} triangles", totals.sun.instances, totals.sun.triangles)
+    println("Camera submitted {} meshlet instances and {} triangles", totals.view.instances, totals.view.triangles)
+    if mode == frozen {
+        // Validate the control independently. Only the trajectories freeze,
+        // so camera motion, incoming detail pages and LOD fades still run.
+        var rest: MotionTotals
+        if !motionPass(t, b, control, control[0..0], true, &mut rest) {
+            return false
+        }
+        var changed: usize
+        for i in 0..660 {
+            if word(actual, i * 4) != word(control, i * 4) {
+                if i < 20 {
+                    return false
+                }
+                changed += 1
+            }
+        }
+        if changed == 0 {
+            eprintln("Expected motion to change draw counts after tick zero")
+            return false
+        }
+        println("Freezing the fleet changed {} draw counts and the last image", changed)
+    } else if mode == flatTraversal {
+        let possible: usize = 33 * 1568
+        println("CPU refit estimates {} shadow and {} camera pages skipped out of {} per view sequence", possible - totals.sunPages, possible - totals.viewPages, possible)
+        println("All 660 draw counts matched the flat traversal")
+    } else if mode == noCones && totals.coneCandidates == 0 {
+        // compareFrame has required equality for every draw in this case.
+        println("No camera candidates faced away. Cone rejection saved zero draws")
+    } else if paired != 0 {
+        if totals.view.instances >= totals.viewRef.instances || totals.view.triangles >= totals.viewRef.triangles {
+            eprintln("Expected fewer camera instances and triangles than the control")
+            return false
+        }
+        println("Camera saved {} instances and {} triangles", totals.viewRef.instances - totals.view.instances, totals.viewRef.triangles - totals.view.triangles)
+        println("Shadow saved {} instances and {} triangles", totals.sunRef.instances - totals.sun.instances, totals.sunRef.triangles - totals.sun.triangles)
+    }
+    return true
+}

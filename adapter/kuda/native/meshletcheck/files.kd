@@ -48,18 +48,35 @@ func writeTrace(dir: str, frames: []u8, inputs: []u8, pipes: []u8) -> bool uses 
     return save(dir, "inputs.bin", inputs) && save(dir, "pipelines.bin", pipes) && save(dir, "frames.bin", frames)
 }
 
-// Only the control field and cold frame CRC may differ between replays.
-func setMode(mut frames: []mut u8, model: &Model, mode: u32) {
-    if model.spatial {
-        var flag = wire.NewByteWriter(frames[model.marker..(model.marker + 4)])
+// Only the control field and checksums may differ between paired replays.
+func setMode(mut frames: []mut u8, t: &Trace, mode: u32) {
+    if t.model.motion {
+        var start: usize
+        for i in 0..t.frames.len {
+            let at = t.frames[i].clock + 8
+            var field = wire.NewByteWriter(frames[at..(at + 4)])
+            wire.WriteU32LE(&mut field, mode)
+            let end = start + (word(frames.as_bytes(), start + 8) as usize)
+            seal(frames[start..end])
+            start = end
+        }
+        return
+    }
+    let marker = t.model.marker
+    if t.model.spatial {
+        var flag = wire.NewByteWriter(frames[marker..(marker + 4)])
         wire.WriteF32LE(&mut flag, mode as f32)
     } else {
-        frames[model.marker + 3] = frames[model.marker + 3] ^ 128
+        frames[marker + 3] ^= 128
     }
     let end = word(frames.as_bytes(), 8) as usize
+    seal(frames[0..end])
+}
+
+func seal(mut frames: []mut u8) {
     var blank = wire.NewByteWriter(frames[56..60])
     wire.WriteU32LE(&mut blank, 0)
-    let crc = crypto.Crc32cBytes(frames[0..end].as_bytes())
+    let crc = crypto.Crc32cBytes(frames.as_bytes())
     var checksum = wire.NewByteWriter(frames[56..60])
     wire.WriteU32LE(&mut checksum, crc)
 }
@@ -89,7 +106,7 @@ func sameFile(dir: str, name: str, data: []u8) -> bool uses /fs:ro {
 
 // Compare endpoints in bounded strips, including at 2048 square. Reject
 // empty, flat, transparent, truncated or padded readbacks even without a pair.
-func image(dir: str, base: str, name: str, side: u32) -> bool uses /fs:ro {
+func image(dir: str, base: str, name: str, side: u32, moving: bool) -> bool uses /fs:ro {
     var buf: [4096]u8
     let fd = fs.open_ro(file(buf[..], dir, name))
     if fd.err != 0 {
@@ -111,6 +128,7 @@ func image(dir: str, base: str, name: str, side: u32) -> bool uses /fs:ro {
     var b: [16384]u8
     var first: [4]u8
     var varied = false
+    var changed: usize
     var at: usize
     while at < expected {
         let n = fs.pread(fd.val, at as u64, a[..])
@@ -119,14 +137,17 @@ func image(dir: str, base: str, name: str, side: u32) -> bool uses /fs:ro {
         }
         if dir != base {
             let m = fs.pread(other.val, at as u64, b[0..n.val])
-            if m.err != 0 || m.val != n.val || !text.Equal(a[0..n.val], b[0..n.val]) {
+            if m.err != 0 || m.val != n.val || (!moving && !text.Equal(a[0..n.val], b[0..n.val])) {
                 return false
             }
         }
         for i in 0..n.val {
             let channel = (at + i) % 4
-            if channel == 3 && a[i] != 255 {
+            if channel == 3 && (a[i] != 255 || (moving && b[i] != 255)) {
                 return false
+            }
+            if moving && a[i] != b[i] {
+                changed += 1
             }
             if at + i < 4 {
                 first[channel] = a[i]
@@ -136,5 +157,5 @@ func image(dir: str, base: str, name: str, side: u32) -> bool uses /fs:ro {
         }
         at += n.val
     }
-    return varied
+    return varied && (!moving || changed > 0)
 }

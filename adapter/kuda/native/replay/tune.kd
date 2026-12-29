@@ -14,17 +14,24 @@ struct Trial {
     tail: u64,
 }
 
-func trial(dir: str, result: &mut Trial) -> bool uses /fs:ro {
+func trial(dir: str, preset: str, result: &mut Trial) -> bool uses /fs:ro {
     var path: [4096]u8
     let data = fs.mmap_ro(join(path[..], dir, "timing.bin"))
     if data.err != 0 {
         return false
     }
     defer fs.munmap(data.val)
-    if data.val.len != 33 * 8 {
+    return scoreTrial(data.val, preset, result)
+}
+
+// The motion producer enables the prepass at tick 16, after streaming
+// and the initial fade. Validate every warm sample, but score ticks 16–32
+// only for those presets. The complete timing.bin stays in the capture.
+func scoreTrial(data: []u8, preset: str, result: &mut Trial) -> bool {
+    if data.len != 33 * 8 {
         return false
     }
-    var r = wire.NewByteReader(data.val[8..])
+    var r = wire.NewByteReader(data[8..])
     var warm: [32]u64
     for i in 0..warm.len {
         warm[i] = wire.ReadU64LE(&mut r)
@@ -32,9 +39,13 @@ func trial(dir: str, result: &mut Trial) -> bool uses /fs:ro {
             return false
         }
     }
-    sort.SortU64(warm[..])
-    result.median = percentile(warm[..], 50)
-    result.tail = percentile(warm[..], 95)
+    var start: usize
+    if fleetVariant(preset) == "--motion" {
+        start = 16 - 1
+    }
+    sort.SortU64(warm[start..])
+    result.median = percentile(warm[start..], 50)
+    result.tail = percentile(warm[start..], 95)
     return true
 }
 
@@ -69,8 +80,11 @@ func tuneChecker(preset: str) -> str {
 }
 
 func tuneAsset(preset: str, file: str) -> bool {
+    if file == "animate.sel" || file == "refit.sel" {
+        return fleetVariant(preset) == "--motion"
+    }
     if file == "traverse.sel" || file == "visibility.sel" {
-        return spatialPreset(preset)
+        return fleetVariant(preset) != ""
     }
     if file == "meshlets.sel" {
         return fleetPreset(preset)
@@ -85,16 +99,39 @@ func tuningChecks() {
     assert(tuneChecker("spatial") == tuneChecker("fleet"))
     assert(tuneChecker("spatial-auto") == tuneChecker("fleet"))
     assert(tuneChecker("spatial/scene") == "")
+    assert(tuneChecker("motion") == tuneChecker("fleet"))
+    assert(tuneChecker("motion-auto") == tuneChecker("fleet"))
+    assert(tuneChecker("motion/scene") == "")
+    assert(fleetVariant("motion") == "--motion" && fleetVariant("motion-auto") == "--motion")
+    assert(fleetVariant("spatial-auto") == "--spatial" && fleetVariant("fleet-auto") == "")
     assert(!tuneAsset("meridian", "meshlets.sel"))
     assert(tuneAsset("spatial", "meshlets.sel") && tuneAsset("spatial-auto", "meshlets.sel"))
     assert(tuneAsset("spatial", "levels.bin") && !tuneAsset("spatial-auto", "levels.bin"))
     assert(tuneAsset("fleet", "levels.bin") && !tuneAsset("fleet-auto", "levels.bin"))
+    assert(tuneAsset("motion", "levels.bin") && !tuneAsset("motion-auto", "levels.bin"))
+    for file in ["animate.sel", "refit.sel"] {
+        assert(tuneAsset("motion", file) && tuneAsset("motion-auto", file))
+        assert(!tuneAsset("spatial", file) && !tuneAsset("fleet-auto", file))
+    }
     for file in ["traverse.sel", "visibility.sel"] {
+        assert(tuneAsset("motion", file) && tuneAsset("motion-auto", file))
         assert(tuneAsset("spatial", file) && tuneAsset("spatial-auto", file))
         assert(!tuneAsset("fleet", file) && !tuneAsset("fleet-auto", file))
     }
     assert(tuneChecker("fleet/scene") == "")
     assert(tuneChecker("lantern") == "")
+    var samples: [264]u8
+    var w = wire.NewByteWriter(samples[..])
+    for tick in 0..33 {
+        assert(wire.WriteU64LE(&mut w, (33 - tick) as u64))
+    }
+    var score: Trial
+    assert(scoreTrial(samples[..], "spatial", &mut score) && score.median == 16 && score.tail == 31)
+    for name in ["motion", "motion-auto"] {
+        assert(scoreTrial(samples[..], name, &mut score) && score.median == 9 && score.tail == 17)
+    }
+    samples[8] = 0
+    assert(!scoreTrial(samples[..], "motion", &mut score))
     var runs: [8]Trial
     for i in 0..8 {
         runs[i] = Trial.{ median: 100, tail: 200 }
@@ -170,7 +207,7 @@ func tuneMeridian(work: str, kuda: str, preset: str, project: str, root: str, in
     if fs.mkdir_all(scene).err != 0 || !run(compile[..]) {
         return false
     }
-    let files = ["kuda.toml", "app.mjs", "index.html", "scene.sel", "hull.sel", "shadow.sel", "sky.sel", "environment.sel", "resolve.sel", "occluder.sel", "livery.png", "finish.png", "levels.bin", "scene.gltf", "scene.bin", "meshlets.sel", "traverse.sel", "visibility.sel"]
+    let files = ["kuda.toml", "app.mjs", "index.html", "scene.sel", "hull.sel", "shadow.sel", "sky.sel", "environment.sel", "resolve.sel", "occluder.sel", "livery.png", "finish.png", "levels.bin", "scene.gltf", "scene.bin", "meshlets.sel", "traverse.sel", "visibility.sel", "animate.sel", "refit.sel"]
     for i in 0..files.len {
         if !tuneAsset(preset, files[i]) {
             continue
@@ -204,9 +241,12 @@ func tuneMeridian(work: str, kuda: str, preset: str, project: str, root: str, in
             }
         }
         println("Measuring {}", names[n])
-        if !replay(work, dir, windows, device, true) || !trial(dir, &mut runs[n]) {
+        if !replay(work, dir, windows, device, true) || !trial(dir, preset, &mut runs[n]) {
             eprintln("Cannot calibrate without 32 valid warm device timings for {}", names[n])
             return false
+        }
+        if fleetVariant(preset) == "--motion" {
+            println("Occlusion calibration for ticks 16–32 (17 frames) p50 {} ns, p95 {} ns", runs[n].median, runs[n].tail)
         }
         var check = "--prefix"
         var count = n % 4

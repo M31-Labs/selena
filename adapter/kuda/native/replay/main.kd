@@ -12,13 +12,27 @@ func join(mut buf: []mut u8, dir: str, name: str) -> str {
 }
 
 func run(args: []str) -> bool uses /proc:exec, /io/stderr:wo {
-    return invoke(args, false)
+    return invoke(args, false, false)
 }
 
-func invoke(args: []str, showDevice: bool) -> bool uses /proc:exec, /io/stderr:wo {
+// WSL can time out connecting to the Windows process before the Vulkan
+// player starts. Never retry a device error or a partially logged replay.
+func bridgeTimeout(log: str) -> bool {
+    return str.starts_with(log, "<3>WSL (") && str.contains(log, "ERROR: UtilAcceptVsock:") && str.contains(log, "accept4 failed 110") && !str.contains(log, "Vulkan")
+}
+
+func invoke(args: []str, showDevice: bool, windows: bool) -> bool uses /proc:exec, /io/stderr:wo {
     var log: [16384]u8
     var n: usize = 0
-    let status = proc.run("/usr/bin/env", args, b"", log[..], &mut n, 120000)
+    var status = proc.run("/usr/bin/env", args, b"", log[..], &mut n, 120000)
+    for retry in 0..2 {
+        if !windows || status.err != 0 || status.val != 1 || !bridgeTimeout(str.from_bytes(log[0..n])) {
+            break
+        }
+        eprintln("WSL connection timed out before Windows Vulkan started. Retrying launch {}/2", retry + 1)
+        n = 0
+        status = proc.run("/usr/bin/env", args, b"", log[..], &mut n, 120000)
+    }
     if status.err != 0 || status.val != 0 {
         eprintln("{} {} failed (status {}, errno {})", args[0], args[1], status.val, status.err)
         eprint(str.from_bytes(log[0..n]))
@@ -263,7 +277,7 @@ func replay(work: str, trace: str, windows: bool, device: str, timing: bool) -> 
     } else if device != "" {
         nargs = 5
     }
-    if !invoke(execute[0..nargs], true) {
+    if !invoke(execute[0..nargs], true, windows) {
         return false
     }
     if timing && !reportTiming(trace, frames.val, count) {
@@ -276,24 +290,31 @@ func replay(work: str, trace: str, windows: bool, device: str, timing: bool) -> 
     return true
 }
 
-func spatialPreset(name: str) -> bool {
-    return name == "spatial" || name == "spatial-auto"
+func fleetVariant(name: str) -> str {
+    if name == "spatial" || name == "spatial-auto" {
+        return "--spatial"
+    }
+    if name == "motion" || name == "motion-auto" {
+        return "--motion"
+    }
+    return ""
 }
 
 func automaticFleet(name: str) -> bool {
-    return name == "fleet-auto" || name == "spatial-auto"
+    return name == "fleet-auto" || name == "spatial-auto" || name == "motion-auto"
 }
 
 func fleetPreset(name: str) -> bool {
-    return name == "fleet" || name == "fleet-auto" || spatialPreset(name)
+    return name == "fleet" || name == "fleet-auto" || fleetVariant(name) != ""
 }
 
 // All calibration trials share the same generated model and shaders.
 func generateFleet(kuda: str, name: str, project: str) -> bool uses /proc:exec, /io/stderr:wo {
     var args = [kuda, "run", "examples/kuda/meridian/fleet", "--", project, "", ""]
     var n: usize = 5
-    if spatialPreset(name) {
-        args[n] = "--spatial"
+    let variant = fleetVariant(name)
+    if variant != "" {
+        args[n] = variant
         n += 1
     }
     if automaticFleet(name) {
@@ -306,8 +327,17 @@ func generateFleet(kuda: str, name: str, project: str) -> bool uses /proc:exec, 
 func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:wo {
     if os.argc() == 2 && os.argv(1) == "--self-test" {
         timingChecks()
+        assert(bridgeTimeout("<3>WSL (42 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110\n"))
+        assert(!bridgeTimeout("<3>WSL (42 - ) ERROR: UtilAcceptVsock:281: accept4 failed 5\n"))
+        assert(!bridgeTimeout("Vulkan device lost"))
         tuningChecks()
-        println("GPU timestamp checks passed")
+        motionMaskCheck(1568, 1)
+        motionMaskCheck(1567, 7)
+        motionMaskCheck(1, 1)
+        motionMaskCheck(0, 1)
+        motionPhaseCheck(2, 6)
+        motionPhaseCheck(3, 7)
+        println("GPU timestamp, calibration and motion checks passed")
         return 0
     }
     var start: usize = 1
@@ -352,7 +382,8 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
     }
     let argc = os.argc() - start
     if argc < 2 || argc > 3 || (recorded && argc != 2) || (tune && (recorded || tuneChecker(os.argv(start)) == "")) {
-        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] [--timing] [--tune (meridian, fleet, fleet-auto, spatial or spatial-auto)] (tide|lantern|solstice|meridian|fleet|fleet-auto|spatial|spatial-auto|PROJECT NEW-DIR [--orbit|--sweep[=N]|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR)")
+        eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] [--timing] ([--tune] (PRESET|PROJECT) NEW-DIR [--orbit|--sweep[=N]|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR)")
+        eprintln("Replay tide, lantern, solstice or a project. Replay or tune meridian, fleet, fleet-auto, spatial, spatial-auto, motion or motion-auto.")
         return 2
     }
     let source = os.argv(start)

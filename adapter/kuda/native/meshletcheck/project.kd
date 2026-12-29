@@ -6,6 +6,8 @@ struct View {
     lengths: [6]f32,
     height: f32,
     eye: Sphere,
+    finest: usize,
+    cushion: f32,
 }
 
 struct Phase {
@@ -98,6 +100,11 @@ func phase(v: &View, body: Sphere, detail: Sphere, scale: f32, prev: Phase, pin:
             next.target = i + 1
         }
     }
+    // A pinned carrier may still be waiting for a finer index range.
+    // The resident suffix only grows, so the previous phase also fits.
+    if next.target < v.finest {
+        next.target = v.finest
+    }
     next.step = next.target * 8
     if prev.valid && prev.step < next.step {
         next.step = prev.step + 1
@@ -141,7 +148,8 @@ func projectCluster(v: &View, pose: Sphere, c: Cluster, sun: bool, guaranteed: b
         }
         s.radius = c.smallRadius
     }
-    let bounds = world(pose, s)
+    var bounds = world(pose, s)
+    bounds.radius += v.cushion
     if !inside(v, bounds) {
         return
     }
@@ -158,23 +166,25 @@ func projectCluster(v: &View, pose: Sphere, c: Cluster, sun: bool, guaranteed: b
 func project(m: &Model, v: &View, casters: usize, sun: bool, mut history: []mut Phase, out: &mut Projection) {
     var depth = casters != 0
     for i in 0..m.rows {
-        let pose = m.fleet[i]
-        let p = phase(v, world(pose, m.body), m.detail, pose.radius, history[i], !sun && (i == 1 || i == 2))
-        history[i] = p
+        var pose = m.fleet[i]
+        if m.motion {
+            pose = moving[i]
+        }
+        var previous: Phase
+        if !sun {
+            previous = history[i]
+        }
+        let p = phase(v, world(pose, m.body), m.detail, pose.radius, previous, !sun && (i == 1 || i == 2))
+        if !sun {
+            history[i] = p
+        }
         if i < casters && (!p.valid || p.step != 0) {
             depth = false
-        }
-    }
-    for i in 0..m.rows {
-        let p = history[i]
-        if sun {
-            history[i] = Phase.{  }
         }
         if !p.valid {
             continue
         }
         let guaranteed = i < casters || !depth
-        var pose = m.fleet[i]
         let substep = p.step % 8
         if substep != 0 {
             out.fades += 1

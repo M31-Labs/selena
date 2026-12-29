@@ -1,0 +1,95 @@
+pkg meshletcheck
+
+// Reconstruct the three successive index ranges from the writes in the
+// frame stream. A partial level may exist in memory but must stay unbound.
+var assembled: [162144]u8
+
+func startStream(t: &mut Trace, u: &Uploads, b: []u8, capacity: usize) -> bool {
+    if u.clusters == 0 || capacity == 0 || capacity > assembled.len || capacity % 12 != 0 {
+        return false
+    }
+    t.suffix = capacity / 4
+    t.finest = 2
+    t.model.indexStarts[3] = t.suffix
+    var current: usize
+    for i in 0..t.model.starts[3] {
+        let tier = number(b, u.clusters + 48 * i + 24)
+        if tier != (current as f32) {
+            if i == 0 || current == 2 || tier != ((current + 1) as f32) {
+                return false
+            }
+            current += 1
+            t.model.starts[current] = i
+        }
+    }
+    if current != 2 {
+        return false
+    }
+    for tier in 0..3 {
+        let first = number(b, u.clusters + t.model.starts[tier] * 48 + 16)
+        if !f32Finite(first) || first < 0 || first >= (t.suffix as f32) {
+            return false
+        }
+        let pos = first as usize
+        if (pos as f32) != first || pos % 3 != 0 || (tier == 0 && pos != 0) || (tier > 0 && pos <= t.model.indexStarts[tier - 1]) {
+            return false
+        }
+        t.model.indexStarts[tier] = pos
+    }
+    return true
+}
+
+func streamPage(t: &mut Trace, u: &Uploads, frames: []u8, start: usize, tick: usize, capacity: usize) -> bool {
+    if u.clock == 0 {
+        return false
+    }
+    let at = start + u.clock
+    let mode = word(frames, at + 8)
+    if tick == 0 {
+        if !startStream(t, u, frames, capacity) || mode > frozen {
+            return false
+        }
+        t.model.mode = mode
+    }
+    let end = t.suffix
+    if tick == 0 {
+        // All far triangles are mandatory on the first tick.
+        t.suffix = t.model.indexStarts[2]
+    } else if t.finest > 0 {
+        let first = t.model.indexStarts[t.finest - 1]
+        if end - first > 4095 {
+            t.suffix -= 4095
+        } else {
+            t.suffix = first
+            t.finest -= 1
+        }
+    }
+    let resident = t.model.indexStarts[t.finest]
+    if word(frames, at) != (tick as u32) || word(frames, at + 4) != (t.finest as u32) || mode != t.model.mode || word(frames, at + 12) != (resident as u32) {
+        return false
+    }
+    if t.finest > 0 && t.frames[tick].casters != 0 {
+        return false
+    }
+    t.frames[tick].finest = t.finest
+    t.frames[tick].clock = at
+    if end != t.suffix {
+        if u.indices == 0 || u.indexBytes != 4 * (end - t.suffix) || u.indexOffset != t.suffix * 4 {
+            return false
+        }
+        for i in 0..u.indexBytes {
+            assembled[u.indexOffset + i] = frames[start + u.indices + i]
+        }
+    } else if u.indices != 0 {
+        return false
+    }
+    if tick + 1 == t.frames.len {
+        if t.suffix != 0 || !readModel(&mut t.model, frames, &t.initial, assembled[0..capacity]) {
+            return false
+        }
+        // Both projections use the model radius in sun.w to pad spheres
+        // against small differences in floating-point evaluation order.
+        return number(frames, t.initial.light + 188) == t.model.body.radius && number(frames, t.initial.view + 188) == t.model.body.radius
+    }
+    return true
+}
