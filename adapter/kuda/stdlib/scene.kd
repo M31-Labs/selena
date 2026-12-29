@@ -40,11 +40,20 @@ struct Values {
     dynamic: bool,
 }
 
-// Only fields in the mask participate. Zero and false are explicit
-// opinions. An empty reference with the Reference bit set clears the arc.
+// Blend shape channels use colon-separated identifiers, e.g. face:jaw:open.
+// Signed weights and extrapolation beyond 1 are allowed.
+struct Weight {
+    name: str,
+    value: f32,
+}
+
+// The field mask selects values. Each named weight authors one channel,
+// including an explicit zero. An empty reference with Reference set clears
+// the arc. Omitted fields and channels fall through to weaker opinions.
 struct Edit {
     path: str,
     reference: str,
+    weights: []Weight,
     values: Values,
     fields: u32,
 }
@@ -67,14 +76,28 @@ const InvalidField: u32 = 4
 const MissingTarget: u32 = 5
 const ReferenceCycle: u32 = 6
 const InvalidValue: u32 = 7
+const InvalidWeightName: u32 = 8
+const DuplicateWeight: u32 = 9
+const ShortBuffer: u32 = 10
 
 struct Result {
     values: Values,
     reference: str,
     problem: Origin,
+    problemWeight: str,
     sources: [15]Origin,
     fields: u32,
     status: u32,
+}
+
+struct WeightResult {
+    name: str,
+    origin: Origin,
+    problem: Origin,
+    problemWeight: str,
+    value: f32,
+    status: u32,
+    authored: bool,
 }
 
 // Query one field at a time. The empty origin means no authored opinion.
@@ -87,13 +110,12 @@ func Source(result: &Result, field: u32) -> Origin {
     return Origin.{}
 }
 
-// Absolute paths with one or more ASCII identifier segments.
-func validPath(path: str) -> bool {
-    if path.len < 2 || path[0] != 47 { return false; }
+// Paths and channel namespaces use the same ASCII identifier segments.
+func identifiers(text: str, first: usize, separator: u8) -> bool {
     var start = true
-    for i in 1..path.len {
-        let c = path[i]
-        if c == 47 {
+    for i in first..text.len {
+        let c = text[i]
+        if c == separator {
             if start { return false; }
             start = true
         } else {
@@ -103,6 +125,10 @@ func validPath(path: str) -> bool {
         }
     }
     return !start
+}
+
+func validPath(path: str) -> bool {
+    return path.len >= 2 && path[0] == 47 && identifiers(path, 1, 47)
 }
 
 // Validate authored values, including opinions hidden by stronger layers.
@@ -128,6 +154,43 @@ func checkEdit(edit: &Edit) -> u32 {
         if !(d >= 0.0 && d - d == 0.0) { return InvalidValue; }
     }
     return Ok
+}
+
+func assignWeight(w: Weight, origin: Origin, dest: &mut WeightResult) {
+    if !dest.authored && dest.name == w.name {
+        dest.authored = true
+        dest.origin = origin
+        dest.value = w.value
+    }
+}
+
+struct weightIssue {
+    status: u32,
+    index: usize,
+}
+
+// Validate even hidden opinions. The first matching name encountered
+// during strong-to-weak traversal wins independently of its neighbours.
+func applyWeights(weights: []Weight, origin: Origin, mut out: []mut WeightResult, single: &mut WeightResult) -> weightIssue {
+    for i in 0..weights.len {
+        let w = weights[i]
+        if !identifiers(w.name, 0, 58) {
+            return weightIssue.{ status: InvalidWeightName, index: i }
+        }
+        if w.value - w.value != 0.0 {
+            return weightIssue.{ status: InvalidValue, index: i }
+        }
+        for j in 0..i {
+            if weights[j].name == w.name {
+                return weightIssue.{ status: DuplicateWeight, index: i }
+            }
+        }
+        assignWeight(w, origin, single)
+        for j in 0..out.len {
+            assignWeight(w, origin, &mut out[j])
+        }
+    }
+    return weightIssue.{}
 }
 
 // Visit stronger opinions first. A reference belongs to its own prim,
@@ -162,10 +225,61 @@ func apply(result: &mut Result, edit: &Edit, origin: Origin, direct: bool) {
     }
 }
 
+// Pass single-channel requests by value. The 0.12 checker treats every
+// slice input as a potential source of any strings returned by a function.
+struct weightQuery {
+    name: str,
+    out: []mut WeightResult,
+}
+
+struct resolved {
+    prim: Result,
+    single: WeightResult,
+}
+
 // Resolve one prim without editing its layers. Follow only winning arcs.
 // Every opinion local to a prim is stronger than its referenced prim.
 func Resolve(layers: []Layer, path: str) -> Result {
     if !validPath(path) { return Result.{ status: InvalidPath, problem: Origin.{ path: path } }; }
+    return traverse(layers, path, weightQuery.{}).prim
+}
+
+// An absent channel resolves successfully with authored=false. Its caller
+// can then supply an asset-specific default.
+func ResolveWeight(layers: []Layer, path: str, name: str) -> WeightResult {
+    if !validPath(path) { return WeightResult.{ status: InvalidPath, name: name, problem: Origin.{ path: path } }; }
+    if !identifiers(name, 0, 58) {
+        return WeightResult.{ status: InvalidWeightName, name: name, problemWeight: name, problem: Origin.{ path: path } }
+    }
+    let found = traverse(layers, path, weightQuery.{ name: name })
+    let result = found.prim
+    if result.status != Ok {
+        return WeightResult.{ status: result.status, name: name, problem: result.problem, problemWeight: result.problemWeight }
+    }
+    return found.single
+}
+
+// Resolve ordinary fields and requested channels in one traversal.
+// On success the first names.len entries of out follow the request order.
+// Discard out on failure and read the returned diagnostics instead.
+func ResolveWeights(layers: []Layer, path: str, names: []str, mut out: []mut WeightResult) -> Result {
+    if !validPath(path) { return Result.{ status: InvalidPath, problem: Origin.{ path: path } }; }
+    if out.len < names.len { return Result.{ status: ShortBuffer, problem: Origin.{ path: path } }; }
+    for i in 0..names.len {
+        if !identifiers(names[i], 0, 58) {
+            return Result.{ status: InvalidWeightName, problem: Origin.{ path: path }, problemWeight: names[i] }
+        }
+        out[i] = WeightResult.{ name: names[i] }
+    }
+    return traverse(layers, path, weightQuery.{ out: out[..names.len] }).prim
+}
+
+func rejectedScene(problem: Result) -> resolved {
+    return resolved.{ prim: problem }
+}
+
+func traverse(layers: []Layer, path: str, query: weightQuery) -> resolved {
+    var single = WeightResult.{ name: query.name }
     var result: Result
     var current = path
     var arc = Origin.{ path: path }
@@ -182,10 +296,10 @@ func Resolve(layers: []Layer, path: str) -> Result {
             index -= 1
             let layer = layers[index]
             if direct {
-                if layer.name.len == 0 { return Result.{ status: InvalidLayer }; }
+                if layer.name.len == 0 { return rejectedScene(Result.{ status: InvalidLayer }); }
                 for k in 0..index {
                     if layer.name == layers[k].name {
-                        return Result.{ status: InvalidLayer, problem: Origin.{ layer: layer.name } }
+                        return rejectedScene(Result.{ status: InvalidLayer, problem: Origin.{ layer: layer.name } })
                     }
                 }
             }
@@ -194,11 +308,17 @@ func Resolve(layers: []Layer, path: str) -> Result {
                 if layer.edits[i].path != current { continue; }
                 let edit = layer.edits[i]
                 let origin = Origin.{ layer: layer.name, path: current }
-                if seen { return Result.{ status: DuplicateEdit, problem: origin }; }
+                if seen { return rejectedScene(Result.{ status: DuplicateEdit, problem: origin }); }
                 seen = true
                 found = true
                 let status = checkEdit(&edit)
-                if status != Ok { return Result.{ status: status, problem: origin }; }
+                if status != Ok { return rejectedScene(Result.{ status: status, problem: origin }); }
+                if edit.weights.len != 0 {
+                    let checked = applyWeights(edit.weights, origin, query.out, &mut single)
+                    if checked.status != Ok {
+                        return rejectedScene(Result.{ status: checked.status, problem: origin, problemWeight: edit.weights[checked.index].name })
+                    }
+                }
                 if !referenced && (edit.fields & Reference) != 0 {
                     referenced = true
                     next = edit.reference
@@ -207,10 +327,10 @@ func Resolve(layers: []Layer, path: str) -> Result {
                 apply(&mut result, &edit, origin, direct)
             }
         }
-        if !found { return Result.{ status: MissingTarget, problem: arc, reference: current }; }
-        if !referenced || next.len == 0 { return result; }
+        if !found { return rejectedScene(Result.{ status: MissingTarget, problem: arc, reference: current }); }
+        if !referenced || next.len == 0 { return resolved.{ prim: result, single: single }; }
         // Brent's cycle check takes constant space even for a deep chain.
-        if next == anchor { return Result.{ status: ReferenceCycle, problem: arc, reference: next }; }
+        if next == anchor { return rejectedScene(Result.{ status: ReferenceCycle, problem: arc, reference: next }); }
         steps += 1
         if steps == span {
             anchor = next
@@ -220,7 +340,7 @@ func Resolve(layers: []Layer, path: str) -> Result {
         current = next
         direct = false
     }
-    return result
+    return resolved.{ prim: result, single: single }
 }
 
 // Validate the whole stack, including prims unused by the current view.
@@ -247,8 +367,9 @@ const GeometryChange: u32 = 1
 const RenderChange: u32 = 2
 const PhysicsChange: u32 = 4
 const TransformChange: u32 = 8
+const DeformationChange: u32 = 16
 
-// Geometry can be shared across placements, materials and physical roles.
+// Rest geometry can be shared across poses, placements and materials.
 // Unset and explicitly zero fields may select different asset defaults.
 func SameGeometry(a: &Result, b: &Result) -> bool {
     if a.status != Ok || b.status != Ok || ((a.fields ^ b.fields) & GeometryFields) != 0 { return false; }
@@ -258,7 +379,18 @@ func SameGeometry(a: &Result, b: &Result) -> bool {
            x.heightUm == y.heightUm && x.grooves == y.grooves && x.toleranceUm == y.toleranceUm
 }
 
-// Compare resolved inputs. A source-only change costs no downstream work.
+// Combine this mask for each active channel with Changes for ordinary
+// fields. A new pose affects rendering and deformed collision surfaces
+// while preserving the shared rest mesh.
+func WeightChanges(before: &WeightResult, after: &WeightResult) -> u32 {
+    if before.status != Ok || after.status != Ok || before.name != after.name ||
+       before.authored != after.authored || before.value != after.value {
+        return DeformationChange | RenderChange | PhysicsChange
+    }
+    return 0
+}
+
+// Compare ordinary fields. A source-only change costs no downstream work.
 func Changes(before: &Result, after: &Result) -> u32 {
     if before.status != Ok || after.status != Ok {
         return GeometryChange | RenderChange | PhysicsChange | TransformChange

@@ -118,10 +118,85 @@ func errors() {
     assert(!scene.SameGeometry(&missing, &missing))
 }
 
+func weights() {
+    let rest = [scene.Weight.{ name: "jaw:open", value: 0.5f32 },
+                scene.Weight.{ name: "brow:left", value: -0.25f32 }]
+    let pose = [scene.Weight.{ name: "jaw:open", value: 1.25f32 }]
+    let mute = [scene.Weight.{ name: "jaw:open", value: 0.0f32 }]
+    let base = [
+        scene.Edit.{ path: "/Rig", fields: scene.Asset, values: scene.Values.{ asset: "head" }, weights: rest[..] },
+        scene.Edit.{ path: "/Pose", fields: scene.Reference, reference: "/Rig", weights: pose[..] },
+        scene.Edit.{ path: "/Actor", fields: scene.Reference, reference: "/Pose" }
+    ]
+    let shot = [scene.Edit.{ path: "/Actor", weights: mute[..] },
+                scene.Edit.{ path: "/Rig", weights: pose[..] }]
+    let clear = [scene.Edit.{ path: "/Actor", fields: scene.Reference }]
+    let layers = [scene.Layer.{ name: "rig", edits: base[..] },
+                  scene.Layer.{ name: "shot", edits: shot[..] },
+                  scene.Layer.{ name: "clear", edits: clear[..] }]
+    assert(scene.Validate(layers[..]).status == scene.Ok)
+    let names = ["brow:left", "jaw:open", "brow:right"]
+    var out: [4]scene.WeightResult
+    out[3].name = "untouched"
+    let posed = scene.ResolveWeights(layers[..2], "/Actor", names[..], out[..])
+    assert(posed.status == scene.Ok && posed.values.asset == "head")
+    assert(out[0].authored && out[0].value == -0.25f32 && out[0].origin.path == "/Rig" && out[0].origin.layer == "rig")
+    assert(out[1].authored && out[1].value == 0.0f32 && out[1].origin.path == "/Actor" && out[1].origin.layer == "shot")
+    assert(!out[2].authored && out[2].name == "brow:right" && out[2].origin.path == "" && out[3].name == "untouched")
+    let original = scene.Resolve(layers[..1], "/Actor")
+    let jaw = scene.ResolveWeight(layers[..1], "/Actor", "jaw:open")
+    assert(jaw.status == scene.Ok && jaw.value == 1.25f32 && jaw.origin.path == "/Pose")
+    let same = scene.ResolveWeight(layers[..2], "/Rig", "jaw:open")
+    assert(same.origin.layer == "shot" && scene.WeightChanges(&jaw, &same) == 0)
+    assert(scene.SameGeometry(&original, &posed) && scene.Changes(&original, &posed) == 0)
+    let effects = scene.DeformationChange | scene.RenderChange | scene.PhysicsChange
+    let zero = out[1]
+    assert(scene.WeightChanges(&jaw, &zero) == effects)
+    let unset = scene.WeightResult.{ name: "jaw:open" }
+    assert(scene.WeightChanges(&zero, &unset) == effects)
+    let swap = [scene.Edit.{ path: "/Actor", fields: scene.Reference, reference: "/Rig" }]
+    let alternate = [layers[0], scene.Layer.{ name: "retarget", edits: swap[..] }]
+    let inherited = scene.ResolveWeight(alternate[..], "/Actor", "jaw:open")
+    assert(inherited.status == scene.Ok && inherited.value == 0.5f32 && inherited.origin.path == "/Rig")
+    let absent = scene.ResolveWeight(layers[..], "/Actor", "brow:left")
+    assert(absent.status == scene.Ok && !absent.authored)
+    let fresh = scene.ResolveWeights(layers[..], "/Actor", names[..], out[..])
+    assert(fresh.status == scene.Ok && !out[0].authored && out[1].authored)
+    assert(scene.ResolveWeights(layers[..], "/Actor", names[..], out[..2]).status == scene.ShortBuffer)
+}
+
+func weightErrors() {
+    let invalid = ["", ":left", "eye:", "eye::lid", "eye/lid", "1a", "eye:2", "eye lid"]
+    for i in 0..invalid.len {
+        let weights = [scene.Weight.{ name: invalid[i] }]
+        rejected(scene.Edit.{ path: "/A", weights: weights[..] }, scene.InvalidWeightName)
+    }
+    let invalids = [math.f32_from_bits(0x7fc00000), math.f32_from_bits(0x7f800000), math.f32_from_bits(0xff800000)]
+    for i in 0..invalids.len {
+        let weights = [scene.Weight.{ name: "bend", value: invalids[i] }]
+        rejected(scene.Edit.{ path: "/A", weights: weights[..] }, scene.InvalidValue)
+    }
+    let dup = [scene.Weight.{ name: "bend" }, scene.Weight.{ name: "bend", value: 1.0f32 }]
+    let edits = [scene.Edit.{ path: "/A", fields: scene.Reference, reference: "/B", weights: dup[..1] },
+                 scene.Edit.{ path: "/B", weights: dup[..] }]
+    let layers = [scene.Layer.{ name: "bad", edits: edits[..] }]
+    let failed = scene.ResolveWeight(layers[..], "/A", "bend")
+    assert(failed.status == scene.DuplicateWeight && failed.problemWeight == "bend")
+    assert(!failed.authored && failed.problem.path == "/B" && failed.problem.layer == "bad")
+    let missing = [scene.Layer.{ name: "bad", edits: edits[..1] }]
+    assert(scene.ResolveWeight(missing[..], "/A", "bend").status == scene.MissingTarget)
+    assert(scene.ResolveWeight(missing[..], "/A", "bad:name:").status == scene.InvalidWeightName)
+    let loop = [scene.Edit.{ path: "/A", fields: scene.Reference, reference: "/A", weights: dup[..1] }]
+    let cyclic = [scene.Layer.{ name: "cycle", edits: loop[..] }]
+    assert(scene.ResolveWeight(cyclic[..], "/A", "bend").status == scene.ReferenceCycle)
+}
+
 func main() -> i32 uses /io/stdout:wo {
     compose()
     effects()
     errors()
-    println("Scene composition passed reference swaps, clears, origins, all field masks, invalidation and rejection checks")
+    weights()
+    weightErrors()
+    println("Scene composition passed references, origins, masks, sparse weights, invalidation and rejection checks")
     return 0
 }
