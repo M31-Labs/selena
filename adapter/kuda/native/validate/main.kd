@@ -129,7 +129,7 @@ func frame(s: &mut Stream, frames: []u8, id: u32, location: &mut Location) -> bo
         } else if op == 40 {
             ok = p + size == end && f.pass.kind == 0 && f.presented
         } else {
-            ok = p + size < end && command(s, &mut f, frames, op, w[..])
+            ok = p + size < end && command(s, &mut f, frames, p, op, w[..])
         }
         if !ok {
             return false
@@ -199,6 +199,11 @@ func Check(frames: []u8, pipes: []u8, side: u32) -> u32 uses /io/stderr:wo {
 }
 
 func main() -> i32 uses /env:ro, /fs:ro, /io/stderr:wo, /io/stdout:wo {
+    if os.argc() == 2 && os.argv(1) == "--self-test" {
+        streamChecks()
+        println("Streamed index checks passed")
+        return 0
+    }
     if os.argc() != 4 {
         eprintln("usage: validate <frames.bin> <pipelines.bin> <side>")
         return 2

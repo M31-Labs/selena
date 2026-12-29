@@ -173,6 +173,7 @@ func dispatch(s: &mut Stream, frames: []u8, group: usize, w: []u32) -> bool {
             s.slots[slot].gpuOffset = word(frames, p + 12)
             s.slots[slot].gpuSize = word(frames, p + 16)
             s.slots[slot].uploadSize = 0
+            s.slots[slot].suffixCommand = 0
             s.slots[slot].checked.size = 0
         }
     }
@@ -181,6 +182,88 @@ func dispatch(s: &mut Stream, frames: []u8, group: usize, w: []u32) -> bool {
 
 func produced(buffer: &Slot, offset: u32, size: u32) -> bool {
     return offset >= buffer.gpuOffset && offset + size <= buffer.gpuOffset + buffer.gpuSize
+}
+
+func validIndices(data: []u8, width: u32, base: i64, vertices: i64) -> bool {
+    for i in 0..(data.len / (width as usize)) {
+        let p = i * (width as usize)
+        var index = (data[p] as u32) | ((data[p + 1] as u32) << 8)
+        if width == 4 {
+            index = word(data, p)
+        }
+        let vertex = (index as i64) + base
+        if vertex < 0 || vertex >= vertices {
+            return false
+        }
+    }
+    return true
+}
+
+// A streamed mesh starts at the buffer's upper end. Each later write
+// prepends complete triangles. A gap, overlap or storage write breaks
+// the chain and leaves only the ordinary last upload available.
+func upload(buffer: &mut Slot, frameBase: usize, commandAt: usize, w: []u32) {
+    let end = w[1] + w[3]
+    if (buffer.usage & 16) == 0 || w[1] % 12 != 0 || w[3] % 12 != 0 {
+        buffer.suffixCommand = 0
+    } else if end == buffer.size {
+        buffer.suffixFrame = frameBase
+        buffer.suffixCommand = frameBase + commandAt
+    } else if end != buffer.uploadOffset {
+        buffer.suffixCommand = 0
+    }
+    buffer.upload = frameBase + (w[2] as usize)
+    buffer.uploadOffset = w[1]
+    buffer.uploadSize = w[3]
+    buffer.gpuSize = 0
+    buffer.checked.size = 0
+}
+
+// Walk the already validated upload commands from coarse to fine. A
+// partially loaded finer level may be outside the bound suffix. Check
+// just the requested indices, including draws spanning several chunks.
+func streamedIndices(buffer: &Slot, pass: &Pass, frames: []u8, offset: u32, bytes: u32, base: i64, vertices: i64) -> bool {
+    if buffer.suffixCommand == 0 || pass.indexWidth != 4 || pass.indexOffset < buffer.uploadOffset || pass.indexOffset % 12 != 0 || pass.indexOffset + pass.indexSize != buffer.size {
+        return false
+    }
+    var end = offset + bytes
+    var frameBase = buffer.suffixFrame
+    var p = buffer.suffixCommand
+    while frameBase < frames.len {
+        let limit = frameBase + 96 + (word(frames, frameBase + 36) as usize)
+        while p < limit {
+            let op = word(frames, p)
+            // Uploads must precede the first pass. Never look ahead at
+            // commands still awaiting validation in the current frame.
+            if op == 32 || op == 38 {
+                break
+            }
+            if op == 48 && word(frames, p + 8) == buffer.handle {
+                let lo = word(frames, p + 12)
+                if lo < end {
+                    if lo + word(frames, p + 20) < end {
+                        return false
+                    }
+                    var start = lo
+                    if start < offset {
+                        start = offset
+                    }
+                    let src = frameBase + (word(frames, p + 16) as usize) + ((start - lo) as usize)
+                    if !validIndices(frames[src..(src + ((end - start) as usize))], 4, base, vertices) {
+                        return false
+                    }
+                    end = start
+                    if end == offset {
+                        return true
+                    }
+                }
+            }
+            p += word(frames, p + 4) as usize
+        }
+        frameBase += word(frames, frameBase + 8) as usize
+        p = frameBase + 96
+    }
+    return false
 }
 
 // Resolve immutable mesh indices against the original upload. Offsets
@@ -202,24 +285,13 @@ func indexed(s: &Stream, pass: &Pass, frames: []u8, d: Descriptor, w: []u32) -> 
     let buffer = s.slots[pass.index]
     let offset = pass.indexOffset + w[2] * pass.indexWidth
     let bytes = w[0] * pass.indexWidth
-    if offset < buffer.uploadOffset || offset + bytes > buffer.uploadOffset + buffer.uploadSize {
-        return false
-    }
-    let start = buffer.upload + ((offset - buffer.uploadOffset) as usize)
     let base = (w[3] as i32) as i64
     let vertices = (pass.vertexBytes / d.stride) as i64
-    for i in 0..(w[0] as usize) {
-        let p = start + i * (pass.indexWidth as usize)
-        var index = (frames[p] as u32) | ((frames[p + 1] as u32) << 8)
-        if pass.indexWidth == 4 {
-            index = word(frames, p)
-        }
-        let vertex = (index as i64) + base
-        if vertex < 0 || vertex >= vertices {
-            return false
-        }
+    if offset < buffer.uploadOffset || offset + bytes > buffer.uploadOffset + buffer.uploadSize {
+        return streamedIndices(&buffer, pass, frames, offset, bytes, base, vertices)
     }
-    return true
+    let start = buffer.upload + ((offset - buffer.uploadOffset) as usize)
+    return validIndices(frames[start..(start + (bytes as usize))], pass.indexWidth, base, vertices)
 }
 
 func indexedIndirect(s: &mut Stream, pass: &Pass, frames: []u8, d: Descriptor, w: []u32) -> bool {
@@ -255,7 +327,7 @@ func indexedIndirect(s: &mut Stream, pass: &Pass, frames: []u8, d: Descriptor, w
     return draw[0] == 0 || draw[1] == 0 || indexed(s, pass, frames, d, draw[..])
 }
 
-func command(s: &mut Stream, f: &mut Frame, frames: []u8, op: u32, w: []u32) -> bool {
+func command(s: &mut Stream, f: &mut Frame, frames: []u8, commandAt: usize, op: u32, w: []u32) -> bool {
     let b = frames[s.frameBase..]
     let active = f.pass.kind
     if op == 48 {
@@ -264,11 +336,7 @@ func command(s: &mut Stream, f: &mut Frame, frames: []u8, op: u32, w: []u32) -> 
         }
         let i = lookup(s, w[0], 16)
         if (s.slots[i].usage & (16 | 32 | 256)) != 0 {
-            s.slots[i].upload = s.frameBase + (w[2] as usize)
-            s.slots[i].uploadOffset = w[1]
-            s.slots[i].uploadSize = w[3]
-            s.slots[i].gpuSize = 0
-            s.slots[i].checked.size = 0
+            upload(&mut s.slots[i], s.frameBase, commandAt, w)
         }
         return true
     }
@@ -320,7 +388,16 @@ func command(s: &mut Stream, f: &mut Frame, frames: []u8, op: u32, w: []u32) -> 
         if !alignedRange(s, w[0], 16, w[2], w[3], width) {
             return false
         }
-        f.pass.index = lookup(s, w[0], 16)
+        let slot = lookup(s, w[0], 16)
+        let buffer = &s.slots[slot]
+        // A streamed binding can omit a partial finer level, but cannot
+        // bind the new chunk alone or include a nonresident prefix.
+        if width == 4 && buffer.suffixCommand != 0 && buffer.uploadSize != buffer.size {
+            if w[2] < buffer.uploadOffset || w[2] % 12 != 0 || w[2] + w[3] != buffer.size {
+                return false
+            }
+        }
+        f.pass.index = slot
         f.pass.indexOffset = w[2]
         f.pass.indexSize = w[3]
         f.pass.indexWidth = width

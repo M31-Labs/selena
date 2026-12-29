@@ -1,0 +1,98 @@
+pkg validate
+
+// Tiny upload-only frames exercise the same command and range checks as
+// replay. Store five triangles across four non-contiguous bulk blocks
+// so a single pointer into the latest frame cannot satisfy the draws.
+func indexBlock(s: &mut Stream, mut data: []mut u8, tick: usize, offset: u32, size: u32) -> bool {
+    let at = tick * 160
+    s.frameBase = at
+    let fields = [1u32, offset, 128, size]
+    data[at + 8] = 160
+    data[at + 36] = 24
+    data[at + 96] = 48
+    data[at + 100] = 24
+    for i in 0..4 {
+        data[at + 104 + 4 * i] = fields[i] as u8
+    }
+    for i in 0..32 {
+        data[at + 128 + i] = 0
+    }
+    for i in 0..((size / 4) as usize) {
+        data[at + 128 + 4 * i] = (i % 3) as u8
+    }
+    var f: Frame
+    f.bulk = 128
+    return command(s, &mut f, data[0..(at + 160)].as_bytes(), 96, 48, fields[..])
+}
+
+// The animation dispatch must write the complete instance range, even
+// when the following draw is direct. The indirect path validates the
+// entire selected index range before trusting GPU-produced arguments.
+func drawBlock(s: &mut Stream, data: []u8, offset: u32, size: u32, indirect: bool) -> bool {
+    var f: Frame
+    f.pass = Pass.{ kind: 32, pipe: 5, group: 4, vertices: 6, vertexBytes: 96 }
+    let poses = [1u32, 2, 0, 48]
+    let indices = [1u32, 1, offset, size]
+    if !command(s, &mut f, data, 0, 35, poses[..]) || !command(s, &mut f, data, 0, 41, indices[..]) {
+        return false
+    }
+    if indirect {
+        let args = [3u32, 0]
+        return command(s, &mut f, data, 0, 44, args[..])
+    }
+    let direct = [size / 4, 3u32, 0, 0, 0]
+    return command(s, &mut f, data, 0, 42, direct[..])
+}
+
+func streamChecks() {
+    var s: Stream
+    s.slots[1] = Slot.{ handle: 1, kind: 16, size: 60, usage: 152 }
+    s.slots[2] = Slot.{ handle: 2, kind: 16, size: 48, usage: 164 }
+    s.slots[3] = Slot.{ handle: 3, kind: 16, size: 20, usage: 384, gpuSize: 20 }
+    s.slots[4] = Slot.{ descriptor: 1, bindings: 32 }
+    s.slots[5].descriptor = 1
+    s.table[1] = Descriptor.{ flags: 7, stride: 32, computeBindings: 1 }
+    var bytes: [640]u8
+    let frames = bytes[..].as_bytes()
+    let grid = [1u32, 1, 1]
+    assert(indexBlock(&mut s, bytes[..], 0, 48, 12))
+    assert(!drawBlock(&mut s, frames, 48, 12, false))
+    bytes[36] = 3
+    bytes[40] = 2
+    bytes[48] = 48
+    assert(dispatch(&mut s, frames, 4, grid[..]))
+    assert(drawBlock(&mut s, frames, 48, 12, true))
+    assert(indexBlock(&mut s, bytes[..], 1, 24, 24))
+    // The first 12 bytes of this chunk belong to an incomplete finer
+    // level. The newly bound suffix begins halfway through the chunk.
+    assert(drawBlock(&mut s, frames, 36, 24, true))
+    assert(!drawBlock(&mut s, frames, 12, 48, true))
+    assert(!drawBlock(&mut s, frames, 24, 24, true))
+    assert(!drawBlock(&mut s, frames, 28, 32, true))
+    assert(indexBlock(&mut s, bytes[..], 2, 12, 12))
+    assert(indexBlock(&mut s, bytes[..], 3, 0, 12))
+    assert(drawBlock(&mut s, frames, 0, 60, true))
+    assert(drawBlock(&mut s, frames, 0, 60, false))
+    let silhouette = Pass.{ index: 1, indexWidth: 4, indexSize: 60, vertexBytes: 96, instanceBytes: 48 }
+    let direct = [9u32, 3, 0, 0, 0]
+    assert(indexed(&s, &silhouette, frames, s.table[1], direct[..]))
+    bytes[40] = 1
+    assert(dispatch(&mut s, frames, 4, grid[..]))
+    assert(!drawBlock(&mut s, frames, 0, 60, true))
+    assert(!drawBlock(&mut s, frames, 0, 60, false))
+    // A bad earlier upload, a hole and an overlap must each prevent an
+    // indirect draw even when the latest write is valid by itself.
+    assert(indexBlock(&mut s, bytes[..], 0, 48, 12))
+    bytes[128] = 3
+    assert(indexBlock(&mut s, bytes[..], 1, 24, 24))
+    assert(!drawBlock(&mut s, frames, 24, 36, true))
+    assert(!drawBlock(&mut s, frames, 24, 36, false))
+    assert(indexBlock(&mut s, bytes[..], 0, 48, 12))
+    assert(indexBlock(&mut s, bytes[..], 1, 24, 12))
+    assert(!drawBlock(&mut s, frames, 24, 36, true))
+    assert(indexBlock(&mut s, bytes[..], 0, 48, 12))
+    assert(indexBlock(&mut s, bytes[..], 1, 24, 24))
+    assert(drawBlock(&mut s, frames, 24, 36, true))
+    assert(indexBlock(&mut s, bytes[..], 2, 12, 24))
+    assert(!drawBlock(&mut s, frames, 12, 48, true))
+}

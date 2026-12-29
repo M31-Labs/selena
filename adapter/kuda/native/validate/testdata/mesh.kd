@@ -2,6 +2,55 @@ pkg check_validate
 
 import validate
 
+// Find a coarse-first capture by its initial u32 suffix and the next
+// upload to the same index buffer. Static meshes use checkMesh below.
+func finerUpload(frames: []u8, next: usize) -> usize {
+    var handle: u32
+    var p: usize = 96
+    let end = 96 + (get(frames, 36) as usize)
+    while p < end {
+        if get(frames, p) == 41 && get(frames, p + 12) == 1 && get(frames, p + 16) != 0 {
+            handle = get(frames, p + 8)
+            break
+        }
+        p += get(frames, p + 4) as usize
+    }
+    p = next + 96
+    let limit = p + (get(frames, next + 36) as usize)
+    while p < limit {
+        if get(frames, p) == 48 && get(frames, p + 8) == handle {
+            return p
+        }
+        p += get(frames, p + 4) as usize
+    }
+    return 0
+}
+
+// Moving the first finer chunk by a triangle makes a gap or an overlap.
+// A bad vertex in this chunk becomes visible to validation only when a
+// later upload completes the level and the GPU binds the longer suffix.
+func checkStreamed(frames: []u8, table: []u8, next: usize, write: usize) -> bool uses /io/stderr:wo {
+    if frames.len > scratch.len {
+        return false
+    }
+    for i in 0..frames.len {
+        scratch[i] = frames[i]
+    }
+    let data = scratch[0..frames.len]
+    let start = get(frames, write + 12)
+    let src = next + (get(frames, write + 16) as usize)
+    if start < 12 || !reject(data, table, next, write + 12, start - 12) || !reject(data, table, next, write + 12, start + 12) {
+        return false
+    }
+    if !reject(data, table, next, src, 0xffffffff) {
+        return false
+    }
+    put(data, src, 0xffffffff)
+    refresh(data, next)
+    let end = next + (get(frames, next + 8) as usize)
+    return validate.Validate(data[0..end].as_bytes(), table, 256) == 2
+}
+
 func firstBatch(b: []u8, frame: usize) -> [2]usize {
     var fields: [2]usize
     let end = frame + 96 + (get(b, frame + 36) as usize)

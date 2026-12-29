@@ -121,6 +121,10 @@ func instanceStreams(frames: []u8) -> [65]bool {
     return used
 }
 
+// The 100,352-pose capture exceeds 2 MiB on its cold frame alone.
+// Keep the mutation scratch outside the native stack.
+var scratch: [4194304]u8
+
 func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
     let count = validate.Validate(frames, lines, 256)
     if count == 0 || validate.Validate(frames[0..(frames.len - 1)], lines, 256) != 0 || validate.Validate(frames, lines, 0) != 0 {
@@ -176,7 +180,12 @@ func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
     if count > 1 {
         total += get(frames, n + 8) as usize
     }
-    var scratch: [2097152]u8
+    if count > 2 {
+        let write = finerUpload(frames, n)
+        if write != 0 {
+            return checkStreamed(frames, lines, n, write)
+        }
+    }
     if total > scratch.len {
         return false
     }

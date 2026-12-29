@@ -30,6 +30,10 @@ struct Slot {
     upload: usize,
     uploadOffset: u32,
     uploadSize: u32,
+    // Absolute offsets of the first frame and write of a contiguous
+    // u32 triangle suffix. Keep only the cursor, never copy the mesh.
+    suffixFrame: usize,
+    suffixCommand: usize,
     gpuOffset: u32,
     gpuSize: u32,
     checked: CheckedIndices,
