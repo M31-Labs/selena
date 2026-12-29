@@ -67,35 +67,31 @@ func comb(lock: Lock, bundle: usize, strands: usize) {
         let group = first+0.5*math.min(3.0,(strands as f64)-first)
         let axis = pi*(0.025+0.95*group/(strands as f64))
         let phase = tau*fleck(seed+61)
-        var width = 0.00145+0.0046*sq(fleck(seed+85))
-        var lift = 0.004+0.008*fleck(seed+39)
+        var width = 0.0021+0.0033*sq(fleck(seed+85))
+        var lift = 0.003+0.012*fleck(seed+39)
         if i%5 == 0 {
-            lift = actor.flyaway*(0.021+0.051*fleck(seed+27))
-            width *= 0.62
+            lift = actor.flyaway*(0.014+0.039*fleck(seed+27))
+            width *= 0.83
         }
         if lock.part == 2 { width *= 0.70; }
         var guide: [33]StrandPoint
         for j in 0..guide.len {
             let v = fraction(j,guide.len-1)
-            let t = mix(0.013+0.12*fleck(seed+44),0.99-0.11*fleck(seed+7),v)
+            let t = mix(0.012+0.085*fleck(seed+44),0.994-0.077*fleck(seed+7),v)
             let center = centerline(lock,t)
             let tangent = unit(sub(centerline(lock,t+0.0001),centerline(lock,t-0.0001)))
             let outward = vec(center.x,0.60*(center.y-0.12),center.z+0.079)
             let side = unit(cross(tangent,outward))
             let normal = cross(side,tangent)
-            let fall = trig.SinF64(pi*t)
-            var taper = fall
-            if lock.part == 1 { taper = (0.80+0.20*fall)*(1.0-ramp(t,0.8,1.0)); }
-            if lock.part == 2 { taper = 1.0-sq(t); }
-            let sweep = angle+0.132*trig.SinF64(6.5*v+phase)+0.072*trig.SinF64(9.3*v+0.9*angle)
+            let sweep = angle+0.16*trig.SinF64(6.5*v+phase)+0.115*trig.SinF64(8.3*v+0.9*angle+lock.side)
             // Three neighboring paths converge as they approach their tips.
             let twist = mix(sweep,axis,actor.clump*ramp(v,0.16,0.92))
             let a = trig.SinCosF64(twist)
-            let radius = lock.width*(0.018+0.982*math.sqrt(taper))*(1.0+0.028*trig.CosF64(6.0*twist+2.7*t))
+            let radius = lockRadius(lock,t,twist)
             let p = shift(shift(center,side,radius*a.cos),normal,0.77*radius*a.sin)
             let n = unit(shift(shift(V.{},side,0.77*a.cos),normal,a.sin))
             let free = ramp(v,0.0,0.13)*(1.0-ramp(v,0.89,1.0))
-            let h = -0.004+free*(0.007+lift*sq(trig.SinF64(pi*v)))
+            let h = -0.003+free*(0.007+lift*sq(trig.SinF64(pi*v+0.64*trig.SinF64(phase))))
             guide[j] = StrandPoint.{ p: shift(p,n,h), normal: n }
         }
         strand(guide[..],width,fleck(seed+24),seed)
@@ -129,15 +125,16 @@ func crown(side: f64, offset: usize) {
 // Measure the curl by distance below the temple. Both the main lock and
 // its shorter neighbour turn together even when the ends are staggered.
 func templeLock(side: f64, layer: f64, t: f64) -> V {
-    let fall = 1.365+0.094*side
-    let u = t*(1.0-0.194*layer)
-    let curl = trig.SinCosF64(0.12+0.16*side+7.32*u+1.54*sq(u))
-    let spread = 0.046+0.035*ramp(u,0.0,0.36)
+    let fall = 1.329+0.117*side
+    let u = t*(1.0-(0.17+0.064*side)*layer)
+    let curl = trig.SinCosF64(0.12+0.23*side+7.32*u+1.54*sq(u)-layer*1.23*sq(u))
+    let spread = 0.046+0.051*ramp(u,0.0,0.36)
     let x = 0.693+0.018*u-0.023*sq(u)+(0.053+0.012*u+0.005*side)*curl.sin+layer*spread
     // Ease out of the root over the whole curve. A sharp bend here can
     // turn more tightly than the width of the lock and fold the surface.
     let root = sq(sq(sq(1.0-u)))
-    let z = 0.605+0.056*curl.cos-0.043*u-0.057*layer-0.27*root
+    let cheek = bump(u-0.49,0.0,0.186,1.0)
+    let z = 0.605+0.056*curl.cos-0.043*u-0.057*layer-0.27*root+0.081*cheek
     return vec(side*x,0.535-fall*u,z)
 }
 
@@ -146,16 +143,20 @@ func tendrils(side: f64, offset: usize) {
     for i in 0..16 {
         let seed = i+offset
         let group = fraction(i/4,3)
-        let fan = mix(-0.089,0.129,group)+0.024*(fleck(seed)-0.5)
-        let reach = 1.045-0.22*group+0.125*(fleck(seed+8)-0.5)
-        let width = 0.0016+0.0029*sq(fleck(seed+19))
+        let fan = mix(-0.066,0.112,group)+0.022*(fleck(seed)-0.5)
+        let reach = 1.091-0.19*group+0.175*(fleck(seed+8)-0.5)
+        let width = 0.0019+0.0019*sq(fleck(seed+19))
         var guide: [39]StrandPoint
         for j in 0..guide.len {
             let t = fraction(j,guide.len-1)
             let p = templeLock(side,0.0,reach*t)
             let drift = trig.SinCosF64(7.5*t+tau*fleck(seed+27))
-            let x = fan*(0.37+0.63*ramp(t,0.0,0.42))+0.012*drift.sin
-            let z = p.z+0.029*drift.cos+0.038-0.078*group
+            let x = fan*(0.37+0.63*ramp(t,0.0,0.42))+0.022*drift.sin-0.068*group*sq(t)
+            var z = p.z+0.029*drift.cos+0.038-0.078*group
+            if p.y < 0.30 && p.y > -0.48 {
+                // Leave room for the lifted cheek in the smiling pose.
+                z = math.max(z,skin(p.x+side*x,p.y)+0.046)
+            }
             guide[j] = StrandPoint.{ p: vec(p.x+side*x,p.y,z), normal: vec(side*0.36,0.0,1.0) }
         }
         strand(guide[..],width,fleck(seed+60),seed)
@@ -172,8 +173,8 @@ func flyaways(side: f64, offset: usize) {
         let seed = offset+i
         let group = i/2
         let center = peaks[group]+side*0.046+0.047*(fleck(seed)-0.5)
-        let lift = 0.118-0.017*(group as f64)-0.009*((i%2) as f64)
-        let width = 0.0012+0.00088*fleck(seed+29)
+        let lift = 0.128-0.012*(group as f64)-0.011*((i%2) as f64)
+        let width = 0.00175+0.0011*fleck(seed+29)
         var guide: [52]StrandPoint
         for j in 0..guide.len {
             let v = fraction(j,guide.len-1)
@@ -212,6 +213,23 @@ func groom() {
 
 func packedPoint(p: V) -> V {
     return vec((p.x as f32) as f64,(p.y as f32) as f64,(p.z as f32) as f64)
+}
+
+test "temple wisps clear the cheek without emerging through the skin" {
+    let original = actor
+    actor = defaults()
+    tendrils(-1.0,1820)
+    tendrils(1.0,1851)
+    assert(count == 2*16*39*2 && !overflow)
+    for i in 0..count {
+        let p = points[i].p
+        if p.y < 0.26 && p.y > -0.43 {
+            assert(p.z > skin(p.x,p.y)+0.02)
+        }
+    }
+    count = 0
+    length = 0
+    actor = original
 }
 
 test "guide strips survive float packing at both control limits" {

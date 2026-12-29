@@ -19,7 +19,7 @@ func actionDelta(index: usize, target: usize) -> V {
     let x = math.abs(p.x)
     var sign = 1.0
     if p.x < 0.0 { sign = -1.0; }
-    let side = (x-0.323)/0.201
+    let side = eyeU(x)
     if (id == 0 || id == 6 || id == 7 || id == 14) && p.z > 0.0 {
         let front = ramp(p.z, 0.23, 0.65)
         if target == 0 {
@@ -40,10 +40,10 @@ func actionDelta(index: usize, target: usize) -> V {
     if target == 1 || (target == 6 && p.x < 0.0) || (target == 7 && p.x >= 0.0) {
         if id == 16 {
             let u = 2.0*((v.u-16.1)/0.8)-1.0
-            let arch = math.sqrt(math.max(0.0, 1.0-u*u))*(1.0-0.16*u*u)
-            return vec(0.0, -0.084*arch-0.055*v.v, 0.012+0.020*arch*arch+0.018*v.v)
+            let arch = eyeArc(u)
+            return vec(0.0, eyeLine(u)-eyeRim(sign,u,true)-0.043*v.v, 0.012+0.020*arch*arch+0.018*v.v)
         }
-        let arc = math.sqrt(math.max(0.0, 1.0-side*side))*(1.0-0.16*side*side)
+        let arc = eyeArc(side)
         if id >= 1 && id <= 4 { return vec(0.0, eyeLine(side)-p.y, -0.028); }
         if id == 12 || id == 13 {
             let close = 1.0-v.v
@@ -52,14 +52,21 @@ func actionDelta(index: usize, target: usize) -> V {
             return vec(0.0, (eyeLine(side)-p.y)*close, (0.008+travel*arc*arc)*close)
         }
         if id == 5 && p.y < 0.30 {
-            return vec(0.0, -0.084*arc, 0.012+0.020*arc*arc)
+            return vec(0.0, eyeLine(side)-eyeRim(sign,side,true), 0.012+0.020*arc*arc)
         }
     }
     if id >= 2 && id <= 4 && (target == 3 || target == 4) {
         var gaze = -0.024
         if target == 4 { gaze = 0.024; }
-        let delta = sign*gaze/0.201
-        return vec(gaze, 0.019*delta, -delta*(0.059+0.086*(2.0*side+delta)))
+        // Preserve each clipped iris vertex's fraction of the opening.
+        let delta = sign*gaze/0.18
+        let moved = side+delta
+        let y = p.y-eyeLine(side)
+        var skew = 0.30
+        if y >= 0.0 { skew = -0.30; }
+        let height = y*eyeArc(moved)*(1.0+skew*moved)/(eyeArc(side)*(1.0+skew*side))
+        let depth = -delta*(0.052+0.064*(side+moved))-0.025*(sq(height/0.105)-sq(y/0.105))
+        return vec(gaze, 0.013*delta+height-y, depth)
     }
     return V.{}
 }
@@ -73,8 +80,19 @@ func linearTint(rgb: [4]f64, factor: f64) -> [3]f32 {
 func portraitColor(index: usize) -> [3]f32 {
     let v = points[index]
     let id = v.u as usize
-    if id == 1 { return [0.89f32, 0.84f32, 0.78f32]; }
-    if id == 2 { return linearTint(actor.iris,0.62); }
+    if id == 1 {
+        let u = eyeU(v.p.x)
+        let corner = ramp(math.abs(u),0.43,1.0)
+        let light = (1.0-0.55*ramp(v.v,0.36,1.0)-0.14*corner)*(1.0-0.14*ramp(v.v,0.16,0.0))
+        return [(0.64*light) as f32, ((0.60-0.24*corner)*light) as f32, ((0.56-0.22*corner)*light) as f32]
+    }
+    if id == 2 {
+        let u = 2.0*((v.u-2.1)/0.8)-1.0
+        let y = 2.0*v.v-1.0
+        let r = math.sqrt(u*u+y*y)
+        let light = (1.0-0.77*ramp(y,-0.32,0.70))*(1.0-0.85*ramp(r,0.81,1.0))
+        return linearTint(actor.iris,0.53*light)
+    }
     if id == 3 { return [0.004f32, 0.003f32, 0.009f32]; }
     if id == 4 { return [1.0f32, 0.99f32, 0.93f32]; }
     if id == 5 { return [0.032f32, 0.009f32, 0.01f32]; }

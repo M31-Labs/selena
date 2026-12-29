@@ -93,3 +93,40 @@ func checkClip(doc: []u8, start: usize, data: []u8, e: Expression) -> bool {
     }
     return previous == 16 && r.pos == clipBytes
 }
+
+test "gaze anticipates a turn, holds, then leads the return" {
+    let e = Expression.{ gaze: 0.5 }
+    let dart = clipFrame(e,35)
+    let held = clipFrame(e,48)
+    let end = clipFrame(e,110)
+    let back = clipFrame(e,122)
+    let early = shotOffset(35)
+    let turned = shotOffset(72)
+    let following = shotOffset(122)
+    assert(dart[4] > held[4] && held[4] == end[4] && held[4] > 0)
+    assert(early[0] == 0 && turned[0] < 0 && following[0] < 0)
+    assert(back[3] == 0 && back[4] == 0)
+    let shut = clipFrame(e,115)
+    let opening = clipFrame(e,119)
+    let partial = clipFrame(e,454)
+    assert(shut[1] == 1 && opening[1] > 0 && opening[1] < 1)
+    assert(partial[1] > 0 && partial[1] < 1)
+}
+
+test "the performance loops without adding a wink or reopening a closed eye" {
+    let e = Expression.{ smile: 0.625, brow: 0.25, gaze: 0.5, jaw: 0.125 }
+    let base = rigWeights(e)
+    let wink = Expression.{ blink: 0.25, winkRight: 1.0, gaze: 0 }
+    for key in 0..clipKeys {
+        let pose = clipFrame(e,key)
+        let eye = clipFrame(wink,key)
+        let offset = shotOffset(key as u32)
+        assert(pose[0] > 0.45 && pose[0] < 0.76 && pose[5] > 0.07 && pose[5] < 0.22)
+        assert(pose[3]+pose[4] < 0.38 && pose[6] == 0 && pose[7] == 0)
+        assert(eye[1]+eye[7] == 1.0 && eye[1] >= 0.25 && eye[6] == 0)
+        if key == 0 || key >= clipKeys-2 {
+            for j in 0..8 { assert(pose[j] == base[j]); }
+            assert(offset[0] == 0 && offset[1] == 0)
+        }
+    }
+}

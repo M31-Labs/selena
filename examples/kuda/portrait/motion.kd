@@ -1,7 +1,7 @@
 pkg portrait
 
-// One performance for the live renderer and the portable glTF track.
-// Times are 60 Hz ticks. Frame 960 returns to the exact authored pose.
+// The live renderer, glTF and UsdSkel sample this performance at 60 Hz.
+// Leave both ends at the authored pose, including the duplicate seam key.
 const actionTicks: u32 = 960
 
 struct Acting {
@@ -14,26 +14,62 @@ func pulse(t: f32, begin: f32, peak: f32, release: f32, end: f32) -> f32 {
     return u*u*(3.0f32-2.0f32*u)
 }
 
-func lid(t: f32, at: f32) -> f32 {
-    return pulse(t, at-4.0f32, at, at+1.0f32, at+9.0f32)
+// The eyes acquire the target in a few frames. Correct the initial
+// overshoot, hold fixation, then look back before the head returns.
+func fixation(t: f32, start: f32, release: f32) -> f32 {
+    return pulse(t,start,start+3,release,release+3)
+         + 0.11f32*pulse(t,start,start+3,start+7,start+9)
+         - 0.06f32*pulse(t,release,release+3,release+5,release+8)
+}
+
+// In the live shot, move the view opposite the apparent turn. The head
+// follows the eyes with a short delay and settles after coming to rest.
+func followTurn(t: f32, start: f32, release: f32) -> f32 {
+    return pulse(t,start+6,start+29,release+4,release+32)
+         + 0.09f32*pulse(t,start+11,start+27,start+28,start+45)
+         - 0.07f32*pulse(t,release+12,release+31,release+32,release+51)
+}
+
+func shotOffset(phase: u32) -> [2]f32 {
+    let t = (phase % actionTicks) as f32
+    let yaw = -0.041f32*followTurn(t,32,113) + 0.054f32*followTurn(t,314,447)
+             - 0.029f32*followTurn(t,659,731)
+    let nod = 0.020f32*pulse(t,152,172,174,203) - 0.006f32*pulse(t,183,208,210,237)
+            + 0.014f32*pulse(t,482,497,499,526) - 0.004f32*pulse(t,508,531,533,562)
+    let breath = 0.005f32*pulse(t,5,104,117,269) + 0.007f32*pulse(t,274,397,409,602)
+               + 0.005f32*pulse(t,608,754,769,955)
+    return [yaw,nod-breath]
 }
 
 func acting(phase: u32, face: [4]f32, jawEyes: [4]f32) -> Acting {
     var a = Acting.{ face: face, jawEyes: jawEyes }
     let t = (phase % actionTicks) as f32
-    let glance = 0.27f32*pulse(t,26,33,110,123) - 0.23f32*pulse(t,354,361,412,426)
-               + 0.16f32*pulse(t,641,651,717,734)
-    let close = lid(t,115) + lid(t,357) + lid(t,421) + lid(t,722)
-    let smile = pulse(t,135,189,247,342) + 0.84f32*pulse(t,468,506,554,630) + 0.42f32*pulse(t,743,810,844,947)
-    let laugh = 0.61f32*pulse(t,161,189,198,224) + 0.36f32*pulse(t,224,238,244,278)
-              + 0.20f32*pulse(t,475,524,553,614)
-    let lift = 0.46f32*pulse(t,46,73,98,156) + 0.34f32*pulse(t,455,489,509,588)
-             + 0.27f32*pulse(t,755,778,803,878)
-    a.face[0] += (1.0f32-face[0])*smile
+    let glance = 0.135f32*fixation(t,32,113) - 0.16f32*fixation(t,314,447)
+               + 0.105f32*fixation(t,659,731)
+               - 0.028f32*pulse(t,221,223,267,269) + 0.036f32*pulse(t,385,387,447,450)
+               + 0.025f32*pulse(t,527,529,602,604) - 0.030f32*pulse(t,814,816,888,890)
+
+    // Close quickly and recover more slowly. One partial blink follows
+    // the long look away. Independent winks remain under authored control.
+    let blink = pulse(t,111,115,116,124) + pulse(t,307,312,314,325)
+              + 0.68f32*pulse(t,451,454,455,461) + pulse(t,594,598,599,608)
+              + pulse(t,793,796,797,804)
+
+    // The brow leads, then the cheeks rise and narrow the eyes. Leave a
+    // pause before the jaw moves and let it settle ahead of the smile.
+    let smile = pulse(t,136,177,196,294) + 0.66f32*pulse(t,461,493,512,585)
+              + 0.31f32*pulse(t,753,783,807,865)
+    let rest = pulse(t,24,81,105,146) + 0.81f32*pulse(t,275,335,396,457)
+             + 0.57f32*pulse(t,611,673,715,746)
+    let lift = 0.12f32*pulse(t,117,136,144,181) + 0.08f32*pulse(t,326,348,355,392)
+             + 0.10f32*pulse(t,443,461,468,501) + 0.06f32*pulse(t,743,759,766,799)
+    let part = 0.10f32*pulse(t,161,184,190,220) + 0.033f32*pulse(t,222,236,240,266)
+             + 0.047f32*pulse(t,483,501,506,541)
+    let close = blink + (1.0f32-blink)*0.065f32*smile
+    a.face[0] += (1.0f32-face[0])*0.31f32*smile - face[0]*0.24f32*rest
     a.face[1] += (1.0f32-face[1])*close
-    a.face[2] += (1.0f32-face[2])*lift
+    a.face[2] += (1.0f32-face[2])*lift - face[2]*0.18f32*smile
     a.face[3] = math.max(0.0f32, math.min(1.0f32, face[3]+glance))
-    a.jawEyes[0] += (1.0f32-jawEyes[0])*laugh
-    a.jawEyes[1] += (1.0f32-jawEyes[1])*pulse(t,502,513,519,540)
+    a.jawEyes[0] += (1.0f32-jawEyes[0])*part - jawEyes[0]*0.36f32*rest
     return a
 }
