@@ -1,0 +1,92 @@
+// Two views share the resident vertex stream. The distant fleet uses
+// one non-indexed draw between the sky and the hulls.
+@budget(vram = 128MiB, commands = 12288, maxSide = 2048)
+graph Meridian(size: uvec2) {
+    uniform light: shadow
+    uniform camera: hull
+
+    buffer fleet: mapped(vec4, 100352)
+    buffer bounds: upload(vec4, 2)
+    buffer clock: upload(u32, 4)
+    buffer archive: mapped(vec4, 8482)
+    buffer directory: mapped(u32, 4245)
+    buffer requests: history(u32, 8)
+    buffer resident: history(vec4, 8482)
+    buffer poses: storage(vec4, 100352)
+    buffer leaves: storage(vec4, 1568)
+    buffer branches: storage(vec4, 196)
+    buffer clusters: upload(vec4, 30)
+    buffer sunPages: storage(u32, 3140)
+    buffer lightHistory: history(u32, 100352)
+    buffer casters: storage(vec4, 1003520)
+    buffer shadowDraw: storage(u32, 50)
+    buffer viewPages: storage(u32, 3140)
+    buffer viewHistory: history(u32, 100352)
+    buffer pieces: storage(vec4, 1003520)
+    buffer clusterDraw: storage(u32, 50)
+    buffer noDepth: upload(float, 1)
+    buffer pyramid: storage(float, 348161)
+
+    buffer farPoses: storage(vec4, 948224)
+    buffer farLeaves: storage(vec4, 14816)
+    buffer farBranches: storage(vec4, 1852)
+    buffer farMasks: storage(u32, 44448)
+    buffer farOffsets: storage(u32, 14816)
+    buffer farInstances: storage(vec4, 948224)
+    buffer farDraw: storage(u32, 4)
+
+    resource atlas: textureDepth2d(1024, 1024)
+    resource occlusion: textureDepth2d(size)
+    resource depth: textureDepth2d(size)
+    resource probe: texture2d(rgba16float, 256, 768) repeat
+    resource color: texture2d(rgba16float, size)
+    external paint: texture2d(rgba8unorm_srgb) repeat
+    external finish: texture2d(rgba8unorm) repeat
+
+    pass lighting = once render environment(light) -> color(probe)
+    pass move = compute animate.animate(frame: camera, seeds: fleet, bounds: bounds,
+        clock: clock, fleet: poses, leaves: leaves) dispatch(1568, 1, 1)
+    pass refitTree = compute refit.refit(frame: camera, leaves: leaves,
+        branches: branches) dispatch(4, 1, 1)
+
+    pass planPages = compute request.request(frame: camera, poses: poses,
+        bounds: bounds, clock: clock, directory: directory, queue: requests) dispatch(1, 1, 1)
+    pass fillPages = compute fill.fill(frame: camera, archive: archive, directory: directory,
+        queue: requests, cache: resident) dispatch(17, 1, 1)
+    pass lightTree = compute traverse.traverse(frame: light, branches: branches, leaves: leaves,
+        pages: sunPages, clock: clock, queue: requests) dispatch(1, 1, 1)
+    pass cullLight = compute visibility.classify(frame: light, fleet: poses,
+        bounds: bounds, pages: sunPages, history: lightHistory) dispatch(1568, 1, 1)
+    pass cullCasters = compute meshlets.cullClusters(frame: light, fleet: poses,
+        history: lightHistory, clusters: clusters, instances: casters, args: shadowDraw,
+        pyramid: noDepth, pages: sunPages) dispatch(10, 1, 1)
+    pass sun = render shadow(light) indirect(casters, shadowDraw, 10) vertices(resident) -> depth(atlas)
+    // Draw the full-detail prefix for the exhibit and up to two carriers.
+    // A zero count omits both passes and binds a zero extent in cullPieces.
+    pass silhouette = when(occluders) render occluder(camera) indexed(13512, poses, 3) vertices(resident) -> depth(occlusion)
+    pass buildDepth = when(occluders) compute occluder.reduce(frame: camera, occlusionMap: occlusion,
+        pyramid: pyramid) dispatch(tiles(32), tiles(32), 1)
+    pass drift = compute distant.orbit(frame: camera, bounds: bounds, clock: clock,
+        poses: farPoses, leaves: farLeaves) dispatch(14816, 1, 1)
+    pass refitFar = compute farrefit.refit(frame: camera, leaves: farLeaves,
+        branches: farBranches) dispatch(29, 1, 1)
+    pass cullFar = compute farview.classify(frame: camera, poses: farPoses,
+        leaves: farLeaves, branches: farBranches, clock: clock, masks: farMasks) dispatch(232, 1, 1)
+    pass rankFar = compute farscan.scan(frame: camera, masks: farMasks, offsets: farOffsets,
+        args: farDraw) dispatch(1, 1, 1)
+    pass packFar = compute farscatter.scatter(frame: camera, poses: farPoses, masks: farMasks,
+        offsets: farOffsets, instances: farInstances) dispatch(232, 1, 1)
+    pass viewTree = compute traverse.traverse(frame: camera, branches: branches, leaves: leaves,
+        pages: viewPages, clock: clock, queue: requests) dispatch(1, 1, 1)
+    pass cullView = compute visibility.classify(frame: camera, fleet: poses,
+        bounds: bounds, pages: viewPages, history: viewHistory) dispatch(1568, 1, 1)
+    pass cullPieces = compute meshlets.cullClusters(frame: camera, fleet: poses,
+        history: viewHistory, clusters: clusters, instances: pieces, args: clusterDraw,
+        pyramid: pyramid or noDepth, pages: viewPages) dispatch(10, 1, 1)
+    pass dusk = render sky(camera) -> color(color)
+    pass horizon = render impostor(camera) indirect(farInstances, farDraw, 1) -> load(color)
+    pass ship = render hull(camera, atlas: atlas, paintMap: paint,
+                            finishMap: finish, skyMap: probe)
+        indirect(pieces, clusterDraw, 10) vertices(resident) -> load(color), depth(depth)
+    pass edges = post resolve(light, selScene: color) -> color(swapchain)
+}

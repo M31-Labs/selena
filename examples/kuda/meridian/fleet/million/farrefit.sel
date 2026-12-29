@@ -1,0 +1,35 @@
+// A separate dispatch reads only completed leaves from the current tick.
+// Each active lane refits a parent enclosing eight consecutive flights.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read leaves: [14816]vec4;
+    @group(0) @binding(2) storage read_write branches: [1852]vec4;
+
+    @workgroup(64) kernel refit(gid: global_invocation_id) {
+        let branch = gid.x;
+        if branch >= 1852u { return; }
+        let first = 8u * branch;
+        let root = leaves[first];
+        var low = root.xyz - vec3f(root.w);
+        var high = root.xyz + vec3f(root.w);
+        for (var i: u32 = 1u; i < 8u; i = i + 1u) {
+            let child = leaves[first + i];
+            low = min(low, child.xyz - vec3f(child.w));
+            high = max(high, child.xyz + vec3f(child.w));
+        }
+        let center = 0.5 * (low + high);
+        var span = 0.0;
+        for (var j: u32 = 0u; j < 8u; j = j + 1u) {
+            let node = leaves[first + j];
+            span = max(span, length(node.xyz - center) + node.w);
+        }
+        branches[branch] = vec4f(center, span * 1.00001 + 0.00001);
+    }
+}

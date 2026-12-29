@@ -86,7 +86,7 @@ func hierarchy() -> str {
         """
 }
 
-func spatial(dir: str, automatic: bool, moving: bool) -> bool uses /fs:rw, /io/stderr:wo {
+func spatial(dir: str, automatic: bool, moving: bool, million: bool) -> bool uses /fs:rw, /io/stderr:wo {
     let empty: [1]str = [""]
     let plain = "@embed_bytes(\"levels.bin\")"
     var lod = plain
@@ -99,9 +99,15 @@ func spatial(dir: str, automatic: bool, moving: bool) -> bool uses /fs:rw, /io/s
     }
     let names: [10]str = ["kuda.toml", "app.mjs", "shadow.sel", "environment.sel", "sky.sel", "resolve.sel", "livery.png", "finish.png", "scene.gltf", "scene.bin"]
     for name in names {
+        if million && name == "shadow.sel" {
+            continue
+        }
         if !stage(dir, name, name, empty[0..0], empty[0..0]) {
             return false
         }
+    }
+    if million {
+        return rotatedMaterials(dir) && motion(dir, plain, lod, triangles, true)
     }
     // Only single-sided surfaces can safely reject a whole normal cone.
     // Depth contributors must use exactly the same winding as the hull.
@@ -115,7 +121,7 @@ func spatial(dir: str, automatic: bool, moving: bool) -> bool uses /fs:rw, /io/s
         return false
     }
     if moving {
-        return motion(dir, plain, lod, triangles)
+        return motion(dir, plain, lod, triangles, false)
     }
     let shaders: [4]str = ["fleet/traverse.sel", "fleet/visibility.sel", "fleet/meshlets.sel", "fleet/spatial.sel"]
     let targets: [4]str = ["traverse.sel", "visibility.sel", "meshlets.sel", "scene.sel"]

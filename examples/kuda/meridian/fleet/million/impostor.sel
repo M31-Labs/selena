@@ -1,0 +1,68 @@
+// View-facing airships share the hull camera. The projected half-size
+// comes from the lens and the packed world radius, with no pixel floor.
+material Flotilla {
+    param lightSpace : mat4
+    param sun : vec4
+    param eye : vec4
+    instance pose : vec4
+    varying plane : vec2
+    varying sky : vec2
+    varying mist : float
+
+    vertex() -> vec4 {
+        var x = -1.0
+        var y = -1.0
+        if vertexIndex == 1u || vertexIndex == 2u || vertexIndex == 4u { x = 1.0 }
+        if vertexIndex == 2u || vertexIndex == 4u || vertexIndex == 5u { y = 1.0 }
+        plane = vec2(x, y)
+        let angle = floor(pose.w / 128.0)
+        let radius = sun.w * ((pose.w - angle * 128.0) / 512.0)
+        let roll = (angle - 128.0) / 512.0
+        let forward = normalize(vec2(1.0, roll))
+        let up = vec2(-forward.y, forward.x)
+        let corner = 0.916 * x * forward + 0.384 * y * up
+        let clip = mvp * vec4f(pose.xyz, 1.0)
+        let dx = mvp * vec4f(1.0, 0.0, 0.0, 0.0)
+        let dy = mvp * vec4f(0.0, 1.0, 0.0, 0.0)
+        let dz = mvp * vec4f(0.0, 0.0, 1.0, 0.0)
+        let lens = length(vec3(dx.x, dy.x, dz.x))
+        let projected = clip.xy + corner * (radius * lens)
+        sky = projected * vec2(0.5, -0.5) / clip.w
+        mist = smoothstep(30.0, 100.0, clip.w / sun.w)
+        return vec4f(projected, clip.z, clip.w)
+    }
+
+    surface(geo) -> color {
+        let p = geo.plane
+        let h = geo.sky
+        let width = max(0.0001, fwidth(p.x))
+        let feather = min(0.30, width)
+        // Elliptical envelope, paired fins and a slung cabin.
+        let hull = vec2((p.x - 0.056) * 1.094, (p.y - 0.12) * 1.68)
+        let outer = dot(hull, hull)
+        let fin = max(abs(p.x + 0.785) * 4.58, abs(p.y - 0.12) * 1.56 + 1.8 * (p.x + 0.8))
+        let cabin = max(abs(p.x - 0.16) * 3.3, abs(p.y + 0.52) * 5.9)
+        let edge = min(outer, min(fin, cabin))
+        if edge > 1.0 { discard }
+
+        // Match the solar disc and amber valley haze of the dusk pass.
+        // Only the closest flagships resolve the keel and brass trim.
+        let d = length(h + vec2(0.018 * eye.x - 0.19, 0.118))
+        let disc = 1.0 - smoothstep(0.218, 0.226, d)
+        let blue = mix(vec3(0.024, 0.063, 0.139), vec3(0.137, 0.326, 0.428), smoothstep(-0.48, 0.06, h.y))
+        let dusk = mix(blue, vec3(0.91, 0.51, 0.31), smoothstep(-0.12, 0.33, h.y))
+        let glow = vec3(0.32, 0.14, 0.043) * exp(-d * d * 8.0)
+        let sunlit = mix(vec3(1.0, 0.88, 0.58), vec3(0.95, 0.41, 0.19), smoothstep(-0.3, 0.08, h.y))
+        let horizon = mix(dusk + glow, sunlit, disc)
+        let valley = mix(vec3(0.48, 0.28, 0.24), vec3(0.026, 0.048, 0.102), smoothstep(0.21, 0.42, h.y))
+        let air = mix(horizon, valley, smoothstep(0.165, 0.275, h.y))
+        let rim = smoothstep(0.18, 0.84, p.y) * smoothstep(-0.97, 0.55, p.x)
+        let trim = 1.0 - smoothstep(0.025, 0.095 + feather, abs(p.y + 0.08))
+        let pigment = mix(vec3(0.043, 0.052, 0.102), vec3(0.31, 0.145, 0.124), rim)
+        let ink = pigment + vec3(0.38, 0.164, 0.046) * (0.33 * trim + 0.74 * rim) * (1.0 - disc)
+        let detail = 1.0 - smoothstep(0.05, 1.8, width)
+        let coverage = 1.0 - smoothstep(1.0 - feather, 1.0, edge)
+        let opacity = coverage * (0.18 + 0.66 * detail) * (1.0 - 0.50 * geo.mist)
+        return mix(air, ink, opacity)
+    }
+}

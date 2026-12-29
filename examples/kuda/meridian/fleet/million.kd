@@ -1,0 +1,81 @@
+pkg fleet
+
+func millionShaders(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let shaders = ["fleet/million/animate.sel", "fleet/motion/refit.sel", "fleet/million/visibility.sel", "fleet/million/meshlets.sel", "fleet/million/request.sel", "fleet/million/fill.sel", "fleet/million/distant.sel", "fleet/million/farrefit.sel", "fleet/million/farview.sel", "fleet/million/farscan.sel", "fleet/million/farscatter.sel", "fleet/million/impostor.sel", "fleet/million/graph.sel"]
+    let targets = ["animate.sel", "refit.sel", "visibility.sel", "meshlets.sel", "request.sel", "fill.sel", "distant.sel", "farrefit.sel", "farview.sel", "farscan.sel", "farscatter.sel", "impostor.sel", "scene.sel"]
+    let empty: [1]str = [""]
+    for i in 0..shaders.len {
+        if !stage(dir, shaders[i], targets[i], empty[0..0], empty[0..0]) {
+            return false
+        }
+    }
+    // Both camera and light clamp detail to complete vertex and index ranges.
+    let keys = ["@workgroup(256)", "min(clock[1], 2u)"]
+    let values = ["@group(0) @binding(5) storage read queue: [8]u32;\n\n    @workgroup(256)", "queue[0]"]
+    return stage(dir, "fleet/motion/traverse.sel", "traverse.sel", keys[..], values[..])
+}
+
+func millionImports() -> str {
+    return """
+        import shader "hull.sel" as hull
+        import shader "animate.sel" as animate
+        import shader "refit.sel" as refit
+        import shader "traverse.sel" as traverse
+        import shader "visibility.sel" as visibility
+        import shader "meshlets.sel" as meshlets
+        import shader "request.sel" as request
+        import shader "fill.sel" as fill
+        import shader "distant.sel" as distant
+        import shader "farrefit.sel" as farrefit
+        import shader "farview.sel" as farview
+        import shader "farscan.sel" as farscan
+        import shader "farscatter.sel" as farscatter
+        import shader "impostor.sel" as impostor
+        """
+}
+
+func pageStorage() -> str {
+    return """
+        const trianglesPerPage: u32 = 1365
+        const verticesPerPage: u32 = 768
+
+        // Deterministic for the bundled asset. Rebuild on every cold start.
+        var vertexPages: [16980]u8
+
+        func vertexPending(tick: u32) -> bool {
+            var directory = wire.NewByteReader(vertexPages[..].as_bytes())
+            let coarse = wire.ReadU32LE(&mut directory)
+            return tick <= (4241 - coarse + verticesPerPage - 1) / verticesPerPage
+        }
+        """
+}
+
+func pageBudget() -> str {
+    return """
+        let page = gpu.MeshStreamPage(data, extra, 3, trianglesPerPage, tick)
+            if page.tier >= 3 { return 0; }
+            mesh.firstIndex = page.firstIndex
+            var uploads = gpu.RenderBudget.{ writes: 3 }
+            if page.count != 0 { uploads.writes += 1; }
+            if tick != 0 && vertexPending(tick) { uploads.writes += 1; }
+        """
+}
+
+func pageUploads() -> str {
+    return """
+        // Preserve vertex IDs so material ranges and cone data remain valid.
+            if pieces.len <= 480 || mesh.vertexCount != 4241 { return 0; }
+            if tick == 0 {
+                gpu.GpuOpWriteBuffer(out, s.clusters, 0, pieces[0..480])
+                var marks: [4241]u8
+                if !gpu.MeshVertexDirectory(data, extra, 3, pieces[480..], verticesPerPage, marks[..], vertexPages[..]) { return 0; }
+                gpu.GpuOpWriteBuffer(out, s.directory, 0, vertexPages[..].as_bytes())
+            }
+            if (page.count != 0 || vertexPending(tick)) && !gpu.GpuStreamSpatialArchive(out, s.archive, s.indices, data, extra, 3, pieces[480..], vertexPages[..].as_bytes(), trianglesPerPage, tick) { return 0; }
+            var step: MeridianClock
+            if !SetMeridianClock(&mut step, 0, tick) || !SetMeridianClock(&mut step, 1, page.tier) ||
+               !SetMeridianClock(&mut step, 2, 0) || !SetMeridianClock(&mut step, 3, page.firstIndex) { return 0; }
+            UploadMeridianClock(out, &s, &step)
+            if !camera(out, &s, mesh, tick, dir, occluders) {
+        """
+}

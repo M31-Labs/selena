@@ -1,0 +1,55 @@
+pkg fleet
+
+// All three passes share the same vertex arithmetic. The compute pass
+// folds the pivot into pose.xyz. The exact magnitude of pose.w holds
+// 13 scale bits, eight yaw bits and three fade bits, low to high.
+func rotatedVertex() -> str {
+    return """
+        let tag = abs(pose.w)
+                let upper = floor(tag / 8192.0)
+                let scale = (tag - upper * 8192.0) / 4096.0
+                let stepTag = floor(upper / 256.0)
+                let yaw = upper - stepTag * 256.0
+                let tangent = (yaw - 128.0) / 512.0
+                let divisor = 1.0 + tangent * tangent
+                let c = (1.0 - tangent * tangent) / divisor
+                let s = 2.0 * tangent / divisor
+                var local = geo.position
+                if scale < 1.0 && geo.uv.x >= 1.0 { local = vec3(0.0) }
+                let rotated = vec3f(c * local.x + s * local.z, local.y, c * local.z - s * local.x)
+                let world = pose.xyz + rotated * scale
+        """
+}
+
+func rotatedMaterials(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let oldPose = """
+        var scale = pose.w
+                var stepTag = 0.0
+                if abs(pose.w) > 1.0 {
+                    scale = 2.0 * fract(abs(pose.w))
+                    stepTag = sign(pose.w) * floor(abs(pose.w))
+                }
+                fade = stepTag
+                // The plinth occupies the next tile in the repeating UV atlas.
+                // Only the full-scale exhibit keeps it. Collapse its triangles on the fleet.
+                var local = geo.position
+                if scale < 1.0 && geo.uv.x >= 1.0 { local = vec3(0.0) }
+                let world = pose.xyz + local * scale
+        """
+    let normal = """
+        let axis = geo.normal
+                worldNormal = normalMatrix * vec3f(c * axis.x + s * axis.z, axis.y, c * axis.z - s * axis.x)
+                fade = sign(pose.w) * stepTag
+        """
+    let air = "let air = mix(vec3(0.89,0.49,0.32),vec3(0.14,0.23,0.38),smoothstep(-0.08,0.16,-v.y))\n        return mix(displayRGB(key+rim+env),air,0.70*haze)"
+    let hull = [oldPose, "worldNormal = normalMatrix * geo.normal", "surface(geo) -> color {", air]
+    let lit = [rotatedVertex(), normal, "surface(geo) -> color {\n        if !geo.frontFacing { discard }", flightHaze()]
+    if !stage(dir, "hull.sel", "hull.sel", hull[..], lit[..]) {
+        return false
+    }
+    // A silhouette must discard the same back faces as the hull. The
+    // orthographic shadow pass keeps the two-sided caster geometry.
+    let depth = ["var local = geo.position\n        if pose.w < 1.0 && geo.uv.x >= 1.0 { local = vec3(0.0) }", "pose.xyz + local * pose.w", "surface(geo) -> Fragment {"]
+    let posed = [rotatedVertex(), "world", "surface(geo) -> Fragment {\n        if !geo.frontFacing { discard }"]
+    return stage(dir, "shadow.sel", "shadow.sel", depth[0..2], posed[0..2]) && stage(dir, "occluder.sel", "occluder.sel", depth[..], posed[..])
+}

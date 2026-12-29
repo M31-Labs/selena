@@ -1,0 +1,229 @@
+// One workgroup per meshlet. Each lane can own 392 consecutive ships
+// when all 1,568 pages survive. Thirteen 32-bit words cover that case.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read fleet: [100352]vec4;
+    @group(0) @binding(2) storage read history: [100352]u32;
+    @group(0) @binding(3) storage read clusters: [30]vec4;
+    @group(0) @binding(4) storage read_write instances: [1003520]vec4;
+    @group(0) @binding(5) storage read_write args: [50]u32;
+    @group(0) @binding(6) storage read pyramid: []float;
+    @group(0) @binding(7) storage read pages: [3140]u32;
+
+    @workgroup(256) kernel cullClusters(gid: global_invocation_id) {
+        // Word-major masks keep neighboring lanes in separate banks.
+        // All shared storage together occupies 14,400 bytes.
+        shared masks: [3328]u32;
+        shared counts: [256]u32;
+        shared sums: [16]u32;
+        let lane = gid.x & 255u;
+        let batch = gid.x >> 8u;
+        let sphere = clusters[3u * batch];
+        let draw = clusters[3u * batch + 1u];
+        let cone = clusters[3u * batch + 2u];
+        let tier = u32(draw.z);
+        let resident = tier >= pages[2] && u32(draw.x) >= pages[3];
+        let flags = u32(draw.w);
+        let cull = pages[1] != 1u;
+        let fullRadius = abs(sphere.w);
+        var smallRadius = fullRadius;
+        if flags == 2u {
+            // The vertex shader collapses the stand to the local origin
+            // on small ships. Enclose both endpoints for mixed triangles.
+            smallRadius = max(fullRadius, length(sphere.xyz) + 0.00001);
+        }
+
+        // A disabled prepass binds just one zero. Recheck every contributing
+        // ship before reading deeper levels, even when its meshlets are empty.
+        let header = u32(pyramid[0]);
+        let occluders = header >> 12u;
+        let side = float(header & 4095u);
+        var depthReady = resident && cull && pages[2] == 0u && occluders > 0u && occluders <= 3u && side > 0.0 && side <= 2048.0;
+        if depthReady {
+            for (var j: u32 = 0u; j < occluders; j = j + 1u) {
+                let state = history[j];
+                if state == 0u || state > 3u { depthReady = false; }
+            }
+        }
+
+        let rows = transpose(frame.mvp);
+        let l = rows[3] + rows[0];
+        let r = rows[3] - rows[0];
+        let b = rows[3] + rows[1];
+        let t = rows[3] - rows[1];
+        let n = rows[2];
+        let f = rows[3] - rows[2];
+        let cones = pages[1] != 2u && cone.w < 1.0 && dot(rows[3].xyz, rows[3].xyz) > 0.0;
+        // The live page list stays sorted by source ID. Give each lane a
+        // contiguous range, ignoring any stale entries past its current end.
+        var pageCount = 0u;
+        if resident { pageCount = min(pages[0], 1568u); }
+        let span = (pageCount + 3u) >> 2u;
+        let start = lane * span;
+        let end = min(start + span, pageCount * 64u);
+        var count = 0u;
+        for (var first: u32 = start; first < end; first = first + 32u) {
+            let stop = min(first + 32u, end);
+            var bits = 0u;
+            for (var k: u32 = first; k < stop; k = k + 1u) {
+                let page = pages[1572u + (k >> 6u)];
+                let i = page * 64u + (k & 63u);
+                let state = history[i];
+                let phase = state >> 2u;
+                if state == 0u || tier < (phase >> 3u) || tier > ((phase + 7u) >> 3u) { continue; }
+                var hidden = false;
+                if cull {
+                    let pose = fleet[i];
+                    let word = u32(pose.w);
+                    let scale = float(word & 8191u) / 4096.0;
+                    var radius = fullRadius;
+                    if scale < 1.0 {
+                        if flags == 1u { continue; }
+                        radius = smallRadius;
+                    }
+                    // Keep a world-space margin at distant frustum planes.
+                    // Scaling the local pad alone loses it on tiny flights.
+                    radius = radius * scale + 0.00001 * frame.sun.w;
+                    let yaw = word >> 13u;
+                    let tangent = (float(yaw) - 128.0) / 512.0;
+                    let divisor = 1.0 + tangent * tangent;
+                    let c = (1.0 - tangent * tangent) / divisor;
+                    let s = 2.0 * tangent / divisor;
+                    let local = vec3f(c * sphere.x + s * sphere.z, sphere.y, c * sphere.z - s * sphere.x);
+                    let center = vec4f(pose.xyz + local * scale, 1.0);
+                    if dot(l, center) < -radius * length(l.xyz) ||
+                       dot(r, center) < -radius * length(r.xyz) ||
+                       dot(b, center) < -radius * length(b.xyz) ||
+                       dot(t, center) < -radius * length(t.xyz) ||
+                       dot(n, center) < -radius * length(n.xyz) ||
+                       dot(f, center) < -radius * length(f.xyz) { continue; }
+
+                    // The cone bounds geometric normals. Include the whole
+                    // sphere for perspective and never use a deformed cone.
+                    if cones && (flags != 2u || scale >= 1.0) {
+                        let axis = vec3f(c * cone.x + s * cone.z, cone.y, c * cone.z - s * cone.x);
+                        let delta = frame.eye.xyz - center.xyz;
+                        // The three products and their sum are exact in f32
+                        // on this grid. Rounding a unit vector moves it by
+                        // at most sqrt(3)/2048. Two grid steps cover both
+                        // vectors, including their cross term.
+                        let distance = length(delta);
+                        if distance >= 0.00001 && distance > radius {
+                            let a = floor(axis * 1024.0 + vec3f(0.5));
+                            let d = floor((delta / distance) * 1024.0 + vec3f(0.5));
+                            let edge = ceil((cone.w + (radius + 0.00001) / distance) * 1024.0);
+                            if dot(a, d) < -(edge + 2.0) * 1024.0 { continue; }
+                        }
+                    }
+
+                    // Keep two pixels beyond pixel-center rounding. Tiny
+                    // moving silhouettes can otherwise cross a depth tile
+                    // boundary on just one rasterizer. Skip self-occlusion.
+                    if depthReady && i >= occluders {
+                        let clip = frame.mvp * center;
+                        let front = clip.w - radius * length(rows[3].xyz);
+                        if front > 0.0001 && clip.z > radius * length(n.xyz) {
+                            let ndc = clip.xyz / clip.w;
+                            let extent = vec3f(length(rows[0].xyz - ndc.x * rows[3].xyz),
+                                               length(rows[1].xyz - ndc.y * rows[3].xyz),
+                                               length(rows[2].xyz - ndc.z * rows[3].xyz)) * (radius / front);
+                            let closest = ndc.z - extent.z;
+                            let pixel = (vec2f(0.5) + ndc.xy * vec2f(0.5, -0.5)) * side;
+                            let pad = extent.xy * (0.5 * side) + vec2f(2.5);
+                            let lo = vec2u(clamp(pixel - pad, vec2f(0.0), vec2f(side - 1.0)));
+                            let hi = vec2u(clamp(pixel + pad, vec2f(0.0), vec2f(side - 1.0)));
+                            // Select the finest level whose cells are at least as
+                            // wide as the padded box. Its corners cover every cell
+                            // (at most 2x2). Leave oversized bounds visible.
+                            let width = max(hi.x - lo.x, hi.y - lo.y);
+                            if width <= 32u {
+                                var shift = 2u;
+                                var base = 1u;
+                                if width > 4u { shift = 3u; base = 262145u; }
+                                if width > 8u { shift = 4u; base = 327681u; }
+                                if width > 16u { shift = 5u; base = 344065u; }
+                                let pitch = 2048u >> shift;
+                                let top = base + (lo.y >> shift) * pitch;
+                                let bottom = base + (hi.y >> shift) * pitch;
+                                let left = lo.x >> shift;
+                                let right = hi.x >> shift;
+                                let d0 = max(pyramid[top + left], pyramid[top + right]);
+                                let d1 = max(pyramid[bottom + left], pyramid[bottom + right]);
+                                hidden = max(d0, d1) + 0.0001 < closest;
+                            }
+                        }
+                    }
+                }
+                if !hidden {
+                    bits = bits | (1u << (k - first));
+                    count = count + 1u;
+                }
+            }
+            let word = (first - start) >> 5u;
+            masks[word * 256u + lane] = bits;
+        }
+
+        // Two short exclusive scans keep the original order without atomics.
+        counts[lane] = count;
+        barrier;
+        let block = lane >> 4u;
+        var rank = 0u;
+        for (var j: u32 = block * 16u; j < lane; j = j + 1u) {
+            rank = rank + counts[j];
+        }
+        if (lane & 15u) == 15u { sums[block] = rank + count; }
+        barrier;
+        for (var j: u32 = 0u; j < block; j = j + 1u) {
+            rank = rank + sums[j];
+        }
+        if lane == 255u {
+            // The resident index stream begins at pages[3]. Clear the
+            // entire command for finer tiers that have not arrived.
+            let command = batch * 5u;
+            var indices = 0u;
+            var offset = 0u;
+            if resident {
+                indices = u32(draw.y);
+                offset = u32(draw.x) - pages[3];
+            }
+            args[command] = indices;
+            args[command + 1u] = rank + count;
+            args[command + 2u] = offset;
+            args[command + 3u] = 0u;
+            args[command + 4u] = 0u;
+        }
+
+        // Drain each lane's set bits in source order. The last word's
+        // unused bits are always zero, even after a larger previous frame.
+        if count == 0u { return; }
+        for (var first: u32 = start; first < end; first = first + 32u) {
+            let word = (first - start) >> 5u;
+            var bits = masks[word * 256u + lane];
+            for (var k: u32 = first; bits != 0u; k = k + 1u) {
+                let live = bits & 1u;
+                bits = bits >> 1u;
+                if live == 0u { continue; }
+                let page = pages[1572u + (k >> 6u)];
+                let i = page * 64u + (k & 63u);
+                let phase = history[i] >> 2u;
+                let amount = phase & 7u;
+                var pose = fleet[i];
+                if amount != 0u {
+                    // Preserve the exact 21 motion bits on both sides
+                    // of a fade. The negative copy uses the finer mesh.
+                    pose.w = pose.w + float(amount << 21u);
+                    if tier == (phase >> 3u) { pose.w = -pose.w; }
+                }
+                instances[batch * 100352u + rank] = pose;
+                rank = rank + 1u;
+            }
+        }
+    }
+}

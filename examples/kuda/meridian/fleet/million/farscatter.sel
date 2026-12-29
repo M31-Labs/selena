@@ -1,0 +1,34 @@
+// The output holds the full fleet. No atomic append, overflow budget
+// or CPU readback is needed to emit the visible ships in ID order.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read poses: [948224]vec4;
+    @group(0) @binding(2) storage read masks: [44448]u32;
+    @group(0) @binding(3) storage read offsets: [14816]u32;
+    @group(0) @binding(4) storage read_write instances: [948224]vec4;
+
+    @workgroup(64) kernel scatter(gid: global_invocation_id) {
+        let page = gid.x;
+        if page >= 14816u { return; }
+        if masks[page] == 0u { return; }
+        var dst = offsets[page];
+        for (var part: u32 = 0u; part < 2u; part = part + 1u) {
+            let bits = masks[14816u + page + part * 14816u];
+            if bits == 0u { continue; }
+            let first = (page << 6u) + (part << 5u);
+            for (var j: u32 = 0u; j < 32u; j = j + 1u) {
+                if (bits & (1u << j)) != 0u {
+                    instances[dst] = poses[first + j];
+                    dst = dst + 1u;
+                }
+            }
+        }
+    }
+}

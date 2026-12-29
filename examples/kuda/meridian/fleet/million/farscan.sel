@@ -1,0 +1,46 @@
+// One group scans 256 adjacent blocks of up to 58 flights. The total
+// is the indirect instance count. Exclusive offsets preserve flight order.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read masks: [44448]u32;
+    @group(0) @binding(2) storage read_write offsets: [14816]u32;
+    @group(0) @binding(3) storage read_write args: [4]u32;
+
+    @workgroup(256) kernel scan(gid: global_invocation_id) {
+        shared ranks: [256]u32;
+        let lane = gid.x;
+        let first = lane * 58u;
+        let last = min(first + 58u, 14816u);
+        var count = 0u;
+        for (var i: u32 = first; i < last; i = i + 1u) {
+            count = count + masks[i];
+        }
+        ranks[lane] = count;
+        barrier;
+        for (var hop: u32 = 1u; hop < 256u; hop = hop << 1u) {
+            var add = 0u;
+            if lane >= hop { add = ranks[lane - hop]; }
+            barrier;
+            ranks[lane] = ranks[lane] + add;
+            barrier;
+        }
+        if lane == 255u {
+            args[0] = 6u;
+            args[1] = ranks[lane];
+            args[2] = 0u;
+            args[3] = 0u;
+        }
+        var base = ranks[lane] - count;
+        for (var j: u32 = first; j < last; j = j + 1u) {
+            offsets[j] = base;
+            base = base + masks[j];
+        }
+    }
+}

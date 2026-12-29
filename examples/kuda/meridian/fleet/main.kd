@@ -113,7 +113,8 @@ func fleet(dir: str, automatic: bool) -> bool uses /fs:rw, /io/stderr:wo {
 }
 
 func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo {
-    let moving = os.argc() >= 3 && os.argv(2) == "--motion"
+    let million = os.argc() >= 3 && os.argv(2) == "--million"
+    let moving = million || (os.argc() >= 3 && os.argv(2) == "--motion")
     let large = moving || (os.argc() >= 3 && os.argv(2) == "--spatial")
     var n: usize = 2
     if large {
@@ -121,7 +122,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo {
     }
     let automatic = os.argc() == n + 1 && os.argv(n) == "--auto"
     if os.argc() != n && !automatic {
-        eprintln("usage: kuda run examples/kuda/meridian/fleet -- NEW-DIR [--spatial|--motion] [--auto]")
+        eprintln("usage: kuda run examples/kuda/meridian/fleet -- NEW-DIR [--spatial|--motion|--million] [--auto]")
         return 2
     }
     let dir = os.argv(1)
@@ -129,7 +130,7 @@ func main() -> i32 uses /env:ro, /fs:rw, /io/stderr:wo {
         eprintln("choose a fresh output directory")
         return 1
     }
-    if (large && !spatial(dir, automatic, moving)) || (!large && !fleet(dir, automatic)) {
+    if (large && !spatial(dir, automatic, moving, million)) || (!large && !fleet(dir, automatic)) {
         eprintln("could not assemble the Meridian fleet")
         return 1
     }

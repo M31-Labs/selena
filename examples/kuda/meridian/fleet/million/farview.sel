@@ -1,0 +1,66 @@
+// One invocation visits a 64-ship flight. Store every leaf's count and
+// two membership masks, including zeros for pruned branches and leaves.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read poses: [948224]vec4;
+    @group(0) @binding(2) storage read leaves: [14816]vec4;
+    @group(0) @binding(3) storage read branches: [1852]vec4;
+    @group(0) @binding(4) storage read clock: [4]u32;
+    @group(0) @binding(5) storage read_write masks: [44448]u32;
+
+    @workgroup(64) kernel classify(gid: global_invocation_id) {
+        let page = gid.x;
+        if page >= 14816u { return; }
+        let rows = transpose(frame.mvp);
+        let l = rows[3] + rows[0];
+        let r = rows[3] - rows[0];
+        let b = rows[3] + rows[1];
+        let t = rows[3] - rows[1];
+        let n = rows[2];
+        let f = rows[3] - rows[2];
+        var count = 0u;
+        var lower = 0u;
+        var upper = 0u;
+        var start = 0u;
+        if clock[2] == 3u { start = 2u; }
+        for (var j: u32 = start; j < 66u; j = j + 1u) {
+            var node = vec4f(0.0);
+            if j == 0u {
+                node = branches[page >> 3u];
+            } else if j == 1u {
+                node = leaves[page];
+            } else {
+                let ship = poses[(page << 6u) + (j - 2u)];
+                node = vec4f(ship.xyz, frame.sun.w * (float(u32(ship.w) & 127u) / 512.0));
+            }
+            let center = vec4f(node.xyz, 1.0);
+            let radius = node.w;
+            let inView =
+                dot(l, center) >= -radius * length(l.xyz) &&
+                dot(r, center) >= -radius * length(r.xyz) &&
+                dot(b, center) >= -radius * length(b.xyz) &&
+                dot(t, center) >= -radius * length(t.xyz) &&
+                dot(n, center) >= -radius * length(n.xyz) &&
+                dot(f, center) >= -radius * length(f.xyz);
+            if !inView {
+                if j < 2u { break; }
+                continue;
+            }
+            if j >= 2u {
+                let bit = 1u << ((j - 2u) & 31u);
+                if j < 34u { lower = lower | bit; } else { upper = upper | bit; }
+                count = count + 1u;
+            }
+        }
+        masks[page] = count;
+        masks[14816u + page] = lower;
+        masks[29632u + page] = upper;
+    }
+}

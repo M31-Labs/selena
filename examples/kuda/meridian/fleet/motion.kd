@@ -51,13 +51,19 @@ func expansion() -> str {
         """
 }
 
-func motion(dir: str, plain: str, lod: str, triangles: str) -> bool uses /fs:rw, /io/stderr:wo {
+func motion(dir: str, plain: str, lod: str, triangles: str, million: bool) -> bool uses /fs:rw, /io/stderr:wo {
     let empty: [1]str = [""]
     let shaders: [6]str = ["fleet/motion/animate.sel", "fleet/motion/refit.sel", "fleet/motion/traverse.sel", "fleet/motion/visibility.sel", "fleet/motion/meshlets.sel", "fleet/motion/graph.sel"]
     let targets: [6]str = ["animate.sel", "refit.sel", "traverse.sel", "visibility.sel", "meshlets.sel", "scene.sel"]
-    for i in 0..shaders.len {
-        if !stage(dir, shaders[i], targets[i], empty[0..0], empty[0..0]) {
+    if million {
+        if !millionShaders(dir) {
             return false
+        }
+    } else {
+        for i in 0..shaders.len {
+            if !stage(dir, shaders[i], targets[i], empty[0..0], empty[0..0]) {
+                return false
+            }
         }
     }
     let imports = """
@@ -116,8 +122,17 @@ func motion(dir: str, plain: str, lod: str, triangles: str) -> bool uses /fs:rw,
     let slots = "let s = AllocateMeridian(&mut slots)"
     let parameters = "if !camera(out, &s, mesh, tick, dir, occluders) {"
     let keys: [14]str = [hull, scratch, entry, levels, upload, meshData, farPlane, plain, readMesh, initialBudget, cold, policy, slots, parameters]
-    let values: [14]str = [imports, "const trianglesPerPage: u32 = 1365", expansion(), setup, build, "return true", "32.0f32 * r", lod, "var mesh = gpu.ReadMeshLOD(data, extra, 3)", budget, "textures: 2, writes: 8", "var occluders: u32\n    if tick >= 16 && page.tier == 0 { occluders = chooseDepth(side, dir, last, previous, middle, far); }", pieces, submit]
+    var values: [14]str = [imports, "const trianglesPerPage: u32 = 1365", expansion(), setup, build, "return true", "32.0f32 * r", lod, "var mesh = gpu.ReadMeshLOD(data, extra, 3)", budget, "textures: 2, writes: 8", "var occluders: u32\n    if tick >= 16 && page.tier == 0 { occluders = chooseDepth(side, dir, last, previous, middle, far); }", pieces, submit]
     let labels: [3]str = ["Study 05 &nbsp; / &nbsp; The fleet", "494–4,504 triangles", "64 ships &nbsp; / &nbsp; 3 levels"]
-    let info: [3]str = ["Study 08 &nbsp; / &nbsp; Trade winds", triangles, "100,352 ships &nbsp; / &nbsp; GPU animation"]
+    var info: [3]str = ["Study 08 &nbsp; / &nbsp; Trade winds", triangles, "100,352 ships &nbsp; / &nbsp; GPU animation"]
+    if million {
+        values[0] = millionImports()
+        values[1] = pageStorage()
+        values[6] = "112.0f32 * r"
+        values[9] = pageBudget()
+        values[13] = pageUploads()
+        info[0] = "Study 09 &nbsp; / &nbsp; High tide"
+        info[2] = "1,048,576 ships &nbsp; / &nbsp; GPU paging"
+    }
     return stage(dir, "main.kd", "main.kd", keys[..], values[..]) && stage(dir, "index.html", "index.html", labels[..], info[..])
 }
