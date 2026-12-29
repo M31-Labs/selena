@@ -5,6 +5,160 @@ or overlapping stacks through Kuda's `std.scene3d` GPU runtime. Switch modes
 in the browser to see how Kuda groups objects and how many bytes it sends
 each frame.
 
+## Generate a part, inspect it and export it
+
+Run these from the checkout root. Give each command a new directory.
+The hub accepts whole micrometres. The grip samples a tapered, twisted
+profile with two knurled bands. Stop each preview with Ctrl+C before
+starting another on the same port.
+
+```sh
+bin/kuda run examples/kuda/turntable -- hub dist/my-hub --bore-um=24000 --grooves=3 --tolerance-um=4 --stl
+bin/kuda run dist/my-hub/scene.sel
+bin/kuda run examples/kuda/turntable -- grip dist/my-grip
+bin/kuda run dist/my-grip/scene.sel
+bin/kuda run examples/kuda/turntable -- grip dist/my-fine-grip --fine --stl
+```
+
+Each export reopens `scene.glb` and checks its position, normal, UV and
+index records. Add `--stl` for a binary `scene.stl` with millimetre coordinates
+and Z up. GLB uses metres and Y up. It repeats each triangle's corners to
+preserve hard edges. The viewer applies a Selena satin steel shader.
+Other viewers use the GLB's brass material.
+
+| Hub option | Default | Range |
+|---|---:|---|
+| `--diameter-um` | 80000 | Even, 48000 to 240000 |
+| `--bore-um` | 24000 | Even, 6000 to the outer diameter minus 32000 |
+| `--height-um` | 36000 | 24000 to 120000 and at least 20000 + 4000 per groove |
+| `--grooves` | 3 | 0 to 6 |
+| `--tolerance-um` | 4 | 1 to 100, applied separately to the profile and revolution |
+
+The command prints one JSON record. `vertices` counts welded vertices.
+`glb_vertices` counts exported corners. The hub's profile fit and circular
+chord bounds add conservatively. For an export, include the maximum
+measured vertex displacement in `glb_rounding_um` or `stl_rounding_um`.
+The grip has a sampling resolution and no analytic fit guarantee.
+Check fits and downstream tolerances independently before fabrication.
+
+To keep a part's properties with your simulation inputs, redirect stdout.
+The center and inertia refer to the source mesh in millimetres with Z up,
+even when you export only a Y-up GLB.
+
+```sh
+bin/kuda run examples/kuda/turntable -- hub dist/bearing --bore-um=26000 > bearing.json
+```
+
+The viewer accepts at most 524,288 imported vertices. Turntable includes
+a preview project for at most 174,762 triangles. Larger parts report
+`"preview":false` and keep their full export resolution. The fine grip
+uses 1,536 points on each of 640 sections and exports 1,966,080 triangles.
+
+### Use the geometry library
+
+Import `std.selena` in an integrated Kuda project. Supply a closed section
+without repeating its first point. Use the plan's counts to size the output
+slices. Mesh functions return a layout with a zero `status` on success.
+
+- [TurnBezier, TurnPlan and TurnMesh](../adapter/kuda/stdlib/shape.kd)
+  fit cubic profiles and revolve an integer radius and height section
+  around Z. A positive inner radius defines a through bore. See the
+  [grooved hub](../examples/kuda/turntable/hub.kd).
+- [LoftPlan and LoftMesh](../adapter/kuda/stdlib/loft.kd) join corresponding
+  XY points at increasing Z stations. Each ring must wind once around the
+  axis and keep strictly increasing or decreasing angular order. The checks
+  reject folds. The [grip](../examples/kuda/turntable/grip.kd) shows how
+  to place more stations near small features.
+- [SolidProperties](../adapter/kuda/stdlib/mass.kd) integrates a closed,
+  outward-oriented triangle mesh with uniform density. Use just the populated
+  millimetre coordinates and indices. The result describes the faceted mesh
+  in its original Z-up frame. It reports surface area, volume, centroid and
+  centroidal inertia in xx, yy, zz, xy, xz, yz order. The last three entries
+  are signed tensor entries. Multiply volume in mm³ and inertia in mm⁵ by
+  density in kg/mm³ to obtain kg and kg·mm². The balance checks can catch
+  missing faces but cannot establish manifold topology or rule out
+  self-intersections.
+
+### Shape a surface in Selena
+
+Inside a material, combine signed distances in the same coordinate frame.
+This cuts a round bore through a rounded box. Negative values are inside.
+A zero blend width keeps a sharp intersection.
+
+```selena
+let body = sdBox(p, vec3(0.45, 0.18, 0.32), 0.025)
+let hole = sdCylinder(p, 0.09, 0.23)
+let d = sdSubtract(body, hole, 0.0)
+```
+
+Use `sdRect`, `sdCircle` and `sdSegment` for profiles. Use `sdRevolve`
+to map a 3D point to a 2D radial section or `sdExtrude` to give a profile
+depth. Other built-ins include `sdSphere`, `sdCapsule`, `sdTorus`, `sdShell`,
+`sdUnion`, `sdIntersection` and `bezier3`. See the [distant runners](../examples/kuda/procession/distance.sel).
+Shader distances affect rendering. Exportable surfaces need explicit mesh
+geometry from the Kuda side.
+
+## Animate a crowd on the GPU
+
+```sh
+bin/kuda check examples/kuda/procession/scene.sel
+bin/kuda run examples/kuda/procession/scene.sel
+```
+
+[Procession](../examples/kuda/procession/scene.sel) updates 65,536 runners at
+a fixed 60 Hz simulation step. The clock advances at most four steps per
+display frame. Drag to change the camera and use **Reset view** to return to
+the automatic orbit.
+
+1. [Routes](../examples/kuda/procession/routes.sel) writes an immutable
+   position for each runner and step. Each counterflow lane has a cyclic
+   row offset. [Flow](../examples/kuda/procession/flow.sel) inverts that
+   offset to find at most eight neighbors in a three-by-three region.
+   Each runner yields, sidesteps and advances its gait. The limited lane
+   width and speed bounds make that search sufficient for this track.
+   The model does not resolve arbitrary rigid-body collisions.
+2. The kernels keep positions on a 1/16,384 m grid and gait phase in
+   1/1,048,576 cycles. This keeps an interaction decision independent of
+   floating-point contraction. The renderer still uses floating-point
+   transforms. A runner keeps its own history even outside the camera.
+3. [Visibility](../examples/kuda/procession/cull.sel) builds a stable
+   order and three draws without a CPU visibility readback. Nearby runners
+   within 28 m of the camera in the ground plane get up to 512 rig slots.
+   [Skinning](../examples/kuda/procession/skin.sel) blends procedural idle,
+   walk and run motion, solves both knees and composes 13 joint transforms.
+   It deforms the 320-triangle [rest pose](../examples/kuda/procession/figure.kd)
+   once for the runner and shadow passes. More distant runners and overflow
+   use animated, depth-tested silhouettes.
+4. [The audit pass](../examples/kuda/procession/audit.sel) returns a
+   64-byte diagnostic record. It includes directed contacts, pose counts
+   and samples from the joint palette. A pair can count in both directions.
+   Feedback never drives the simulation clock.
+
+Use `import source "figure.kd"` in a stream's `main.kd` for a helper in the
+same package. The compiler stages up to 32 explicitly named sibling source
+files. Keep shader imports in `main.kd`. A procedural vertex stream can
+request an opaque depth write with `render { blend opaque depth write }`
+and a corresponding `depth(...)` attachment. This keeps distant figures
+in the correct order even when the compacted order differs from depth.
+
+To compare against a run with neighbor interaction disabled, run from the
+checkout with the native replay tools available. Use fresh output paths.
+
+```sh
+export SELENA="$PWD/bin/selena"
+kuda run adapter/kuda/native/replay -- examples/kuda/procession dist/runners
+mkdir dist/solo-trace
+kuda run adapter/kuda/native/crowdcheck -- dist/runners --no-interaction dist/solo-trace
+kuda run adapter/kuda/native/replay -- --trace dist/solo-trace dist/solo
+kuda run adapter/kuda/native/crowdcheck -- dist/runners dist/solo
+```
+
+On WSL, add `--windows` after `--` on both replay commands for the Windows
+Vulkan driver. The checker compares the inputs, pipeline table and frame
+bytes, allowing only the control bit and its checksum to change. It checks
+every draw range, requires zero contacts in the control and verifies that
+joint samples, gait phases and clip populations change.
+
 ## Compile a render graph
 
 From the Selena checkout with the [integrated SDK](#build-the-compiler),

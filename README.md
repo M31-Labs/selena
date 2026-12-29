@@ -4,6 +4,24 @@ Selena is Kuda’s shader language. Write materials and compute
 kernels in the same `.sel` file. Selena checks their interfaces and emits GPU
 shaders, typed host bindings and a plan for dispatching kernels and drawing.
 
+## Shape a part or animate a crowd
+
+With the [integrated SDK](docs/kuda.md#build-the-compiler), export a grooved
+hub, open its inspection view or run the crowd example from this checkout.
+
+```sh
+bin/kuda run examples/kuda/turntable -- hub dist/hub --stl
+bin/kuda run dist/hub/scene.sel
+bin/kuda run examples/kuda/procession/scene.sel
+```
+
+[Turntable](docs/kuda.md#generate-a-part-inspect-it-and-export-it) takes
+micrometre dimensions and returns mesh counts, fit bounds, volume, centroid
+and inertia. It also makes a fluted grip with up to 1,966,080 triangles.
+[Procession](docs/kuda.md#animate-a-crowd-on-the-gpu) simulates 65,536
+runners, blending idle, walk and run motion on the GPU. Nearby runners
+use skinned meshes and distant runners use animated silhouettes.
+
 ## Orbit the Meridian airship
 
 From the checkout with the [integrated Kuda compiler](docs/kuda.md#build-the-compiler), run
