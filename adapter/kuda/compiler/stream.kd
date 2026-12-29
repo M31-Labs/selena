@@ -372,7 +372,7 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     }
     var request: LevelSource
     if !levelSource(lexer.src, &mut request) {
-        eprintln("use @mesh_bank(assets,coarse,middle,page,slots,budget) or one @mesh_lod(2..16) or embed authored levels.bin, and at most one @meshlets(...), @spatial_meshlets(...) or @paged_meshlets(...) with one positive count per level and at most 64 total")
+        eprintln("use @mesh_bank(assets,coarse,middle,page,heap(vertices),budget) or one @mesh_lod(2..16) or embed authored levels.bin, and at most one @meshlets(...), @spatial_meshlets(...) or @paged_meshlets(...) with one positive count per level and at most 64 total")
         return false
     }
     if !stageProducer(app, lexer.src, &request) {

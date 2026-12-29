@@ -77,10 +77,10 @@ func convoyStorage() -> str {
 
 func convoySubmit() -> str {
     return """
-        // Pool the space for two maximum-size pages into one heap.
-            let pinned = @mesh_bank(6, 96, 384, 2880, 2, 409600)
+        let pinned = @mesh_bank(6, 96, 384, 2880, heap(5760), 409600)
             // Include the cone table, six moves and both traversal maps.
-            if BankBytes + 144 > 409600 || BankVertices != 8640 || BankIndices != 8640 || pinned.len != 92160 { return 0; }
+            if BankBytes + 144 > 409600 || BankPinnedVertices != 2880 || BankHeapVertices != 5760 ||
+               BankIndices != BankVertices || pinned.len != 92160 { return 0; }
             let mesh = gpu.Mesh.{ vertexCount: BankVertices, indexCount: BankIndices, partCount: 6, radius: 1.0f32 }
             let dir = direction(tick, x, y)
             let prior = wire.ReadU32LE(&mut current)
