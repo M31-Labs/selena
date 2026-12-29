@@ -361,6 +361,108 @@ func streamed(data: []u8, extra: []u8, order: []u8) {
         assert(frame[lastVertex + k] == data[192 + k])
     }
     assert(gpu.GpuOpSubmit(frame[..]) != 0)
+    assert(gpu.MeshVertexDirectory(data, extra, 3, order, 1, marks[..], directory[..]))
+    demandWindow(data, extra, order, directory[..])
+}
+
+// Charge four cached vertices, three staging slots, eighteen indices and
+// the 32-byte directory once. Warm frames can transfer one vertex at a time.
+func demandWindow(data: []u8, extra: []u8, order: []u8, mut directory: []mut u8) {
+    let v: u32 = 65537
+    let i: u32 = 65538
+    let pages = directory.as_bytes()
+    var q = gpu.MeshDemand.{ capacity: 3, budget: 328 }
+    var digest: [32]u8
+    var frame: [288]u8
+    assert(gpu.GpuBeginFrameV2(frame[..], 80, 1, 1, 1, digest[..].as_bytes()))
+    for j in 96..288 { frame[j] = 0xa5 }
+    let saved = frame
+    // Check both the planner and recorder. A rejected request must leave
+    // the frame retryable, including the header, commands and bulk bytes.
+    for j in 0..9 {
+        var bad = q
+        var triangles: u32 = 1
+        if j == 0 { bad.tier = 3 }
+        if j == 1 { bad.ready = 1 }
+        if j == 2 { bad.cursor = 1 }
+        if j == 3 { bad.cursor = 1; bad.ready = 5 }
+        if j == 4 { bad.cursor = 7; bad.ready = 4 }
+        if j == 5 { bad.capacity = 2 }
+        if j == 6 { bad.budget = 327 }
+        if j == 7 { triangles = 0 }
+        if j == 8 { triangles = 3; bad.cursor = 4; bad.ready = 4 }
+        assert(gpu.MeshDemandWindow(data, extra, 3, pages, triangles, bad).bytes == 0)
+        assert(!gpu.GpuStreamSpatialWindow(frame[..], v, i, data, extra, 3, order, pages, triangles, bad))
+    }
+    put(directory, 12, 4)
+    assert(gpu.MeshDemandWindow(data, extra, 3, pages, 1, q).bytes == 0)
+    put(directory, 12, 1)
+    put(directory, 4, 2)
+    assert(!gpu.GpuStreamSpatialWindow(frame[..], v, i, data, extra, 3, order, pages, 1, q))
+    put(directory, 4, 4)
+    put(directory, 16, 4)
+    assert(!gpu.GpuStreamSpatialWindow(frame[..], v, i, data, extra, 3, order, pages, 1, q))
+    put(directory, 16, 0)
+    assert(!gpu.GpuStreamSpatialWindow(frame[0..287], v, i, data, extra, 3, order, pages, 1, q))
+    for j in 0..frame.len { assert(frame[j] == saved[j]) }
+
+    // Pause midway through each finer index range. Resume at the previous
+    // cursor and keep completed index pages across a later vertex eviction.
+    let demand = [0u32, 0u32, 2u32, 0u32, 0u32, 1u32, 0u32, 0u32, 2u32, 0u32]
+    let cursor = [1u32, 2u32, 2u32, 3u32, 4u32, 4u32, 5u32, 6u32, 6u32, 6u32]
+    let first = [15u32, 15u32, 15u32, 9u32, 9u32, 9u32, 9u32, 0u32, 0u32, 0u32]
+    for j in 0..demand.len {
+        q.tier = demand[j]
+        let w = gpu.MeshDemandWindow(data, extra, 3, pages, 1, q)
+        assert(w.bytes == 328 && w.cursor == cursor[j] && w.page.firstIndex == first[j])
+        var tier: u32
+        if first[j] == 15 { tier = 2 } else if first[j] == 9 { tier = 1 }
+        assert(w.page.tier == tier)
+        var ready: u32 = 4
+        if j == 0 || q.tier == 2 { ready = 3 }
+        var begin = q.ready
+        if begin > ready { begin = ready }
+        assert(w.begin == begin && w.ready == ready)
+        let vertices = (ready - begin) * 32
+        let indices = (cursor[j] - q.cursor) * 3
+        assert(w.page.count == indices)
+        var commands: usize = 8
+        if j == 0 { commands += 24 }
+        if vertices != 0 { commands += 24 }
+        if indices != 0 { commands += 24 }
+        assert(gpu.GpuBeginFrameV2(frame[..], commands, 1, 1, 1, digest[..].as_bytes()))
+        let before = frame
+        assert(gpu.GpuStreamSpatialWindow(frame[..], v, i, data, extra, 3, order, pages, 1, q))
+        if commands == 8 {
+            for n in 0..frame.len { assert(frame[n] == before[n]) }
+        }
+        let b = frame[..].as_bytes()
+        assert(get(b, 36) == (commands - 8) as u32)
+        var at: usize = 104
+        if j == 0 {
+            assert(get(b, at) == i && get(b, at + 4) == 72)
+            at += 24
+        }
+        if vertices != 0 {
+            assert(get(b, at) == v && get(b, at + 4) == 0 && get(b, at + 12) == vertices)
+            let dst = get(b, at + 8) as usize
+            for k in 0..((ready - begin) as usize) {
+                let id = get(pages, 16 + ((begin as usize) + k) * 4) as usize
+                for n in 0..32 { assert(b[dst + k * 32 + n] == data[160 + id * 32 + n]) }
+            }
+            at += 24
+        }
+        if indices != 0 {
+            let offset = 18 - cursor[j] * 3
+            assert(w.page.offset == offset && get(b, at) == i && get(b, at + 4) == offset * 4)
+            assert(get(b, at + 12) == 12)
+            let dst = get(b, at + 8) as usize
+            for n in 0..12 { assert(b[dst + n] == order[(offset as usize) * 4 + n]) }
+        }
+        assert(gpu.GpuOpSubmit(frame[..]) != 0)
+        q.ready = w.ready
+        q.cursor = w.cursor
+    }
 }
 
 func mapUpload() {

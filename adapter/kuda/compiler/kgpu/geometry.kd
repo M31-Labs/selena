@@ -536,22 +536,94 @@ func Geometry() -> str {
             return true
         }
 
+        // Keep this request in producer state, independent of the frame
+        // number. Commit the next cursors only after successful submission.
+        struct MeshDemand {
+            tier: u32,
+            ready: u32,
+            cursor: u32,
+            capacity: u32,
+            budget: u32,
+        }
+
+        struct MeshWindow {
+            page: MeshPage,
+            begin: u32,
+            ready: u32,
+            cursor: u32,
+            bytes: u32,
+        }
+
+        // Charge the draw cache, staging window, directory and immutable
+        // index store before recording anything. A zero byte count rejects
+        // the request. A falling target can release many ranks at once.
+        func MeshDemandWindow(data: []u8, extra: []u8, levels: u32, directory: []u8, triangles: u32, q: MeshDemand) -> MeshWindow {
+            var empty: MeshWindow
+            let m = ReadMeshLOD(data, extra, levels)
+            if m.partCount == 0 || q.tier >= levels || q.capacity == 0 || q.capacity > 524288 ||
+               directory.len != ((m.vertexCount + levels + 1) as usize) * 4 { return empty; }
+            let limit = word(directory, (levels as usize) * 4)
+            let coarse = word(directory, 0)
+            if limit == 0 || limit > q.capacity || coarse == 0 || coarse > q.capacity ||
+               q.ready > m.vertexCount || (q.cursor == 0 && q.ready != 0) ||
+               (q.cursor != 0 && q.ready < coarse) || q.cursor > m.indexCount / 3 { return empty; }
+            var end: u32
+            for i in 0..(levels as usize) {
+                let n = word(directory, i * 4)
+                if n < end { return empty; }
+                end = n
+            }
+            if end != m.vertexCount { return empty; }
+            var w: MeshWindow
+            w.bytes = (m.vertexCount + q.capacity) * 32 + m.indexCount * 4 + (directory.len as u32)
+            if w.bytes > q.budget { return empty; }
+            w.page = MeshStreamPage(data, extra, levels, triangles, q.cursor)
+            if w.page.tier >= levels { return empty; }
+            w.ready = coarse
+            w.cursor = q.cursor
+            if q.cursor != 0 {
+                let target = word(directory, ((levels - 1 - q.tier) as usize) * 4)
+                w.begin = q.ready
+                if w.begin > target { w.begin = target; }
+                w.ready = w.begin + limit
+                if w.ready > target { w.ready = target; }
+                // Index writes prepend immutable triangles. Stop at the
+                // requested tier and retain any previous partial prefix.
+                let prior = MeshStreamPage(data, extra, levels, triangles, q.cursor - 1)
+                if prior.count == 0 { return empty; }
+                if prior.tier <= q.tier {
+                    w.page = prior
+                    w.page.count = 0
+                }
+            }
+            if w.page.count != 0 { w.cursor += 1; }
+            return w
+        }
+
+        // The staging window is reused at byte offset zero on every upload.
+        func GpuStreamSpatialWindow(mut b: []mut u8, window: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, directory: []u8, triangles: u32, q: MeshDemand) -> bool {
+            let w = MeshDemandWindow(data, extra, levels, directory, triangles, q)
+            if w.bytes == 0 { return false; }
+            return streamMesh(b, window, indices, data, extra, levels, order, directory, triangles, q.cursor, w)
+        }
+
         // Allocate the shared vertices and full index capacity once.
         func GpuStreamSpatialMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, triangles: u32, tick: u32) -> bool {
-            return streamMesh(b, vertices, indices, data, extra, levels, order, order[0..0], triangles, tick)
+            return streamMesh(b, vertices, indices, data, extra, levels, order, order[0..0], triangles, tick, MeshWindow.{ })
         }
 
         // A graph-owned archive receives records in first-use order.
         // The GPU can fill its vertex cache independently of the producer.
         func GpuStreamSpatialArchive(mut b: []mut u8, archive: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, directory: []u8, triangles: u32, tick: u32) -> bool {
             if directory.len == 0 { return false; }
-            return streamMesh(b, archive, indices, data, extra, levels, order, directory, triangles, tick)
+            return streamMesh(b, archive, indices, data, extra, levels, order, directory, triangles, tick, MeshWindow.{ })
         }
 
-        func streamMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, directory: []u8, triangles: u32, tick: u32) -> bool {
+        func streamMesh(mut b: []mut u8, vertices: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, directory: []u8, triangles: u32, tick: u32, window: MeshWindow) -> bool {
             let m = ReadMeshLOD(data, extra, levels)
             if m.partCount == 0 || !meshHandles(vertices, indices) || order.len != (m.indexCount as usize) * 4 { return false; }
-            let page = MeshStreamPage(data, extra, levels, triangles, tick)
+            var page = window.page
+            if window.bytes == 0 { page = MeshStreamPage(data, extra, levels, triangles, tick); }
             if page.tier >= levels { return false; }
             var at: u32
             var count: u32
@@ -571,7 +643,10 @@ func Geometry() -> str {
                 let limit = word(directory, header - 4)
                 if coarse == 0 || coarse > m.vertexCount || limit == 0 || limit > 524288 ||
                     word(directory, header - 8) != m.vertexCount { return false; }
-                if tick == 0 {
+                if window.bytes != 0 {
+                    at = window.begin
+                    count = window.ready - at
+                } else if tick == 0 {
                     count = coarse
                 } else if tick <= (m.vertexCount - coarse + limit - 1) / limit {
                     at = coarse + (tick - 1) * limit
@@ -598,7 +673,9 @@ func Geometry() -> str {
                 GpuOpWriteBuffer(b, vertices, 0, data[start..(start + (count as usize) * 32)])
             } else if count != 0 {
                 let dst = bulkSpace(b, (count as usize) * 32)
-                if dst == 0 || record(b, 0x30, 4, vertices, at * 32, dst as u32, count * 32, 0) == 0 { return false; }
+                var offset = at * 32
+                if window.bytes != 0 { offset = 0; }
+                if dst == 0 || record(b, 0x30, 4, vertices, offset, dst as u32, count * 32, 0) == 0 { return false; }
                 for i in 0..(count as usize) {
                     let id = word(directory, header + ((at as usize) + i) * 4)
                     let src = start + (id as usize) * 32
