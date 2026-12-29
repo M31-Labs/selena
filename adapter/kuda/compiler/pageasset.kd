@@ -70,7 +70,7 @@ func pageRuntime() -> str {
 
 // Scan tokens rather than searching for source text. Comments, literals,
 // whitespace and the choice of generated or authored LODs are immaterial.
-func pageBindings(src: str, out: &mut Code) -> bool {
+func pageBindings(src: str, out: &mut Code, bank: bool) -> bool {
     var p = ShaderCursor.{ src: src }
     var at: usize
     var flags: u32
@@ -79,14 +79,14 @@ func pageBindings(src: str, out: &mut Code) -> bool {
         let start = p.start
         var replacement = ""
         var bit: u32
-        if p.token == "gpu" {
+        if !bank && p.token == "gpu" {
             shaderToken(&mut p)
             if p.token != "." { continue; }
             shaderToken(&mut p)
             if p.token == "WriteMeshBatch" { replacement = "PagedBatch"; bit = 1; }
             if p.token == "MeshVertexDirectory" { replacement = "PagedDirectory"; bit = 2; }
             if p.token == "GpuStreamSpatialWindow" { replacement = "StreamGeometryRange"; bit = 4; }
-        } else if p.token == "@" {
+        } else if !bank && p.token == "@" {
             shaderToken(&mut p)
             if p.token != "embed_bytes" { continue; }
             shaderToken(&mut p)
@@ -104,7 +104,11 @@ func pageBindings(src: str, out: &mut Code) -> bool {
             while p.at < src.len && p.token != "{" && p.token != "uses" { shaderToken(&mut p); }
             if p.token != "{" { return false; }
             put(out, str.slice(src, at, p.start))
-            put(out, "uses /fs:ro, /gpu:rw ")
+            if bank {
+                put(out, "uses /fs:rw, /gpu:rw, /io/stderr:wo ")
+            } else {
+                put(out, "uses /fs:ro, /gpu:rw ")
+            }
             at = p.start
             flags |= 64
             continue
@@ -117,26 +121,35 @@ func pageBindings(src: str, out: &mut Code) -> bool {
         }
     }
     put(out, str.slice(src, at, src.len))
+    if bank { return flags == 64 && out.n < out.data.len; }
     return flags == 127 && out.n < out.data.len
+}
+
+func pageProgram(app: str, bank: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    var buf: [4096]u8
+    var source: [131072]u8
+    var c = Code.{ data: source[..] }
+    let mainFile = fs.mmap_ro(joined(buf[..], app, "main.kd"))
+    if mainFile.err != 0 { return false; }
+    let ok = pageBindings(str.from_bytes(mainFile.val), &mut c, bank)
+    fs.munmap(mainFile.val)
+    if !ok {
+        if bank { eprintln("@mesh_bank requires a SceneFrame entry point with inferred capabilities"); return false; }
+        eprintln("@paged_meshlets requires SceneFrame, a KSM2 mesh, a material batch, a vertex directory and a spatial window")
+        return false
+    }
+    if !emit(app, "main.kd", source[0..c.n]) { return false; }
+    return true
 }
 
 func stageGeometry(app: str, pkgName: str, stock: bool, m: &MeshletSource) -> bool uses /fs:rw, /io/stderr:wo {
     var prefix: usize
     for i in 0..m.levels { prefix += m.groups[i] * 48; }
     if !packGeometry(app, prefix, m.levels) { return false; }
+    if !pageProgram(app, false) { return false; }
     var buf: [4096]u8
-    var source: [131072]u8
+    var source: [24576]u8
     var c = Code.{ data: source[..] }
-    let mainFile = fs.mmap_ro(joined(buf[..], app, "main.kd"))
-    if mainFile.err != 0 { return false; }
-    let ok = pageBindings(str.from_bytes(mainFile.val), &mut c)
-    fs.munmap(mainFile.val)
-    if !ok {
-        eprintln("@paged_meshlets requires SceneFrame, a KSM2 mesh, a material batch, a vertex directory and a spatial window")
-        return false
-    }
-    if !emit(app, "main.kd", source[0..c.n]) { return false; }
-    c.n = 0
     put(&mut c, "pkg ")
     put(&mut c, pkgName)
     put(&mut c, "\n\nimport (\n    std.crypto\n    std.wire\n    ")
@@ -173,7 +186,7 @@ func pageSourceChecks() -> bool {
         """
     var buf: [512]u8
     var c = Code.{ data: buf[..] }
-    if !pageBindings(src, &mut c) { return false; }
+    if !pageBindings(src, &mut c, false) { return false; }
     let result = str.from_bytes(buf[0..c.n])
     return str.contains(result, "// @embed_bytes(\"scene.ksm\")") && str.contains(result, "uses /fs:ro, /gpu:rw {") &&
         str.contains(result, "PagedModel() PagedLevels()") && str.contains(result, "PagedBatch() PagedDirectory() StreamGeometryRange()")

@@ -296,5 +296,5 @@ func meshletChecks() -> bool {
         return false
     }
     data[736] = 18
-    return buildMeshlets(model, b"", groups[0..1], b[..]) == 0 && spatialChecks() && pagePackChecks() && pageSourceChecks()
+    return buildMeshlets(model, b"", groups[0..1], b[..]) == 0 && spatialChecks() && pagePackChecks() && pageSourceChecks() && bankChecks()
 }

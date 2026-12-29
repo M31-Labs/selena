@@ -12,6 +12,7 @@ struct LevelSource {
     embedded: bool,
     paged: bool,
     levels: u32,
+    bank: MeshBank,
     start: usize,
     end: usize,
     meshlets: MeshletSource,
@@ -49,6 +50,10 @@ func levelSource(src: str, request: &mut LevelSource) -> bool {
         }
         let start = p.start
         shaderToken(&mut p)
+        if p.token == "mesh_bank" {
+            if !bankSource(&mut p, start, &mut request.bank) { return false; }
+            continue
+        }
         if p.token == "meshlets" || p.token == "spatial_meshlets" || p.token == "paged_meshlets" {
             request.paged = p.token == "paged_meshlets"
             request.meshlets.spatial = p.token != "meshlets"
@@ -96,6 +101,9 @@ func levelSource(src: str, request: &mut LevelSource) -> bool {
         }
     }
     let n = request.meshlets.levels
+    if request.bank.count != 0 {
+        return !request.embedded && request.levels == 0 && n == 0
+    }
     if n == 0 {
         return true
     }
@@ -111,6 +119,11 @@ func levelSource(src: str, request: &mut LevelSource) -> bool {
 func rewriteProducer(src: str, request: &LevelSource, out: &mut Code) {
     let m = &request.meshlets
     var at: usize
+    if request.bank.count != 0 {
+        put(out, str.slice(src, 0, request.bank.start))
+        put(out, "@embed_bytes(\"pinned.bin\")")
+        at = request.bank.end
+    }
     if m.levels != 0 && m.start < request.start {
         put(out, str.slice(src, at, m.start))
         put(out, "@embed_bytes(\"meshlets.bin\")")
@@ -130,7 +143,7 @@ func rewriteProducer(src: str, request: &LevelSource, out: &mut Code) {
 }
 
 func stageProducer(app: str, src: str, request: &LevelSource) -> bool uses /fs:rw, /io/stderr:wo {
-    if request.levels == 0 && request.meshlets.levels == 0 {
+    if request.levels == 0 && request.meshlets.levels == 0 && request.bank.count == 0 {
         return emit(app, "main.kd", src.bytes())
     }
     var code: [131072]u8

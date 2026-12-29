@@ -1,0 +1,232 @@
+pkg selena_compiler
+
+import (
+    kgpu
+    std.crypto
+    std.wire
+)
+
+// @mesh_bank(assets, coarse, middle, page, slots, bytes) consumes one
+// triangle stream per asset. Every vertex is eight f32s (xyz, normal, uv).
+// Pin two complete levels per asset. The remaining slots can be overwritten
+// in any order without moving the shared identity index buffer.
+struct MeshBank {
+    start: usize,
+    end: usize,
+    count: usize,
+    coarse: usize,
+    middle: usize,
+    page: usize,
+    slots: usize,
+    budget: usize,
+    bytes: usize,
+}
+
+func bankSource(p: &mut ShaderCursor, start: usize, b: &mut MeshBank) -> bool {
+    if b.count != 0 { return false; }
+    var v: [6]usize
+    for i in 0..6 {
+        shaderToken(p)
+        if (i == 0 && p.token != "(") || (i != 0 && p.token != ",") { return false; }
+        shaderToken(p)
+        let s = p.token
+        if s.len == 0 || s.len > 8 || s[0] == 48 { return false; }
+        for j in 0..s.len {
+            if !digit(s[j]) { return false; }
+            v[i] = v[i] * 10 + (s[j] - 48) as usize
+        }
+    }
+    shaderToken(p)
+    if p.token != ")" || v[0] > 16 || v[1] % 3 != 0 || v[2] % 3 != 0 ||
+        v[1] >= v[2] || v[2] >= v[3] || v[3] > 8192 || v[4] >= v[0] { return false; }
+    let pinned = v[0] * (v[1] + v[2])
+    if pinned > v[3] { return false; }
+    let vertices = pinned + v[3] * v[4]
+    let indices = pinned + (v[3] / 3) * 3 * v[4]
+    // 16 words of GPU replacement state plus a single staging page.
+    let bytes = (vertices + v[3]) * 32 + indices * 4 + 64
+    if bytes > v[5] { return false; }
+    b.start = start
+    b.end = p.at
+    b.count = v[0]
+    b.coarse = v[1]
+    b.middle = v[2]
+    b.page = v[3]
+    b.slots = v[4]
+    b.budget = v[5]
+    b.bytes = bytes
+    return true
+}
+
+// Reject non-finite payloads and blank tiers before building either target.
+// Page padding is zero and never extends a tier into the next asset.
+func bankLevel(data: []u8) -> bool {
+    if data.len % 32 != 0 { return false; }
+    var vertices: usize
+    for i in 0..(data.len / 32) {
+        let start = i * 32
+        var blank = true
+        for k in 0..8 {
+            let x = lodWord(data, start + k * 4)
+            if (x & 0x7f800000) == 0x7f800000 { return false; }
+            if x != 0 { blank = false; }
+        }
+        if !blank {
+            if i != vertices { return false; }
+            let n = lodWord(data, start + 12) | lodWord(data, start + 16) | lodWord(data, start + 20)
+            if (n & 0x7fffffff) == 0 { return false; }
+            vertices += 1
+        }
+    }
+    return vertices > 0 && vertices % 3 == 0
+}
+
+func packBank(src: str, app: str, b: &MeshBank, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
+    let coarse = b.coarse * 32
+    let mid = b.middle * 32
+    let pinned = (coarse + mid) * b.count
+    let page = b.page * 32
+    let bytes = page * b.count
+    var buf: [4096]u8
+    var nameBuf: [32]u8
+    for i in 0..b.count {
+        var name = Code.{ data: nameBuf[..] }
+        put(&mut name, "mesh")
+        number(&mut name, i)
+        put(&mut name, ".bin")
+        let path = joined(buf[..], src, str.from_bytes(nameBuf[0..name.n]))
+        let file = fs.mmap_ro(path)
+        if file.err != 0 {
+            eprintln("missing mesh bank asset {}", path)
+            return false
+        }
+        let data = file.val
+        if data.len != coarse + mid + page || !bankLevel(data[0..coarse]) ||
+            !bankLevel(data[coarse..(coarse + mid)]) || !bankLevel(data[(coarse + mid)..]) {
+            fs.munmap(file.val)
+            eprintln("invalid mesh bank geometry in {}", path)
+            return false
+        }
+        for j in 0..coarse { pageArchive[i * coarse + j] = data[j]; }
+        for j in 0..mid { pageArchive[b.count * coarse + i * mid + j] = data[coarse + j]; }
+        for j in 0..page { pageArchive[pinned + i * page + j] = data[coarse + mid + j]; }
+        fs.munmap(file.val)
+    }
+    let pages = pageArchive[pinned..(pinned + bytes)].as_bytes()
+    let blocks = (bytes + 4095) / 4096
+    for i in 0..blocks {
+        let start = i * 4096
+        var end = start + 4096
+        if end > bytes { end = bytes; }
+        if !crypto.Sha256Into(pages[start..end], pageDigests[(i * 32)..(i * 32 + 32)]) { return false; }
+    }
+    crypto.Sha256Update(identity, b"selena.mesh_bank.v1\n")
+    var meta: [24]u8
+    var w = wire.NewByteWriter(meta[..])
+    for item in [b.count, b.coarse, b.middle, b.page, b.slots, b.budget] {
+        if !wire.WriteU32LE(&mut w, item as u32) { return false; }
+    }
+    crypto.Sha256Update(identity, meta[..].as_bytes())
+    crypto.Sha256Update(identity, pageArchive[0..(pinned + bytes)].as_bytes())
+    *capacity += page + (pinned / 32 + b.slots * b.page) * 4 + 16
+    return emit(app, "pinned.bin", pageArchive[0..pinned]) && emit(app, "scene.pages", pages) &&
+        emit(app, "pages.sha256", pageDigests[0..(blocks * 32)])
+}
+
+// A bundled producer services the same ticket one tick after issue.
+// The native reader can report pending for any number of ticks.
+func bankPortable() -> str {
+    return """
+        func PagePoll(wanted: u32, mut dst: []mut u8) -> u32 {
+            if wanted == 0 { return 0; }
+            if wanted > AssetCount || dst.len != AssetBytes { return AssetCount + 1; }
+            let src = @embed_bytes("scene.pages")
+            let offset = ((wanted - 1) as usize) * AssetBytes
+            for i in 0..AssetBytes { dst[i] = src[offset + i]; }
+            return wanted
+        }
+        """
+}
+
+func bankRuntime(app: str, pkgName: str, b: &MeshBank, native: bool) -> bool uses /fs:rw, /io/stderr:wo {
+    var buf: [24576]u8
+    var c = Code.{ data: buf[..] }
+    put(&mut c, "pkg ")
+    put(&mut c, pkgName)
+    if native { put(&mut c, "\nimport (\n    std.crypto\n    std.wire\n)\n"); }
+    let names = ["AssetCount: u32", "AssetBytes: usize", "GeometryBytes: usize", "BankBytes: usize", "BankSlots: usize", "BankVertices: u32", "BankIndices: u32"]
+    let pinned = b.count * (b.coarse + b.middle)
+    let values = [b.count, b.page * 32, b.page * 32 * b.count, b.bytes, b.slots, pinned + b.page * b.slots, pinned + (b.page / 3) * 3 * b.slots]
+    for i in 0..names.len {
+        put(&mut c, "\nconst ")
+        put(&mut c, names[i])
+        put(&mut c, " = ")
+        number(&mut c, values[i])
+    }
+    put(&mut c, "\n\n")
+    if native {
+        put(&mut c, PageReaderSource())
+        put(&mut c, "\n")
+        put(&mut c, WorkerSource())
+    } else {
+        put(&mut c, bankPortable())
+    }
+    // Bundle and direct-record paths also present a one-tick ticket.
+    // Async producers submit immediately, then poll on following ticks.
+    put(&mut c, "\nfunc MeshBankPoll(wanted: u32, prior: u32, mut dst: []mut u8) -> u32")
+    if native { put(&mut c, " uses /fs:rw, /io/stderr:wo"); }
+    put(&mut c, " {\n    if wanted != prior")
+    if native { put(&mut c, " && !pageChannel.enabled"); }
+    put(&mut c, " { return 0; }\n    return PagePoll(wanted, dst)\n}\n")
+    return c.n < buf.len && emit(app, "bank.kd", buf[0..c.n])
+}
+
+func bankCapture(app: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var pathBuf: [4096]u8
+    let file = joined(pathBuf[..], app, "capture.kd")
+    let hook = """
+        if os.argc() == 2 && os.argv(1) == "--page-worker" { return PageWorker(); }
+            defer PageClose()
+            if os.argc() == 3 && os.argv(2) == "--async" {
+                if !PageAsync() { return 1; }
+            } else if os.argc() != 2 {
+        """
+    // The offline recorder consumes one simulated vsync per warm tick.
+    // A frame never waits for page I/O, even if the worker is stalled.
+    let clock = """
+        if pageChannel.enabled && i != 0 {
+                    arena pulse(1B) {
+                        let signal: []u8 = io.read_stdin(pulse)
+                        if signal.len != 1 { return false; }
+                    }
+                }
+                let n = SceneFrame(
+        """
+    return pageProgram(app, true) && kgpu.Edit(file, "let n = SceneFrame(", clock) &&
+        kgpu.Edit(file, "/io/stderr:wo, /io/stdout:wo {", "/io/stderr:wo, /io/stdout:wo, /io/stdin:ro {") &&
+        kgpu.Edit(file, "/io/stdout:wo, /env:ro {", "/io/stdout:wo, /io/stdin:ro, /env:ro {") &&
+        kgpu.Edit(file, "if os.argc() != 2 {", hook)
+}
+
+func bankChecks() -> bool {
+    // A tier can end in zero padding, never in a partial triangle.
+    var tier: [192]u8
+    if bankLevel(tier[..]) { return false; }
+    for i in 0..3 { tier[i * 32 + 15] = 63; }
+    if !bankLevel(tier[..]) || bankLevel(tier[0..64]) { return false; }
+    tier[143] = 63
+    if bankLevel(tier[..]) { return false; }
+    tier[143] = 0
+    tier[2] = 128
+    tier[3] = 127
+    if bankLevel(tier[..]) { return false; }
+    let examples = ["@mesh_bank(4,96,384,2560,2,335416)", "@mesh_bank(4,96,384,2560,2,335415)",
+        "@mesh_bank(4,96,384,2560,4,409600)", "@mesh_bank(4,96,380,2560,2,409600)",
+        "@mesh_bank(4,96,384,1024,2,409600)", "@mesh_bank(4,96,384,2560,2,409600) @mesh_lod(3)"]
+    for i in 0..examples.len {
+        var r: LevelSource
+        if levelSource(examples[i], &mut r) != (i == 0) { return false; }
+        if i == 0 && r.bank.bytes != 335416 { return false; }
+    }
+    return true
+}

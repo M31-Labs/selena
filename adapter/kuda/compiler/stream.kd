@@ -131,6 +131,13 @@ func streamModel(exe: str, src: str, app: str, levels: &LevelSource, identity: &
     var c: [4096]u8
     var model = joined(a[..], src, "scene.gltf")
     let binary = joined(b[..], src, "scene.glb")
+    if levels.bank.count != 0 {
+        if fs.exists(binary) || fs.exists(model) {
+            eprintln("@mesh_bank uses mesh0.bin through meshN.bin without a second scene model")
+            return false
+        }
+        return packBank(src, app, &levels.bank, identity, capacity)
+    }
     if fs.exists(binary) {
         if fs.exists(model) {
             eprintln("stream project must choose either scene.gltf or scene.glb")
@@ -282,6 +289,7 @@ func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, c
     if !kgpu.Edit(joined(pathBuf[..], app, "capture.kd"), "pkg capture", kgpu.Cat(buf[..], "pkg ", pkgName)) || !streamRuntime(root, app, "") || !shaderImports(root, app, pkgName, false, capacity) {
         return false
     }
+    if request.bank.count != 0 && !bankCapture(app) { return false; }
     if request.paged && !stageGeometry(app, pkgName, fs.exists(joined(pathBuf[..], root, "writer")), &request.meshlets) {
         return false
     }
@@ -294,7 +302,8 @@ func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, c
     if !runBuild(build[..]) || fs.exists(output) || fs.mkdir_all(parent).err != 0 || !runBuild(create[..]) || !runBuild(publish[..]) {
         return false
     }
-    if request.paged {
+    if request.bank.count != 0 && !emit(output, "async.pages", b"1\n") { return false; }
+    if request.paged || request.bank.count != 0 {
         let sidecar = ["cp", joined(pathBuf[..], app, "scene.pages"), output]
         return runBuild(sidecar[..])
     }
@@ -328,7 +337,7 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     }
     var request: LevelSource
     if !levelSource(lexer.src, &mut request) {
-        eprintln("use one @mesh_lod(2..16) or embed authored levels.bin, and at most one @meshlets(...), @spatial_meshlets(...) or @paged_meshlets(...) with one positive count per level and at most 64 total")
+        eprintln("use @mesh_bank(assets,coarse,middle,page,slots,budget) or one @mesh_lod(2..16) or embed authored levels.bin, and at most one @meshlets(...), @spatial_meshlets(...) or @paged_meshlets(...) with one positive count per level and at most 64 total")
         return false
     }
     if !stageProducer(app, lexer.src, &request) {
@@ -340,6 +349,7 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     if !stageCompiler(assets, exe) || !streamShaders(exe, src, app, &request, &mut capacity) {
         return false
     }
+    if request.bank.count != 0 && !bankRuntime(app, pkgName, &request.bank, native) { return false; }
     if native {
         return nativeStream(app, assets, root, output, pkgName, capacity, &request)
     }
