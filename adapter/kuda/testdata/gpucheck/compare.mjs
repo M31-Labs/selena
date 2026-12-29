@@ -44,7 +44,7 @@ export async function compare(device, web, trace=web) {
   const side = new DataView(inputs.buffer).getUint32(0,true);
   const expected = await bytes(new URL("indirect.bin",trace));
   const buffers = new Map();
-  let pos = 0, count = 0, draws = [], offset = 0;
+  let pos = 0, count = 0, draws = [], draw = 0;
   function player(config) {
     const gpu = device && createGPUPlayer(config);
     return {
@@ -61,14 +61,19 @@ export async function compare(device, web, trace=web) {
   }
   const format = "rgba8unorm";
   const stream = await createStream(player,device,format,wasm,(id,b)=>buffers.set(id,b));
-  const records = stream.feedback && await bytes(new URL("feedback.bin",trace));
-  if (records && records.length !== inputs.length/12*64) throw new Error("Invalid feedback trace");
-  const counts = expected.length && device?.createBuffer({size:expected.length,
-    usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
-  const target = device?.createTexture({size:[side,side],format,
-    usage:GPUTextureUsage.COPY_SRC|GPUTextureUsage.RENDER_ATTACHMENT});
+  let indirect, target;
   const samples = [];
   try {
+    const records = stream.feedback && await bytes(new URL("feedback.bin",trace));
+    if (records && records.length !== inputs.length/12*64) throw new Error("Invalid feedback trace");
+    const reference = records ? await bytes(new URL("arguments.bin",trace)) : expected;
+    const stride = records ? 20 : 4;
+    if (expected.length%4 || reference.length !== expected.length/4*stride)
+      throw new Error("Invalid indirect argument trace");
+    if (reference.length) indirect = device?.createBuffer({size:reference.length,
+      usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+    target = device?.createTexture({size:[side,side],format,
+      usage:GPUTextureUsage.COPY_SRC|GPUTextureUsage.RENDER_ATTACHMENT});
     for (let i=0; i<inputs.length; i+=12) {
       stream.draw(target?.createView() ?? {},inputs.subarray(i,i+12));
       if (records) {
@@ -81,14 +86,24 @@ export async function compare(device, web, trace=web) {
             throw new Error("GPU feedback mismatch at frame "+count);
         } else stream.feedback(event);
       }
-      // Both shadow and geometry consume the same argument buffer.
-      // Sample its instance counts after each frame, before the next dispatch.
+      // Sample before the next frame's dispatch. For feedback graphs
+      // check the complete argument range and the separate count trace.
       if (draws.length) {
         const copy = device?.createCommandEncoder();
-        for (const {w:[handle,at]} of draws) {
-          if (offset+4>expected.length) throw new Error("Missing native indirect count");
-          copy?.copyBufferToBuffer(buffers.get(handle),at+4,counts,offset,4);
-          offset += 4;
+        for (const {op,w:[handle,at]} of draws) {
+          const offset = draw*stride;
+          if (offset+stride>reference.length) throw new Error("Missing native indirect count");
+          if (records) {
+            // Plain draws use four words. The fifth stays zero in the
+            // fresh WebGPU buffer and must be zero in the native capture.
+            for (let j=0; j<4; ++j) {
+              if (reference[offset+4+j]!==expected[draw*4+j])
+                throw new Error("Native indirect count mismatch for draw "+draw);
+              if (op===43 && reference[offset+16+j]) throw new Error("Invalid argument padding for draw "+draw);
+            }
+            copy?.copyBufferToBuffer(buffers.get(handle),at,indirect,offset,op===43 ? 16 : 20);
+          } else copy?.copyBufferToBuffer(buffers.get(handle),at+4,indirect,offset,4);
+          ++draw;
         }
         if (copy) device.queue.submit([copy.finish()]);
       }
@@ -98,14 +113,17 @@ export async function compare(device, web, trace=web) {
       }
     }
     if (pos!==frames.length) throw new Error("Unconsumed native frames");
-    if (offset!==expected.length) throw new Error("Extra native indirect counts");
-    if (counts) {
-      await counts.mapAsync(GPUMapMode.READ);
-      const mismatch = new Uint8Array(counts.getMappedRange()).findIndex((b,i)=>b!==expected[i]);
-      if (mismatch>=0) throw new Error("Indirect count mismatch for draw "+Math.floor(mismatch/4));
+    if (draw*4!==expected.length) throw new Error("Extra native indirect counts");
+    if (indirect) {
+      await indirect.mapAsync(GPUMapMode.READ);
+      const mismatch = new Uint8Array(indirect.getMappedRange()).findIndex((b,i)=>b!==reference[i]);
+      if (mismatch>=0) {
+        const field = records ? "argument word "+Math.floor(mismatch%stride/4) : "count";
+        throw new Error("Indirect "+field+" mismatch for draw "+Math.floor(mismatch/stride));
+      }
     }
-    return {count,bytes:pos,draws:offset/4,samples};
-  } finally { stream.destroy(); target?.destroy(); if (counts) counts.destroy(); }
+    return {count,bytes:pos,draws:draw,samples};
+  } finally { stream.destroy(); target?.destroy(); indirect?.destroy(); }
 }
 
 if (typeof process !== "undefined" && process.versions?.node) {

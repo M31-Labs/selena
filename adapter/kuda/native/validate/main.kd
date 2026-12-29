@@ -1,6 +1,6 @@
 pkg validate
 
-// Validate the complete native replay before opening a GPU device.
+// Validate KGPU commands and resource lifetimes before submission.
 import (
     std.crypto
     std.text
@@ -155,33 +155,57 @@ func Validate(frames: []u8, pipelines: []u8, side: u32) -> u32 {
     return inspect(frames, pipelines, side, &mut location)
 }
 
-func inspect(frames: []u8, pipelines: []u8, side: u32, location: &mut Location) -> u32 {
-    var s: Stream
-    if side == 0 || side > 2048 || !descriptors(&mut s, pipelines) {
-        return 0
+// Live and offline validation share one resource table and one cursor.
+// Earlier bytes must stay unchanged. Slots hold absolute offsets, so the
+// recorder can remap the growing file without leaving dangling pointers.
+func Begin(s: &mut Stream, pipelines: []u8, side: u32) -> bool {
+    if s.failed || s.side != 0 || side == 0 || side > 2048 || !descriptors(s, pipelines) {
+        s.failed = true
+        return false
     }
     s.side = side
-    var at: usize
-    var id: u32
-    while at < frames.len {
-        location.frame = id + 1
-        location.offset = 0
-        location.opcode = 0
-        if id >= 256 || frames.len - at < 96 {
-            return 0
-        }
-        let size = word(frames, at + 8) as usize
-        if size < 96 || size > 67108864 || size % 16 != 0 || size > frames.len - at {
-            return 0
-        }
-        id += 1
-        s.frameBase = at
-        if !text.Equal(frames[64..96], frames[(at + 64)..(at + 96)]) || !frame(&mut s, frames[0..(at + size)], id, location) {
-            return 0
-        }
-        at += size
+    return true
+}
+
+func advance(s: &mut Stream, frames: []u8, location: &mut Location) -> bool {
+    let at = s.frameBase
+    location.frame = s.accepted + 1
+    location.offset = 0
+    location.opcode = 0
+    if s.failed || s.side == 0 || s.accepted >= 256 || at > frames.len || frames.len - at < 96 {
+        return false
     }
-    return id
+    let size = word(frames, at + 8) as usize
+    if size < 96 || size > 67108864 || size % 16 != 0 || size > frames.len - at {
+        return false
+    }
+    if !text.Equal(frames[64..96], frames[(at + 64)..(at + 96)]) ||
+       !frame(s, frames[0..(at + size)], location.frame, location) {
+        return false
+    }
+    s.frameBase += size
+    s.accepted += 1
+    return true
+}
+
+// Exactly one new frame must be present at each live notification.
+// A failed frame ends the stream, including any partial declarations.
+func Accept(s: &mut Stream, frames: []u8) -> bool {
+    var location: Location
+    if !advance(s, frames, &mut location) || s.frameBase != frames.len {
+        s.failed = true
+        return false
+    }
+    return true
+}
+
+func inspect(frames: []u8, pipelines: []u8, side: u32, location: &mut Location) -> u32 {
+    var s: Stream
+    if !Begin(&mut s, pipelines, side) { return 0; }
+    while s.frameBase < frames.len {
+        if !advance(&mut s, frames, location) { return 0; }
+    }
+    return s.accepted
 }
 
 // Keep failure locations available to both the replay and standalone CLI.

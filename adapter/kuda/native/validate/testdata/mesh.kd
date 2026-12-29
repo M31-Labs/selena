@@ -254,6 +254,13 @@ func checkMesh(mut b: []mut u8, table: []u8) -> bool uses /io/stderr:wo {
             } else {
                 secondGroup = p + 12
             }
+        } else if op == 34 && camera != 0 && shadow != 0 {
+            // The fleet can write occlusion before or after the shadow map.
+            // Select the depth view actually sampled by the camera.
+            let entry = sampledEntry(b.as_bytes(), get(b.as_bytes(), p + 12))
+            if entry != 0 && get(b.as_bytes(), entry + 8) == get(b.as_bytes(), producer) {
+                shadow = producer
+            }
         } else if op == 35 {
             if get(b.as_bytes(), p + 8) == 0 {
                 vertices = p

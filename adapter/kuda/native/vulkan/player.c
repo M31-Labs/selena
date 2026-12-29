@@ -6,6 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "player.c:%d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "%s returned %d\n", #x, r_); exit(1); } } while (0)
@@ -85,7 +89,10 @@ static Image surface;
 static uint32_t surfaceId;
 static Buffer pixels, counts;
 static VkBuffer feedback;
-static FILE *feedbackFile;
+static FILE *feedbackFile, *argumentsFile;
+enum { FEEDBACK_BYTES = 64, ARG_BYTES = 20 };
+_Static_assert(sizeof(VkDrawIndexedIndirectCommand) == ARG_BYTES, "indexed argument layout");
+_Static_assert(sizeof(VkDrawIndirectCommand) == ARG_BYTES - 4, "argument layout");
 
 // Optional raw timestamp transport. The Kuda preflight permits 4096
 // passes per frame. Reset and read only the slots this frame actually uses.
@@ -125,27 +132,27 @@ static void readTimestamps(const uint32_t *frame) {
     if (result == VK_SUCCESS) REQUIRE(fwrite(ticks, sizeof(*ticks), timestampCount, timestamps) == timestampCount);
 }
 
-static void reportDevice(uint32_t index, VkPhysicalDevice physical, const VkPhysicalDeviceProperties *props) {
+static void reportDevice(FILE *out, uint32_t index, VkPhysicalDevice physical, const VkPhysicalDeviceProperties *props) {
     uint32_t api = props->apiVersion;
     // driverVersion is vendor-specific. Keep its raw bits instead of
     // interpreting them as Vulkan major/minor/patch numbers.
-    printf("Vulkan device %u: %s, API %u.%u.%u, driver 0x%08x, vendor/device %04x:%04x\n",
-           index, props->deviceName, VK_VERSION_MAJOR(api), VK_VERSION_MINOR(api), VK_VERSION_PATCH(api),
-           props->driverVersion, props->vendorID, props->deviceID);
+    fprintf(out, "Vulkan device %u: %s, API %u.%u.%u, driver 0x%08x, vendor/device %04x:%04x\n",
+            index, props->deviceName, VK_VERSION_MAJOR(api), VK_VERSION_MINOR(api), VK_VERSION_PATCH(api),
+            props->driverVersion, props->vendorID, props->deviceID);
 #if defined(VK_VERSION_1_2)
     if (api >= VK_API_VERSION_1_2) {
         VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 details = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
         vkGetPhysicalDeviceProperties2(physical, &details);
-        printf("Vulkan driver: %s %s\n", driver.driverName, driver.driverInfo);
+        fprintf(out, "Vulkan driver: %s %s\n", driver.driverName, driver.driverInfo);
     }
 #else
     (void)physical;
 #endif
-    fflush(stdout);
+    fflush(out);
 }
 
-static void init(uint32_t requested) {
+static void init(uint32_t requested, FILE *out) {
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
     VkInstanceCreateInfo create = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VK(vkCreateInstance(&create, NULL, &instance));
@@ -171,7 +178,7 @@ static void init(uint32_t requested) {
                 physical = devices[i];
                 limits = props.limits;
                 timestampBits = families[family].timestampValidBits;
-                reportDevice(i, physical, &props);
+                reportDevice(out, i, physical, &props);
                 break;
             }
         }
@@ -431,11 +438,13 @@ static void createResource(uint32_t op, const uint32_t *w, const uint32_t *frame
         res->buffer = makeBuffer(w[1], bufferUsage(w[2]));
         // The graph reserves a 16-word STORAGE | COPY_SRC mailbox.
         // Treat its contents as opaque, just like indirect counts.
-        if (w[1] == 64 && w[2] == (128 | 4)) {
+        if (w[1] == FEEDBACK_BYTES && w[2] == (128 | 4)) {
             REQUIRE(!feedback);
             feedback = res->buffer.handle;
             feedbackFile = fopen("feedback.bin", "wb");
             REQUIRE(feedbackFile);
+            argumentsFile = fopen("arguments.bin", "wb");
+            REQUIRE(argumentsFile);
         }
         break;
     case SHADER:
@@ -650,10 +659,21 @@ static void dispatch(const uint32_t *w) {
                          0, 1, &barrier, 0, NULL, 0, NULL);
 }
 
-// Snapshot the GPU-written instance count after each render pass, before a
-// later dispatch can reuse its indirect argument buffer.
-typedef struct { VkBuffer buffer; VkDeviceSize offset; } Indirect;
+// Snapshot indirect data after each render pass, before another dispatch
+// can reuse the argument buffer. Feedback streams also record draw ranges.
+typedef struct { VkBuffer buffer; uint32_t offset, bytes; } Indirect;
 static Indirect draws[MAX_COMMANDS];
+
+// One readback per draw in either mode. Reuse the count buffer unless
+// even the command-count bound for full draw arguments exceeds its size.
+static void reserveArguments(uint32_t commandCount) {
+    REQUIRE(commandCount <= MAX_COMMANDS);
+    uint32_t bytes = commandCount*ARG_BYTES + FEEDBACK_BYTES;
+    if (bytes > counts.size) {
+        freeBuffer(counts);
+        counts = makeBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    }
+}
 
 static void endRender(Pass *pass, uint32_t first, uint32_t end) {
     vkCmdEndRenderPass(cmd);
@@ -661,8 +681,11 @@ static void endRender(Pass *pass, uint32_t first, uint32_t end) {
         Image *img = pass->targets[i];
         if (img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) transition(img, sampledLayout(img));
     }
+    REQUIRE(end <= (counts.size - FEEDBACK_BYTES) / (feedback ? ARG_BYTES : 4));
     for (uint32_t i = first; i < end; ++i) {
-        VkBufferCopy copy = {.srcOffset = draws[i].offset + 4, .dstOffset = i*4, .size = 4};
+        VkBufferCopy copy = feedback
+            ? (VkBufferCopy){.srcOffset = draws[i].offset, .dstOffset = i*ARG_BYTES, .size = draws[i].bytes}
+            : (VkBufferCopy){.srcOffset = draws[i].offset + 4, .dstOffset = i*4, .size = 4};
         vkCmdCopyBuffer(cmd, draws[i].buffer, counts.handle, 1, &copy);
     }
     // Finish reads of vertex, index and indirect data before compute reuses it.
@@ -672,7 +695,7 @@ static void endRender(Pass *pass, uint32_t first, uint32_t end) {
 
 static void submit(void) {
     if (feedback) {
-        VkBufferCopy copy = {.dstOffset = MAX_COMMANDS*4, .size = 64};
+        VkBufferCopy copy = {.dstOffset = counts.size - FEEDBACK_BYTES, .size = FEEDBACK_BYTES};
         vkCmdCopyBuffer(cmd, feedback, counts.handle, 1, &copy);
     }
     transition(&surface, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -689,7 +712,7 @@ static void submit(void) {
     VK(vkQueueWaitIdle(queue));
 }
 
-static void replay(const uint32_t *frame, FILE *indirect) {
+static void replay(const uint32_t *frame, FILE *indirect, int live) {
     REQUIRE(frame[9] <= frame[2] - 96);
     VK(vkResetCommandPool(device, commands, 0));
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -704,6 +727,7 @@ static void replay(const uint32_t *frame, FILE *indirect) {
     Pass *passes = NULL, *active = NULL;
     Pipeline *pipeline = NULL;
     uint32_t first = 0, drawCount = 0;
+    int submitted = 0;
     surfaceId = 0;
     uint32_t end = 96 + frame[9];
     for (uint32_t pos = 96; pos < end;) {
@@ -734,6 +758,7 @@ static void replay(const uint32_t *frame, FILE *indirect) {
             active = NULL;
             break;
         case 32:
+            if (feedback && !drawCount) reserveArguments(frame[7]);
             timestamp();
             active = passes = beginPass(frame, w, passes);
             first = drawCount;
@@ -779,8 +804,7 @@ static void replay(const uint32_t *frame, FILE *indirect) {
             REQUIRE(drawCount < MAX_COMMANDS && w[1] <= b->size && bytes <= b->size - w[1]);
             if (op == 43) vkCmdDrawIndirect(cmd, b->handle, w[1], 1, bytes);
             else vkCmdDrawIndexedIndirect(cmd, b->handle, w[1], 1, bytes);
-            // Both argument structures put instanceCount in their second word.
-            draws[drawCount++] = (Indirect){b->handle, w[1]};
+            draws[drawCount++] = (Indirect){b->handle, w[1], bytes};
             break;
         }
         case 39:
@@ -793,9 +817,10 @@ static void replay(const uint32_t *frame, FILE *indirect) {
             pipeline = NULL;
             break;
         case 40:
-            REQUIRE(pos == end && surfaceId);
+            REQUIRE(pos == end && surfaceId && (!live || feedback));
             timestamp();
             submit();
+            submitted = 1;
             if (timestampPool) readTimestamps(frame);
             break;
         default:
@@ -803,9 +828,24 @@ static void replay(const uint32_t *frame, FILE *indirect) {
             exit(1);
         }
     }
+    REQUIRE(submitted);
+    if (feedback) {
+        // arguments.bin uses five little-endian words per draw. A plain
+        // draw has four words and a zero tail. The second word is always
+        // instanceCount, so compact in place for the original count file.
+        uint32_t *words = (uint32_t *)counts.mapped;
+        for (uint32_t i = 0; i < drawCount; ++i)
+            if (draws[i].bytes < ARG_BYTES) words[5*i + 4] = 0;
+        REQUIRE(fwrite(words, ARG_BYTES, drawCount, argumentsFile) == drawCount);
+        for (uint32_t i = 0; i < drawCount; ++i) words[i] = words[5*i + 1];
+        const uint8_t *reply = counts.mapped + counts.size - FEEDBACK_BYTES;
+        REQUIRE(fwrite(reply, 1, FEEDBACK_BYTES, feedbackFile) == FEEDBACK_BYTES);
+        if (live) {
+            REQUIRE(fwrite(reply, 1, FEEDBACK_BYTES, stdout) == FEEDBACK_BYTES);
+            REQUIRE(fflush(stdout) == 0);
+        }
+    }
     REQUIRE(fwrite(counts.mapped, 4, drawCount, indirect) == drawCount);
-    if (feedbackFile)
-        REQUIRE(fwrite((const uint8_t *)counts.mapped + MAX_COMMANDS*4, 1, 64, feedbackFile) == 64);
     while (passes) {
         Pass *next = passes->next;
         vkDestroyFramebuffer(device, passes->framebuffer, NULL);
@@ -847,11 +887,33 @@ static void writePixels(const char *name) {
     REQUIRE(file && fwrite(pixels.mapped, pixels.size, 1, file) == 1 && fclose(file) == 0);
 }
 
+// Both transports carry complete Kuda-validated KGPU frames. EOF is
+// permitted only between frames. Keep a short header or payload from
+// causing a submission or returning a previous frame's feedback.
+static uint32_t *readFrame(FILE *input, uint32_t id) {
+    uint32_t header[24];
+    size_t n = fread(header, 1, sizeof(header), input);
+    if (!n && feof(input) && !ferror(input)) return NULL;
+    REQUIRE(n == sizeof(header) && id <= 256);
+    REQUIRE(header[0] == 0x5550474b && header[1] == 0x00600002 && header[4] == id);
+    REQUIRE(header[2] >= n && header[2] <= 67108864 && header[2] % 16 == 0);
+    uint32_t *frame = malloc(header[2]);
+    REQUIRE(frame);
+    memcpy(frame, header, n);
+    REQUIRE(fread(frame + 24, 1, header[2] - n, input) == header[2] - n);
+    return frame;
+}
+
 int main(int argc, char **argv) {
     const uint32_t endian = 1;
     REQUIRE(*(const uint8_t *)&endian);
+    int live = argc > 1 && !strcmp(argv[1], "--live");
+    if (live) {
+        ++argv;
+        --argc;
+    }
     if (argc < 2 || argc > 4) {
-        fprintf(stderr, "usage: player SIDE [DEVICE-INDEX|auto [RAW-TIMESTAMPS]]\n");
+        fprintf(stderr, "usage: player [--live] SIDE [DEVICE-INDEX|auto [RAW-TIMESTAMPS]]\n");
         return 2;
     }
     char *end;
@@ -863,6 +925,19 @@ int main(int argc, char **argv) {
         REQUIRE(argv[2][0] >= '0' && argv[2][0] <= '9' && !*end && index < UINT32_MAX);
         requested = (uint32_t)index;
     }
+#ifdef _WIN32
+    if (live) {
+        REQUIRE(_setmode(_fileno(stdin), _O_BINARY) != -1);
+        REQUIRE(_setmode(_fileno(stdout), _O_BINARY) != -1);
+    }
+#endif
+    // In live mode the first frame also signals that Kuda has finished
+    // writing the pipeline table and translating the submitted shaders.
+    FILE *log = live ? stderr : stdout;
+    FILE *frames = live ? stdin : fopen("frames.bin", "rb");
+    REQUIRE(frames);
+    uint32_t *frame = readFrame(frames, 1);
+    REQUIRE(frame);
     FILE *specs = fopen("pipelines.bin", "rb");
     REQUIRE(specs);
     size_t n = fread(table + 1, 1, 64*sizeof(PipelineInfo), specs);
@@ -871,33 +946,28 @@ int main(int argc, char **argv) {
     for (size_t i = 1; i <= n/sizeof(PipelineInfo); ++i) {
         REQUIRE(table[i].id == i && memchr(table[i].entry, 0, sizeof(table[i].entry)));
     }
-    FILE *frames = fopen("frames.bin", "rb");
-    REQUIRE(frames);
-    init(requested);
+    init(requested, log);
     if (argc == 4) openTimestamps(argv[3]);
     FILE *indirect = fopen("indirect.bin", "wb");
     REQUIRE(indirect);
     surface = makeImage(side, side, format(0), VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     pixels = makeBuffer(side*side*4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    counts = makeBuffer(MAX_COMMANDS*4 + 64, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    uint32_t header[24], frameCount = 0;
-    while ((n = fread(header, 1, sizeof(header), frames)) != 0) {
-        REQUIRE(n == sizeof(header) && frameCount < 256 && header[2] >= n && header[2] <= 67108864);
-        uint32_t *frame = malloc(header[2]);
-        REQUIRE(frame);
-        memcpy(frame, header, n);
-        REQUIRE(fread(frame + 24, 1, header[2] - n, frames) == header[2] - n);
-        replay(frame, indirect);
+    counts = makeBuffer(MAX_COMMANDS*4 + FEEDBACK_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    uint32_t frameCount = 0;
+    while (frame) {
+        replay(frame, indirect, live);
         free(frame);
         if (frameCount++ == 0) writePixels("first.rgba");
+        frame = readFrame(frames, frameCount + 1);
     }
-    REQUIRE(frameCount && !ferror(frames) && fclose(indirect) == 0);
+    REQUIRE(fclose(indirect) == 0);
     if (feedbackFile) REQUIRE(fclose(feedbackFile) == 0);
+    if (argumentsFile) REQUIRE(fclose(argumentsFile) == 0);
     fclose(frames);
     writePixels("last.rgba");
     if (timestampPool) vkDestroyQueryPool(device, timestampPool, NULL);
     if (timestamps) REQUIRE(fclose(timestamps) == 0);
     shutdownPlayer();
-    printf("Vulkan replayed %u frames at %lux%lu\n", frameCount, side, side);
+    fprintf(log, "Vulkan %s %u frames at %lux%lu\n", live ? "streamed" : "replayed", frameCount, side, side);
     return 0;
 }

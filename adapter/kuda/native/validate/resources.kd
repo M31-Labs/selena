@@ -51,6 +51,8 @@ struct Slot {
 struct Stream {
     side: u32,
     frameBase: usize,
+    accepted: u32,
+    failed: bool,
     table: [65]Descriptor,
     slots: [256]Slot,
     artifacts: [65]bool,

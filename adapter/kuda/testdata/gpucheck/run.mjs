@@ -18,7 +18,7 @@ for (let i; (i = args.indexOf("--replay")) >= 0;) {
   if (!web || !native) throw new Error("--replay needs a web bundle and a native capture directory");
   const root = "/replay/" + pairs.length + "/";
   for (const file of ["producer.wasm","device.mjs","kgpu.mjs"]) files.set(root+file, path.join(web,file));
-  for (const file of ["inputs.bin","frames.bin","indirect.bin","feedback.bin","first.rgba","last.rgba"]) files.set(root+file, path.join(native,file));
+  for (const file of ["inputs.bin","frames.bin","indirect.bin","arguments.bin","feedback.bin","first.rgba","last.rgba"]) files.set(root+file, path.join(native,file));
   pairs.push(root);
 }
 if (pairs.length) files.set("/compare.mjs",new URL("./compare.mjs",import.meta.url));

@@ -125,9 +125,30 @@ func instanceStreams(frames: []u8) -> [65]bool {
 // Keep the mutation scratch outside the native stack.
 var scratch: [4194304]u8
 
+// Feed the same append-only prefixes the live producer publishes. A
+// truncated packet, extra packet or duplicate notification must stop the
+// stream, even if the caller subsequently supplies a complete frame.
+func incremental(frames: []u8, lines: []u8, count: u32) -> bool {
+    var state: validate.Stream
+    var partial: validate.Stream
+    var combined: validate.Stream
+    if !validate.Begin(&mut state, lines, 256) || !validate.Begin(&mut partial, lines, 256) ||
+       !validate.Begin(&mut combined, lines, 256) { return false; }
+    if count > 1 && validate.Accept(&mut combined, frames) { return false; }
+    var at: usize
+    for i in 0..(count as usize) {
+        at += get(frames, at + 8) as usize
+        if !validate.Accept(&mut state, frames[0..at]) { return false; }
+        if i + 1 == count as usize {
+            if validate.Accept(&mut partial, frames[0..(at - 1)]) || validate.Accept(&mut partial, frames) { return false; }
+        } else if !validate.Accept(&mut partial, frames[0..at]) { return false; }
+    }
+    return at == frames.len && !validate.Accept(&mut state, frames)
+}
+
 func check(frames: []u8, lines: []u8) -> bool uses /io/stderr:wo {
     let count = validate.Validate(frames, lines, 256)
-    if count == 0 || validate.Validate(frames[0..(frames.len - 1)], lines, 256) != 0 || validate.Validate(frames, lines, 0) != 0 {
+    if count == 0 || !incremental(frames, lines, count) || validate.Validate(frames[0..(frames.len - 1)], lines, 256) != 0 || validate.Validate(frames, lines, 0) != 0 {
         return false
     }
     var table: [6144]u8
