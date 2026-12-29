@@ -20,7 +20,7 @@ kuda run adapter/kuda/native/replay -- solstice dist/observatory
 kuda run adapter/kuda/native/solsticecheck -- dist/observatory dist/controls
 ```
 
-Open `first.png` and `last.png` in each replay directory. Each run renders 33
+Open `first.png` and `last.png` in each replay directory. The examples above render 33
 frames at 256 × 256 with a single pointer press on frame two. The
 [Lantern graph](../../../examples/kuda/lantern/scene.sel) draws brass and
 ceramic batches in both the shadow and geometry passes. For the default
@@ -265,7 +265,7 @@ because the control changes the geometry.
 
 ## Check the shared geometry cache
 
-Six aircraft share a 180 KiB fine-detail heap. Run the 33-frame
+Eight aircraft share a 180 KiB fine-detail heap. Run the 64-frame
 sweep, then repeat at 80 × 80 to test the pinned meshes alone.
 
 ```sh
@@ -282,17 +282,30 @@ Graphs with `scene_feedback` run live by default. Keep `feedback.size`,
 1. The producer appends a frame. Kuda checks its checksum, resources
    and commands, retaining the bindings and index ranges from earlier
    frames. It compiles any new shaders before sending the frame to Vulkan.
-2. Vulkan submits the frame once and returns 64 bytes of GPU feedback.
-   The producer calls `SceneFeedback` before starting the next frame.
-   A missing or partial reply fails the capture, including the last frame.
-3. The GPU requests the highest-priority missing mesh. A separate Kuda
-   worker reads and verifies one page at a time. Drawing continues from
-   resident geometry while the worker runs. The GPU can reject a late
-   page if the view has changed.
+2. Vulkan can submit three frames before returning the oldest 64-byte
+   reply. Each frame has its own fence, command buffer, timestamp range
+   and readbacks. The player checks the oldest fence before recycling
+   its slot. It waits only if the slot is busy or while draining at the
+   end of the capture. Kuda consumes the replies in order. Frame four
+   uses feedback from frame one. A missing or partial reply fails the
+   capture, even when the whole run has fewer than three frames.
+3. The GPU ranks every missing mesh in a [packed queue](../../../docs/kuda.md#send-gpu-requests-back-to-kuda).
+   Two Kuda workers read and verify pages concurrently. Kuda stages one
+   ready page per frame, favoring the higher priority when both finish.
+   It ignores canceled reads and skips uploads still awaiting feedback.
+   The GPU checks demand again before admitting a page.
+
+The player reports the peak outstanding submissions, the number of times
+a full ring needed a fence wait, and how many replies remained at end of
+input. The checker prints the delay, peak queue length and number of
+frames with two page requests outstanding. A long read can outlast a
+camera stop. The checker requires every aircraft to reach fine detail
+during the sweep.
 
 From WSL, add `--windows` before `--timing` to run Vulkan on Windows.
-The producer, validator and page worker stay on Linux. GPU timings
-exclude validation, the return trip to Kuda and page I/O.
+The producer, validator and page workers stay on Linux. Queued GPU
+timings include staged buffer updates. They exclude validation, the
+return trip to Kuda and page I/O.
 
 ```sh
 kuda run adapter/kuda/native/replay -- --windows --timing convoy dist/convoy-live --sweep=1024
@@ -300,15 +313,15 @@ kuda run adapter/kuda/native/convoycheck -- dist/convoy-live
 ```
 
 The [checker](convoycheck/cache.kd) reconstructs allocations from the
-uploads, verifies moves, evictions and the GPU’s next request, and checks
-2,607 indirect draw records. Each frame has six depth draws, 36 shadow
-batches, one billboard batch and 36 camera batches. The sweep requires
-all six models at fine detail over the run and at least three together.
+uploads, verifies moves, evictions and every ranked GPU request, and
+checks 6,720 indirect draw records. Each frame has eight depth draws,
+48 shadow batches, one billboard batch and 48 camera batches. The
+sweep requires at least three models at fine detail together.
 `--fallback` requires zero fine uploads and zero fine draws.
 
-For a byte-for-byte comparison with Wasm, use `--sync-pages`. The GPU
-still returns live feedback. Kuda reads the requested page on the same
-tick as the bundled producer, independent of worker scheduling. Use
+For a byte-for-byte comparison with Wasm, use `--sync-pages`. Vulkan
+returns feedback after every frame and Kuda serves the highest-ranked
+pending ticket on the same tick as the bundled producer. Use
 `--trace` to reproduce which pages arrived on each frame.
 
 ```sh
@@ -344,7 +357,7 @@ Counts are batch instances. A ship can contribute to both normal groups
 and, during a fade, two detail levels. The two savings overlap.
 
 The [geometry budget](../../../examples/kuda/meridian/fleet/convoy.kd)
-covers 403,408 of 409,600 bytes. This includes pinned and fine vertices,
+covers 403,456 of 409,600 bytes. This includes pinned and fine vertices,
 the staging window, indices, feedback, cone cuts, relocation records
 and both traversal directories. The graph separately budgets simulation
 buffers, instance data, textures and render targets. Host memory and

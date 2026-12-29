@@ -124,26 +124,26 @@ Append `--auto` after `--million` to generate the detail levels. The
 [native replays](adapter/kuda/native/README.md#force-geometry-eviction)
 test what happens when the cache shrinks or every mesh slot fills.
 
-### Fly six aircraft with one geometry heap
+### Fly eight aircraft with one geometry heap
 
 ```sh
 bin/kuda run examples/kuda/meridian/fleet -- dist/convoy --convoy
 bin/kuda run dist/convoy/scene.sel
 ```
 
-Orbit the airship, biplane, twin-hull packet, racer, glider and seaplane.
-The million-ship convoy keeps two levels of each model ready. A
-[Selena compute shader](examples/kuda/meridian/fleet/convoy/request.sel)
-ranks the aircraft on screen and asks Kuda for the most important missing
-mesh. The GPU evicts lower-priority pages and packs the remaining meshes
-together before the camera and shadow passes.
+Orbit the airship and its seven escorts, including a delta-wing interceptor
+and a twin-boom courier. The million-ship convoy keeps two levels of each
+model ready. A [Selena compute shader](examples/kuda/meridian/fleet/convoy/request.sel)
+ranks the aircraft on screen and queues missing meshes in priority order.
+The GPU evicts lower-priority pages and packs the remaining meshes together
+before the camera and shadow passes.
 
 The [400 KiB geometry budget](docs/kuda.md#share-a-geometry-heap-across-aircraft)
 includes a 180 KiB heap. The camera sweep draws three aircraft types at
 full detail together. WebGPU serves pages from the browser bundle.
 [Native Vulkan](adapter/kuda/native/README.md#check-the-shared-geometry-cache)
-sends each frame’s feedback directly to Kuda while a worker reads the
-requested pages from disk.
+keeps up to three frames in flight while two Kuda workers read pages
+from disk. Either worker can deliver first.
 
 ## Try Solstice
 
