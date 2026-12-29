@@ -1,0 +1,61 @@
+pkg clock
+
+import std.selena
+
+// Quantize the display timestamps to microseconds. A fractional frame
+// duration must carry forward regardless of the display rate.
+func partition(rate: u32) {
+    var previous: u32
+    var remainder: u32
+    var steps: u32
+    for i in 0..(rate as usize) {
+        let now = ((i + 1) as u32) * 1000000 / rate
+        let tick = selena.AdvanceSimulation(remainder, now - previous, 60, 4)
+        assert(tick.valid && tick.dropped == 0 && tick.remainder < 1000000)
+        steps += tick.steps
+        remainder = tick.remainder
+        assert(steps * 1000000 + remainder == now * 60)
+        previous = now
+    }
+    assert(steps == 60 && remainder == 0)
+}
+
+// Reuse the same tape twice. The two stalls drop 3 and 26 whole steps
+// but preserve the fraction used by the following frames.
+func replay() {
+    let deltas = [0u32, 8333, 8334, 16667, 125001, 999, 500000, 1, 16666]
+    let steps = [0u32, 0, 1, 1, 4, 0, 4, 0, 1]
+    let dropped = [0u32, 0, 0, 0, 3, 0, 26, 0, 0]
+    let fractions = [0u32, 499980, 20, 40, 500100, 560040, 560040, 560100, 560060]
+    for pass in 0..2 {
+        var remainder: u32 = 0
+        for i in 0..deltas.len {
+            let tick = selena.AdvanceSimulation(remainder, deltas[i], 60, 4)
+            assert(tick.valid && tick.steps == steps[i])
+            assert(tick.dropped == dropped[i] && tick.remainder == fractions[i])
+            remainder = tick.remainder
+        }
+    }
+}
+
+func invalid(remainder: u32, hz: u32, limit: u32) {
+    let tick = selena.AdvanceSimulation(remainder, 1000000, hz, limit)
+    assert(!tick.valid && tick.steps == 0 && tick.remainder == 0 && tick.dropped == 0)
+}
+
+func main() -> i32 uses /io/stdout:wo {
+    partition(30)
+    partition(60)
+    partition(144)
+    replay()
+    invalid(1000000, 60, 4)
+    invalid(0, 0, 4)
+    invalid(0, 1001, 4)
+    invalid(0, 60, 0)
+    let edge = selena.AdvanceSimulation(999999, 1, 1, 1)
+    assert(edge.valid && edge.steps == 1 && edge.remainder == 0 && edge.dropped == 0)
+    let spike = selena.AdvanceSimulation(999999, 0xffffffff, 1000, 8)
+    assert(spike.valid && spike.steps == 8 && spike.dropped == 4294960 && spike.remainder == 294999)
+    println("Simulation clock passed 30/60/144 Hz, replay, spike and boundary checks")
+    return 0
+}

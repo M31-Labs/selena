@@ -4,6 +4,33 @@ pkg std.selena
 
 const CommandBytes: usize = 20
 
+struct SimulationAdvance {
+    steps: u32,
+    remainder: u32,
+    dropped: u32,
+    valid: bool,
+}
+
+// Carry remainder between frames in millionths of a simulation step.
+// Scale elapsed time before division so rates such as 60 Hz do not drift.
+// A long pause drops only whole steps beyond the caller's catch-up limit.
+func AdvanceSimulation(remainder: u32, elapsedMicros: u32, hz: u32, maxSteps: u32) -> SimulationAdvance {
+    var result: SimulationAdvance
+    if remainder >= 1000000 || hz == 0 || hz > 1000 || maxSteps == 0 {
+        return result
+    }
+    let scaled = (elapsedMicros as u64) * (hz as u64) + (remainder as u64)
+    // Even the largest u32 delta at 1000 Hz fits in 4,294,968 steps.
+    result.steps = (scaled / 1000000) as u32
+    result.remainder = (scaled % 1000000) as u32
+    if result.steps > maxSteps {
+        result.dropped = result.steps - maxSteps
+        result.steps = maxSteps
+    }
+    result.valid = true
+    return result
+}
+
 func writeWord(mut dst: []mut u8, pos: usize, v: u32) {
     dst[pos] = v as u8
     dst[pos + 1] = (v >> 8) as u8

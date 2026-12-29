@@ -138,6 +138,7 @@ jobs:
           kuda build "$automatic/scene.sel" -o "$RUNNER_TEMP/gpu/automatic"
           test ! -e "$automatic/levels.bin"
           kuda run --target=native adapter/kuda/testdata/geometry
+          kuda run --target=native adapter/kuda/stdlib/testdata/clock
           mkdir "$RUNNER_TEMP/pagecheck"
           (
             fixture="$PWD/adapter/kuda/testdata/pagecheck"
