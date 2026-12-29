@@ -269,7 +269,7 @@ func frameBudget(app: str, pkgName: str, capacity: usize) -> bool uses /fs:rw, /
 
 // Use the project's own producer functions on the host. Do not load
 // a WebAssembly runtime, emit a JS module, or depend on a browser SDK.
-func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, capacity: usize) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
+func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, capacity: usize, request: &LevelSource) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
     var pathBuf: [4096]u8
     var buf: [512]u8
     var manifest = Code.{ data: buf[..], n: 0 }
@@ -282,13 +282,23 @@ func nativeStream(app: str, assets: str, root: str, output: str, pkgName: str, c
     if !kgpu.Edit(joined(pathBuf[..], app, "capture.kd"), "pkg capture", kgpu.Cat(buf[..], "pkg ", pkgName)) || !streamRuntime(root, app, "") || !shaderImports(root, app, pkgName, false, capacity) {
         return false
     }
+    if request.paged && !stageGeometry(app, pkgName, fs.exists(joined(pathBuf[..], root, "writer")), &request.meshlets) {
+        return false
+    }
     let exe = joined(pathBuf[..], root, "record")
     let build = [os.env("KUDA").unwrap_or("kuda"), "build", "--target=native", "--no-cache", "--opt-dce", "-o", exe, app]
     var dest: [4096]u8
     let create = ["mkdir", output]
     let publish = ["cp", exe, joined(dest[..], output, "producer")]
     let parent = str.from_bytes(path.Dirname(output.bytes()))
-    return runBuild(build[..]) && !fs.exists(output) && fs.mkdir_all(parent).err == 0 && runBuild(create[..]) && runBuild(publish[..])
+    if !runBuild(build[..]) || fs.exists(output) || fs.mkdir_all(parent).err != 0 || !runBuild(create[..]) || !runBuild(publish[..]) {
+        return false
+    }
+    if request.paged {
+        let sidecar = ["cp", joined(pathBuf[..], app, "scene.pages"), output]
+        return runBuild(sidecar[..])
+    }
+    return true
 }
 
 func stageStream(root: str, src: str, output: str, assets: str, native: bool) -> bool uses /env:ro, /fs:rw, /proc:exec, /io/stderr:wo {
@@ -318,7 +328,7 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
     }
     var request: LevelSource
     if !levelSource(lexer.src, &mut request) {
-        eprintln("use one @mesh_lod(2..16) or embed authored levels.bin, and at most one @meshlets(...) or @spatial_meshlets(...) with one positive count per level and at most 64 total")
+        eprintln("use one @mesh_lod(2..16) or embed authored levels.bin, and at most one @meshlets(...), @spatial_meshlets(...) or @paged_meshlets(...) with one positive count per level and at most 64 total")
         return false
     }
     if !stageProducer(app, lexer.src, &request) {
@@ -331,7 +341,7 @@ func stageStream(root: str, src: str, output: str, assets: str, native: bool) ->
         return false
     }
     if native {
-        return nativeStream(app, assets, root, output, pkgName, capacity)
+        return nativeStream(app, assets, root, output, pkgName, capacity, &request)
     }
     if !copyInput(app, "kuda.toml", joined(c[..], src, "kuda.toml")) {
         return false

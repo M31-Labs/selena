@@ -10,6 +10,7 @@ import (
 // to build them from the same packed mesh that will reach the GPU.
 struct LevelSource {
     embedded: bool,
+    paged: bool,
     levels: u32,
     start: usize,
     end: usize,
@@ -48,8 +49,9 @@ func levelSource(src: str, request: &mut LevelSource) -> bool {
         }
         let start = p.start
         shaderToken(&mut p)
-        if p.token == "meshlets" || p.token == "spatial_meshlets" {
-            request.meshlets.spatial = p.token == "spatial_meshlets"
+        if p.token == "meshlets" || p.token == "spatial_meshlets" || p.token == "paged_meshlets" {
+            request.paged = p.token == "paged_meshlets"
+            request.meshlets.spatial = p.token != "meshlets"
             if !meshletSource(&mut p, start, &mut request.meshlets) {
                 return false
             }
@@ -97,6 +99,7 @@ func levelSource(src: str, request: &mut LevelSource) -> bool {
     if n == 0 {
         return true
     }
+    if request.paged && n < 2 { return false; }
     if request.embedded {
         return n >= 2
     }

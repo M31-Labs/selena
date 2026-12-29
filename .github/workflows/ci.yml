@@ -138,6 +138,13 @@ jobs:
           kuda build "$automatic/scene.sel" -o "$RUNNER_TEMP/gpu/automatic"
           test ! -e "$automatic/levels.bin"
           kuda run --target=native adapter/kuda/testdata/geometry
+          mkdir "$RUNNER_TEMP/pagecheck"
+          (
+            fixture="$PWD/adapter/kuda/testdata/pagecheck"
+            cd "$RUNNER_TEMP/pagecheck"
+            kuda run --target=native "$fixture"
+            kuda run --target=native .
+          )
           kuda build --target=wasm32 --no-cache -o "$RUNNER_TEMP/geometry.wasm" adapter/kuda/testdata/geometry
           node -e 'const m=new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));if(new WebAssembly.Instance(m).exports.geometry_check()!==1)process.exit(1)' "$RUNNER_TEMP/geometry.wasm"
           kuda selena testdata/conformance/water-step.sel "$RUNNER_TEMP/feedback"
@@ -367,6 +374,24 @@ jobs:
             "$RUNNER_TEMP/meshletcheck" "$capture-$side" --sweep
             node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/million" "$capture-$side"
           done
+          # Damage a fine-only block. Coarse and middle views never need
+          # that block. The broadside view must stop before submitting it.
+          mkdir "$capture-damaged"
+          (
+            cd "$capture-damaged"
+            cp "$capture/scene.pages" .
+            dd if=/dev/zero of=scene.pages bs=4096 seek=25 count=1 conv=notrunc status=none
+            for side in 80 160; do
+              "$capture/producer" "$capture-$side/inputs.bin" > frames.bin
+              cmp frames.bin "$capture-$side/frames.bin"
+              mv pipelines.bin "pipelines-$side.bin"
+            done
+            if "$capture/producer" "$capture/inputs.bin" > frames.bin 2> error.log; then
+              echo "Producer used a damaged geometry page."
+              exit 1
+            fi
+            grep -Fx "Kuda rejected frame 5" error.log
+          )
           kuda run adapter/kuda/native/lanterncheck -- "$RUNNER_TEMP/native-lantern"
           kuda run adapter/kuda/native/solsticecheck -- "$RUNNER_TEMP/native-solstice" "$RUNNER_TEMP/controls"
           kuda run adapter/kuda/native/replay -- --trace "$RUNNER_TEMP/native-tide" "$RUNNER_TEMP/repeated"

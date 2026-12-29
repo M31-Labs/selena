@@ -1,0 +1,68 @@
+pkg selena_compiler
+
+// The native producer embeds only the digest table. Keep working storage
+// independent of both the archive size and the requested range.
+func PageReaderSource() -> str {
+    return """
+        // Verify each touched block before exposing any of its bytes.
+        // Discard the whole destination if a later block fails.
+        func ReadGeometryRange(offset: usize, mut dst: []mut u8) -> bool uses /fs:ro {
+            if offset > GeometryBytes || dst.len > GeometryBytes - offset {
+                return false
+            }
+            if dst.len == 0 {
+                return true
+            }
+            let hashes = @embed_bytes("pages.sha256")
+            var blocks = GeometryBytes / 4096
+            if GeometryBytes % 4096 != 0 { blocks += 1 }
+            if hashes.len != blocks * 32 {
+                return false
+            }
+            let file = fs.open_ro("scene.pages")
+            if file.err != 0 {
+                return false
+            }
+            defer fs.close(file.val)
+            let size = fs.fsize(file.val)
+            if size.err != 0 || size.val != (GeometryBytes as u64) {
+                return false
+            }
+
+            var block: [4096]u8
+            var digest: [32]u8
+            var copied: usize
+            while copied < dst.len {
+                let pos = offset + copied
+                let index = pos / 4096
+                let start = index * 4096
+                var n = GeometryBytes - start
+                if n > block.len { n = block.len }
+                var got: usize
+                while got < n {
+                    let part = fs.pread(file.val, (start + got) as u64, block[got..n])
+                    if part.err != 0 || part.val == 0 {
+                        return false
+                    }
+                    got += part.val
+                }
+                if !crypto.Sha256Into(block[0..n].as_bytes(), digest[..]) {
+                    return false
+                }
+                for i in 0..32 {
+                    if digest[i] != hashes[index * 32 + i] {
+                        return false
+                    }
+                }
+                let first = pos - start
+                var count = n - first
+                if count > dst.len - copied { count = dst.len - copied }
+                for i in 0..count {
+                    dst[copied + i] = block[first + i]
+                }
+                copied += count
+            }
+            return true
+        }
+        """
+}

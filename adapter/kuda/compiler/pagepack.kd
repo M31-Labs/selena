@@ -1,0 +1,370 @@
+pkg selena_compiler
+
+import (
+    std.crypto
+    std.math
+    std.sort
+    std.text
+    std.wire
+)
+
+// Compiler scratch, bounded by the two 16 MiB GPU buffers. None of the
+// archive, triangle keys or staging buffers belongs in the producer.
+var pageArchive: [33554432]u8
+var pageDirectory: [2097220]u8
+var pageDigests: [262144]u8
+var pageBatch: [49164]u8
+var pageMaterials: [524288]u16
+var pageRanks: [524288]u8
+var pageTriangles: [2796202]u64
+
+struct PageLayout {
+    header: usize,
+    textures: usize,
+    materials: usize,
+    directory: usize,
+    bytes: usize,
+    hashes: usize,
+}
+
+func pageTextureEnd(model: []u8, start: usize) -> usize {
+    if start + 16 > model.len { return 0; }
+    let width = lodWord(model, start) as usize
+    let height = lodWord(model, start + 4) as usize
+    let pitch = lodWord(model, start + 8) as usize
+    if width == 0 || width > 8192 || height == 0 || height > 8192 ||
+        pitch != ((width + 63) / 64) * 256 || height * pitch > 16777216 ||
+        lodWord(model, start + 12) != 0 || start + 16 + height * pitch > model.len {
+        return 0
+    }
+    if pitch != 4 * width {
+        for y in 0..height {
+            let row = start + 16 + y * pitch
+            for x in (width * 4)..pitch {
+                if model[row + x] != 0 { return 0; }
+            }
+        }
+    }
+    return start + 16 + height * pitch
+}
+
+// Match WriteMeshBatch, retaining the original absolute texture offsets
+// in the three-word prefix. A draw can share at most one map per slot.
+func pageBatchTable(model: []u8, parts: usize, layout: &mut PageLayout) -> bool {
+    var maps: [2]u32
+    var next = layout.textures
+    layout.materials = 12 + 48 * parts
+    var w = wire.NewByteWriter(pageBatch[0..layout.materials])
+    w.pos = 12
+    for i in 0..parts {
+        let at = 32 + i * 64
+        var present: [2]f32
+        for slot in 0..2 {
+            let offset = lodWord(model, at + 8 + slot * 4)
+            if offset == 0 { continue; }
+            if maps[slot] != 0 && maps[slot] != offset { return false; }
+            if maps[slot] != offset && maps[1 - slot] != offset {
+                if (offset as usize) != next { return false; }
+                next = pageTextureEnd(model, next)
+                if next == 0 { return false; }
+            }
+            maps[slot] = offset
+            present[slot] = 1
+        }
+        var r = wire.NewByteReader(model[(at + 16)..(at + 64)])
+        for j in 0..12 {
+            var value = wire.ReadF32LE(&mut r)
+            if j == 6 {
+                value = (lodWord(model, at + 40) + lodWord(model, at + 44)) as f32
+            } else if j == 7 {
+                value = present[0]
+            } else if j == 11 {
+                value = present[1]
+            } else if !math.IsFiniteF32(value) || value < 0 || (j >= 3 && j <= 5 && value > 1) {
+                return false
+            }
+            if !wire.WriteF32LE(&mut w, value) { return false; }
+        }
+    }
+    w.pos = 0
+    return next == model.len && wire.WriteU32LE(&mut w, parts as u32) &&
+        wire.WriteU32LE(&mut w, maps[0]) && wire.WriteU32LE(&mut w, maps[1])
+}
+
+func pageVertices(model: []u8, start: usize, n: usize) -> bool {
+    var r = wire.NewByteReader(model[16..32])
+    let center = lodPoint(&mut r)
+    let radius = wire.ReadF32LE(&mut r)
+    if !math.IsFiniteF64(lodDot(center, center)) || !math.IsFiniteF32(radius) || radius <= 0 {
+        return false
+    }
+    for i in 0..n {
+        let at = start + i * 32
+        for k in 0..8 {
+            if (lodWord(model, at + k * 4) & 0x7f800000) == 0x7f800000 { return false; }
+        }
+        let normal = lodWord(model, at + 12) | lodWord(model, at + 16) | lodWord(model, at + 20)
+        if (normal & 0x7fffffff) == 0 { return false; }
+    }
+    return true
+}
+
+// Material spans partition both original streams. Reordered triangles
+// may change parts freely, but a triangle cannot straddle two parts.
+func pageParts(model: []u8, indices: []u8, parts: usize, vertices: usize) -> bool {
+    var first: usize
+    var base: usize
+    for i in 0..parts {
+        let at = 32 + i * 64
+        let count = lodWord(model, at + 4) as usize
+        let span = lodWord(model, at + 44) as usize
+        if (lodWord(model, at) as usize) != first || count == 0 || count % 3 != 0 || count > indices.len / 4 - first ||
+            (lodWord(model, at + 40) as usize) != base || span < 3 || span > vertices - base || lodWord(model, at + 60) != 0 {
+            return false
+        }
+        for j in first..(first + count) {
+            let id = lodWord(indices, j * 4) as usize
+            if id < base || id >= base + span { return false; }
+        }
+        for j in base..(base + span) {
+            pageMaterials[j] = i as u16
+            pageRanks[j] = 0
+        }
+        first += count
+        base += span
+    }
+    return first == indices.len / 4 && base == vertices
+}
+
+// Three 19-bit IDs fit in one key, preserving winding and duplicates.
+// Compare per level so even an in-range triangle moved between levels
+// cannot silently change the set of vertices required for a page.
+func pageKeys(indices: []u8, vertices: usize, tier: usize, mut keys: []mut u64) -> bool {
+    for i in 0..keys.len {
+        let a = lodWord(indices, i * 12) as usize
+        let b = lodWord(indices, i * 12 + 4) as usize
+        let c = lodWord(indices, i * 12 + 8) as usize
+        if a >= vertices || b >= vertices || c >= vertices ||
+            pageMaterials[a] != pageMaterials[b] || pageMaterials[a] != pageMaterials[c] {
+            return false
+        }
+        pageRanks[a] = tier as u8
+        pageRanks[b] = tier as u8
+        pageRanks[c] = tier as u8
+        keys[i] = ((a as u64) << 38) | ((b as u64) << 19) | (c as u64)
+    }
+    sort.SortU64(keys)
+    return true
+}
+
+// A spatial cluster stores a sphere, its draw and a normal cone. Require
+// adjacent complete triangles, with no draw crossing the next LOD.
+func pageDraws(table: &mut wire.ByteReader, tier: usize, first: usize, end: usize) -> bool {
+    var at = first
+    while at < end {
+        if table.pos + 48 > table.data.len { return false; }
+        let center = lodPoint(table)
+        let radius = wire.ReadF32LE(table)
+        let start = wire.ReadF32LE(table)
+        let size = wire.ReadF32LE(table)
+        let level = wire.ReadF32LE(table)
+        let tile = wire.ReadF32LE(table)
+        let axis = lodPoint(table)
+        let sine = wire.ReadF32LE(table)
+        if !math.IsFiniteF64(lodDot(center, center)) || !math.IsFiniteF32(radius) || radius <= 0 ||
+            start != at as f32 || level != tier as f32 ||
+            !math.IsFiniteF32(size) || size < 3 || size > (end - at) as f32 ||
+            (tile != 0 && tile != 1 && tile != 2) || !math.IsFiniteF64(lodDot(axis, axis)) ||
+            !math.IsFiniteF32(sine) || sine < 0 || sine > 1 {
+            return false
+        }
+        let count = size as usize
+        if count as f32 != size || count % 3 != 0 { return false; }
+        at += count
+    }
+    return true
+}
+
+// Match MeshVertexDirectory. The coarsest level that references a vertex
+// owns its first transfer. Unused vertices stay in the finest group.
+func pageRecords(vertices: []u8, order: []u8, levels: usize, layout: &mut PageLayout) -> bool {
+    let n = vertices.len / 32
+    var ends: [16]usize
+    for id in 0..n {
+        ends[levels - 1 - (pageRanks[id] as usize)] += 1
+    }
+    layout.directory = (levels + 1 + n) * 4
+    var w = wire.NewByteWriter(pageDirectory[0..layout.directory])
+    var cursor: [16]usize
+    var total: usize
+    for i in 0..levels {
+        cursor[i] = total
+        total += ends[i]
+        if !wire.WriteU32LE(&mut w, total as u32) { return false; }
+    }
+    // The producer fills in its transfer budget independently.
+    if !wire.WriteU32LE(&mut w, 0) { return false; }
+    for id in 0..n {
+        let group = levels - 1 - (pageRanks[id] as usize)
+        let rank = cursor[group]
+        cursor[group] += 1
+        w.pos = (levels + 1 + rank) * 4
+        if !wire.WriteU32LE(&mut w, id as u32) { return false; }
+        for j in 0..32 {
+            pageArchive[rank * 32 + j] = vertices[id * 32 + j]
+        }
+    }
+    for i in 0..order.len {
+        pageArchive[vertices.len + i] = order[i]
+    }
+    layout.bytes = vertices.len + order.len
+    layout.hashes = ((layout.bytes + 4095) / 4096) * 32
+    for i in 0..(layout.hashes / 32) {
+        let start = i * 4096
+        var end = start + 4096
+        if end > layout.bytes { end = layout.bytes; }
+        if !crypto.Sha256Into(pageArchive[start..end].as_bytes(), pageDigests[(i * 32)..(i * 32 + 32)]) {
+            return false
+        }
+    }
+    return true
+}
+
+func buildPages(model: []u8, extra: []u8, clusters: []u8, prefix: usize, levels: usize, layout: &mut PageLayout) -> bool {
+    if levels < 2 || levels > 16 || prefix < levels * 48 || prefix > 64 * 48 || prefix % 48 != 0 ||
+        model.len < 32 || model.len > 50331648 || lodWord(model, 0) != 0x324d534b ||
+        extra.len < (levels - 1) * 4 || extra.len > 16777216 || clusters.len < prefix || clusters.len - prefix > 16777216 {
+        return false
+    }
+    let n = lodWord(model, 4) as usize
+    let full = lodWord(model, 8) as usize
+    let parts = lodWord(model, 12) as usize
+    if n < 3 || n > 524288 || full < 3 || full > 4194304 || full % 3 != 0 || parts == 0 || parts > 1024 {
+        return false
+    }
+    layout.header = 32 + parts * 64
+    let ib = layout.header + n * 32
+    layout.textures = ib + full * 4
+    if layout.textures + 16 > model.len { return false; }
+    let original = model[ib..layout.textures]
+    if !pageParts(model, original, parts, n) || !pageBatchTable(model, parts, layout) || !pageVertices(model, layout.header, n) {
+        return false
+    }
+    let order = clusters[prefix..]
+    var table = wire.NewByteReader(clusters[0..prefix])
+    var pos = (levels - 1) * 4
+    var first: usize
+    var previous: usize = 4194305
+    for tier in 0..levels {
+        var data = original
+        if tier > 0 {
+            let count = lodWord(extra, (tier - 1) * 4) as usize
+            if count > (extra.len - pos) / 4 { return false; }
+            data = extra[pos..(pos + count * 4)]
+            pos += data.len
+        }
+        let count = data.len / 4
+        let end = first + count
+        if count == 0 || count >= previous || count % 3 != 0 || end * 4 > order.len || !pageDraws(&mut table, tier, first, end) {
+            return false
+        }
+        let faces = count / 3
+        if !pageKeys(data, n, tier, pageTriangles[0..faces]) ||
+            !pageKeys(order[(first * 4)..(end * 4)], n, tier, pageTriangles[faces..(2 * faces)]) {
+            return false
+        }
+        for i in 0..faces {
+            if pageTriangles[i] != pageTriangles[i + faces] { return false; }
+        }
+        previous = count
+        first = end
+    }
+    if pos != extra.len || first * 4 != order.len || table.pos != prefix { return false; }
+    return pageRecords(model[layout.header..ib], order, levels, layout)
+}
+
+func packGeometry(app: str, prefix: usize, levels: usize) -> bool uses /fs:rw, /io/stderr:wo {
+    var pathBuf: [4096]u8
+    let model = fs.mmap_ro(joined(pathBuf[..], app, "scene.ksm"))
+    if model.err != 0 { return false; }
+    defer fs.munmap(model.val)
+    let extra = fs.mmap_ro(joined(pathBuf[..], app, "levels.bin"))
+    if extra.err != 0 { return false; }
+    defer fs.munmap(extra.val)
+    let clusters = fs.mmap_ro(joined(pathBuf[..], app, "meshlets.bin"))
+    if clusters.err != 0 { return false; }
+    defer fs.munmap(clusters.val)
+    var layout: PageLayout
+    if !buildPages(model.val, extra.val, clusters.val, prefix, levels, &mut layout) {
+        eprintln("invalid KSM2 material spans, LODs or spatial meshlet order for scene.pages")
+        return false
+    }
+    return emit(app, "scene.pages", pageArchive[0..layout.bytes]) &&
+        emit(app, "pages.sha256", pageDigests[0..layout.hashes]) &&
+        emit(app, "vertices.bin", pageDirectory[0..layout.directory]) &&
+        emit(app, "clusters.bin", clusters.val[0..prefix]) &&
+        emit(app, "header.bin", model.val[0..layout.header]) &&
+        emit(app, "materials.bin", pageBatch[0..layout.materials]) &&
+        emit(app, "textures.bin", model.val[layout.textures..]) &&
+        emit(app, "counts.bin", extra.val[0..((levels - 1) * 4)])
+}
+
+func pagePackChecks() -> bool {
+    var model: [1200]u8
+    lodFixture(model[..])
+    var extra: [44]u8
+    var writer = wire.NewByteWriter(extra[..])
+    let words = [6u32, 3, 0, 3, 4, 9, 10, 13, 0, 1, 4]
+    for i in 0..words.len { wire.WriteU32LE(&mut writer, words[i]); }
+    var blob: [564]u8
+    let groups = [4usize, 2, 1]
+    var layout: PageLayout
+    if buildClusters(model[..], extra[..], groups[..], true, blob[..]) != blob.len ||
+        !buildPages(model[..], extra[..], blob[..], 336, 3, &mut layout) {
+        return false
+    }
+    let expected = [3u32, 7, 18, 0, 0, 1, 4, 3, 9, 10, 13, 2, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17]
+    if layout.header != 160 || layout.textures != 928 || layout.materials != 108 ||
+        layout.directory != 88 || layout.bytes != 804 || layout.hashes != 32 ||
+        lodWord(pageBatch[..], 0) != 2 || lodWord(pageBatch[..], 4) != 928 || lodWord(pageBatch[..], 8) != 0 ||
+        lodWord(pageBatch[..], 36) != 0x41100000 || lodWord(pageBatch[..], 40) != 0x3f800000 ||
+        !text.Equal(pageArchive[576..804], blob[336..]) {
+        return false
+    }
+    for i in 0..expected.len {
+        if lodWord(pageDirectory[..], i * 4) != expected[i] { return false; }
+        if i >= 4 {
+            let from = 160 + (expected[i] as usize) * 32
+            let to = (i - 4) * 32
+            if !text.Equal(model[from..(from + 32)], pageArchive[to..(to + 32)]) { return false; }
+        }
+    }
+    // Check both sides of a block boundary without padding the tail.
+    var block: [4096]u8
+    var digest: [32]u8
+    for i in 0..128 { pageRanks[i] = 0; }
+    if !pageRecords(block[..], blob[336..348], 3, &mut layout) || layout.hashes != 64 ||
+        !crypto.Sha256Into(block[..], digest[..]) || !text.Equal(pageDigests[0..32], digest[..]) ||
+        !crypto.Sha256Into(blob[336..348], digest[..]) || !text.Equal(pageDigests[32..64], digest[..]) {
+        return false
+    }
+    if buildPages(model[..], extra[..], blob[0..563], 336, 3, &mut layout) ||
+        buildPages(model[..], extra[..], blob[..], 336, 2, &mut layout) {
+        return false
+    }
+    blob[27] = 63
+    if buildPages(model[..], extra[..], blob[..], 336, 3, &mut layout) { return false; }
+    blob[27] = 0
+    // Change a valid ID in the ordered tail, then cross a material seam.
+    blob[560] = 5
+    if buildPages(model[..], extra[..], blob[..], 336, 3, &mut layout) { return false; }
+    blob[560] = 9
+    extra[40] = 9
+    if buildPages(model[..], extra[..], blob[..], 336, 3, &mut layout) { return false; }
+    extra[40] = 4
+    blob[560] = 18
+    if buildPages(model[..], extra[..], blob[..], 336, 3, &mut layout) { return false; }
+    blob[560] = 4
+    model[104] = 0
+    return !buildPages(model[..], extra[..], blob[..], 336, 3, &mut layout)
+}

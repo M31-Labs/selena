@@ -466,9 +466,9 @@ func demandWindow(data: []u8, extra: []u8, order: []u8, mut directory: []mut u8)
 }
 
 func mapUpload() {
-    var data: [176]u8
+    var data: [192]u8
     var digest: [32]u8
-    let b = data[..]
+    let b = data[0..176]
     assert(gpu.GpuBeginFrameV2(b, 32, 1, 1, 1, digest[..].as_bytes()))
     for j in 128..176 {
         data[j] = 73
@@ -481,9 +481,30 @@ func mapUpload() {
     for j in 128..176 {
         assert(data[j] == 0)
     }
-    assert(get(b.as_bytes(), 104) == 65537 && get(b.as_bytes(), 112) == 128 && get(b.as_bytes(), 116) == 36)
+    assert(get(b.as_bytes(), 104) == 65537 && get(b.as_bytes(), 108) == 0)
+    assert(get(b.as_bytes(), 112) == 128 && get(b.as_bytes(), 116) == 36)
     put(b, 128, 42)
     assert(gpu.GpuOpSubmit(b) == 176 && get(b.as_bytes(), 128) == 42)
+
+    // GPU writes align to four bytes. Their independent staging records
+    // align to sixteen, even for a write ending exactly at 16 MiB.
+    assert(gpu.GpuBeginFrameV2(data[..], 56, 1, 1, 1, digest[..].as_bytes()))
+    for j in 160..192 { data[j] = 73 }
+    let saved = data
+    assert(gpu.GpuMapWriteBufferAt(data[..], 65537, 2, 4) == 0)
+    assert(gpu.GpuMapWriteBufferAt(data[..], 65537, 16777212, 8) == 0)
+    assert(gpu.GpuMapWriteBufferAt(data[..], 65537, 0xfffffffc, 4) == 0)
+    assert(gpu.GpuMapWriteBufferAt(data[0..175], 65537, 4, 12) == 0)
+    for j in 0..data.len { assert(data[j] == saved[j]) }
+    assert(gpu.GpuMapWriteBufferAt(data[..], 65537, 4, 12) == 160)
+    put(data[..], 160, 42)
+    assert(gpu.GpuMapWriteBufferAt(data[..], 65537, 16777212, 4) == 176)
+    let frame = data[..].as_bytes()
+    assert(get(frame, 108) == 4 && get(frame, 112) == 160 && get(frame, 116) == 12)
+    assert(get(frame, 132) == 16777212 && get(frame, 136) == 176 && get(frame, 140) == 4)
+    assert(get(frame, 160) == 42)
+    for j in 164..192 { assert(data[j] == 0) }
+    assert(gpu.GpuOpSubmit(data[..]) == 192)
 }
 
 func indexed16() {

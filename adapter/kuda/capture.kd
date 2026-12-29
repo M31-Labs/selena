@@ -177,7 +177,7 @@ func descriptorRow(mut row: []mut u8, id: u32, data: []u8) -> bool {
 // uploads must not consume the thread's call stack.
 var frame: [FrameBudget]u8
 
-func recordFrames(packets: []u8) -> bool uses /fs:rw, /io/stderr:wo, /io/stdout:wo {
+func recordFrames(packets: []u8) -> bool uses /fs:rw, /gpu:rw, /io/stderr:wo, /io/stdout:wo {
     if packets.len == 0 || packets.len % 12 != 0 || packets.len > 256 * 12 {
         eprintln("expected 1 to 256 twelve-byte frame inputs")
         return false
@@ -217,7 +217,7 @@ func recordFrames(packets: []u8) -> bool uses /fs:rw, /io/stderr:wo, /io/stdout:
     return true
 }
 
-func main() -> i32 uses /fs:rw, /io/stderr:wo, /io/stdout:wo, /env:ro {
+func main() -> i32 uses /fs:rw, /gpu:rw, /io/stderr:wo, /io/stdout:wo, /env:ro {
     if os.argc() != 2 {
         eprintln("usage: producer inputs.bin > frames.bin")
         return 2

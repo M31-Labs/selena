@@ -1,0 +1,98 @@
+// In an empty directory, run this generator and then its generated test:
+// kuda run --target=native "$SELENA/adapter/kuda/testdata/pagecheck"
+// kuda run --target=native .
+pkg pagecheck
+
+import (
+    selena_compiler as compiler
+    std.crypto
+    std.text
+)
+
+// Exercise the generated reader from a capture directory with no other
+// assets. The final block has thirteen bytes and no padding.
+func checks() -> str {
+    return """
+        pkg readertest
+        import std.crypto
+
+        const GeometryBytes: usize = 8205
+
+        func save(data: []u8) uses /fs:rw {
+            let wrote = fs.write_file("scene.pages", data)
+            assert(wrote.err == 0 && wrote.val == data.len)
+        }
+
+        func main() -> i32 uses /fs:rw {
+            var raw: [8206]u8
+            var out: [8207]u8
+            assert(ReadGeometryRange(GeometryBytes, out[0..0]))
+            assert(!ReadGeometryRange(GeometryBytes + 1, out[0..0]))
+            assert(!ReadGeometryRange(GeometryBytes, out[0..1]))
+            assert(!ReadGeometryRange(0xffffffffffffffff, out[0..2]))
+            assert(!ReadGeometryRange(0, out[0..1]))
+
+            for i in 0..GeometryBytes { raw[i] = (i % 251) as u8 }
+            let data = raw[0..GeometryBytes].as_bytes()
+            save(data)
+            let starts = [0usize, 1usize, 4095usize, 4096usize, 8191usize, 8192usize, 8204usize]
+            let sizes = [8205usize, 4094usize, 4110usize, 4096usize, 2usize, 13usize, 1usize]
+            for j in 0..starts.len {
+                let n = sizes[j]
+                out[0] = 0xff
+                out[n + 1] = 0xff
+                assert(ReadGeometryRange(starts[j], out[1..(n + 1)]))
+                assert(out[0] == 0xff && out[n + 1] == 0xff)
+                for k in 0..n { assert(out[k + 1] == data[starts[j] + k]) }
+            }
+
+            // Damage the middle block outside the requested byte. Reads
+            // confined to its neighbors must keep working.
+            raw[4100] = 0xff
+            save(data)
+            assert(ReadGeometryRange(0, out[0..4096]))
+            assert(ReadGeometryRange(8192, out[0..13]))
+            assert(!ReadGeometryRange(4096, out[0..1]))
+            assert(!ReadGeometryRange(4095, out[0..2]))
+            raw[4100] = (4100 % 251) as u8
+            raw[8204] = 0xff
+            save(data)
+            assert(!ReadGeometryRange(8192, out[0..1]))
+            save(data[0..8204])
+            assert(!ReadGeometryRange(0, out[0..1]))
+            save(raw[..].as_bytes())
+            assert(!ReadGeometryRange(0, out[0..1]))
+            return 0
+        }
+
+        """
+}
+
+func main() -> i32 uses /fs:rw, /io/stderr:wo {
+    if fs.exists("kuda.toml") || fs.exists("main.kd") || fs.exists("pages.sha256") || fs.exists("scene.pages") {
+        eprintln("pagecheck requires an empty directory")
+        return 2
+    }
+    var input: [8205]u8
+    var hashes: [96]u8
+    for i in 0..input.len { input[i] = (i % 251) as u8 }
+    for j in 0..3 {
+        let start = j * 4096
+        var end = start + 4096
+        if end > input.len { end = input.len }
+        assert(crypto.Sha256Into(input[start..end].as_bytes(), hashes[(j * 32)..(j * 32 + 32)]))
+    }
+    let wrote = fs.write_file("pages.sha256", hashes[..].as_bytes())
+    assert(wrote.err == 0 && wrote.val == hashes.len)
+    let manifest = b"[package]\nname = \"readertest\"\nversion = \"0.1.0\"\n"
+    let config = fs.write_file("kuda.toml", manifest)
+    assert(config.err == 0 && config.val == manifest.len)
+    var code: [16384]u8
+    var source = text.NewStringBuilder(code[..])
+    assert(text.AppendStr(&mut source, checks()))
+    assert(text.AppendStr(&mut source, compiler.PageReaderSource()))
+    let script = text.BuilderString(&source)
+    let saved = fs.write_file("main.kd", script.bytes())
+    assert(saved.err == 0 && saved.val == script.len)
+    return 0
+}

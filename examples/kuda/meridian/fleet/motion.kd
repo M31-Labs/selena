@@ -129,9 +129,9 @@ func motion(dir: str, plain: str, lod: str, triangles: str, million: bool) -> bo
         values[0] = millionImports()
         values[1] = pageStorage()
         values[6] = "112.0f32 * r"
-        var order = "let pieces = @spatial_meshlets(3, 2, 5)"
+        var order = "let pieces = @paged_meshlets(3, 2, 5)"
         if lod != plain {
-            order = "let pieces = @spatial_meshlets(2, 2, 6)"
+            order = "let pieces = @paged_meshlets(2, 2, 6)"
         }
         let cached = "middle = gpu.MeshLODCount(data, extra, 3, 1)\n        far = gpu.MeshLODCount(data, extra, 3, 2)\n        "
         let windowKeys = [hull, scratch, entry, levels, upload, meshData, farPlane, plain, readMesh, "var middle = wire.ReadU32LE(&mut current)", "var far = wire.ReadU32LE(&mut current)\n    var uploads = gpu.RenderBudget.{ writes: 2 }", cached, cold, policy, parameters, "wire.WriteU32LE(&mut next, middle)", "wire.WriteU32LE(&mut next, far)"]

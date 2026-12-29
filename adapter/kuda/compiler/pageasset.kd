@@ -1,0 +1,180 @@
+pkg selena_compiler
+
+// Native @paged_meshlets producers share the browser's KSM metadata,
+// planner and KGPU commands. Leave the vertex/index spans unmapped in
+// the zero-initialized arrays. Only the texture tail and headers are
+// touched here. Geometry payloads go directly into the frame.
+func pageRuntime() -> str {
+    return """
+        var modelLoaded: bool
+        func PagedModel() -> []u8 {
+            if !modelLoaded {
+                let header = @embed_bytes("header.bin")
+                let maps = @embed_bytes("textures.bin")
+                for i in 0..header.len { geometryModel[i] = header[i]; }
+                for i in 0..maps.len { geometryModel[geometryModel.len - maps.len + i] = maps[i]; }
+                modelLoaded = true
+            }
+            return geometryModel[..].as_bytes()
+        }
+
+        func PagedLevels() -> []u8 {
+            let counts = @embed_bytes("counts.bin")
+            for i in 0..counts.len { geometryLevels[i] = counts[i]; }
+            return geometryLevels[..].as_bytes()
+        }
+
+        func PagedBatch(mut dst: []mut u8, data: []u8) -> gpu.MeshBatch {
+            let source = @embed_bytes("materials.bin")
+            var r = wire.NewByteReader(source)
+            var batch: gpu.MeshBatch
+            let n = wire.ReadU32LE(&mut r)
+            if n == 0 || n != gpu.ReadMesh(data).partCount || source.len != 12 + (n as usize) * 48 || dst.len < source.len - 12 { return batch; }
+            batch.partCount = n
+            batch.baseTexture = wire.ReadU32LE(&mut r)
+            batch.surfaceTexture = wire.ReadU32LE(&mut r)
+            for i in 12..source.len { dst[i - 12] = source[i]; }
+            return batch
+        }
+
+        func PagedDirectory(data: []u8, extra: []u8, levels: u32, order: []u8, limit: u32, mut marks: []mut u8, mut dst: []mut u8) -> bool {
+            let source = @embed_bytes("vertices.bin")
+            let m = gpu.ReadMeshLOD(data, extra, levels)
+            if m.partCount == 0 || marks.len < m.vertexCount as usize || order.len != 0 || limit == 0 || limit > 524288 ||
+               source.len != ((m.vertexCount + levels + 1) as usize) * 4 || dst.len != source.len { return false; }
+            for i in 0..source.len { dst[i] = source[i]; }
+            var w = wire.NewByteWriter(dst[((levels as usize) * 4)..])
+            return wire.WriteU32LE(&mut w, limit)
+        }
+
+        func StreamGeometryRange(mut b: []mut u8, window: u32, indices: u32, data: []u8, extra: []u8, levels: u32, order: []u8, directory: []u8, triangles: u32, q: gpu.MeshDemand) -> bool uses /fs:ro, /gpu:rw {
+            let w = gpu.MeshDemandWindow(data, extra, levels, directory, triangles, q)
+            if w.bytes == 0 || order.len != 0 || window == 0 || indices == 0 || indices == window { return false; }
+            let m = gpu.ReadMeshLOD(data, extra, levels)
+            if q.cursor == 0 { gpu.GpuResBuffer(b, indices, m.indexCount * 4, 24); }
+            if w.begin < w.ready {
+                let n = ((w.ready - w.begin) * 32) as usize
+                let start = gpu.GpuMapWriteBuffer(b, window, n)
+                if start == 0 || !ReadGeometryRange((w.begin * 32) as usize, b[start..(start + n)]) { return false; }
+            }
+            if w.page.count != 0 {
+                let n = (w.page.count * 4) as usize
+                let offset = w.page.offset * 4
+                let start = gpu.GpuMapWriteBufferAt(b, indices, offset, n)
+                if start == 0 || !ReadGeometryRange((m.vertexCount * 32 + offset) as usize, b[start..(start + n)]) { return false; }
+            }
+            return true
+        }
+        """
+}
+
+// Scan tokens rather than searching for source text. Comments, literals,
+// whitespace and the choice of generated or authored LODs are immaterial.
+func pageBindings(src: str, out: &mut Code) -> bool {
+    var p = ShaderCursor.{ src: src }
+    var at: usize
+    var flags: u32
+    while p.at < src.len {
+        shaderToken(&mut p)
+        let start = p.start
+        var replacement = ""
+        var bit: u32
+        if p.token == "gpu" {
+            shaderToken(&mut p)
+            if p.token != "." { continue; }
+            shaderToken(&mut p)
+            if p.token == "WriteMeshBatch" { replacement = "PagedBatch"; bit = 1; }
+            if p.token == "MeshVertexDirectory" { replacement = "PagedDirectory"; bit = 2; }
+            if p.token == "GpuStreamSpatialWindow" { replacement = "StreamGeometryRange"; bit = 4; }
+        } else if p.token == "@" {
+            shaderToken(&mut p)
+            if p.token != "embed_bytes" { continue; }
+            shaderToken(&mut p)
+            if p.token != "(" { return false; }
+            shaderToken(&mut p)
+            let file = shaderLiteral(p.token)
+            shaderToken(&mut p)
+            if p.token != ")" { return false; }
+            if file == "scene.ksm" { replacement = "PagedModel()"; bit = 8; }
+            if file == "levels.bin" { replacement = "PagedLevels()"; bit = 16; }
+            if file == "meshlets.bin" { replacement = "@embed_bytes(\"clusters.bin\")"; bit = 32; }
+        } else if p.token == "func" {
+            shaderToken(&mut p)
+            if p.token != "SceneFrame" { continue; }
+            while p.at < src.len && p.token != "{" && p.token != "uses" { shaderToken(&mut p); }
+            if p.token != "{" { return false; }
+            put(out, str.slice(src, at, p.start))
+            put(out, "uses /fs:ro, /gpu:rw ")
+            at = p.start
+            flags |= 64
+            continue
+        }
+        if bit != 0 {
+            put(out, str.slice(src, at, start))
+            put(out, replacement)
+            at = p.at
+            flags |= bit
+        }
+    }
+    put(out, str.slice(src, at, src.len))
+    return flags == 127 && out.n < out.data.len
+}
+
+func stageGeometry(app: str, pkgName: str, stock: bool, m: &MeshletSource) -> bool uses /fs:rw, /io/stderr:wo {
+    var prefix: usize
+    for i in 0..m.levels { prefix += m.groups[i] * 48; }
+    if !packGeometry(app, prefix, m.levels) { return false; }
+    var buf: [4096]u8
+    var source: [131072]u8
+    var c = Code.{ data: source[..] }
+    let mainFile = fs.mmap_ro(joined(buf[..], app, "main.kd"))
+    if mainFile.err != 0 { return false; }
+    let ok = pageBindings(str.from_bytes(mainFile.val), &mut c)
+    fs.munmap(mainFile.val)
+    if !ok {
+        eprintln("@paged_meshlets requires SceneFrame, a KSM2 mesh, a material batch, a vertex directory and a spatial window")
+        return false
+    }
+    if !emit(app, "main.kd", source[0..c.n]) { return false; }
+    c.n = 0
+    put(&mut c, "pkg ")
+    put(&mut c, pkgName)
+    put(&mut c, "\n\nimport (\n    std.crypto\n    std.wire\n    ")
+    if stock { put(&mut c, "kgpu_writer"); } else { put(&mut c, "std.scene3d"); }
+    put(&mut c, " as gpu\n)\n\n")
+    let names = ["scene.pages", "scene.ksm", "levels.bin"]
+    let decls = ["const GeometryBytes: usize = ", "var geometryModel: [", "var geometryLevels: ["]
+    for i in 0..names.len {
+        let file = fs.mmap_ro(joined(buf[..], app, names[i]))
+        if file.err != 0 { return false; }
+        put(&mut c, decls[i])
+        number(&mut c, file.val.len)
+        fs.munmap(file.val)
+        if i != 0 { put(&mut c, "]u8"); }
+        put(&mut c, "\n")
+    }
+    put(&mut c, PageReaderSource())
+    put(&mut c, "\n")
+    put(&mut c, pageRuntime())
+    return c.n < source.len && emit(app, "pages.kd", source[0..c.n])
+}
+
+func pageSourceChecks() -> bool {
+    var request: LevelSource
+    var bad: LevelSource
+    if !levelSource("@mesh_lod(3) @paged_meshlets(3, 2, 5)", &mut request) || !request.paged ||
+       !request.meshlets.spatial || levelSource("@paged_meshlets(1)", &mut bad) { return false; }
+    let src = """
+        // @embed_bytes("scene.ksm")
+        func SceneFrame() -> u32 {
+            @embed_bytes("scene.ksm") @embed_bytes("levels.bin") @embed_bytes("meshlets.bin")
+            gpu . WriteMeshBatch() gpu.MeshVertexDirectory() gpu.GpuStreamSpatialWindow()
+        }
+        """
+    var buf: [512]u8
+    var c = Code.{ data: buf[..] }
+    if !pageBindings(src, &mut c) { return false; }
+    let result = str.from_bytes(buf[0..c.n])
+    return str.contains(result, "// @embed_bytes(\"scene.ksm\")") && str.contains(result, "uses /fs:ro, /gpu:rw {") &&
+        str.contains(result, "PagedModel() PagedLevels()") && str.contains(result, "PagedBatch() PagedDirectory() StreamGeometryRange()")
+}

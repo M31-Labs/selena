@@ -375,14 +375,18 @@ func Geometry() -> str {
             return word(b, 28) <= 65536 - records && limit >= 96 + commands && used <= limit - 96 - commands
         }
 
-        // Reserve a complete offset-zero write in the KGPU frame itself.
-        // The caller fills it before submission. Clear untouched elements
-        // so a partial fill cannot expose data from a previous frame.
         func GpuMapWriteBuffer(mut b: []mut u8, handle: u32, n: usize) -> usize {
-            if handle == 0 || n == 0 || n > 16777216 || n % 4 != 0 { return 0; }
+            return GpuMapWriteBufferAt(b, handle, 0, n)
+        }
+
+        // Offset addresses the GPU buffer. The return value addresses
+        // zeroed staging bytes in this frame, or is zero on failure.
+        func GpuMapWriteBufferAt(mut b: []mut u8, handle: u32, offset: u32, n: usize) -> usize {
+            if handle == 0 || offset % 4 != 0 || n == 0 || n > 16777216 || n % 4 != 0 { return 0; }
+            if offset > 16777216 - (n as u32) { return 0; }
             if !meshSpace(b.as_bytes(), 24, 1, (((n + 15) / 16) * 16) as u32) { return 0; }
             let p = bulkSpace(b, n)
-            if p == 0 || record(b, 0x30, 4, handle, 0, p as u32, n as u32, 0) == 0 { return 0; }
+            if p == 0 || record(b, 0x30, 4, handle, offset, p as u32, n as u32, 0) == 0 { return 0; }
             zero(b, p, p+n)
             return p
         }

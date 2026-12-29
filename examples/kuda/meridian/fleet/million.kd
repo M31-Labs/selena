@@ -61,7 +61,7 @@ func pageStorage() -> str {
 func pageBudget() -> str {
     return """
         let demand = gpu.MeshDemand.{ tier: meshDemand(side, last), ready: wire.ReadU32LE(&mut current), cursor: wire.ReadU32LE(&mut current), capacity: 2560, budget: 409600 }
-            if pieces.len <= 480 || mesh.vertexCount != 4241 || (tick == 0) != (demand.cursor == 0) { return 0; }
+            if pieces.len < 480 || mesh.vertexCount != 4241 || (tick == 0) != (demand.cursor == 0) { return 0; }
             if tick == 0 {
                 var marks: [4241]u8
                 if !gpu.MeshVertexDirectory(data, extra, 3, pieces[480..], verticesPerPage, marks[..], vertexPages[..]) { return 0; }
