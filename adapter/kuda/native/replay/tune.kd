@@ -70,6 +70,7 @@ func chooseCap(runs: []Trial) -> usize {
 }
 
 func tuneChecker(preset: str) -> str {
+    if preset == "convoy" { return ""; }
     if fleetPreset(preset) {
         return "adapter/kuda/native/meshletcheck"
     }

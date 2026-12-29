@@ -1,0 +1,162 @@
+pkg fleet
+
+import std.text
+
+// Specialize the same generated fleet, camera and hierarchy. Each edit
+// is confined to a new project directory and checks both boundaries.
+func section(dir: str, name: str, begin: str, until: str, replacement: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var pathBuf: [4096]u8
+    let path = file(pathBuf[..], dir, name)
+    arena scratch(128KiB) {
+        let sourceFile = fs.read_file(scratch, path)
+        if sourceFile.err != 0 { return false; }
+        let data = sourceFile.val
+        let n = text.IndexOfSub(data, begin.bytes())
+        if n < 0 {
+            eprintln("Missing {} in {}", begin, name)
+            return false
+        }
+        let start = n as usize
+        var end = start + begin.len
+        if until != "" {
+            let k = text.IndexOfSub(data[end..], until.bytes())
+            if k < 0 {
+                eprintln("Missing {} after {} in {}", until, begin, name)
+                return false
+            }
+            end += k as usize
+        }
+        var buf: [65536]u8
+        var w = text.NewStringBuilder(buf[..])
+        if !text.AppendStr(&mut w, str.from_bytes(data[0..start])) || !text.AppendStr(&mut w, replacement) ||
+            !text.AppendStr(&mut w, str.from_bytes(data[end..])) { return false; }
+        let result = text.BuilderString(&w)
+        let saved = fs.write_file(path, result.bytes())
+        return saved.err == 0 && saved.val == result.len
+    }
+}
+
+func swap(dir: str, name: str, key: str, replacement: str) -> bool uses /fs:rw, /io/stderr:wo {
+    return section(dir, name, key, "", replacement)
+}
+
+func convoyStorage() -> str {
+    return """
+        var landing: [AssetBytes]u8
+
+        // The view predicts a working set, not physical residency. Request
+        // the exhibit and two escort classes. The GPU sees the animated
+        // poses and may decline a completed page or evict either owner.
+        func wantedAssets(side: u32, dir: [3]f32) -> u32 {
+            if side < 128 { return 0; }
+            let across = 0.887f32 * dir[0] - 0.462f32 * dir[2]
+            let up = -0.115f32 * dir[0] + 0.968f32 * dir[1] - 0.224f32 * dir[2]
+            if math.abs(across) < 0.28f32 || up > 0.32f32 { return 7; }
+            // On a glancing view the high pair overlap. Favor the lower
+            // wing and the far escort until the view turns end-on.
+            if math.abs(across) >= 0.56f32 { return 9; }
+            if across < 0.0f32 { return 11; }
+            return 13
+        }
+
+        func firstOffer(mask: u32) -> u32 {
+            for i in 0..4 {
+                if (mask & (1u32 << (i as u32))) != 0 { return (i as u32) + 1; }
+            }
+            return 0
+        }
+
+        """
+}
+
+func convoySubmit() -> str {
+    return """
+        let pinned = @mesh_bank(4, 96, 384, 2560, 2, 409600)
+            if BankBytes > 409600 || BankVertices != 7040 || BankIndices != 7038 || pinned.len != 61440 { return 0; }
+            let mesh = gpu.Mesh.{ vertexCount: BankVertices, indexCount: BankIndices, partCount: 4, radius: 1.0f32 }
+            let dir = direction(tick, x, y)
+            let oldMask = wire.ReadU32LE(&mut current)
+            var offered = wire.ReadU32LE(&mut current)
+            let wanted = wantedAssets(side, dir)
+            // A new view can change the winner of the three-way contest.
+            // Offer the center once, then re-evaluate changing escorts.
+            if wanted != oldMask { offered = offered & 1; }
+            var request: u32
+            if tick != 0 { request = firstOffer(wanted & (15u32 ^ offered)); }
+            let prior = wire.ReadU32LE(&mut current)
+            let ready = MeshBankPoll(request, prior, landing[..])
+            if ready != 0 && ready != request { return 0; }
+            if ready > 0 { offered = offered | (1u32 << (ready - 1)); }
+            var uploads = gpu.RenderBudget.{ writes: 3 }
+            if tick == 0 { uploads.writes = 8; }
+            if ready != 0 { uploads.writes += 1; }
+            if !BeginMeridian(out, tick, side, uploads) { return 0; }
+            var slots: gpu.ResourceSlots
+            let s = AllocateMeridian(&mut slots)
+            if tick == 0 {
+                if !CreateMeridian(out, &s, side) || !formation(out, &s, mesh, side) { return 0; }
+                gpu.GpuResBuffer(out, s.indices, BankIndices * 4, 24)
+                let at = gpu.GpuMapWriteBuffer(out, s.indices, (BankIndices * 4) as usize)
+                if at == 0 { return 0; }
+                var w = wire.NewByteWriter(out[at..(at + (BankIndices as usize) * 4)])
+                for i in 0..(BankIndices as usize) {
+                    if !wire.WriteU32LE(&mut w, i as u32) { return 0; }
+                }
+                gpu.GpuOpWriteBuffer(out, s.window, 0, pinned)
+            } else if ready != 0 {
+                gpu.GpuOpWriteBuffer(out, s.window, 0, landing[..].as_bytes())
+            }
+            var step: MeridianClock
+            if !SetMeridianClock(&mut step, 0, tick) || !SetMeridianClock(&mut step, 1, ready) ||
+               !SetMeridianClock(&mut step, 2, wanted) || !SetMeridianClock(&mut step, 3, 0) { return 0; }
+            UploadMeridianClock(out, &s, &step)
+            if !camera(out, &s, mesh, tick, dir, 0) { return 0; }
+            let n = DrawMeridian(out, &s, tick, mesh)
+            if n != 0 {
+                var next = wire.NewByteWriter(state)
+                wire.WriteU32LE(&mut next, tick + 1)
+                wire.WriteU32LE(&mut next, side)
+                wire.WriteU32LE(&mut next, wanted)
+                wire.WriteU32LE(&mut next, offered)
+                if ready != 0 { request = 0; }
+                wire.WriteU32LE(&mut next, request)
+            }
+
+        """
+}
+
+func convoyProducer(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let app = "main.kd"
+    let fourth = "if !place(&mut fleet, mesh, 3, -0.48f32, -0.61f32, 0.40f32, 0.46f32) { return false; }\n    if !flights(&mut fleet, mesh) {"
+    return swap(dir, app, "import shader \"occluder.sel\" as occluder", "") &&
+        section(dir, app, "// A device profile", "// Orient the convoy", convoyStorage()) &&
+        swap(dir, app, ", side: u32, data: []u8, extra: []u8) -> bool", ", side: u32) -> bool") &&
+        swap(dir, app, " || gpu.MeshLODCount(data, extra, 3, 0) != 13512", "") &&
+        swap(dir, app, "if !flights(&mut fleet, mesh) {", fourth) &&
+        section(dir, app, "// The static light", "func direction(", "return true\n}\n\n") &&
+        section(dir, app, "// Estimate coverage", "func camera(", "") &&
+        swap(dir, app, "hull.MaterialsOffset", "hull.UniformBytes") &&
+        section(dir, app, "let data = @embed_bytes(\"scene.ksm\")", "return n\n}", convoySubmit())
+}
+
+func convoy(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
+    var buf: [4096]u8
+    var target: [4096]u8
+    let paths = ["fleet/convoy/graph.sel", "fleet/convoy/request.sel", "fleet/convoy/fill.sel", "fleet/convoy/meshlets.sel"]
+    let names = ["scene.sel", "request.sel", "fill.sel", "meshlets.sel"]
+    for i in 0..names.len {
+        let data = fs.mmap_ro(file(buf[..], source, paths[i]))
+        if data.err != 0 { return false; }
+        let ok = fs.write_file(file(target[..], dir, names[i]), data.val)
+        let complete = ok.err == 0 && ok.val == data.val.len
+        fs.munmap(data.val)
+        if !complete { return false; }
+    }
+    if !convoyModels(dir) || !convoyProducer(dir) || !convoyShaders(dir) { return false; }
+    return swap(dir, "index.html", "<title>Meridian · Selena", "<title>Meridian · The convoy · Selena") &&
+        swap(dir, "index.html", "Watch the fleet cross the sunset behind its brass and enamel hull.", "Watch the escorts trade detail as they cross the setting sun.") &&
+        swap(dir, "index.html", "A teal and vermilion airship on a navy plinth with distant airships against the setting sun", "A teal airship and three escorts above the mountains at sunset") &&
+        swap(dir, "index.html", "Study 09 &nbsp; / &nbsp; High tide", "Study 10 &nbsp; / &nbsp; The convoy") &&
+        swap(dir, "index.html", "494–4,504 triangles", "4 aircraft &nbsp; / &nbsp; 2 detail slots") &&
+        swap(dir, "index.html", "1,048,576 ships &nbsp; / &nbsp; Virtual geometry", "1,048,576 ships &nbsp; / &nbsp; Shared cache")
+}

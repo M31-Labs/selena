@@ -1,0 +1,26 @@
+// Only a complete, admitted arrival overwrites a slot. The graph puts
+// the transfer before either indexed view can consume its new owner.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read window: [5120]vec4;
+    @group(0) @binding(2) storage read queue: [16]u32;
+    @group(0) @binding(3) storage read_write cache: [14080]vec4;
+
+    @workgroup(256) kernel fill(gid: global_invocation_id) {
+        let i = gid.x;
+        let transfer = queue[2];
+        if transfer == 0u { return; }
+        if transfer == 3u {
+            if i < 3840u { cache[i] = window[i]; }
+        } else if i < 5118u {
+            cache[3840u + (transfer - 1u) * 5118u + i] = window[i];
+        }
+    }
+}

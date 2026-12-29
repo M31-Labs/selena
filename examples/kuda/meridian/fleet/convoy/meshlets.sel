@@ -1,0 +1,125 @@
+// Four logical batches per level. The indirect first index comes from
+// the GPU slot map, never from the CPU. A physical slot and both views
+// agree on ownership for the entire frame.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read fleet: [104448]vec4;
+    @group(0) @binding(2) storage read history: [104448]u32;
+    @group(0) @binding(3) storage read queue: [16]u32;
+    @group(0) @binding(4) storage read_write instances: [350208]vec4;
+    @group(0) @binding(5) storage read_write args: [60]u32;
+    @group(0) @binding(6) storage read pages: [3268]u32;
+
+    @workgroup(256) kernel cullClusters(gid: global_invocation_id) {
+        shared masks: [3328]u32;
+        shared counts: [256]u32;
+        shared sums: [16]u32;
+        let lane = gid.x & 255u;
+        let batch = gid.x >> 8u;
+        let model = batch & 3u;
+        let tier = 2u - (batch >> 2u);
+        var indices = 96u;
+        var offset = model * 96u;
+        if tier == 1u {
+            indices = 384u;
+            offset = 384u + model * 384u;
+        }
+        if tier == 0u {
+            indices = 2559u;
+            offset = 1920u;
+            if queue[1] == model + 1u {
+                offset = 4479u;
+            } else if queue[0] != model + 1u {
+                offset = 0u;
+                indices = 0u;
+            }
+        }
+        let resident = indices > 0u;
+        // The live page list stays sorted by source ID. Give each lane a
+        // contiguous range, ignoring any stale entries past its current end.
+        var pageCount = 0u;
+        if resident { pageCount = min(pages[0], 1632u); }
+        let span = (pageCount + 3u) >> 2u;
+        let start = lane * span;
+        let end = min(start + span, pageCount * 64u);
+        var count = 0u;
+        for (var first: u32 = start; first < end; first = first + 32u) {
+            let stop = min(first + 32u, end);
+            var bits = 0u;
+            for (var k: u32 = first; k < stop; k = k + 1u) {
+                let page = pages[1636u + (k >> 6u)];
+                let i = page * 64u + (k & 63u);
+                let state = history[i];
+                let phase = state >> 2u;
+                if state == 0u || tier < (phase >> 3u) || tier > ((phase + 7u) >> 3u) { continue; }
+                var asset = i & 3u;
+                // Promotions preserve their original model in the two
+                // low scale bits, unused by the quantized distant poses.
+                if i >= 100352u { asset = u32(fleet[i].w) & 3u; }
+                if asset == model {
+                    bits = bits | (1u << (k - first));
+                    count = count + 1u;
+                }
+            }
+            let word = (first - start) >> 5u;
+            masks[word * 256u + lane] = bits;
+        }
+
+        // Two short exclusive scans keep the original order without atomics.
+        counts[lane] = count;
+        barrier;
+        let block = lane >> 4u;
+        var rank = 0u;
+        for (var j: u32 = block * 16u; j < lane; j = j + 1u) {
+            rank = rank + counts[j];
+        }
+        if (lane & 15u) == 15u { sums[block] = rank + count; }
+        barrier;
+        for (var j: u32 = 0u; j < block; j = j + 1u) {
+            rank = rank + sums[j];
+        }
+        if lane == 255u {
+            let command = batch * 5u;
+            args[command] = indices;
+            args[command + 1u] = rank + count;
+            args[command + 2u] = offset;
+            args[command + 3u] = 0u;
+            args[command + 4u] = 0u;
+        }
+
+        // Drain each lane's set bits in source order. The last word's
+        // unused bits are always zero, even after a larger previous frame.
+        if count == 0u { return; }
+        for (var first: u32 = start; first < end; first = first + 32u) {
+            let word = (first - start) >> 5u;
+            var bits = masks[word * 256u + lane];
+            for (var k: u32 = first; bits != 0u; k = k + 1u) {
+                let live = bits & 1u;
+                bits = bits >> 1u;
+                if live == 0u { continue; }
+                let page = pages[1636u + (k >> 6u)];
+                let i = page * 64u + (k & 63u);
+                let phase = history[i] >> 2u;
+                let amount = phase & 7u;
+                var pose = fleet[i];
+                if amount != 0u {
+                    // Preserve the exact 21 motion bits on both sides
+                    // of a fade. The negative copy uses the finer mesh.
+                    pose.w = pose.w + float(amount << 21u);
+                    if tier == (phase >> 3u) { pose.w = -pose.w; }
+                }
+                // A promoted ship has a solid tier and carries its
+                // impostor coverage in the original pose's upper bits.
+                instances[batch * 29184u + rank] = pose;
+                rank = rank + 1u;
+            }
+        }
+    }
+}

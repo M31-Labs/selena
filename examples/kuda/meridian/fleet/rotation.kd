@@ -21,7 +21,7 @@ func rotatedVertex() -> str {
         """
 }
 
-func rotatedMaterials(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
+func rotatedMaterials(dir: str, depthPass: bool) -> bool uses /fs:rw, /io/stderr:wo {
     let oldPose = """
         var scale = pose.w
                 var stepTag = 0.0
@@ -52,7 +52,7 @@ func rotatedMaterials(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     let world = "pose.xyz + local * pose.w"
     let depth = [local, world, "surface(geo) -> Fragment {"]
     let posed = [rotatedVertex(), "world", "surface(geo) -> Fragment {\n        if !geo.frontFacing { discard }"]
-    if !stage(dir, "occluder.sel", "occluder.sel", depth[..], posed[..]) {
+    if depthPass && !stage(dir, "occluder.sel", "occluder.sel", depth[..], posed[..]) {
         return false
     }
     // Sunlight has no temporal LOD fades. Match the hull's promotion

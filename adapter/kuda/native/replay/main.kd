@@ -117,6 +117,28 @@ func record(work: str, kuda: str, project: str, trace: str, input: str) -> bool 
     }
     // Keep data out of proc.run's bounded diagnostic buffer. No paths
     // or user input are interpolated into the redirection.
+    if fs.exists(join(b[..], trace, "async.pages")) {
+        // A dedicated Kuda worker reads one verified page at a time.
+        // Close fd 3 at capture exit. Pipefail propagates both statuses.
+        // Replay runs ahead of the GPU. Simulate a 16 ms display clock
+        // on stdin, independently of when the worker finishes reading.
+        let launch = """
+            { exec 4<> <(:)
+              n=$(($(wc -c < inputs.bin) / 12))
+              # Start the display clock after cold scene construction.
+              for ((j=0; j<250 && n>1; j++)); do
+                test -s frames.bin && break
+                read -r -t 0.004 -u 4 _ || :
+              done
+              for ((i=1; i<n; i++)); do
+                read -r -t 0.016 -u 4 _ || :
+                printf .
+              done
+            } | ./producer inputs.bin --async 3>&1 >frames.bin | ./producer --page-worker
+            """
+        let stream = ["-C", trace, "bash", "-o", "pipefail", "-C", "-c", launch]
+        return run(stream[..])
+    }
     let capture = ["-C", trace, "sh", "-C", "-c", "exec ./producer inputs.bin > frames.bin"]
     return run(capture[..])
 }
@@ -297,6 +319,7 @@ func fleetVariant(name: str) -> str {
     if name == "motion" || name == "motion-auto" {
         return "--motion"
     }
+    if name == "convoy" { return "--convoy"; }
     if name == "million" || name == "million-auto" {
         return "--million"
     }
@@ -393,7 +416,7 @@ func main() -> i32 uses /fs:rw, /env:ro, /proc:exec, /io/stderr:wo, /io/stdout:w
     let argc = os.argc() - start
     if argc < 2 || argc > 3 || (recorded && argc != 2) || (tune && (recorded || tuneChecker(os.argv(start)) == "")) {
         eprintln("usage: kuda run adapter/kuda/native/replay -- [--windows[=GPU]] [--timing] ([--tune] (PRESET|PROJECT) NEW-DIR [--orbit|--sweep[=N]|--size=N|PACKETS.bin] | --trace TRACE-DIR NEW-DIR)")
-        eprintln("Replay tide, lantern, solstice or a project. Replay or tune meridian, fleet, spatial, motion or million. Append -auto to any fleet preset for generated detail levels.")
+        eprintln("Replay tide, lantern, solstice, convoy or a project. Replay or tune meridian, fleet, spatial, motion or million. Append -auto to any fleet preset for generated detail levels.")
         return 2
     }
     let source = os.argv(start)

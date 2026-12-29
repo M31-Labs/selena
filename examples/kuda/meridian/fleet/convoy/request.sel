@@ -1,0 +1,79 @@
+// The producer offers one completed page, never a destination slot.
+// Compare it with live owners using projected size of the lead ships.
+// Unwanted owners go first. Recency breaks ties, with a small margin
+// against evicting a visible owner for a marginal improvement.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read poses: [104448]vec4;
+    @group(0) @binding(2) storage read clock: [4]u32;
+    @group(0) @binding(3) storage read_write queue: [16]u32;
+
+    @workgroup(1) kernel request(gid: global_invocation_id) {
+        let tick = clock[0];
+        let offer = clock[1];
+        let need = clock[2] & 15u;
+        queue[2] = 0u;
+        queue[3] = need;
+        if tick == 0u {
+            queue[0] = 0u;
+            queue[1] = 0u;
+            queue[4] = 0u;
+            queue[5] = 0u;
+            queue[6] = 0u;
+            queue[7] = 0u;
+            queue[2] = 3u;
+            return;
+        }
+        let rows = transpose(frame.mvp);
+        let lens = length(rows[1].xyz);
+        var victim = 0u;
+        var lowest = 10000.0;
+        var oldest = tick;
+        var occupied = false;
+        var incoming = 0.0;
+        for (var slot: u32 = 0u; slot < 3u; slot = slot + 1u) {
+            var asset = offer;
+            if slot < 2u { asset = queue[slot]; }
+            var score = -1.0;
+            if asset > 0u && asset <= 4u {
+                let leader = poses[asset - 1u];
+                let scale = float(u32(leader.w) & 8191u) / 4096.0;
+                let clip = frame.mvp * vec4f(leader.xyz, 1.0);
+                let size = lens * scale;
+                score = 0.0;
+                if (need & (1u << (asset - 1u))) != 0u {
+                    score = 0.015;
+                    if clip.w > 0.0 && max(abs(clip.x),abs(clip.y)) < clip.w + size {
+                        score = score + size / max(clip.w,0.001);
+                        if slot < 2u { queue[4u + slot] = tick; }
+                    }
+                }
+            }
+            if slot < 2u {
+                if asset == offer { occupied = true; }
+                let stamp = queue[4u + slot];
+                if score < lowest || (score == lowest && stamp < oldest) {
+                    lowest = score;
+                    oldest = stamp;
+                    victim = slot;
+                }
+            } else {
+                incoming = score;
+            }
+        }
+        if occupied || offer == 0u || incoming <= 0.0 { return; }
+        if lowest > 0.0 && incoming <= lowest * 1.05 { return; }
+        if queue[victim] != 0u { queue[6] = queue[6] + 1u; }
+        queue[victim] = offer;
+        queue[2] = victim + 1u;
+        queue[4u + victim] = tick;
+        queue[7] = queue[7] + 1u;
+    }
+}

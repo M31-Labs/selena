@@ -1,0 +1,80 @@
+// Four assets compete for two full-detail slots in one shared vertex buffer.
+@budget(vram = 128MiB, commands = 12288, maxSide = 2048)
+graph Meridian(size: uvec2) {
+    uniform light: shadow
+    uniform camera: hull
+
+    buffer fleet: mapped(vec4, 100352)
+    buffer bounds: upload(vec4, 2)
+    buffer clock: upload(u32, 4)
+    buffer window: mapped(vec4, 5120)
+    buffer requests: history(u32, 16)
+    buffer resident: history(vec4, 14080)
+    buffer poses: storage(vec4, 104448)
+    buffer leaves: storage(vec4, 1632)
+    buffer branches: storage(vec4, 204)
+    buffer sunPages: storage(u32, 3268)
+    buffer lightHistory: history(u32, 104448)
+    buffer casters: storage(vec4, 350208)
+    buffer shadowDraw: storage(u32, 60)
+    buffer viewPages: storage(u32, 3268)
+    buffer viewHistory: history(u32, 104448)
+    buffer pieces: storage(vec4, 350208)
+    buffer clusterDraw: storage(u32, 60)
+
+    buffer farPoses: storage(vec4, 948224)
+    buffer farLeaves: storage(vec4, 14816)
+    buffer farBranches: storage(vec4, 1852)
+    buffer farMasks: storage(u32, 103712)
+    buffer farOffsets: storage(u32, 29633)
+    buffer coverage: history(u32, 251872)
+    buffer promoted: storage(vec4, 4096)
+    buffer farInstances: storage(vec4, 948224)
+    buffer farDraw: storage(u32, 4)
+
+    resource atlas: textureDepth2d(1024, 1024)
+    resource depth: textureDepth2d(size)
+    resource probe: texture2d(rgba16float, 256, 768) repeat
+    resource color: texture2d(rgba16float, size)
+
+    pass lighting = once render environment(light) -> color(probe)
+    pass drift = compute distant.orbit(frame: camera, bounds: bounds, clock: clock,
+        poses: farPoses, leaves: farLeaves) dispatch(14816, 1, 1)
+    pass refitFar = compute farrefit.refit(frame: camera, leaves: farLeaves,
+        branches: farBranches) dispatch(29, 1, 1)
+    pass cullFar = compute farview.classify(frame: camera, poses: farPoses,
+        leaves: farLeaves, branches: farBranches, clock: clock, masks: farMasks) dispatch(232, 1, 1)
+    pass rankFar = compute farscan.scan(frame: camera, masks: farMasks, offsets: farOffsets,
+        args: farDraw, history: coverage) dispatch(1, 1, 1)
+    pass packFar = compute farscatter.scatter(frame: camera, poses: farPoses, masks: farMasks,
+        offsets: farOffsets, instances: farInstances, promoted: promoted, history: coverage) dispatch(232, 1, 1)
+    pass move = compute animate.animate(frame: camera, seeds: fleet, bounds: bounds,
+        clock: clock, fleet: poses, leaves: leaves, promoted: promoted) dispatch(1632, 1, 1)
+    pass refitTree = compute refit.refit(frame: camera, leaves: leaves,
+        branches: branches) dispatch(4, 1, 1)
+
+    pass planPages = compute request.request(frame: camera, poses: poses,
+        clock: clock, queue: requests) dispatch(1, 1, 1)
+    pass fillPages = compute fill.fill(frame: camera, window: window,
+        queue: requests, cache: resident) dispatch(20, 1, 1)
+    pass lightTree = compute traverse.traverse(frame: light, branches: branches, leaves: leaves,
+        pages: sunPages, clock: clock, queue: requests) dispatch(1, 1, 1)
+    pass cullLight = compute visibility.classify(frame: light, fleet: poses,
+        bounds: bounds, pages: sunPages, history: lightHistory) dispatch(1632, 1, 1)
+    pass cullCasters = compute meshlets.cullClusters(frame: light, fleet: poses,
+        history: lightHistory, queue: requests, instances: casters, args: shadowDraw,
+        pages: sunPages) dispatch(12, 1, 1)
+    pass sun = render shadow(light) indirect(casters, shadowDraw, 12) vertices(resident) -> depth(atlas)
+    pass viewTree = compute traverse.traverse(frame: camera, branches: branches, leaves: leaves,
+        pages: viewPages, clock: clock, queue: requests) dispatch(1, 1, 1)
+    pass cullView = compute visibility.classify(frame: camera, fleet: poses,
+        bounds: bounds, pages: viewPages, history: viewHistory) dispatch(1632, 1, 1)
+    pass cullPieces = compute meshlets.cullClusters(frame: camera, fleet: poses,
+        history: viewHistory, queue: requests, instances: pieces, args: clusterDraw,
+        pages: viewPages) dispatch(12, 1, 1)
+    pass dusk = render sky(camera) -> color(color)
+    pass horizon = render impostor(camera) indirect(farInstances, farDraw, 1) -> load(color)
+    pass ship = render hull(camera, atlas: atlas, skyMap: probe)
+        indirect(pieces, clusterDraw, 12) vertices(resident) -> load(color), depth(depth)
+    pass edges = post resolve(light, selScene: color) -> color(swapchain)
+}

@@ -1,0 +1,114 @@
+pkg fleet
+
+// Offset-independent material IDs survive every fine slot replacement.
+// All triangle corners share the same palette entry.
+func paintAircraft() -> str {
+    return """
+        shellPoint = geo.position.xy
+                let coat = floor(geo.uv.y * 8.0)
+                var enamel = vec3(0.016,0.254,0.350)
+                var metal = 0.32
+                var rough = 0.29
+                var lit = vec4(0.0)
+                if coat == 1.0 { enamel = vec3(0.97,0.80,0.54); metal = 0.05; rough = 0.58 }
+                if coat == 2.0 { enamel = vec3(0.80,0.056,0.022) }
+                if coat == 3.0 { enamel = vec3(1.0,0.58,0.14); metal = 0.78; rough = 0.24 }
+                if coat == 4.0 { enamel = vec3(0.61,0.21,0.087); metal = 0.68 }
+                if coat == 5.0 { enamel = vec3(0.02,0.054,0.133); rough = 0.34 }
+                if coat == 6.0 { enamel = vec3(0.10,0.12,0.14); metal = 0.78 }
+                if coat == 7.0 {
+                    enamel = vec3(0.96,0.42,0.052)
+                    lit = vec4(0.75,0.23,0.033,0.0)
+                    rough = 0.15
+                }
+                glow = lit
+                pigment = vec4f(enamel,1.0)
+                finish = vec4f(metal,rough,0.0,0.0)
+
+        """
+}
+
+// Hull markings stay attached when another asset takes over a slot.
+// Fade subpixel seams out on distant ships to avoid shimmering.
+func aircraftLivery() -> str {
+    return """
+        let q = geo.shellPoint - vec2(0.16,0.09)
+                let aa = max(0.0006,0.58 * fwidth(q.x))
+                let detail = 1.0 - smoothstep(0.008,0.024,aa)
+                let pin = abs(fract(q.x * 5.0 + 0.5) - 0.5) * 0.20
+                let seam = 1.0 - smoothstep(0.001,0.003 + aa,pin)
+                let rib = 1.0 - smoothstep(0.002,0.013 + aa,pin)
+                let radius = length(q)
+                let ring = abs(radius - 0.105) - 0.004
+                let star = min(abs(q.x) + abs(q.y) * 0.24,abs(q.y) + abs(q.x) * 0.18) - 0.021
+                let wings = max(abs(q.y) + abs(q.x) * 0.055 - 0.025,0.132 - abs(q.x))
+                let rail = abs(abs(q.y) - 0.148) - 0.0026
+                let line = min(min(star,ring),min(wings,rail))
+                let gold = (1.0 - smoothstep(-aa,aa,line)) * detail
+                let red = (1.0 - smoothstep(0.092 - aa,0.092 + aa,radius)) * detail
+                let band = floor(geo.uv.y * 8.0)
+                var enamel = geo.pigment.rgb
+                var mr = geo.finish.xy
+                if band == 0.0 || band == 1.0 {
+                    enamel = enamel * (1.0 + detail * (0.17 * rib - 0.45 * seam))
+                }
+                if band == 0.0 {
+                    enamel = mix(enamel,vec3(0.71,0.038,0.016),red)
+                    enamel = mix(enamel,vec3(1.0,0.62,0.20),gold)
+                    mr = mix(mr,vec2(0.66,0.26),gold)
+                }
+
+        """
+}
+
+func aircraftOutlines() -> str {
+    return """
+        var edge = min(outer, min(fin, cabin))
+                if geo.kind == 1.0 {
+                    let body = length(p * vec2(1.1,3.4))
+                    let wings = max(abs(p.x-0.05)*2.3,abs(abs(p.y)-0.53)*8.0)
+                    edge = min(body, min(wings,fin))
+                }
+                if geo.kind == 2.0 {
+                    edge = min(length(vec2(p.x*1.08,(abs(p.y)-0.32)*2.8)), cabin)
+                }
+                if geo.kind == 3.0 {
+                    edge = max(abs(p.x)*1.09,abs(p.y)*1.45 + 0.64*(p.x+0.28))
+                }
+        """
+}
+
+func convoyShaders(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let hull = "hull.sel"
+    if !section(dir, hull, "// One lane per candidate", "material Meridian", "// The UV band selects the aircraft finish.\n") ||
+        !swap(dir, hull, "param materials : array<vec4,24>", "varying shellPoint : vec2") ||
+        !section(dir, hull, "param paintMap", "param skyMap", "") ||
+        !section(dir, hull, "let id = float(vertexIndex)", "        let tag = abs(pose.w)", paintAircraft()) ||
+        !section(dir, hull, "// Hardware decodes", "        // A fixed 4x4", aircraftLivery()) ||
+        !swap(dir, hull, "geo.pigment.rgb * ink", "enamel") { return false; }
+
+    // Reserve two unused scale bits for the asset ID on promotions. The
+    // IDs originate before compaction and remain stable if a slot moves.
+    if !swap(dir, "farscatter.sel", "var ship = poses[id];", "var ship = poses[id];\n                    ship.w = ship.w + float((id & 3u) << 20u);") ||
+        !swap(dir, "animate.sel", "let coverage = word >> 16u;", "let coverage = (word >> 16u) & 15u;") ||
+        !swap(dir, "animate.sel", "units = (word & 127u) << 3u;", "units = ((word & 127u) << 3u) | ((word >> 20u) & 3u);") ||
+        !swap(dir, "impostor.sel", "varying meshFade : float", "varying meshFade : float\n    varying kind : float") ||
+        !swap(dir, "impostor.sel", "let phase = floor(pose.w / 65536.0)", "let shape = floor(pose.w / 1048576.0)\n        kind = shape\n        let record = pose.w - shape * 1048576.0\n        let phase = floor(record / 65536.0)") ||
+        !swap(dir, "impostor.sel", "let tag = pose.w - phase", "let tag = record - phase") ||
+        !swap(dir, "impostor.sel", "let edge = min(outer, min(fin, cabin))", aircraftOutlines()) { return false; }
+
+    // Both light and eye traversal publish the same mapping. Empty
+    // fine slots clamp previous LOD history as well as the target.
+    let residency = """
+        var model = (i & 3u) + 1u;
+                    if i >= 100352u { model = (word & 3u) + 1u; }
+                    var minimum = 1u;
+                    if pages[1] != 0u && (pages[2] == model || pages[3] == model) { minimum = 0u; }
+                    tier = max(tier, minimum);
+        """
+    return swap(dir, "traverse.sel", "queue: [8]u32", "queue: [16]u32") &&
+        swap(dir, "traverse.sel", "pages[3] = clock[3];", "pages[3] = queue[1];") &&
+        swap(dir, "visibility.sel", "i > 0u && i < 3u", "i < 4u") &&
+        swap(dir, "visibility.sel", "tier = max(tier, pages[2]);", residency) &&
+        swap(dir, "visibility.sel", "pages[2] * 8u", "minimum * 8u")
+}

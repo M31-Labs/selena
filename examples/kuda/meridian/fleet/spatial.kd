@@ -86,7 +86,7 @@ func hierarchy() -> str {
         """
 }
 
-func spatial(dir: str, automatic: bool, moving: bool, million: bool) -> bool uses /fs:rw, /io/stderr:wo {
+func spatial(dir: str, automatic: bool, moving: bool, million: bool, bank: bool) -> bool uses /fs:rw, /io/stderr:wo {
     let empty: [1]str = [""]
     let plain = "@embed_bytes(\"levels.bin\")"
     var lod = plain
@@ -94,11 +94,12 @@ func spatial(dir: str, automatic: bool, moving: bool, million: bool) -> bool use
     if automatic {
         lod = "@mesh_lod(3)"
         triangles = "Automatic mesh detail"
-    } else if !stage(dir, "levels.bin", "levels.bin", empty[0..0], empty[0..0]) {
+    } else if !bank && !stage(dir, "levels.bin", "levels.bin", empty[0..0], empty[0..0]) {
         return false
     }
     let names: [10]str = ["kuda.toml", "app.mjs", "shadow.sel", "environment.sel", "sky.sel", "resolve.sel", "livery.png", "finish.png", "scene.gltf", "scene.bin"]
     for name in names {
+        if bank && (name == "scene.bin" || name == "scene.gltf" || name == "livery.png" || name == "finish.png") { continue; }
         if million && name == "shadow.sel" {
             continue
         }
@@ -107,7 +108,7 @@ func spatial(dir: str, automatic: bool, moving: bool, million: bool) -> bool use
         }
     }
     if million {
-        return rotatedMaterials(dir) && motion(dir, plain, lod, triangles, true)
+        return rotatedMaterials(dir, !bank) && motion(dir, plain, lod, triangles, true) && (!bank || convoy(dir))
     }
     // Only single-sided surfaces can safely reject a whole normal cone.
     // Depth contributors must use exactly the same winding as the hull.
