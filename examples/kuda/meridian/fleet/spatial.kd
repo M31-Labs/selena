@@ -108,7 +108,7 @@ func spatial(dir: str, automatic: bool, moving: bool, million: bool, bank: bool)
         }
     }
     if million {
-        return rotatedMaterials(dir, !bank) && motion(dir, plain, lod, triangles, true) && (!bank || convoy(dir))
+        return rotatedMaterials(dir, true) && motion(dir, plain, lod, triangles, true) && (!bank || convoy(dir))
     }
     // Only single-sided surfaces can safely reject a whole normal cone.
     // Depth contributors must use exactly the same winding as the hull.

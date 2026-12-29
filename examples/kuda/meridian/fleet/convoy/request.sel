@@ -1,7 +1,5 @@
-// The producer offers one completed page, never a destination slot.
-// Compare it with live owners using projected size of the lead ships.
-// Unwanted owners go first. Recency breaks ties, with a small margin
-// against evicting a visible owner for a marginal improvement.
+// Publish demand independently of residency. Both live WebGPU and the
+// native planning pass use the same animated leaders and camera matrix.
 compute {
     struct Frame {
         mvp: mat4;
@@ -17,10 +15,45 @@ compute {
 
     @workgroup(1) kernel request(gid: global_invocation_id) {
         let tick = clock[0];
-        let offer = clock[1];
-        let need = clock[2] & 15u;
-        queue[2] = 0u;
+        let offer = clock[1] & 255u;
+        let vertices = clock[1] >> 8u;
+        let rows = transpose(frame.mvp);
+        let lens = length(rows[1].xyz);
+        // Rank the two most prominent visible models. Reduce priority
+        // toward the left and right edges of the orbiting camera.
+        // Retain a previous request through small changes of priority,
+        // including the time before its data reaches a physical slot.
+        var previous = 0u;
+        if tick != 0u { previous = queue[3]; }
+        var best = 0.0;
+        var next = 0.0;
+        var first = 0u;
+        var second = 0u;
+        if clock[3] >= 128u {
+            for (var id: u32 = 0u; id < 4u; id = id + 1u) {
+                let leader = poses[id];
+                let clip = frame.mvp * vec4f(leader.xyz, 1.0);
+                let radius = lens * float(u32(leader.w) & 8191u) / 4096.0;
+                if clip.w > 0.0 && max(abs(clip.x),abs(clip.y)) < clip.w + radius {
+                    let size = radius / max(clip.w,0.001);
+                    var score = size * (1.0 - 0.30 * abs(clip.x) / clip.w);
+                    if (previous & (1u << id)) != 0u { score = score * 1.025; }
+                    if score > best {
+                        next = best;
+                        second = first;
+                        best = score;
+                        first = 1u << id;
+                    } else if score > next {
+                        next = score;
+                        second = 1u << id;
+                    }
+                }
+            }
+        }
+        let need = first | second;
         queue[3] = need;
+        queue[8] = tick + 1u;
+        queue[2] = 0u;
         if tick == 0u {
             queue[0] = 0u;
             queue[1] = 0u;
@@ -28,11 +61,11 @@ compute {
             queue[5] = 0u;
             queue[6] = 0u;
             queue[7] = 0u;
+            queue[9] = 0u;
+            queue[10] = 0u;
             queue[2] = 3u;
             return;
         }
-        let rows = transpose(frame.mvp);
-        let lens = length(rows[1].xyz);
         var victim = 0u;
         var lowest = 10000.0;
         var oldest = tick;
@@ -68,10 +101,11 @@ compute {
                 incoming = score;
             }
         }
-        if occupied || offer == 0u || incoming <= 0.0 { return; }
+        if occupied || offer == 0u || incoming <= 0.0 || vertices == 0u || vertices > 2559u || (vertices % 3u) != 0u { return; }
         if lowest > 0.0 && incoming <= lowest * 1.05 { return; }
         if queue[victim] != 0u { queue[6] = queue[6] + 1u; }
         queue[victim] = offer;
+        queue[9u + victim] = vertices;
         queue[2] = victim + 1u;
         queue[4u + victim] = tick;
         queue[7] = queue[7] + 1u;

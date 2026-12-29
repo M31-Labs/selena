@@ -1,0 +1,51 @@
+// Each leader contributes its exact *solid* camera mesh or nothing.
+// During a Bayer transition neither surface alone covers the silhouette.
+compute {
+    struct Frame {
+        mvp: mat4;
+        normalMatrix: mat3;
+        lightSpace: mat4;
+        sun: vec4;
+        eye: vec4;
+    }
+    @group(0) @binding(0) uniform frame: Frame;
+    @group(0) @binding(1) storage read poses: [104448]vec4;
+    @group(0) @binding(2) storage read history: [104448]u32;
+    @group(0) @binding(3) storage read queue: [16]u32;
+    @group(0) @binding(4) storage read_write leaders: [4]vec4;
+    @group(0) @binding(5) storage read_write args: [20]u32;
+
+    @workgroup(4) kernel selectDepth(gid: global_invocation_id) {
+        let model = gid.x;
+        let state = history[model];
+        let phase = state >> 2u;
+        let command = model * 5u;
+        var count = 0u;
+        var offset = 0u;
+        if state != 0u {
+            if phase == 0u {
+                if queue[0] == model + 1u {
+                    count = queue[9];
+                    offset = 1920u;
+                } else if queue[1] == model + 1u {
+                    count = queue[10];
+                    offset = 4479u;
+                }
+            } else if phase == 8u {
+                count = 384u;
+                offset = 384u + model * 384u;
+            } else if phase == 16u {
+                count = 96u;
+                offset = model * 96u;
+            }
+        }
+        var drawCount = 0u;
+        if count > 0u { drawCount = 1u; }
+        args[command] = count;
+        args[command + 1u] = drawCount;
+        args[command + 2u] = offset;
+        args[command + 3u] = 0u;
+        args[command + 4u] = 0u;
+        leaders[model] = poses[model];
+    }
+}

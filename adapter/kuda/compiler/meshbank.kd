@@ -60,33 +60,40 @@ func bankSource(p: &mut ShaderCursor, start: usize, b: &mut MeshBank) -> bool {
 
 // Reject non-finite payloads and blank tiers before building either target.
 // Page padding is zero and never extends a tier into the next asset.
-func bankLevel(data: []u8) -> bool {
-    if data.len % 32 != 0 { return false; }
+func bankLevelBytes(data: []u8) -> usize {
+    if data.len % 32 != 0 { return 0; }
     var vertices: usize
     for i in 0..(data.len / 32) {
         let start = i * 32
         var blank = true
         for k in 0..8 {
             let x = lodWord(data, start + k * 4)
-            if (x & 0x7f800000) == 0x7f800000 { return false; }
+            if (x & 0x7f800000) == 0x7f800000 { return 0; }
             if x != 0 { blank = false; }
         }
         if !blank {
-            if i != vertices { return false; }
+            if i != vertices { return 0; }
             let n = lodWord(data, start + 12) | lodWord(data, start + 16) | lodWord(data, start + 20)
-            if (n & 0x7fffffff) == 0 { return false; }
+            if (n & 0x7fffffff) == 0 { return 0; }
             vertices += 1
         }
     }
-    return vertices > 0 && vertices % 3 == 0
+    if vertices % 3 != 0 { return 0; }
+    return vertices * 32
 }
 
+// KMB2 stores assetCount + 1 absolute byte offsets. Adjacent offsets
+// delimit a complete triangle list, with no alignment gaps between pages.
 func packBank(src: str, app: str, b: &MeshBank, identity: &mut crypto.Sha256State, capacity: &mut usize) -> bool uses /fs:rw, /io/stderr:wo {
     let coarse = b.coarse * 32
     let mid = b.middle * 32
     let pinned = (coarse + mid) * b.count
     let page = b.page * 32
-    let bytes = page * b.count
+    let header = 12 + 4 * b.count
+    var bytes = header
+    var index = wire.NewByteWriter(pageArchive[pinned..(pinned + header)])
+    if !wire.WriteU32LE(&mut index, 0x32424d4b) || !wire.WriteU32LE(&mut index, b.count as u32) ||
+       !wire.WriteU32LE(&mut index, header as u32) { return false; }
     var buf: [4096]u8
     var nameBuf: [32]u8
     for i in 0..b.count {
@@ -101,26 +108,27 @@ func packBank(src: str, app: str, b: &MeshBank, identity: &mut crypto.Sha256Stat
             return false
         }
         let data = file.val
-        if data.len != coarse + mid + page || !bankLevel(data[0..coarse]) ||
-            !bankLevel(data[coarse..(coarse + mid)]) || !bankLevel(data[(coarse + mid)..]) {
+        var size: usize
+        if data.len > coarse + mid && data.len <= coarse + mid + page &&
+           bankLevelBytes(data[0..coarse]) != 0 && bankLevelBytes(data[coarse..(coarse + mid)]) != 0 {
+            size = bankLevelBytes(data[(coarse + mid)..])
+        }
+        if size == 0 {
             fs.munmap(file.val)
             eprintln("invalid mesh bank geometry in {}", path)
             return false
         }
         for j in 0..coarse { pageArchive[i * coarse + j] = data[j]; }
         for j in 0..mid { pageArchive[b.count * coarse + i * mid + j] = data[coarse + j]; }
-        for j in 0..page { pageArchive[pinned + i * page + j] = data[coarse + mid + j]; }
+        for j in 0..size { pageArchive[pinned + bytes + j] = data[coarse + mid + j]; }
         fs.munmap(file.val)
+        let payload = pageArchive[(pinned + bytes)..(pinned + bytes + size)].as_bytes()
+        if !crypto.Sha256Into(payload, pageDigests[(i * 32)..(i * 32 + 32)]) { return false; }
+        bytes += size
+        if !wire.WriteU32LE(&mut index, bytes as u32) { return false; }
     }
     let pages = pageArchive[pinned..(pinned + bytes)].as_bytes()
-    let blocks = (bytes + 4095) / 4096
-    for i in 0..blocks {
-        let start = i * 4096
-        var end = start + 4096
-        if end > bytes { end = bytes; }
-        if !crypto.Sha256Into(pages[start..end], pageDigests[(i * 32)..(i * 32 + 32)]) { return false; }
-    }
-    crypto.Sha256Update(identity, b"selena.mesh_bank.v1\n")
+    crypto.Sha256Update(identity, b"selena.mesh_bank.v2\n")
     var meta: [24]u8
     var w = wire.NewByteWriter(meta[..])
     for item in [b.count, b.coarse, b.middle, b.page, b.slots, b.budget] {
@@ -130,7 +138,7 @@ func packBank(src: str, app: str, b: &MeshBank, identity: &mut crypto.Sha256Stat
     crypto.Sha256Update(identity, pageArchive[0..(pinned + bytes)].as_bytes())
     *capacity += page + (pinned / 32 + b.slots * b.page) * 4 + 16
     return emit(app, "pinned.bin", pageArchive[0..pinned]) && emit(app, "scene.pages", pages) &&
-        emit(app, "pages.sha256", pageDigests[0..(blocks * 32)])
+        emit(app, "pages.index", pages[0..header]) && emit(app, "pages.sha256", pageDigests[0..(b.count * 32)])
 }
 
 // A bundled producer services the same ticket one tick after issue.
@@ -139,10 +147,15 @@ func bankPortable() -> str {
     return """
         func PagePoll(wanted: u32, mut dst: []mut u8) -> u32 {
             if wanted == 0 { return 0; }
-            if wanted > AssetCount || dst.len != AssetBytes { return AssetCount + 1; }
+            let n = MeshBankBytes(wanted)
+            if n == 0 || dst.len != AssetBytes { return AssetCount + 1; }
             let src = @embed_bytes("scene.pages")
-            let offset = ((wanted - 1) as usize) * AssetBytes
-            for i in 0..AssetBytes { dst[i] = src[offset + i]; }
+            if src.len != GeometryBytes || !bankHeader(src) { return AssetCount + 1; }
+            let offset = bankOffset(wanted - 1)
+            let payload = src[offset..(offset + n)]
+            if !bankVerified(wanted, payload) { return AssetCount + 1; }
+            for i in 0..n { dst[i] = payload[i]; }
+            for i in n..dst.len { dst[i] = 0; }
             return wanted
         }
         """
@@ -153,10 +166,15 @@ func bankRuntime(app: str, pkgName: str, b: &MeshBank, native: bool) -> bool use
     var c = Code.{ data: buf[..] }
     put(&mut c, "pkg ")
     put(&mut c, pkgName)
-    if native { put(&mut c, "\nimport (\n    std.crypto\n    std.wire\n)\n"); }
+    put(&mut c, "\nimport (\n    std.crypto\n    std.wire\n)\n")
+    var path: [4096]u8
+    let pages = fs.mmap_ro(joined(path[..], app, "scene.pages"))
+    if pages.err != 0 { return false; }
+    let bytes = pages.val.len
+    fs.munmap(pages.val)
     let names = ["AssetCount: u32", "AssetBytes: usize", "GeometryBytes: usize", "BankBytes: usize", "BankSlots: usize", "BankVertices: u32", "BankIndices: u32"]
     let pinned = b.count * (b.coarse + b.middle)
-    let values = [b.count, b.page * 32, b.page * 32 * b.count, b.bytes, b.slots, pinned + b.page * b.slots, pinned + (b.page / 3) * 3 * b.slots]
+    let values = [b.count, b.page * 32, bytes, b.bytes, b.slots, pinned + b.page * b.slots, pinned + (b.page / 3) * 3 * b.slots]
     for i in 0..names.len {
         put(&mut c, "\nconst ")
         put(&mut c, names[i])
@@ -164,8 +182,10 @@ func bankRuntime(app: str, pkgName: str, b: &MeshBank, native: bool) -> bool use
         number(&mut c, values[i])
     }
     put(&mut c, "\n\n")
+    put(&mut c, BankDirectorySource())
+    put(&mut c, "\n")
     if native {
-        put(&mut c, PageReaderSource())
+        put(&mut c, BankReaderSource())
         put(&mut c, "\n")
         put(&mut c, WorkerSource())
     } else {
@@ -211,15 +231,15 @@ func bankCapture(app: str) -> bool uses /fs:rw, /io/stderr:wo {
 func bankChecks() -> bool {
     // A tier can end in zero padding, never in a partial triangle.
     var tier: [192]u8
-    if bankLevel(tier[..]) { return false; }
+    if bankLevelBytes(tier[..]) != 0 { return false; }
     for i in 0..3 { tier[i * 32 + 15] = 63; }
-    if !bankLevel(tier[..]) || bankLevel(tier[0..64]) { return false; }
+    if bankLevelBytes(tier[..]) != 96 || bankLevelBytes(tier[0..96]) != 96 || bankLevelBytes(tier[0..64]) != 0 { return false; }
     tier[143] = 63
-    if bankLevel(tier[..]) { return false; }
+    if bankLevelBytes(tier[..]) != 0 { return false; }
     tier[143] = 0
     tier[2] = 128
     tier[3] = 127
-    if bankLevel(tier[..]) { return false; }
+    if bankLevelBytes(tier[..]) != 0 { return false; }
     let examples = ["@mesh_bank(4,96,384,2560,2,335416)", "@mesh_bank(4,96,384,2560,2,335415)",
         "@mesh_bank(4,96,384,2560,4,409600)", "@mesh_bank(4,96,380,2560,2,409600)",
         "@mesh_bank(4,96,384,1024,2,409600)", "@mesh_bank(4,96,384,2560,2,409600) @mesh_lod(3)"]

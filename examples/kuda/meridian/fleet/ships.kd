@@ -445,8 +445,8 @@ func biplane(m: &mut Airframe) {
 
 // Two buoyant outriggers carry a suspended mail packet between them.
 func packet(m: &mut Airframe) {
-    let rings = [3usize, 5, 10]
-    let sides = [3usize, 5, 10]
+    let rings = [3usize, 5, 7]
+    let sides = [3usize, 5, 8]
     for k in 0..2 {
         let s = 1.0f32 - 2.0f32 * (k as f32)
         let z = 0.416f32 * s
@@ -481,15 +481,15 @@ func packet(m: &mut Airframe) {
         shell(m, center, size, 3, 4, 0.14, midnight)
         return
     }
-    shell(m, center, size, 6, 8, 0.14, midnight)
-    shell(m, xyz(0.466, -0.067, 0), xyz(0.184, 0.104, 0.102), 4, 6, 0, glass)
+    shell(m, center, size, 4, 6, 0.14, midnight)
+    shell(m, xyz(0.466, -0.067, 0), xyz(0.184, 0.104, 0.102), 3, 6, 0, glass)
 }
 
 // Swept batwing racer with a gull break, a glazed central nacelle,
 // twin pusher screws and splayed tip rudders.
 func racer(m: &mut Airframe) {
-    let rings = [2usize, 4, 9]
-    let sides = [4usize, 5, 10]
+    let rings = [2usize, 4, 6]
+    let sides = [4usize, 5, 6]
     shell(m, xyz(0.102, 0, 0), xyz(0.552, 0.122, 0.149), rings[m.detail], sides[m.detail], 0.15, midnight)
     let ribs = [rib(0.56, -0.227, 0, 0, 0.087),
         rib(0.409, -0.189, -0.021, 0.183, 0.093),
@@ -518,12 +518,12 @@ func racer(m: &mut Airframe) {
         for i in 0..7 { wing(m, ribs[i], ribs[i + 1], s, palette[i], false, i == 6); }
         fin(m, root, xyz(-0.479, -0.02, s * 0.917f32), 0.103, 0.039, midnight)
         let engine = xyz(-0.074, -0.058, 0.35f32 * s)
-        shell(m, engine, xyz(0.329, 0.112, 0.093), 6, 8, -0.11, lacquer)
-        propeller(m, add(engine, xyz(-0.338, 0, 0)), 0.21, 3)
+        shell(m, engine, xyz(0.329, 0.112, 0.093), 3, 6, -0.11, lacquer)
+        propeller(m, add(engine, xyz(-0.338, 0, 0)), 0.21, 2)
         shell(m, xyz(-0.417, 0.169, s * 0.961f32), xyz(0.052, 0.022, 0.023), 2, 4, 0, glass)
         shell(m, add(engine, xyz(0.32, 0, 0)), xyz(0.039, 0.042, 0.042), 2, 4, 0, brass)
-        for j in 0..3 {
-            let t = (j as f32) * 0.079f32
+        for j in 0..2 {
+            let t = (j as f32) * 0.158f32
             let a = add(engine, xyz(0.114f32 - t, 0.072, -0.062))
             let b = add(engine, xyz(0.114f32 - t, 0.072, 0.062))
             spar(m, a, add(engine, xyz(0.114f32 - t, 0.119, 0)), 0.01, bronze)
@@ -534,7 +534,7 @@ func racer(m: &mut Airframe) {
     if m.detail == 1 {
         shell(m, cockpit, xyz(0.223, 0.107, 0.099), 2, 4, 0, glass)
     } else if m.detail == 2 {
-        shell(m, cockpit, xyz(0.223, 0.107, 0.099), 5, 8, 0.27, glass)
+        shell(m, cockpit, xyz(0.223, 0.107, 0.099), 3, 6, 0.27, glass)
     }
 }
 
@@ -572,7 +572,7 @@ func flightModel(m: &mut Airframe, kind: usize, detail: usize, mut dst: []mut u8
             if !wire.WriteF32LE(&mut w, values[j]) { return false; }
         }
     }
-    // Always reserve the full draw range. A zero triangle has no area.
+    // The two pinned ranges retain fixed offsets. A zero triangle has no area.
     for i in w.pos..dst.len { dst[i] = 0; }
     return true
 }
@@ -580,6 +580,7 @@ func flightModel(m: &mut Airframe, kind: usize, detail: usize, mut dst: []mut u8
 func convoyModels(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     let names = ["mesh0.bin", "mesh1.bin", "mesh2.bin", "mesh3.bin"]
     let cuts = [0usize, 96, 480, 3040]
+    var descriptors: [12]u32
     var m: Airframe
     var data: [97280]u8
     for kind in 0..names.len {
@@ -588,11 +589,15 @@ func convoyModels(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
                 eprintln("invalid {} level {} after {} vertices", names[kind], tier, m.used)
                 return false
             }
+            descriptors[tier * 4 + kind] = splitCone(data[(cuts[tier] * 32)..(cuts[tier + 1] * 32)], m.used)
         }
-        if !write(dir, names[kind], data[..]) {
+        // Fine payloads end at the last complete triangle. The bank
+        // records this length separately from the physical slot size.
+        let size = (cuts[2] + m.used) * 32
+        if !write(dir, names[kind], data[0..size]) {
             eprintln("cannot write {}", names[kind])
             return false
         }
     }
-    return true
+    return convoyCuts(dir, descriptors[..])
 }

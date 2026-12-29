@@ -5,22 +5,39 @@ import (
     std.text
 )
 
-func shape(vertices: []u8) -> bool {
+// Test the cone against the geometric normal of the actual packed
+// triangle. The suffix can only be culled when its cosine is >= 0.8.
+func backCone(vertices: []u8, p: usize) -> bool {
+    var u: [3]f32
+    var v: [3]f32
+    for j in 0..3 {
+        let k = p + 4 * j
+        u[j] = scalar(vertices, k + 32) - scalar(vertices, k)
+        v[j] = scalar(vertices, k + 64) - scalar(vertices, k)
+    }
+    let x = u[1] * v[2] - u[2] * v[1]
+    let y = u[2] * v[0] - u[0] * v[2]
+    let z = u[0] * v[1] - u[1] * v[0]
+    return z < 0 && z * z >= 0.64f32 * (x * x + y * y + z * z)
+}
+
+func shape(vertices: []u8, packed: u32, padded: bool) -> bool {
+    let total = (packed >> 16) as usize
+    let suffix = (packed & 65535) as usize
+    if total == 0 || suffix >= total || suffix % 3 != 0 || total % 3 != 0 || total * 32 > vertices.len || (!padded && total * 32 != vertices.len) {
+        return false
+    }
+    // Only the pinned tiers keep their zero-filled capacity.
+    for i in (total * 32)..vertices.len {
+        if vertices[i] != 0 {
+            return false
+        }
+    }
     var extent: u32
     var colors: u32
-    for i in 0..(vertices.len / 32) {
+    for i in 0..total {
         let p = 32 * i
-        // Every complete triangle precedes the zero-filled suffix. A fine
-        // page has one extra vertex for alignment beyond its draw range.
-        if i % 3 == 0 && word(vertices, p + 28) == 0 {
-            for j in p..vertices.len {
-                if vertices[j] != 0 {
-                    return false
-                }
-            }
-            break
-        }
-        if i == 2559 {
+        if i % 3 == 0 && i >= total - suffix && !backCone(vertices, p) {
             return false
         }
         var length: f32
@@ -56,6 +73,9 @@ func shape(vertices: []u8) -> bool {
 // Check positions independently of palette and normals. Changing only
 // the material ID must not make an otherwise identical page distinct.
 func samePositions(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
     for i in 0..(a.len / 32) {
         let p = i * 32
         if !text.Equal(a[p..(p + 12)], b[p..(p + 12)]) {
@@ -65,16 +85,16 @@ func samePositions(a: []u8, b: []u8) -> bool {
     return true
 }
 
-func variants(b: []u8, stride: usize, used: usize) -> bool {
+func variants(b: []u8, stride: usize, cuts: []u32) -> bool {
     for id in 0..4 {
         let p = id * stride
-        let mesh = b[p..(p + used)]
-        if !shape(mesh) {
+        let mesh = b[p..(p + stride)]
+        if !shape(mesh, cuts[id], true) {
             return false
         }
         for j in 0..id {
             let other = j * stride
-            if samePositions(mesh, b[other..(other + used)]) {
+            if samePositions(mesh, b[other..(other + stride)]) {
                 return false
             }
         }
@@ -82,41 +102,73 @@ func variants(b: []u8, stride: usize, used: usize) -> bool {
     return true
 }
 
-func pinned(b: []u8, indices: []u8) -> bool {
+func pinned(b: []u8, indices: []u8, cuts: []u32) -> bool {
     for i in 0..7038 {
         if word(indices, 4 * i) != i as u32 {
             return false
         }
     }
-    return variants(b, 96 * 32, 96 * 32) && variants(b[(4 * 96 * 32)..], 384 * 32, 384 * 32)
+    return variants(b, 96 * 32, cuts[0..4]) && variants(b[(4 * 96 * 32)..], 384 * 32, cuts[4..8])
 }
 
-func arrival(mut archive: []mut usize, frames: []u8, pages: []u8, p: usize, ready: u32) -> bool {
-    if ready == 0 {
-        return p == 0
+struct Bank {
+    cuts: [12]u32,
+    offsets: [5]usize,
+    first: [4]usize,
+    lengths: [4]usize,
+    transferred: usize,
+}
+
+// The five KMB2 boundaries are absolute file offsets. Check every
+// interval, including models that a thumbnail never requests.
+func directory(bank: &mut Bank, pages: []u8) -> bool {
+    if pages.len < 28 || !text.Equal(pages[0..4], b"KMB2") || word(pages, 4) != 4 || word(pages, 8) != 28 {
+        return false
     }
-    if p == 0 || ready > 4 {
+    bank.offsets[0] = 28
+    for i in 0..4 {
+        let p = bank.offsets[i]
+        let end = word(pages, 12 + 4 * i) as usize
+        if end <= p || end > pages.len || end - p > fineBytes || !shape(pages[p..end], bank.cuts[8 + i], false) {
+            return false
+        }
+        for j in 0..i {
+            if samePositions(pages[p..end], pages[bank.offsets[j]..bank.offsets[j + 1]]) {
+                return false
+            }
+        }
+        bank.offsets[i + 1] = end
+    }
+    return bank.offsets[4] == pages.len
+}
+
+func arrival(bank: &mut Bank, frames: []u8, pages: []u8, p: usize, n: usize, ready: u32) -> bool {
+    if ready == 0 {
+        return p == 0 && n == 0
+    }
+    if p == 0 || ready > 4 || n == 0 || n > fineBytes || n % 96 != 0 || p > frames.len || n > frames.len - p {
         return false
     }
     let asset = (ready - 1) as usize
-    let data = frames[p..(p + fineBytes)]
-    let source = asset * fineBytes
-    if pages.len != 0 && !text.Equal(data, pages[source..(source + fineBytes)]) {
+    let data = frames[p..(p + n)]
+    if pages.len != 0 && !text.Equal(data, pages[bank.offsets[asset]..bank.offsets[asset + 1]]) {
         return false
     }
-    let prior = archive[asset]
+    bank.transferred += n
+    let prior = bank.first[asset]
     if prior != 0 {
-        return text.Equal(data, frames[prior..(prior + fineBytes)])
+        return bank.lengths[asset] == n && text.Equal(data, frames[prior..(prior + n)])
     }
-    if !shape(data) {
+    if !shape(data, bank.cuts[8 + asset], false) {
         return false
     }
-    for i in 0..archive.len {
-        let q = archive[i]
-        if q != 0 && samePositions(data, frames[q..(q + fineBytes)]) {
+    for i in 0..4 {
+        let q = bank.first[i]
+        if q != 0 && samePositions(data, frames[q..(q + bank.lengths[i])]) {
             return false
         }
     }
-    archive[asset] = p
+    bank.first[asset] = p
+    bank.lengths[asset] = n
     return true
 }

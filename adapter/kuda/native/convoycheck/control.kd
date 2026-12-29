@@ -1,0 +1,115 @@
+pkg convoycheck
+
+import (
+    std.crypto
+    std.text
+    std.wire
+)
+
+const noDepth: u32 = 0x80000000
+
+const noCones: u32 = 0x40000000
+
+struct Control {
+    mode: u32,
+    flags: [33]usize,
+}
+
+// Change only the control bits. The request mask and the recorded
+// delivery schedule stay fixed, even for a delayed worker response.
+func setMode(mut frames: []mut u8, control: &Control, mode: u32) {
+    var start: usize
+    for tick in 0..ticks {
+        let at = control.flags[tick]
+        let mask = word(frames.as_bytes(), at) & 15
+        var flags = wire.NewByteWriter(frames[at..(at + 4)])
+        wire.WriteU32LE(&mut flags, mode | mask)
+        let end = start + (word(frames.as_bytes(), start + 8) as usize)
+        var blank = wire.NewByteWriter(frames[(start + 56)..(start + 60)])
+        wire.WriteU32LE(&mut blank, 0)
+        let crc = crypto.Crc32cBytes(frames[start..end].as_bytes())
+        var checksum = wire.NewByteWriter(frames[(start + 56)..(start + 60)])
+        wire.WriteU32LE(&mut checksum, crc)
+        start = end
+    }
+}
+
+func save(dst: str, data: []u8) -> bool uses /fs:rw {
+    let result = fs.write_file(dst, data)
+    return result.err == 0 && result.val == data.len
+}
+
+func writeTrace(out: str, frames: []u8, inputs: []u8, pipes: []u8) -> bool uses /fs:rw {
+    var buf: [4096]u8
+    if !fs.exists(out) || fs.exists(file(buf[..], out, "frames.bin")) || fs.exists(file(buf[..], out, "inputs.bin")) || fs.exists(file(buf[..], out, "pipelines.bin")) {
+        return false
+    }
+    return save(file(buf[..], out, "inputs.bin"), inputs) && save(file(buf[..], out, "pipelines.bin"), pipes) && save(file(buf[..], out, "frames.bin"), frames)
+}
+
+func same(dir: str, name: str, data: []u8) -> bool uses /fs:ro {
+    var buf: [4096]u8
+    let fd = fs.open_ro(file(buf[..], dir, name))
+    if fd.err != 0 {
+        return false
+    }
+    defer fs.close(fd.val)
+    let size = fs.fsize(fd.val)
+    if size.err != 0 || size.val != data.len as u64 {
+        return false
+    }
+    var at: usize
+    var chunk: [16384]u8
+    while at < data.len {
+        let n = fs.pread(fd.val, at as u64, chunk[..])
+        if n.err != 0 || n.val == 0 || n.val > data.len - at || !text.Equal(chunk[0..n.val], data[at..(at + n.val)]) {
+            return false
+        }
+        at += n.val
+    }
+    return true
+}
+
+func compare(dir: str, base: str, mode: u32, counts: []u8, feedback: []u8, side: u32) -> bool uses /fs:ro, /io/stderr:wo, /io/stdout:wo {
+    var enabled: [6996]u8
+    var requests: [2112]u8
+    if read(base, "indirect.bin", enabled[..]) != counts.len || read(base, "feedback.bin", requests[..]) != feedback.len {
+        return false
+    }
+    var removed: usize
+    var changed: u32
+    for tick in 0..ticks {
+        let at = tick * 64
+        if !text.Equal(requests[at..(at + 44)], feedback[at..(at + 44)]) {
+            eprintln("Control changed streaming feedback on tick {}", tick)
+            return false
+        }
+        var delta: usize
+        for draw in 0..draws {
+            let p = (tick * draws + draw) * 4
+            let after = word(enabled[..], p)
+            let before = word(counts, p)
+            // Four leaders, 24 shadow draws and the distant silhouettes
+            // are unchanged. Only camera suffixes can lose a cone.
+            if after > before || (draw < 29 && before != after) || (mode == noCones && draw < 41 && before != after) {
+                eprintln("Unexpected control count on tick {} draw {}", tick, draw)
+                return false
+            }
+            delta += (before - after) as usize
+        }
+        if delta > 0 {
+            changed += 1
+            removed += delta
+        }
+    }
+    if changed == 0 || !images(dir, base, "first.rgba", "first.rgba", side, true) || !images(dir, base, "last.rgba", "last.rgba", side, true) {
+        eprintln("Expected fewer camera submissions and identical first and last images")
+        return false
+    }
+    var test = "Hierarchical Z"
+    if mode == noCones {
+        test = "Normal cones"
+    }
+    println("{} culled {} batch instances across {} frames. First and last images match exactly", test, removed, changed)
+    return true
+}

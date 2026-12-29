@@ -8,6 +8,7 @@ import (
     selena_compiler as compiler
     std.crypto
     std.text
+    std.wire
 )
 
 func checks() -> str {
@@ -21,7 +22,7 @@ func checks() -> str {
 
         const AssetCount: u32 = 4
         const AssetBytes: usize = 81920
-        const GeometryBytes: usize = 327680
+        const GeometryBytes: usize = 89244
 
         // Only this test harness loops to simulate subsequent frames.
         // A pending or failed poll must not modify the caller's buffer.
@@ -35,12 +36,16 @@ func checks() -> str {
                     continue
                 }
                 assert(result == expected)
+                let size = fs.fsize(pageChannel.reply)
+                assert(size.err == 0 && size.val == ((MeshBankBytes(wanted) + 16) as u64))
                 for j in 0..AssetBytes {
-                    if result <= AssetCount {
-                        let offset = ((result - 1) as usize) * AssetBytes
+                    if result > AssetCount {
+                        assert(dst[j] == 255)
+                    } else if j < MeshBankBytes(result) {
+                        let offset = bankOffset(result - 1)
                         assert(dst[j] == ((offset + j) % 251) as u8)
                     } else {
-                        assert(dst[j] == 255)
+                        assert(dst[j] == 0)
                     }
                 }
                 return
@@ -59,6 +64,17 @@ func checks() -> str {
             }
             if os.argc() != 3 || os.argv(2) != "--async" { return 2; }
             var dst: [AssetBytes]u8
+            assert(MeshBankBytes(0) == 0 && MeshBankBytes(5) == 0)
+            assert(MeshBankBytes(1) == 3072 && MeshBankBytes(2) == 192)
+            assert(MeshBankBytes(3) == AssetBytes && MeshBankBytes(4) == 4032)
+            let index = @embed_bytes("pages.index")
+            for i in 0..index.len { dst[i] = index[i] }
+            assert(bankHeader(dst[..].as_bytes()) && !bankHeader(dst[0..27].as_bytes()))
+            dst[12] = 0
+            assert(!bankHeader(dst[..].as_bytes()))
+            // Page two is corrupt on the same disk block as both neighbours.
+            assert(PagePoll(3, dst[..]) == 3 && dst[AssetBytes - 1] != 0)
+            assert(PagePoll(1, dst[..]) == 1 && dst[3072] == 0 && dst[AssetBytes - 1] == 0)
             assert(PagePoll(4, dst[..]) == 4)
             assert(PagePoll(2, dst[..]) == 5)
             assert(PageAsync())
@@ -96,28 +112,36 @@ func save(name: str, data: []u8) uses /fs:rw {
 }
 
 func main() -> i32 uses /fs:rw, /io/stderr:wo {
-    let files = ["scene.pages", "pages.sha256", "kuda.toml", "main.kd", "page.reply", "release.worker"]
+    let files = ["scene.pages", "pages.index", "pages.sha256", "kuda.toml", "main.kd", "page.reply", "release.worker"]
     for name in files {
         if fs.exists(name) {
             eprintln("asyncpage requires a fresh directory")
             return 2
         }
     }
-    var raw: [327680]u8
-    var digests: [2560]u8
-    for i in 0..raw.len { raw[i] = (i % 251) as u8 }
-    for i in 0..80 {
-        let bytes = raw[(i * 4096)..(i * 4096 + 4096)].as_bytes()
+    // Exercise a tiny page, two partial pages and a full-capacity reply.
+    var raw: [89244]u8
+    var digests: [128]u8
+    let offsets = [28usize, 3100, 3292, 85212, 89244]
+    var w = wire.NewByteWriter(raw[..])
+    assert(wire.WriteU32LE(&mut w, 0x32424d4b) && wire.WriteU32LE(&mut w, 4))
+    for off in offsets { assert(wire.WriteU32LE(&mut w, off as u32)) }
+    save("pages.index", raw[0..w.pos].as_bytes())
+    for i in w.pos..raw.len { raw[i] = (i % 251) as u8 }
+    for i in 0..4 {
+        let bytes = raw[offsets[i]..offsets[i + 1]].as_bytes()
         assert(crypto.Sha256Into(bytes, digests[(i * 32)..(i * 32 + 32)]))
     }
-    raw[163839] = 255
+    raw[3291] = 255
     save("scene.pages", raw[..].as_bytes())
     save("pages.sha256", digests[..].as_bytes())
     save("kuda.toml", b"[package]\nname = \"pagetest\"\nversion = \"0.1.0\"\n")
     var code: [24576]u8
     var source = text.NewStringBuilder(code[..])
     assert(text.AppendStr(&mut source, checks()))
-    assert(text.AppendStr(&mut source, compiler.PageReaderSource()))
+    assert(text.AppendStr(&mut source, compiler.BankDirectorySource()))
+    assert(text.AppendStr(&mut source, "\n"))
+    assert(text.AppendStr(&mut source, compiler.BankReaderSource()))
     assert(text.AppendStr(&mut source, "\n"))
     assert(text.AppendStr(&mut source, compiler.WorkerSource()))
     save("main.kd", text.BuilderString(&source).bytes())

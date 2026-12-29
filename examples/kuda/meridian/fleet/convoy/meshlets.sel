@@ -1,4 +1,4 @@
-// Four logical batches per level. The indirect first index comes from
+// Two batches per model per level. The indirect first index comes from
 // the GPU slot map, never from the CPU. A physical slot and both views
 // agree on ownership for the entire frame.
 compute {
@@ -12,10 +12,11 @@ compute {
     @group(0) @binding(0) uniform frame: Frame;
     @group(0) @binding(1) storage read fleet: [104448]vec4;
     @group(0) @binding(2) storage read history: [104448]u32;
-    @group(0) @binding(3) storage read queue: [16]u32;
-    @group(0) @binding(4) storage read_write instances: [350208]vec4;
-    @group(0) @binding(5) storage read_write args: [60]u32;
+    @group(0) @binding(3) storage read cuts: [12]u32;
+    @group(0) @binding(4) storage read_write instances: [700416]vec4;
+    @group(0) @binding(5) storage read_write args: [120]u32;
     @group(0) @binding(6) storage read pages: [3268]u32;
+    @group(0) @binding(7) storage read pyramid: [348161]float;
 
     @workgroup(256) kernel cullClusters(gid: global_invocation_id) {
         shared masks: [3328]u32;
@@ -23,25 +24,43 @@ compute {
         shared sums: [16]u32;
         let lane = gid.x & 255u;
         let batch = gid.x >> 8u;
-        let model = batch & 3u;
-        let tier = 2u - (batch >> 2u);
-        var indices = 96u;
+        // Each model and tier has a mixed batch and a -Z cone suffix.
+        // The light retains back faces. Both views use the same ranges.
+        let part = batch % 12u;
+        let model = part & 3u;
+        let tier = 2u - (part >> 2u);
+        let descriptor = cuts[part];
+        let total = descriptor >> 16u;
+        let cone = descriptor & 65535u;
         var offset = model * 96u;
-        if tier == 1u {
-            indices = 384u;
-            offset = 384u + model * 384u;
-        }
+        var valid = true;
+        if tier == 1u { offset = 384u + model * 384u; }
         if tier == 0u {
-            indices = 2559u;
-            offset = 1920u;
-            if queue[1] == model + 1u {
+            if pages[2] == model + 1u {
+                offset = 1920u;
+            } else if pages[3] == model + 1u {
                 offset = 4479u;
-            } else if queue[0] != model + 1u {
-                offset = 0u;
-                indices = 0u;
+            } else {
+                valid = false;
             }
         }
+        var indices = total - cone;
+        if batch >= 12u {
+            offset = offset + indices;
+            indices = cone;
+        }
+        if !valid {
+            offset = 0u;
+            indices = 0u;
+        }
         let resident = indices > 0u;
+        let rows = transpose(frame.mvp);
+        let camera = dot(rows[3].xyz, rows[3].xyz) > 0.0;
+        let side = float(u32(pyramid[0]) & 4095u);
+        let depthReady = camera && (pages[1] & 2147483648u) == 0u && side > 0.0 && side <= 2048.0;
+        let useCone = camera && batch >= 12u && (pages[1] & 1073741824u) == 0u;
+        let n = rows[2];
+
         // The live page list stays sorted by source ID. Give each lane a
         // contiguous range, ignoring any stale entries past its current end.
         var pageCount = 0u;
@@ -63,7 +82,68 @@ compute {
                 // Promotions preserve their original model in the two
                 // low scale bits, unused by the quantized distant poses.
                 if i >= 100352u { asset = u32(fleet[i].w) & 3u; }
-                if asset == model {
+                if asset != model { continue; }
+                var hidden = false;
+                if useCone || depthReady {
+                    let pose = fleet[i];
+                    let word = u32(pose.w);
+                    let radius = float(word & 8191u) / 4096.0 + 0.00001;
+                    let center = vec4f(pose.xyz, 1.0);
+                    // The Kuda splitter bounds sin(half-angle) by 0.6.
+                    // Include the whole unit sphere for perspective. Round
+                    // both unit vectors to 1/1024 and pad two grid steps.
+                    if useCone {
+                        let tangent = (float((word >> 13u) & 255u) - 128.0) / 512.0;
+                        let divisor = 1.0 + tangent * tangent;
+                        let axis = vec3f(-2.0 * tangent, 0.0, tangent * tangent - 1.0) / divisor;
+                        let delta = frame.eye.xyz - pose.xyz;
+                        let distance = length(delta);
+                        if distance > radius {
+                            let a = floor(axis * 1024.0 + vec3f(0.5));
+                            let d = floor((delta / distance) * 1024.0 + vec3f(0.5));
+                            let edge = ceil((0.6 + radius / distance) * 1024.0);
+                            if dot(a, d) < -(edge + 2.0) * 1024.0 { continue; }
+                        }
+                    }
+                    // Keep two pixels beyond pixel-center rounding. Tiny
+                    // moving silhouettes can otherwise cross a depth tile
+                    // boundary on just one rasterizer. Skip self-occlusion.
+                    if depthReady && i >= 4u {
+                        let clip = frame.mvp * center;
+                        let front = clip.w - radius * length(rows[3].xyz);
+                        if front > 0.0001 && clip.z > radius * length(n.xyz) {
+                            let ndc = clip.xyz / clip.w;
+                            let extent = vec3f(length(rows[0].xyz - ndc.x * rows[3].xyz),
+                                               length(rows[1].xyz - ndc.y * rows[3].xyz),
+                                               length(rows[2].xyz - ndc.z * rows[3].xyz)) * (radius / front);
+                            let closest = ndc.z - extent.z;
+                            let pixel = (vec2f(0.5) + ndc.xy * vec2f(0.5, -0.5)) * side;
+                            let pad = extent.xy * (0.5 * side) + vec2f(2.5);
+                            let lo = vec2u(clamp(pixel - pad, vec2f(0.0), vec2f(side - 1.0)));
+                            let hi = vec2u(clamp(pixel + pad, vec2f(0.0), vec2f(side - 1.0)));
+                            // Select the finest level whose cells are at least as
+                            // wide as the padded box. Its corners cover every cell
+                            // (at most 2x2). Leave oversized bounds visible.
+                            let width = max(hi.x - lo.x, hi.y - lo.y);
+                            if width <= 32u {
+                                var shift = 2u;
+                                var base = 1u;
+                                if width > 4u { shift = 3u; base = 262145u; }
+                                if width > 8u { shift = 4u; base = 327681u; }
+                                if width > 16u { shift = 5u; base = 344065u; }
+                                let pitch = 2048u >> shift;
+                                let top = base + (lo.y >> shift) * pitch;
+                                let bottom = base + (hi.y >> shift) * pitch;
+                                let left = lo.x >> shift;
+                                let right = hi.x >> shift;
+                                let d0 = max(pyramid[top + left], pyramid[top + right]);
+                                let d1 = max(pyramid[bottom + left], pyramid[bottom + right]);
+                                hidden = max(d0, d1) + 0.0001 < closest;
+                            }
+                        }
+                    }
+                }
+                if !hidden {
                     bits = bits | (1u << (k - first));
                     count = count + 1u;
                 }

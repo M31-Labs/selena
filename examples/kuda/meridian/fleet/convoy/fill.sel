@@ -19,7 +19,7 @@ compute {
         if transfer == 0u { return; }
         if transfer == 3u {
             if i < 3840u { cache[i] = window[i]; }
-        } else if i < 5118u {
+        } else if i < queue[8u + transfer] * 2u {
             cache[3840u + (transfer - 1u) * 5118u + i] = window[i];
         }
     }

@@ -1,5 +1,89 @@
 pkg selena_compiler
 
+// Both targets pin the small offset table and per-asset digests. Matching
+// the archive header prevents a stale sidecar from redirecting a request.
+func BankDirectorySource() -> str {
+    return """
+        func bankOffset(boundary: u32) -> usize {
+            let index = @embed_bytes("pages.index")
+            if boundary > AssetCount || index.len != 12 + 4 * (AssetCount as usize) { return 0; }
+            var r = wire.NewByteReader(index[(8 + 4 * (boundary as usize))..])
+            return wire.ReadU32LE(&mut r) as usize
+        }
+
+        func MeshBankBytes(id: u32) -> usize {
+            if id == 0 || id > AssetCount { return 0; }
+            let start = bankOffset(id - 1)
+            let end = bankOffset(id)
+            if start < 12 + 4 * (AssetCount as usize) || end <= start ||
+               end > GeometryBytes || end - start > AssetBytes { return 0; }
+            return end - start
+        }
+
+        func pageBankValid() -> bool {
+            let index = @embed_bytes("pages.index")
+            if AssetCount == 0 || AssetCount > 16 || AssetBytes == 0 || AssetBytes > 262144 ||
+               index.len != 12 + 4 * (AssetCount as usize) || bankOffset(0) != index.len ||
+               bankOffset(AssetCount) != GeometryBytes { return false; }
+            var r = wire.NewByteReader(index)
+            if wire.ReadU32LE(&mut r) != 0x32424d4b || wire.ReadU32LE(&mut r) != AssetCount { return false; }
+            for i in 0..(AssetCount as usize) {
+                if MeshBankBytes((i as u32) + 1) == 0 { return false; }
+            }
+            return true
+        }
+
+        func bankHeader(src: []u8) -> bool {
+            let index = @embed_bytes("pages.index")
+            if !pageBankValid() || src.len < index.len { return false; }
+            for i in 0..index.len {
+                if src[i] != index[i] { return false; }
+            }
+            return true
+        }
+
+        func bankVerified(id: u32, payload: []u8) -> bool {
+            let hashes = @embed_bytes("pages.sha256")
+            if payload.len == 0 || MeshBankBytes(id) != payload.len || hashes.len != (AssetCount as usize) * 32 { return false; }
+            var digest: [32]u8
+            if !crypto.Sha256Into(payload, digest[..]) { return false; }
+            let base = ((id - 1) as usize) * 32
+            for i in 0..32 {
+                if digest[i] != hashes[base + i] { return false; }
+            }
+            return true
+        }
+        """
+}
+
+// Unlike a fixed-size block read, this never pulls a neighbouring asset
+// into the delivery or its integrity check, even on a shared disk block.
+func BankReaderSource() -> str {
+    return """
+        func bankRead(id: u32, mut dst: []mut u8) -> bool uses /fs:ro {
+            if dst.len == 0 || MeshBankBytes(id) != dst.len { return false; }
+            let file = fs.open_ro("scene.pages")
+            if file.err != 0 { return false; }
+            defer fs.close(file.val)
+            let size = fs.fsize(file.val)
+            if size.err != 0 || size.val != (GeometryBytes as u64) { return false; }
+            var header: [76]u8
+            let n = 12 + (AssetCount as usize) * 4
+            if n > header.len { return false; }
+            let first = fs.pread(file.val, 0, header[0..n])
+            if first.err != 0 || first.val != n || !bankHeader(header[0..n].as_bytes()) { return false; }
+            let offset = bankOffset(id - 1)
+            var got: usize
+            while got < dst.len {
+                let part = fs.pread(file.val, (offset + got) as u64, dst[got..])
+                if part.err != 0 || part.val == 0 { return false; }
+                got += part.val
+            }
+            return bankVerified(id, dst.as_bytes())
+        }
+        """
+}
+
 // The producer and worker are separate invocations of the same native
 // binary. Descriptor 3 is the write end of a pipe to the worker's stdin.
 // One outstanding request bounds the pipe to 16 bytes and the reply file
@@ -15,11 +99,6 @@ func WorkerSource() -> str {
             obsolete: bool,
         }
         var pageChannel: PageChannel
-
-        func pageBankValid() -> bool {
-            return AssetCount > 0 && AssetCount <= 16 && AssetBytes > 0 && AssetBytes <= 262144 &&
-                   GeometryBytes == (AssetCount as usize) * AssetBytes
-        }
 
         func pageTag(mut dst: []mut u8, serial: u32, asset: u32, value: u32) -> bool {
             var w = wire.NewByteWriter(dst)
@@ -42,19 +121,18 @@ func WorkerSource() -> str {
                     let magic = wire.ReadU32LE(&mut r)
                     let serial = wire.ReadU32LE(&mut r)
                     let asset = wire.ReadU32LE(&mut r)
-                    let n = wire.ReadU32LE(&mut r)
+                    let n = wire.ReadU32LE(&mut r) as usize
                     if magic != 0x3147504b || serial != previous + 1 || asset == 0 ||
-                       asset > AssetCount || n != (AssetBytes as u32) { return 2; }
+                       asset > AssetCount || n != MeshBankBytes(asset) { return 2; }
                     previous = serial
-                    let start = ((asset - 1) as usize) * AssetBytes
                     var result = asset
-                    if !ReadGeometryRange(start, reply[0..AssetBytes]) {
+                    if !bankRead(asset, reply[0..n]) {
                         result = AssetCount + 1
-                        for i in 0..AssetBytes { reply[i] = 0 }
+                        for i in 0..n { reply[i] = 0 }
                     }
-                    if !pageTag(reply[AssetBytes..], serial, asset, result) { return 2; }
-                    let sent = fs.write_file("page.reply", reply[0..(AssetBytes + 16)].as_bytes())
-                    if sent.err != 0 || sent.val != AssetBytes + 16 {
+                    if !pageTag(reply[n..], serial, asset, result) { return 2; }
+                    let sent = fs.write_file("page.reply", reply[0..(n + 16)].as_bytes())
+                    if sent.err != 0 || sent.val != n + 16 {
                         eprintln("page reply failed, errno {}", sent.err)
                         return 1
                     }
@@ -112,8 +190,14 @@ func WorkerSource() -> str {
         // A short or stale tag is not a completion. Never wait for its
         // contents on the render thread. Recheck on the next frame.
         func pageCompletion(mut dst: []mut u8) -> u32 uses /fs:ro, /io/stderr:wo {
+            let n = MeshBankBytes(pageChannel.pending)
+            let size = fs.fsize(pageChannel.reply)
+            if size.err != 0 || n == 0 { return AssetCount + 1; }
+            // A previous, longer page may have arbitrary data at the
+            // current tag offset. Only inspect a complete reply of this size.
+            if size.val != ((n + 16) as u64) { return 0; }
             var tail: [16]u8
-            let seen = fs.pread(pageChannel.reply, AssetBytes as u64, tail[..])
+            let seen = fs.pread(pageChannel.reply, n as u64, tail[..])
             if seen.err != 0 {
                 eprintln("page tag read failed, errno {}", seen.err)
                 return AssetCount + 1
@@ -128,11 +212,12 @@ func WorkerSource() -> str {
             if magic != 0x3147504b || asset != pageChannel.pending { return AssetCount + 1; }
             if pageChannel.obsolete { return asset; }
             if result != asset { return AssetCount + 1; }
-            let data = fs.pread(pageChannel.reply, 0, dst[0..AssetBytes])
-            if data.err != 0 || data.val != AssetBytes {
+            let data = fs.pread(pageChannel.reply, 0, dst[0..n])
+            if data.err != 0 || data.val != n {
                 eprintln("page reply read failed, errno {}", data.err)
                 return AssetCount + 1
             }
+            for i in n..dst.len { dst[i] = 0; }
             return asset
         }
 
@@ -140,13 +225,14 @@ func WorkerSource() -> str {
         // delivered ID, zero while pending, or AssetCount + 1 on failure.
         // Direct captures without PageAsync use the same verified reader.
         func PagePoll(wanted: u32, mut dst: []mut u8) -> u32 uses /fs:rw, /io/stderr:wo {
-            if !pageBankValid() || wanted > AssetCount || (wanted != 0 && dst.len != AssetBytes) {
+            let n = MeshBankBytes(wanted)
+            if wanted != 0 && (n == 0 || dst.len != AssetBytes) {
                 return AssetCount + 1
             }
             if !pageChannel.enabled {
                 if wanted == 0 { return 0; }
-                let start = ((wanted - 1) as usize) * AssetBytes
-                if !ReadGeometryRange(start, dst[0..AssetBytes]) { return AssetCount + 1; }
+                if !bankRead(wanted, dst[0..n]) { return AssetCount + 1; }
+                for i in n..dst.len { dst[i] = 0; }
                 return wanted
             }
             if pageChannel.pending != 0 {
@@ -160,7 +246,7 @@ func WorkerSource() -> str {
             if pageChannel.serial == 0xffffffff { return AssetCount + 1; }
             let serial = pageChannel.serial + 1
             var request: [16]u8
-            if !pageTag(request[..], serial, wanted, AssetBytes as u32) { return AssetCount + 1; }
+            if !pageTag(request[..], serial, wanted, n as u32) { return AssetCount + 1; }
             let sent = fs.write_file("/proc/self/fd/3", request[..].as_bytes())
             if sent.err != 0 || sent.val != request.len {
                 eprintln("page request failed, errno {}", sent.err)

@@ -1,0 +1,86 @@
+pkg fleet
+
+import (
+    std.text
+    std.wire
+)
+
+// Test the final, scaled triangle positions. Shading normals can point
+// across an edge and are never a safe basis for back-face rejection.
+func coneCorner(data: []u8, offset: usize) -> AirVec {
+    var r = wire.NewByteReader(data[offset..(offset + 12)])
+    let x = wire.ReadF32LE(&mut r)
+    let y = wire.ReadF32LE(&mut r)
+    return xyz(x, y, wire.ReadF32LE(&mut r))
+}
+
+// Stable partition per LOD. Keep every triangle and the exact page size.
+// A cosine >= 0.8 bounds the sine by 0.6. Reject only for the second
+// group and only on the single-sided camera pass.
+func splitCone(mut data: []mut u8, count: usize) -> u32 {
+    var sorted: [81920]u8
+    var at: usize
+    var split: usize
+    for group in 0..2 {
+        for triangle in 0..(count / 3) {
+            let start = triangle * 96
+            let a = coneCorner(data.as_bytes(), start)
+            let b = coneCorner(data.as_bytes(), start + 32)
+            let c = coneCorner(data.as_bytes(), start + 64)
+            let n = cross(sub(b, a), sub(c, a))
+            let cone = n.z < -0.801f32 * math.sqrt(dot(n, n))
+            if cone == (group == 1) {
+                for j in 0..96 {
+                    sorted[at + j] = data[start + j]
+                }
+                at += 96
+            }
+        }
+        if group == 0 {
+            split = at / 32
+        }
+    }
+    if at != count * 32 || split == 0 {
+        return 0
+    }
+    for i in 0..at {
+        data[i] = sorted[i]
+    }
+    return ((count as u32) << 16) | ((count - split) as u32)
+}
+
+// Each descriptor packs the exact total and the cone suffix in vertex
+// units. Upload once. A reassigned page still uses its own model ID.
+func convoyCuts(dir: str, cuts: []u32) -> bool uses /fs:rw, /io/stderr:wo {
+    var code: [2048]u8
+    var b = text.NewStringBuilder(code[..])
+    b.Append("let groups = [")
+    for i in 0..cuts.len {
+        if cuts[i] == 0 {
+            return false
+        }
+        if i != 0 {
+            b.Append(", ")
+        }
+        b.AppendU64(cuts[i] as u64)
+        b.Append("u32")
+    }
+    b.Append("]\n    var ranges: MeridianCuts\n    for i in 0..groups.len {\n")
+    b.Append("        if !SetMeridianCuts(&mut ranges, i, groups[i]) { return false; }\n    }\n")
+    b.Append("    UploadMeridianCuts(out, s, &ranges)\n    var bounds: MeridianBounds")
+    return swap(dir, "main.kd", "var bounds: MeridianBounds", b.String())
+}
+
+func convoyCulling(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let empty = [""]
+    if !stage(dir, "fleet/convoy/depthdraw.sel", "depthdraw.sel", empty[0..0], empty[0..0]) {
+        return false
+    }
+    let anchor = "import shader \"meshlets.sel\" as meshlets"
+    let both = "import shader \"meshlets.sel\" as meshlets\nimport shader \"depthdraw.sel\" as depthdraw"
+    if !swap(dir, "main.kd", anchor, both) {
+        return false
+    }
+    // Move the hierarchy control off the four demand bits.
+    return swap(dir, "traverse.sel", "mode == 3u", "(mode & 536870912u) != 0u")
+}

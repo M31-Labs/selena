@@ -104,7 +104,11 @@ func convoyShaders(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
                     let cutoff = min(0.0088, 0.60 / float(clock[3]));
                     if radius * lens < cutoff * dot(rows[3], center) { continue; }
         """
-    if !swap(dir, "farview.sel", "if !inView { continue; }", coverage) { return false; }
+    if !swap(dir, "farview.sel", "if !inView { continue; }", coverage) ||
+        !swap(dir, "farview.sel", "if clock[2] == 3u { start = 2u; }", "") ||
+        !swap(dir, "farview.sel", "diameter >= 0.009 || clock[2] == 6u", "diameter >= 0.009") ||
+        !swap(dir, "animate.sel", "if clock[2] == 4u { tick = 0u; }", "") ||
+        !swap(dir, "distant.sel", "if clock[2] == 4u { tick = 0u; }", "") { return false; }
 
     // Both light and eye traversal publish the same mapping. Empty
     // fine slots clamp previous LOD history as well as the target.
@@ -112,7 +116,7 @@ func convoyShaders(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
         var model = (i & 3u) + 1u;
                     if i >= 100352u { model = (word & 3u) + 1u; }
                     var minimum = 1u;
-                    if pages[1] != 0u && (pages[2] == model || pages[3] == model) { minimum = 0u; }
+                    if pages[2] == model || pages[3] == model { minimum = 0u; }
                     tier = max(tier, minimum);
         """
     return swap(dir, "traverse.sel", "queue: [8]u32", "queue: [16]u32") &&

@@ -44,19 +44,24 @@ func convoyStorage() -> str {
     return """
         var landing: [AssetBytes]u8
 
-        // The view predicts a working set, not physical residency. Request
-        // the exhibit and two escort classes. The GPU sees the animated
-        // poses and may decline a completed page or evict either owner.
-        func wantedAssets(side: u32, dir: [3]f32) -> u32 {
-            if side < 128 { return 0; }
-            let across = 0.887f32 * dir[0] - 0.462f32 * dir[2]
-            let up = -0.115f32 * dir[0] + 0.968f32 * dir[1] - 0.224f32 * dir[2]
-            if math.abs(across) < 0.28f32 || up > 0.32f32 { return 7; }
-            // On a glancing view the high pair overlap. Favor the lower
-            // wing and the far escort until the view turns end-on.
-            if math.abs(across) >= 0.56f32 { return 9; }
-            if across < 0.0f32 { return 11; }
-            return 13
+        // Both players submit the last completed 64-byte record. A browser
+        // can skip ticks while mapping a buffer. Never roll back the mask.
+        @export("scene_feedback")
+        func SceneFeedback(mut state: []mut u8, event: []u8) -> u32 {
+            if state.len != 32 || event.len != 64 { return 0; }
+            var frame = wire.NewByteReader(state.as_bytes())
+            let tick = wire.ReadU32LE(&mut frame)
+            var prior = wire.NewByteReader(state[20..].as_bytes())
+            let last = wire.ReadU32LE(&mut prior)
+            var packet = wire.NewByteReader(event[12..])
+            let wanted = wire.ReadU32LE(&mut packet)
+            var tag = wire.NewByteReader(event[32..])
+            let serial = wire.ReadU32LE(&mut tag)
+            if serial == 0 || serial > tick || wanted > 15 { return 0; }
+            if serial <= last { return 1; }
+            var output = wire.NewByteWriter(state[20..])
+            if !wire.WriteU32LE(&mut output, serial) || !wire.WriteU32LE(&mut output, wanted) { return 0; }
+            return 1
         }
 
         func firstOffer(mask: u32) -> u32 {
@@ -77,18 +82,20 @@ func convoySubmit() -> str {
             let dir = direction(tick, x, y)
             let oldMask = wire.ReadU32LE(&mut current)
             var offered = wire.ReadU32LE(&mut current)
-            let wanted = wantedAssets(side, dir)
-            // A new view can change the winner of the three-way contest.
-            // Offer the center once, then re-evaluate changing escorts.
-            if wanted != oldMask { offered = offered & 1; }
-            var request: u32
-            if tick != 0 { request = firstOffer(wanted & (15u32 ^ offered)); }
             let prior = wire.ReadU32LE(&mut current)
+            var latest = wire.NewByteReader(state[24..].as_bytes())
+            let wanted = wire.ReadU32LE(&mut latest)
+            // Only request additions to the GPU's working set. Leave a
+            // retained owner in its slot across changes to the other one.
+            offered = offered & wanted & oldMask
+            let request = firstOffer(wanted & (15u32 ^ offered))
             let ready = MeshBankPoll(request, prior, landing[..])
             if ready != 0 && ready != request { return 0; }
             if ready > 0 { offered = offered | (1u32 << (ready - 1)); }
+            let bytes = MeshBankBytes(ready)
+            if ready != 0 && (bytes == 0 || bytes % 96 != 0 || bytes > landing.len) { return 0; }
             var uploads = gpu.RenderBudget.{ writes: 3 }
-            if tick == 0 { uploads.writes = 8; }
+            if tick == 0 { uploads.writes = 9; }
             if ready != 0 { uploads.writes += 1; }
             if !BeginMeridian(out, tick, side, uploads) { return 0; }
             var slots: gpu.ResourceSlots
@@ -104,22 +111,23 @@ func convoySubmit() -> str {
                 }
                 gpu.GpuOpWriteBuffer(out, s.window, 0, pinned)
             } else if ready != 0 {
-                gpu.GpuOpWriteBuffer(out, s.window, 0, landing[..].as_bytes())
+                gpu.GpuOpWriteBuffer(out, s.window, 0, landing[0..bytes].as_bytes())
             }
             var step: MeridianClock
-            if !SetMeridianClock(&mut step, 0, tick) || !SetMeridianClock(&mut step, 1, ready) ||
+            if !SetMeridianClock(&mut step, 0, tick) || !SetMeridianClock(&mut step, 1, ready | (((bytes / 32) as u32) << 8)) ||
                !SetMeridianClock(&mut step, 2, wanted) || !SetMeridianClock(&mut step, 3, side) { return 0; }
             UploadMeridianClock(out, &s, &step)
             if !camera(out, &s, mesh, tick, dir, 0) { return 0; }
-            let n = DrawMeridian(out, &s, tick, mesh)
+            let n = DrawMeridian(out, &s, tick, mesh, side)
             if n != 0 {
                 var next = wire.NewByteWriter(state)
                 wire.WriteU32LE(&mut next, tick + 1)
                 wire.WriteU32LE(&mut next, side)
                 wire.WriteU32LE(&mut next, wanted)
                 wire.WriteU32LE(&mut next, offered)
-                if ready != 0 { request = 0; }
-                wire.WriteU32LE(&mut next, request)
+                var pending = request
+                if ready != 0 { pending = 0; }
+                wire.WriteU32LE(&mut next, pending)
             }
 
         """
@@ -128,8 +136,7 @@ func convoySubmit() -> str {
 func convoyProducer(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
     let app = "main.kd"
     let fourth = "if !place(&mut fleet, mesh, 3, -0.48f32, -0.61f32, 0.40f32, 0.46f32) { return false; }\n    if !flights(&mut fleet, mesh) {"
-    return swap(dir, app, "import shader \"occluder.sel\" as occluder", "") &&
-        section(dir, app, "// A device profile", "// Orient the convoy", convoyStorage()) &&
+    return section(dir, app, "// A device profile", "// Orient the convoy", convoyStorage()) &&
         swap(dir, app, ", side: u32, data: []u8, extra: []u8) -> bool", ", side: u32) -> bool") &&
         swap(dir, app, " || gpu.MeshLODCount(data, extra, 3, 0) != 13512", "") &&
         swap(dir, app, "if !flights(&mut fleet, mesh) {", fourth) &&
@@ -152,7 +159,7 @@ func convoy(dir: str) -> bool uses /fs:rw, /io/stderr:wo {
         fs.munmap(data.val)
         if !complete { return false; }
     }
-    if !convoyModels(dir) || !convoyProducer(dir) || !convoyShaders(dir) { return false; }
+    if !convoyModels(dir) || !convoyProducer(dir) || !convoyShaders(dir) || !convoyCulling(dir) { return false; }
     return swap(dir, "index.html", "<title>Meridian · Selena", "<title>Meridian · The convoy · Selena") &&
         swap(dir, "index.html", "Watch the fleet cross the sunset behind its brass and enamel hull.", "Watch the escorts trade detail as they cross the setting sun.") &&
         swap(dir, "index.html", "A teal and vermilion airship on a navy plinth with distant airships against the setting sun", "A teal airship and three escorts above the mountains at sunset") &&

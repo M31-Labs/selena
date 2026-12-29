@@ -36,9 +36,10 @@ func sizeAt(scale: f32, id: usize, tick: usize) -> f32 {
     return (q as f32) / 4096.0f32
 }
 
-// Recompute priorities from captured seeds and the current camera.
-// No slot selection, LOD or visibility values come from the draw counts.
-func priorities(mut score: []mut f32, mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tick: usize, wanted: u32) -> bool {
+// Check the GPU mask independently against the four animated leaders,
+// including the edge falloff and 2.5% preference for retained demand.
+// The larger two scores win, ties by ID.
+func priorities(mut visible: []mut bool, b: []u8, seeds: usize, view: usize, tick: usize, side: u32, prior: u32, demand: u32) -> bool {
     var m: [16]f32
     for k in 0..16 {
         m[k] = scalar(b, view + k * 4)
@@ -50,7 +51,7 @@ func priorities(mut score: []mut f32, mut visible: []mut bool, b: []u8, seeds: u
     if lens <= 0 || !math.IsFiniteF32(lens) {
         return false
     }
-    score[0] = -1
+    var scores: [4]f32
     for id in 0..4 {
         let p = seeds + 16 * id
         let x = scalar(b, p) + shift(173 + (id * 37) % 64, 2 * tick) * 0.02734375f32
@@ -66,13 +67,24 @@ func priorities(mut score: []mut f32, mut visible: []mut bool, b: []u8, seeds: u
         let v = m[1] * x + m[5] * y + m[9] * z + m[13]
         let depth = m[2] * x + m[6] * y + m[10] * z + m[14]
         visible[id] = math.abs(u) < w && math.abs(v) < w && depth > 0 && depth < w
-        if (wanted & (1u32 << (id as u32))) == 0 {
-            continue
-        }
-        score[id + 1] = 0.015f32
-        if w > 0 && math.abs(u) < w + radius && math.abs(v) < w + radius {
-            score[id + 1] += radius / math.max(w, 0.001f32)
+        if side >= 128 && w > 0 && math.abs(u) < w + radius && math.abs(v) < w + radius {
+            scores[id] = radius / math.max(w, 0.001f32) * (1.0f32 - 0.30f32 * math.abs(u) / w)
+            if (prior & (1u32 << (id as u32))) != 0 {
+                scores[id] *= 1.025f32
+            }
         }
     }
-    return true
+    var expected: u32
+    for id in 0..4 {
+        var ahead: usize
+        for j in 0..4 {
+            if scores[j] > scores[id] || (scores[j] == scores[id] && j < id) {
+                ahead += 1
+            }
+        }
+        if scores[id] > 0 && ahead < 2 {
+            expected |= 1u32 << (id as u32)
+        }
+    }
+    return demand == expected
 }

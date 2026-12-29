@@ -410,16 +410,25 @@ jobs:
           kuda build "$project/scene.sel" -o "$RUNNER_TEMP/gpu/convoy"
           kuda build --target=native -o "$RUNNER_TEMP/convoycheck" adapter/kuda/native/convoycheck
           kuda run adapter/kuda/native/replay -- convoy "$convoy" --sweep
-          test "$(wc -c < "$convoy/page.reply")" -eq 81936
+          test "$(wc -c < "$convoy/requests.bin")" -eq 2112
+          test "$(wc -c < "$convoy/page.reply")" -gt 16
+          test "$(wc -c < "$convoy/page.reply")" -lt 81936
           "$RUNNER_TEMP/convoycheck" "$convoy"
           kuda run adapter/kuda/native/replay -- convoy "$convoy-lite" --sweep=80
           test "$(wc -c < "$convoy-lite/page.reply")" -eq 0
           "$RUNNER_TEMP/convoycheck" "$convoy-lite" --fallback
           node adapter/kuda/testdata/gpucheck/compare.mjs "$RUNNER_TEMP/gpu/convoy" "$convoy-lite"
+          # Reuse the same page arrivals. Change exactly one rejection test.
+          for mode in no-hiz no-cones; do
+            mkdir "$convoy-$mode-trace"
+            "$RUNNER_TEMP/convoycheck" "$convoy" "--$mode" "$convoy-$mode-trace"
+            kuda run adapter/kuda/native/replay -- --trace "$convoy-$mode-trace" "$convoy-$mode"
+            "$RUNNER_TEMP/convoycheck" "$convoy-$mode" --compare "$convoy"
+          done
           mkdir "$convoy-direct"
           (
             cd "$convoy-direct"
-            cp "$convoy/inputs.bin" "$convoy/scene.pages" .
+            cp "$convoy/inputs.bin" "$convoy/scene.pages" "$convoy/requests.bin" .
             "$convoy/producer" inputs.bin > frames.bin
           )
           kuda run adapter/kuda/native/replay -- --trace "$convoy-direct" "$convoy-bundled"
